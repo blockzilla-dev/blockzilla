@@ -23,6 +23,8 @@ RUSTFLAGS="-C target-cpu=native" cargo run --locked -p blockzilla -- \
 ```
 
 This reads five block rows from the public Foundation archive. No API key is needed.
+Add `--no-cache` to stream directly over HTTPS with zero local disk cache, or
+`--output summary` to verify and decode an epoch with live throughput bars.
 Use `--help` to see the commands, or start with the [small examples](examples).
 
 ## In this repository
