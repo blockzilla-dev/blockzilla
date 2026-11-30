@@ -1,5 +1,6 @@
 use wincode::{SchemaRead, containers, len::BincodeLen};
 
+#[cfg(feature = "protobuf")]
 use crate::{confirmed_block, convert_metadata, stored_transaction::StoredTransactionStatusMeta};
 
 use super::{
@@ -28,6 +29,7 @@ pub struct StoredTransactionStatusMetaV2 {
     pub cost_units: OptionEof<u64>,
 }
 
+#[cfg(feature = "protobuf")]
 impl From<StoredTransactionStatusMetaV2> for confirmed_block::TransactionStatusMeta {
     fn from(m: StoredTransactionStatusMetaV2) -> Self {
         let v1 = StoredTransactionStatusMeta {

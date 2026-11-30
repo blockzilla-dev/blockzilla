@@ -407,10 +407,18 @@ mod tests {
             key[..(seed % 4) as usize].fill(0);
             key
         };
-        let text = |key: Option<[u8; 32]>| key.map(|key| bs58::encode(key).into_string());
-        let signature_text = |signature: Option<[u8; 64]>| {
-            signature.map(|signature| bs58::encode(signature).into_string())
+        let encode_32 = |key: [u8; 32]| {
+            let mut out = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+            let len = five8::encode_32(&key, &mut out) as usize;
+            String::from_utf8(out[..len].to_vec()).unwrap()
         };
+        let encode_64 = |sig: [u8; 64]| {
+            let mut out = [0u8; five8::BASE58_ENCODED_64_MAX_LEN];
+            let len = five8::encode_64(&sig, &mut out) as usize;
+            String::from_utf8(out[..len].to_vec()).unwrap()
+        };
+        let text = |key: Option<[u8; 32]>| key.map(encode_32);
+        let signature_text = |signature: Option<[u8; 64]>| signature.map(encode_64);
         for source_id in ["source-test", "a\"b\\c\u{1}"] {
             let mut sink = TokenSink::new(Vec::new(), source_id);
             let mut expected = Vec::new();
@@ -506,7 +514,12 @@ mod tests {
         let row: serde_json::Value = serde_json::from_slice(&sink.output).unwrap();
         assert_eq!(row["amount"], u64::MAX.to_string());
         assert_eq!(row["mint"], serde_json::Value::Null);
-        assert_eq!(row["signature"], bs58::encode([5; 64]).into_string());
+        let mut expected_sig = [0u8; five8::BASE58_ENCODED_64_MAX_LEN];
+        let expected_sig_len = five8::encode_64(&[5; 64], &mut expected_sig) as usize;
+        assert_eq!(
+            row["signature"],
+            std::str::from_utf8(&expected_sig[..expected_sig_len]).unwrap()
+        );
         assert_eq!(row["execution_status"], "failed");
         assert_eq!(row["balance_index"], 9);
         assert_eq!(row["account_index"], 4);
@@ -539,8 +552,10 @@ mod tests {
         assert!(parse_mint("bad!").is_err());
         assert!(parse_mint("1").is_err());
         assert!(parse_mint(&"1".repeat(33)).is_err());
+        let mut max_key = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+        let max_key_len = five8::encode_32(&[255; 32], &mut max_key) as usize;
         assert_eq!(
-            parse_mint(&bs58::encode([255; 32]).into_string()).unwrap(),
+            parse_mint(std::str::from_utf8(&max_key[..max_key_len]).unwrap()).unwrap(),
             [255; 32]
         );
         assert_eq!(

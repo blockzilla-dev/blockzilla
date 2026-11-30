@@ -1,12 +1,50 @@
 use core::mem::MaybeUninit;
 
 use serde::{Deserialize, Serialize};
-use solana_pubkey::Pubkey;
 use wincode::{
     ReadResult, SchemaRead, SchemaWrite, WriteResult,
     config::ConfigCore,
     io::{Reader, Writer},
 };
+
+/// Well-known Solana program IDs in raw 32-byte form.
+pub const SYSTEM_PROGRAM_ID: [u8; 32] = [0; 32];
+pub const COMPUTE_BUDGET_PROGRAM_ID: [u8; 32] = [
+    3, 6, 70, 111, 229, 33, 23, 50, 255, 236, 173, 186, 114, 195, 155, 231, 188, 140, 229, 187,
+    197, 247, 18, 107, 44, 67, 155, 58, 64, 0, 0, 0,
+];
+pub const VOTE_PROGRAM_ID: [u8; 32] = [
+    7, 97, 72, 29, 53, 116, 116, 187, 124, 77, 118, 36, 235, 211, 189, 179, 216, 53, 94, 115, 209,
+    16, 67, 252, 13, 163, 83, 128, 0, 0, 0, 0,
+];
+pub const SPL_TOKEN_PROGRAM_ID: [u8; 32] = [
+    6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237,
+    95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169,
+];
+pub const ASSOCIATED_TOKEN_PROGRAM_ID: [u8; 32] = [
+    140, 151, 37, 143, 78, 36, 137, 241, 187, 61, 16, 41, 20, 142, 13, 131, 11, 90, 19, 153, 218,
+    255, 16, 132, 4, 142, 123, 216, 219, 233, 248, 89,
+];
+pub const TOKEN_2022_PROGRAM_ID: [u8; 32] = [
+    6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26, 252, 77,
+    131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139, 252,
+];
+
+/// Encode a 32-byte public key as canonical base58.
+#[inline]
+pub fn encode_pubkey_base58(bytes: &[u8; 32]) -> String {
+    let mut buf = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+    let len = five8::encode_32(bytes, &mut buf) as usize;
+    String::from_utf8(buf[..len].to_vec()).expect("five8 alphabet is ASCII")
+}
+
+/// Decode a canonical base58 32-byte public key.
+#[inline]
+pub fn decode_pubkey_base58(s: &str) -> Option<[u8; 32]> {
+    let mut bytes = [0u8; 32];
+    five8::decode_32(s, &mut bytes).ok()?;
+    Some(bytes)
+}
 
 /// Resolves one-based public-key registry identifiers.
 ///
@@ -51,8 +89,9 @@ impl CompactPubkey {
     }
 
     #[inline]
-    pub fn to_pubkey<R: PubkeyResolver + ?Sized>(self, resolver: &R) -> Option<Pubkey> {
-        self.resolve(resolver).map(Pubkey::new_from_array)
+    pub fn to_base58<R: PubkeyResolver + ?Sized>(self, resolver: &R) -> Option<String> {
+        self.resolve(resolver)
+            .map(|bytes| encode_pubkey_base58(&bytes))
     }
 }
 
@@ -150,6 +189,36 @@ mod tests {
         let decoded: CompactPubkey =
             wincode::config::deserialize_exact(&bytes, leb128_config()).unwrap();
         assert_eq!(decoded, CompactPubkey::raw(pubkey));
+    }
+
+    #[test]
+    fn known_program_id_constants_round_trip_base58() {
+        for (bytes, expected) in [
+            (SYSTEM_PROGRAM_ID, "11111111111111111111111111111111"),
+            (
+                COMPUTE_BUDGET_PROGRAM_ID,
+                "ComputeBudget111111111111111111111111111111",
+            ),
+            (
+                VOTE_PROGRAM_ID,
+                "Vote111111111111111111111111111111111111111",
+            ),
+            (
+                SPL_TOKEN_PROGRAM_ID,
+                "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            ),
+            (
+                ASSOCIATED_TOKEN_PROGRAM_ID,
+                "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+            ),
+            (
+                TOKEN_2022_PROGRAM_ID,
+                "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+            ),
+        ] {
+            assert_eq!(encode_pubkey_base58(&bytes), expected);
+            assert_eq!(decode_pubkey_base58(expected), Some(bytes));
+        }
     }
 }
 

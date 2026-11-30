@@ -1,10 +1,13 @@
 use anyhow::{Context, Result};
-use blockzilla_primitives::PubkeyCompactor;
+use blockzilla_primitives::{
+    ASSOCIATED_TOKEN_PROGRAM_ID, COMPUTE_BUDGET_PROGRAM_ID, CompactPubkey, PubkeyCompactor,
+    PubkeyResolver, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
+    VOTE_PROGRAM_ID, decode_pubkey_base58,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use memmap2::MmapOptions;
 #[cfg(not(target_arch = "wasm32"))]
 use ph::fmph;
-use solana_pubkey::Pubkey;
 #[cfg(target_arch = "wasm32")]
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
@@ -13,14 +16,11 @@ use std::io::{Cursor, Seek, SeekFrom};
 use std::os::unix::fs::FileExt as _;
 #[cfg(all(not(target_arch = "wasm32"), windows))]
 use std::os::windows::fs::FileExt as _;
-use std::str::FromStr;
 use std::{
     fs::File,
     io::{BufReader, BufWriter, Read, Write},
     path::Path,
 };
-
-use blockzilla_primitives::{CompactPubkey, PubkeyResolver};
 
 const KEY_INDEX_MAGIC: &[u8; 8] = b"BZKIDX1!";
 const KEY_INDEX_VERSION: u16 = 2;
@@ -113,42 +113,23 @@ pub struct RawPubkeyCompactor;
 impl PubkeyCompactor for RawPubkeyCompactor {
     #[inline]
     fn compact_str(&self, k: &str) -> Option<CompactPubkey> {
-        let bytes = known_raw_pubkey(k).or_else(|| decode_pubkey_base58_32(k))?;
+        let bytes = known_raw_pubkey(k).or_else(|| decode_pubkey_base58(k))?;
         Some(CompactPubkey::raw(bytes))
     }
 }
 
 #[inline]
-fn decode_pubkey_base58_32(k: &str) -> Option<[u8; 32]> {
-    let mut bytes = [0u8; 32];
-    five8::decode_32(k, &mut bytes).ok()?;
-    Some(bytes)
-}
-
-#[inline]
 fn known_raw_pubkey(k: &str) -> Option<[u8; 32]> {
-    let pk = match k {
-        "11111111111111111111111111111111" => {
-            solana_pubkey::pubkey!("11111111111111111111111111111111")
-        }
-        "ComputeBudget111111111111111111111111111111" => {
-            solana_pubkey::pubkey!("ComputeBudget111111111111111111111111111111")
-        }
-        "Vote111111111111111111111111111111111111111" => {
-            solana_pubkey::pubkey!("Vote111111111111111111111111111111111111111")
-        }
-        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" => {
-            solana_pubkey::pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
-        }
-        "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL" => {
-            solana_pubkey::pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
-        }
-        "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" => {
-            solana_pubkey::pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
-        }
+    let bytes = match k {
+        "11111111111111111111111111111111" => SYSTEM_PROGRAM_ID,
+        "ComputeBudget111111111111111111111111111111" => COMPUTE_BUDGET_PROGRAM_ID,
+        "Vote111111111111111111111111111111111111111" => VOTE_PROGRAM_ID,
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" => SPL_TOKEN_PROGRAM_ID,
+        "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL" => ASSOCIATED_TOKEN_PROGRAM_ID,
+        "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" => TOKEN_2022_PROGRAM_ID,
         _ => return None,
     };
-    Some(pk.to_bytes())
+    Some(bytes)
 }
 
 impl KeyIndex {
@@ -350,13 +331,13 @@ impl KeyIndex {
 
     /// Lookup from base58 string.
     pub fn lookup_str(&self, k: &str) -> Option<u32> {
-        let pk = Pubkey::from_str(k).ok()?;
-        self.lookup(pk.as_array())
+        let bytes = decode_pubkey_base58(k)?;
+        self.lookup(&bytes)
     }
 
     pub fn compact_str(&self, k: &str) -> Option<CompactPubkey> {
-        let pk = Pubkey::from_str(k).ok()?;
-        Some(self.compact(pk.as_array()))
+        let bytes = decode_pubkey_base58(k)?;
+        Some(self.compact(&bytes))
     }
 }
 

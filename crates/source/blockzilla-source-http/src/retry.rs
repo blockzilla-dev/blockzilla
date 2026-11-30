@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-use reqwest::{StatusCode, blocking::Response, header::RETRY_AFTER};
-
 use blockzilla_source::{SourceError, SourceResult};
+
+use crate::transport::ResponseHead;
 
 /// Bounded retry policy for transient HTTP failures.
 ///
@@ -79,25 +79,22 @@ impl HttpRetryPolicy {
     /// longer wait than the cap.
     pub(crate) fn status_retry(
         &self,
-        response: &Response,
+        head: &ResponseHead,
         retry: u32,
     ) -> Option<(RetryCause, Duration)> {
-        let cause = match response.status() {
-            StatusCode::TOO_MANY_REQUESTS => RetryCause::RateLimited,
-            StatusCode::INTERNAL_SERVER_ERROR
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT => RetryCause::ServerError,
+        let cause = match head.status {
+            429 => RetryCause::RateLimited,
+            500 | 502 | 503 | 504 => RetryCause::ServerError,
             _ => return None,
         };
         let backoff = self.backoff(retry);
-        match response.headers().get(RETRY_AFTER) {
+        match head.header_str("retry-after") {
             None => Some((cause, backoff)),
             Some(value) => {
                 // Do not retry earlier than a server asks. Long waits, dates
                 // and invalid values fail normally. They do not block this SDK
                 // call for an unbounded interval.
-                let seconds = value.to_str().ok()?.parse::<u64>().ok()?;
+                let seconds = value.ok()?.trim().parse::<u64>().ok()?;
                 let requested = Duration::from_secs(seconds);
                 (requested <= self.max_backoff).then(|| (cause, backoff.max(requested)))
             }

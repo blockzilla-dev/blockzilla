@@ -11,7 +11,12 @@ use std::{error::Error, num::NonZeroU32};
 use blockzilla_compact_v2_reader::archive::{
     ArchiveInstructionSourceExt, CompactV2Archive, ExecutionStatus, ScanRequest,
 };
-use solana_signature::Signature;
+
+fn encode_signature(bytes: &[u8; 64]) -> String {
+    let mut buf = [0u8; five8::BASE58_ENCODED_64_MAX_LEN];
+    let len = five8::encode_64(bytes, &mut buf) as usize;
+    String::from_utf8(buf[..len].to_vec()).expect("five8 alphabet is ASCII")
+}
 
 const ARCHIVE_BASE: &str =
     "https://pub-97348740d6ef467aa2f1b4b62daa98dc.r2.dev/compact-v2/blockzilla-20261004";
@@ -39,7 +44,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             };
             let signature = tx
                 .primary_signature
-                .map(|bytes| Signature::from(*bytes).to_string())
+                .map(encode_signature)
                 .unwrap_or_default();
             println!(
                 "slot={} tx={} {status} instructions={} {signature}",

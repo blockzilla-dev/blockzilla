@@ -30,18 +30,18 @@ blockzilla-source-http = { version = "0.2.0", path = "../../source/blockzilla-so
 blockzilla-source-cache = { version = "0.2.0", path = "../../source/blockzilla-source-cache", optional = true }
 anyhow = "1.0.104"
 blockzilla-model = { version = "0.2.0", path = "../../blockzilla-model" }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"] }
 rayon = "1.12.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-sha2 = "0.11.0"
+sha2 = { version = "0.11.0", default-features = false }
 smallvec = "1.16.0"
-solana-signature = { version = "3.4.1", features = ["verify"] }
 thiserror = "2.0.20"
 wincode = { version = "=0.6.1", features = ["derive", "smallvec"] }
-zstd = "0.14.0"
+zstd = { version = "0.14.0", default-features = false }
 
 [dev-dependencies]
-ed25519-dalek = "3.0.0"
+five8 = "1.0.0"
 tempfile = "3.27.0"
 
 [[test]]

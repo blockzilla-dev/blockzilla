@@ -1,14 +1,51 @@
 //! Request-signing hook for private object stores.
 
-use reqwest::{
-    Method,
-    header::{
-        CONNECTION, CONTENT_LENGTH, HOST, HeaderMap, HeaderName, HeaderValue, TRANSFER_ENCODING,
-    },
-};
+use std::fmt;
+
 use url::Url;
 
 use blockzilla_source::{SourceError, SourceResult};
+
+use crate::transport::validate_header_value;
+
+const FORBIDDEN_SIGNER_HEADERS: [&str; 4] =
+    ["host", "content-length", "transfer-encoding", "connection"];
+
+/// One outgoing HTTP header, keeping lower-case field names and marking
+/// signer-supplied values as sensitive.
+#[derive(Clone)]
+pub(crate) struct OutgoingHeader {
+    pub(crate) name: String,
+    pub(crate) value: String,
+    pub(crate) sensitive: bool,
+}
+
+impl fmt::Debug for OutgoingHeader {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OutgoingHeader")
+            .field("name", &self.name)
+            .field(
+                "value",
+                &if self.sensitive {
+                    "<redacted>"
+                } else {
+                    self.value.as_str()
+                },
+            )
+            .finish()
+    }
+}
+
+impl OutgoingHeader {
+    pub(crate) fn new(name: impl Into<String>, value: impl Into<String>, sensitive: bool) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+            sensitive,
+        }
+    }
+}
 
 /// Adds authentication to each request that an
 /// [`HttpRangeSource`](crate::HttpRangeSource) sends.
@@ -31,15 +68,15 @@ pub trait HttpRequestSigner: Send + Sync {
 /// URL authority: the host, and the port only when it is not the default port
 /// of the scheme.
 pub struct HttpRequestToSign<'a> {
-    pub(crate) method: &'a Method,
+    pub(crate) method: &'a str,
     pub(crate) url: &'a Url,
-    pub(crate) headers: &'a mut HeaderMap,
+    pub(crate) headers: &'a mut Vec<OutgoingHeader>,
 }
 
 impl HttpRequestToSign<'_> {
     /// The method in upper case, for example `GET` or `HEAD`.
     pub fn method(&self) -> &str {
-        self.method.as_str()
+        self.method
     }
 
     /// The exact URL that the source sends.
@@ -50,7 +87,10 @@ impl HttpRequestToSign<'_> {
     /// The first value of one header, if it is present and is visible ASCII.
     /// The name is not case-sensitive.
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(name)?.to_str().ok()
+        self.headers
+            .iter()
+            .find(|header| header.name.eq_ignore_ascii_case(name))
+            .map(|header| header.value.as_str())
     }
 
     /// All header fields, with lower-case names. A name with more than one
@@ -58,30 +98,75 @@ impl HttpRequestToSign<'_> {
     pub fn headers(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.headers
             .iter()
-            .map(|(name, value)| (name.as_str(), value.as_bytes()))
+            .map(|header| (header.name.as_str(), header.value.as_bytes()))
     }
 
     /// Add one header, or replace all values of the header with this name.
     ///
     /// The value is marked as sensitive. Errors do not contain the value.
     pub fn set_header(&mut self, name: &str, value: &str) -> SourceResult<()> {
-        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-            SourceError::Protocol("request signer used an invalid header name".into())
-        })?;
-        if [HOST, CONTENT_LENGTH, TRANSFER_ENCODING, CONNECTION].contains(&name) {
+        if !is_valid_header_name(name) {
+            return Err(SourceError::Protocol(
+                "request signer used an invalid header name".into(),
+            ));
+        }
+        let lower = name.to_ascii_lowercase();
+        if FORBIDDEN_SIGNER_HEADERS.contains(&lower.as_str()) {
             return Err(SourceError::Protocol(format!(
-                "request signer cannot set the {name} header"
+                "request signer cannot set the {lower} header"
             )));
         }
-        let mut value = HeaderValue::from_str(value).map_err(|_| {
-            SourceError::Protocol(format!(
-                "request signer used an invalid value for the {name} header"
-            ))
-        })?;
-        value.set_sensitive(true);
-        self.headers.insert(name, value);
+        if !validate_header_value(value) {
+            return Err(SourceError::Protocol(format!(
+                "request signer used an invalid value for the {lower} header"
+            )));
+        }
+        let mut replaced = false;
+        let mut index = 0usize;
+        while index < self.headers.len() {
+            if self.headers[index].name == lower {
+                if !replaced {
+                    self.headers[index].value = value.to_owned();
+                    self.headers[index].sensitive = true;
+                    replaced = true;
+                    index += 1;
+                } else {
+                    self.headers.remove(index);
+                }
+            } else {
+                index += 1;
+            }
+        }
+        if !replaced {
+            self.headers.push(OutgoingHeader::new(lower, value, true));
+        }
         Ok(())
     }
+}
+
+/// Validate an HTTP header token name per RFC 7230 Section 3.2.6.
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
 }
 
 #[cfg(test)]
@@ -90,15 +175,10 @@ mod tests {
 
     #[test]
     fn signer_view_reads_and_sets_headers_without_echoing_values() {
-        let method = Method::GET;
         let url = Url::parse("https://example.test/bucket/key").unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            reqwest::header::RANGE,
-            HeaderValue::from_static("bytes=0-9"),
-        );
+        let mut headers = vec![OutgoingHeader::new("range", "bytes=0-9", false)];
         let mut request = HttpRequestToSign {
-            method: &method,
+            method: "GET",
             url: &url,
             headers: &mut headers,
         };
@@ -122,6 +202,11 @@ mod tests {
         assert!(!error.to_string().contains("secret-value"));
         let error = request.set_header("bad name", "value").unwrap_err();
         assert!(error.to_string().contains("invalid header name"));
-        assert!(headers.get("x-custom").unwrap().is_sensitive());
+        let custom = headers
+            .iter()
+            .find(|header| header.name == "x-custom")
+            .unwrap();
+        assert!(custom.sensitive);
+        assert!(!format!("{custom:?}").contains("two"));
     }
 }

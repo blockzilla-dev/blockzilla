@@ -192,10 +192,11 @@ pub fn execute(kind: Kind, args: Args) -> Result<()> {
     let key = args
         .key
         .map(|value| -> Result<[u8; 32]> {
-            bs58::decode(value)
-                .into_vec()?
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("key must contain 32 bytes"))
+            let mut key = [0u8; 32];
+            five8::decode_32(&value, &mut key).map_err(|error| {
+                anyhow::anyhow!("key must be a 32-byte base58 address: {error}")
+            })?;
+            Ok(key)
         })
         .transpose()?;
     anyhow::ensure!(key.is_some(), "--key is required");
@@ -334,7 +335,11 @@ mod tests {
         let mut bytes = serde_json::to_vec(&json!({
             "slot": slot, "tx_index": tx_index,
             "status": format!("{:?}", status),
-            "signature": signature.map(|v| bs58::encode(v).into_string())
+            "signature": signature.map(|v| {
+                let mut out = [0u8; five8::BASE58_ENCODED_64_MAX_LEN];
+                let len = five8::encode_64(v, &mut out) as usize;
+                String::from_utf8(out[..len].to_vec()).unwrap()
+            })
         }))
         .unwrap();
         bytes.push(b'\n');

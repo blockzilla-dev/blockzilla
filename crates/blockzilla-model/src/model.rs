@@ -165,7 +165,7 @@ pub struct CanonicalTransaction {
 }
 
 impl CanonicalTransaction {
-    fn validate(&self, expected_tx_index: u32) -> Result<()> {
+    pub(crate) fn validate(&self, expected_tx_index: u32) -> Result<()> {
         if self.header.tx_index != expected_tx_index {
             return Err(Error::InvalidTransaction(format!(
                 "transaction index is {}, expected {expected_tx_index}",

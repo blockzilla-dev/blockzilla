@@ -244,6 +244,27 @@ impl CachedHttpRangeSource {
         )
     }
 
+    /// Open the cache using strong identities already pinned on `http` (falling
+    /// back to fresh HEADs only for unpinned objects), and use concurrent range
+    /// requests for cold objects.
+    pub fn with_pinned_identities_and_parallel_options(
+        http: HttpRangeSource,
+        cache_root: impl AsRef<Path>,
+        objects: &[&str],
+        options: HttpRangeCacheOptions,
+        download_concurrency: usize,
+    ) -> SourceResult<Self> {
+        Self::open_internal(
+            http,
+            cache_root,
+            objects,
+            options,
+            download_concurrency,
+            true,
+            |_| {},
+        )
+    }
+
     /// Open the cache and report all planned cold bytes before the first body
     /// GET. Every configured object has completed its fresh identity HEAD when
     /// `report_plan` runs.
@@ -272,15 +293,68 @@ impl CachedHttpRangeSource {
         download_concurrency: usize,
         report_plan: impl FnOnce(HttpRangeCachePlan),
     ) -> SourceResult<Self> {
+        Self::open_internal(
+            http,
+            cache_root,
+            objects,
+            options,
+            download_concurrency,
+            false,
+            report_plan,
+        )
+    }
+
+    fn open_internal(
+        http: HttpRangeSource,
+        cache_root: impl AsRef<Path>,
+        objects: &[&str],
+        options: HttpRangeCacheOptions,
+        download_concurrency: usize,
+        reuse_pinned_identities: bool,
+        report_plan: impl FnOnce(HttpRangeCachePlan),
+    ) -> SourceResult<Self> {
         validate_options(objects, options, download_concurrency)?;
         let directory = CacheDirectory::open_existing(cache_root.as_ref())?;
         let http_before = http.stats();
         let counters = Arc::new(CacheCounters::default());
+
+        let resolved_identities: Vec<SourceResult<(HttpObjectIdentity, bool)>> =
+            if objects.len() <= 1 {
+                objects
+                    .iter()
+                    .map(|object| resolve_object_identity(&http, object, reuse_pinned_identities))
+                    .collect()
+            } else {
+                thread::scope(|scope| {
+                    let handles: Vec<_> = objects
+                        .iter()
+                        .map(|&object| {
+                            let http = &http;
+                            scope.spawn(move || {
+                                resolve_object_identity(http, object, reuse_pinned_identities)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(protocol("cache identity probe worker panicked"))
+                            })
+                        })
+                        .collect()
+                })
+            };
+
         let mut identities = Vec::with_capacity(objects.len());
         let mut configured_cache_bytes = 0_u64;
         let mut configured_disk_bytes = 0_u64;
-        for object in objects {
-            let identity = http.strong_identity(object)?;
+        let mut identity_head_requests = 0_u64;
+        for (object, resolved) in objects.iter().zip(resolved_identities) {
+            let (identity, issued_head) = resolved?;
+            if issued_head {
+                identity_head_requests += 1;
+            }
             let header = CacheHeader::new(&http, object, &identity)?.encode()?;
             let disk_bytes = (header.len() as u64)
                 .checked_add(identity.length)
@@ -351,24 +425,43 @@ impl CachedHttpRangeSource {
         counters.hits.store(cache_hits, Ordering::Relaxed);
 
         let mut entries = HashMap::with_capacity(planned.len());
-        for planned in planned {
-            let entry = match planned.existing {
-                Some(entry) => entry,
-                None => download_entry(
+        let mut cold = Vec::new();
+        for item in planned {
+            match item.existing {
+                Some(entry) => {
+                    entries.insert(item.object, entry);
+                }
+                None => cold.push(item),
+            }
+        }
+        if cold.len() <= 1 || download_concurrency <= 1 {
+            for item in cold {
+                let entry = download_entry(
                     &http,
                     &directory,
-                    &planned.object,
-                    &planned.identity,
-                    &planned.header,
+                    &item.object,
+                    &item.identity,
+                    &item.header,
                     ColdDownloadOptions {
                         cache: options,
                         concurrency: download_concurrency,
                     },
                     counters.as_ref(),
-                )?,
-            };
-            let object = planned.object;
-            entries.insert(object, entry);
+                )?;
+                entries.insert(item.object, entry);
+            }
+        } else {
+            download_entries_parallel(
+                &http,
+                &directory,
+                cold,
+                ColdDownloadOptions {
+                    cache: options,
+                    concurrency: download_concurrency,
+                },
+                counters.as_ref(),
+                &mut entries,
+            )?;
         }
         directory.sync()?;
         Ok(Self {
@@ -379,7 +472,7 @@ impl CachedHttpRangeSource {
             configured_disk_bytes,
             planned_download_bytes,
             planned_disk_bytes,
-            identity_head_requests: objects.len() as u64,
+            identity_head_requests,
             http_before,
         })
     }
@@ -559,6 +652,42 @@ impl RangeSource for CachedHttpRangeSource {
                 .read_range_into(object, offset, length, destination),
         }
     }
+
+    fn read_range_into_cancellable(
+        &self,
+        object: &str,
+        offset: u64,
+        length: usize,
+        destination: &mut Vec<u8>,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> SourceResult<()> {
+        match self.entries.get(object) {
+            Some(entry) => self.read_cached_into(object, entry, offset, length, destination),
+            None => self.http.read_range_into_cancellable(
+                object,
+                offset,
+                length,
+                destination,
+                cancelled,
+            ),
+        }
+    }
+
+    fn read_range_into_slice_cancellable(
+        &self,
+        object: &str,
+        offset: u64,
+        destination: &mut [u8],
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> SourceResult<()> {
+        match self.entries.get(object) {
+            Some(entry) => self.read_cached_slice(object, entry, offset, destination),
+            None => {
+                self.http
+                    .read_range_into_slice_cancellable(object, offset, destination, cancelled)
+            }
+        }
+    }
 }
 
 fn validate_options(
@@ -690,6 +819,201 @@ fn download_entry(
     Ok(entry)
 }
 
+fn resolve_object_identity(
+    http: &HttpRangeSource,
+    object: &str,
+    reuse_pinned_identities: bool,
+) -> SourceResult<(HttpObjectIdentity, bool)> {
+    if reuse_pinned_identities && let Some(identity) = http.pinned_strong_identity(object)? {
+        return Ok((identity, false));
+    }
+    Ok((http.strong_identity(object)?, true))
+}
+
+fn download_entries_parallel(
+    http: &HttpRangeSource,
+    directory: &CacheDirectory,
+    cold: Vec<PlannedEntry>,
+    options: ColdDownloadOptions,
+    counters: &CacheCounters,
+    entries: &mut HashMap<String, CacheEntry>,
+) -> SourceResult<()> {
+    struct PreparedDownload<'a> {
+        object: String,
+        final_name: String,
+        identity: HttpObjectIdentity,
+        payload_offset: u64,
+        expected_file_length: u64,
+        temporary_name: String,
+        temporary: File,
+        temporary_identity: (u64, u64),
+        guard: OwnedTemporary<'a>,
+    }
+
+    struct RangeTask {
+        entry_idx: usize,
+        offset: u64,
+        length: usize,
+    }
+
+    let mut prepared = Vec::with_capacity(cold.len());
+    let mut tasks = Vec::new();
+    let range_bytes = options.cache.download_range_bytes as u64;
+
+    for (entry_idx, item) in cold.into_iter().enumerate() {
+        let final_name = final_name(http.epoch(), &item.object);
+        let (temporary_name, mut temporary, temporary_identity) =
+            directory.create_private_temporary(&final_name)?;
+        let guard = OwnedTemporary {
+            directory,
+            name: temporary_name.clone(),
+            identity: temporary_identity,
+            armed: true,
+        };
+        temporary
+            .write_all(&item.header)
+            .map_err(|source| cache_io(&item.object, source))?;
+        let payload_offset = item.header.len() as u64;
+        let expected_file_length = payload_offset
+            .checked_add(item.identity.length)
+            .ok_or_else(|| protocol(format!("cache file length overflow for {}", item.object)))?;
+        temporary
+            .set_len(expected_file_length)
+            .map_err(|source| cache_io(&item.object, source))?;
+        let mut offset = 0_u64;
+        while offset < item.identity.length {
+            let length = usize::try_from((item.identity.length - offset).min(range_bytes))
+                .map_err(|_| {
+                    protocol(format!(
+                        "cache range length does not fit usize for {}",
+                        item.object
+                    ))
+                })?;
+            tasks.push(RangeTask {
+                entry_idx,
+                offset,
+                length,
+            });
+            offset += length as u64;
+        }
+        prepared.push(PreparedDownload {
+            object: item.object,
+            final_name,
+            identity: item.identity,
+            payload_offset,
+            expected_file_length,
+            temporary_name,
+            temporary,
+            temporary_identity,
+            guard,
+        });
+    }
+
+    if !tasks.is_empty() {
+        let max_task_len = tasks.iter().map(|t| t.length).max().unwrap_or(0);
+        let worker_count = options.concurrency.min(tasks.len()).max(1);
+        let next_task = std::sync::atomic::AtomicUsize::new(0);
+        let prepared_ref = &prepared;
+        let tasks_ref = &tasks;
+        thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                workers.push(scope.spawn(|| -> SourceResult<()> {
+                    let mut bytes = Vec::with_capacity(max_task_len);
+                    loop {
+                        let idx = next_task.fetch_add(1, Ordering::Relaxed);
+                        let Some(task) = tasks_ref.get(idx) else {
+                            return Ok(());
+                        };
+                        let target = &prepared_ref[task.entry_idx];
+                        http.read_range_into(&target.object, task.offset, task.length, &mut bytes)?;
+                        if bytes.len() != task.length {
+                            return Err(SourceError::ShortRead {
+                                object: target.object.clone(),
+                                expected: task.length,
+                                actual: bytes.len(),
+                            });
+                        }
+                        let file_offset = target
+                            .payload_offset
+                            .checked_add(task.offset)
+                            .ok_or_else(|| {
+                                protocol(format!(
+                                    "cache file offset overflow for {}",
+                                    target.object
+                                ))
+                            })?;
+                        write_all_at(&target.temporary, &bytes, file_offset, &target.object)?;
+                    }
+                }));
+            }
+            let mut result = Ok(());
+            for worker in workers {
+                let worker_result = worker
+                    .join()
+                    .map_err(|_| protocol("cache download worker panicked"))?;
+                if result.is_ok() {
+                    result = worker_result;
+                }
+            }
+            result
+        })?;
+    }
+
+    for mut target in prepared {
+        counters
+            .cold_network_body_bytes
+            .fetch_add(target.identity.length, Ordering::Relaxed);
+        target
+            .temporary
+            .sync_all()
+            .map_err(|source| cache_io(&target.object, source))?;
+        if target
+            .temporary
+            .metadata()
+            .map_err(|source| cache_io(&target.object, source))?
+            .len()
+            != target.expected_file_length
+        {
+            return Err(protocol(format!(
+                "completed cache temporary has the wrong length for {}",
+                target.object
+            )));
+        }
+        let published = directory.link_no_replace(
+            &target.temporary_name,
+            &target.final_name,
+            target.temporary_identity,
+            &target.object,
+        )?;
+        let file = if published {
+            directory
+                .open_regular_optional(&target.final_name)?
+                .ok_or_else(|| {
+                    protocol(format!(
+                        "published cache file disappeared for {}",
+                        target.object
+                    ))
+                })?
+        } else {
+            directory
+                .open_regular_optional(&target.final_name)?
+                .ok_or_else(|| {
+                    protocol(format!(
+                        "racing cache file disappeared for {}",
+                        target.object
+                    ))
+                })?
+        };
+        target.guard.cleanup()?;
+        directory.sync()?;
+        let entry = validate_cache_file(http, &target.object, &target.identity, file)?;
+        counters.downloads.fetch_add(1, Ordering::Relaxed);
+        entries.insert(target.object, entry);
+    }
+    Ok(())
+}
+
 fn download_object_ranges(
     http: &HttpRangeSource,
     object: &str,
@@ -699,13 +1023,20 @@ fn download_object_ranges(
     options: HttpRangeCacheOptions,
     download_concurrency: usize,
 ) -> SourceResult<()> {
+    if object_length == 0 {
+        return Ok(());
+    }
     let range_bytes = options.download_range_bytes as u64;
+    let chunk_count = usize::try_from(object_length.div_ceil(range_bytes)).unwrap_or(usize::MAX);
+    let worker_count = download_concurrency.min(chunk_count).max(1);
+    let per_worker_cap =
+        usize::try_from(object_length.min(range_bytes)).unwrap_or(options.download_range_bytes);
     let next_offset = AtomicU64::new(0);
     thread::scope(|scope| {
-        let mut workers = Vec::with_capacity(download_concurrency);
-        for _ in 0..download_concurrency {
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
             workers.push(scope.spawn(|| -> SourceResult<()> {
-                let mut bytes = Vec::with_capacity(options.download_range_bytes);
+                let mut bytes = Vec::with_capacity(per_worker_cap);
                 loop {
                     let offset = next_offset.fetch_add(range_bytes, Ordering::Relaxed);
                     if offset >= object_length {
@@ -1847,5 +2178,48 @@ mod tests {
         let requests = server.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, "HEAD");
+    }
+
+    #[test]
+    fn pinned_identities_skip_duplicate_heads_and_download_multiple_objects_in_parallel() {
+        let server = TestServer::start([
+            ("one.bin", (0_u8..30).collect(), "\"one-v1\""),
+            ("two.bin", (100_u8..125).collect(), "\"two-v1\""),
+        ]);
+        let http = server.source();
+        // Pre-pin both objects as NetworkObjectInventory::discover does.
+        http.strong_identity("one.bin").unwrap();
+        http.strong_identity("two.bin").unwrap();
+        server.clear_requests();
+
+        let directory = cache_tempdir();
+        let cache = CachedHttpRangeSource::with_pinned_identities_and_parallel_options(
+            http,
+            directory.path(),
+            &["one.bin", "two.bin"],
+            HttpRangeCacheOptions {
+                download_range_bytes: 8,
+                max_cached_object_bytes: 1024,
+                max_configured_cache_bytes: 4096,
+            },
+            4,
+        )
+        .unwrap();
+        let requests = server.requests();
+        assert_eq!(
+            requests.iter().filter(|r| r.method == "HEAD").count(),
+            0,
+            "pinned strong identities should not trigger duplicate HEADs"
+        );
+        assert_eq!(cache.stats().identity_head_requests, 0);
+        assert_eq!(cache.stats().cache_downloads, 2);
+        assert_eq!(
+            cache.read_range("one.bin", 0, 30).unwrap(),
+            (0_u8..30).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            cache.read_range("two.bin", 0, 25).unwrap(),
+            (100_u8..125).collect::<Vec<_>>()
+        );
     }
 }

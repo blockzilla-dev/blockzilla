@@ -43,7 +43,8 @@ use blockzilla_live_format::{
 };
 
 use blockzilla_primitives::{
-    CompactPubkey, WincodeLeb128FramedReader, WincodeLeb128FramedWriter, wincode_leb128_config,
+    COMPUTE_BUDGET_PROGRAM_ID, CompactPubkey, SYSTEM_PROGRAM_ID, VOTE_PROGRAM_ID,
+    WincodeLeb128FramedReader, WincodeLeb128FramedWriter, wincode_leb128_config,
 };
 
 use blockzilla_program_logs::{
@@ -60,16 +61,7 @@ use gxhash::{GxBuildHasher, HashMap as GxHashMap};
 
 use memmap2::{Mmap, MmapOptions};
 
-use rayon::prelude::*;
-
 use sha2::{Digest, Sha256};
-
-use solana_pubkey::Pubkey;
-
-use solana_vote_interface::{
-    instruction::VoteInstruction,
-    state::{TowerSync as SolanaTowerSync, VoteStateUpdate as SolanaVoteStateUpdate},
-};
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -82,11 +74,21 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use tracing::{info, warn};
-
 use wincode::{ReadResult, SchemaRead, config::Config, io::Reader, len::SeqLen};
 
 use crate::{BUFFER_SIZE, ProgressTracker};
+
+macro_rules! info {
+    ($($arg:tt)*) => {
+        eprintln!("INFO {}", format_args!($($arg)*));
+    };
+}
+
+macro_rules! warn {
+    ($($arg:tt)*) => {
+        eprintln!("WARN {}", format_args!($($arg)*));
+    };
+}
 
 pub(crate) mod direct_agave;
 
@@ -894,12 +896,10 @@ fn build_live_no_registry_pubkey_registry(
             .then_with(|| left_key.cmp(right_key))
     });
 
-    const BUILTIN_PROGRAM_KEYS: &[Pubkey] = &[solana_pubkey::pubkey!(
-        "ComputeBudget111111111111111111111111111111"
-    )];
+    const BUILTIN_PROGRAM_KEYS: &[[u8; 32]] = &[COMPUTE_BUDGET_PROGRAM_ID];
     let missing_builtins = BUILTIN_PROGRAM_KEYS
         .iter()
-        .map(|key| key.to_bytes())
+        .copied()
         .filter(|builtin| !items.iter().any(|(key, _)| key == builtin))
         .collect::<Vec<_>>();
     let registry_len = missing_builtins.len() + items.len();
@@ -967,12 +967,10 @@ fn build_live_pubkey_registry_from_counts(
             .then_with(|| left_key.cmp(right_key))
     });
 
-    const BUILTIN_PROGRAM_KEYS: &[Pubkey] = &[solana_pubkey::pubkey!(
-        "ComputeBudget111111111111111111111111111111"
-    )];
+    const BUILTIN_PROGRAM_KEYS: &[[u8; 32]] = &[COMPUTE_BUDGET_PROGRAM_ID];
     let missing_builtins = BUILTIN_PROGRAM_KEYS
         .iter()
-        .map(|key| key.to_bytes())
+        .copied()
         .filter(|builtin| !items.iter().any(|(key, _)| key == builtin))
         .collect::<Vec<_>>();
     let registry_len = missing_builtins.len() + items.len();
@@ -1698,8 +1696,7 @@ impl PartialOrd for FrequencyRunHeapItem {
 }
 
 fn live_builtin_program_keys() -> &'static [[u8; 32]] {
-    const BUILTIN_PROGRAM_KEYS: [[u8; 32]; 1] =
-        [solana_pubkey::pubkey!("ComputeBudget111111111111111111111111111111").to_bytes()];
+    const BUILTIN_PROGRAM_KEYS: [[u8; 32]; 1] = [COMPUTE_BUDGET_PROGRAM_ID];
     &BUILTIN_PROGRAM_KEYS
 }
 
@@ -3059,69 +3056,141 @@ fn parse_hot_vote_instruction_data(
         return Ok(ArchiveV2HotInstructionData::UnknownVote(data.to_vec()));
     }
 
-    let instruction_result: std::result::Result<VoteInstruction, _> = bincode::deserialize(data);
-    let instruction = match instruction_result {
-        Ok(instruction) => instruction,
-        Err(_) => {
-            match try_parse_historical_tower_sync_instruction_data(
-                data,
-                slot_to_block_id,
-                vote_hashes,
-            ) {
-                Ok(Some(parsed)) => return Ok(parsed),
-                Ok(None) | Err(_) => {
-                    return Ok(ArchiveV2HotInstructionData::UnknownVote(data.to_vec()));
-                }
-            }
-        }
-    };
+    if let Ok(Some(parsed)) =
+        try_parse_compact_vote_instruction_data(data, slot_to_block_id, vote_hashes)
+    {
+        return Ok(parsed);
+    }
 
-    let parsed = match instruction {
-        VoteInstruction::CompactUpdateVoteState(update) => {
-            let update =
-                match archive_vote_state_update_from_solana(&update, slot_to_block_id, vote_hashes)
-                {
-                    Ok(update) => update,
-                    Err(_) => return Ok(ArchiveV2HotInstructionData::UnknownVote(data.to_vec())),
-                };
+    match try_parse_historical_tower_sync_instruction_data(data, slot_to_block_id, vote_hashes) {
+        Ok(Some(parsed)) => Ok(parsed),
+        Ok(None) | Err(_) => Ok(ArchiveV2HotInstructionData::UnknownVote(data.to_vec())),
+    }
+}
+
+struct CompactVoteStateUpdateWire {
+    root: Option<u64>,
+    lockout_offsets: Vec<ArchiveV2VoteLockoutOffset>,
+    last_slot: Option<u64>,
+    hash: [u8; 32],
+    timestamp: Option<i64>,
+}
+
+fn read_compact_vote_state_update(
+    cursor: &mut VoteInstructionCursor<'_>,
+) -> Result<CompactVoteStateUpdateWire> {
+    let raw_root = cursor.read_u64_le()?;
+    let root = (raw_root != u64::MAX).then_some(raw_root);
+    let lockout_len = cursor.read_short_vec_len()?;
+    anyhow::ensure!(
+        lockout_len <= 31,
+        "vote lockout history length {lockout_len} exceeds MAX_LOCKOUT_HISTORY"
+    );
+    let mut lockout_offsets = Vec::with_capacity(lockout_len);
+    let mut slot = root.unwrap_or_default();
+    let mut last_slot = None;
+    for _ in 0..lockout_len {
+        let offset = cursor.read_var_u64()?;
+        let confirmation_count = cursor.read_u8()?;
+        slot = slot
+            .checked_add(offset)
+            .context("vote lockout slot overflow")?;
+        lockout_offsets.push(ArchiveV2VoteLockoutOffset {
+            offset,
+            confirmation_count,
+        });
+        last_slot = Some(slot);
+    }
+    let hash = cursor.read_pubkey()?;
+    let timestamp = cursor.read_option_i64_le()?;
+    Ok(CompactVoteStateUpdateWire {
+        root,
+        lockout_offsets,
+        last_slot,
+        hash,
+        timestamp,
+    })
+}
+
+fn compact_wire_vote_update(
+    wire: CompactVoteStateUpdateWire,
+    slot_to_block_id: &GxHashMap<u64, u32>,
+    vote_hashes: &mut VoteHashRegistryBuilder,
+) -> Result<(ArchiveV2VoteStateUpdate, Option<u64>)> {
+    let hash = vote_hashes.ref_bank_hash(wire.last_slot, wire.hash, slot_to_block_id)?;
+    Ok((
+        ArchiveV2VoteStateUpdate {
+            root: wire.root,
+            lockout_offsets: wire.lockout_offsets,
+            hash,
+            timestamp: wire.timestamp,
+        },
+        wire.last_slot,
+    ))
+}
+
+fn try_parse_compact_vote_instruction_data(
+    data: &[u8],
+    slot_to_block_id: &GxHashMap<u64, u32>,
+    vote_hashes: &mut VoteHashRegistryBuilder,
+) -> Result<Option<ArchiveV2HotInstructionData>> {
+    if data.len() < 4 {
+        return Ok(None);
+    }
+    let mut cursor = VoteInstructionCursor::new(data);
+    let variant = cursor.read_u32_le()?;
+    let parsed = match variant {
+        12 => {
+            let wire = read_compact_vote_state_update(&mut cursor)?;
+            cursor.ensure_eof()?;
+            let (update, _) = compact_wire_vote_update(wire, slot_to_block_id, vote_hashes)?;
             ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(update)
         }
-        VoteInstruction::CompactUpdateVoteStateSwitch(update, switch_proof_hash) => {
-            let update =
-                match archive_vote_state_update_from_solana(&update, slot_to_block_id, vote_hashes)
-                {
-                    Ok(update) => update,
-                    Err(_) => return Ok(ArchiveV2HotInstructionData::UnknownVote(data.to_vec())),
-                };
-            let switch_proof_hash = vote_hashes.ref_aux_hash(switch_proof_hash.to_bytes());
+        13 => {
+            let wire = read_compact_vote_state_update(&mut cursor)?;
+            let switch_proof_hash = cursor.read_pubkey()?;
+            cursor.ensure_eof()?;
+            let (update, _) = compact_wire_vote_update(wire, slot_to_block_id, vote_hashes)?;
+            let switch_proof_hash = vote_hashes.ref_aux_hash(switch_proof_hash);
             ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch {
                 update,
                 switch_proof_hash,
             }
         }
-        VoteInstruction::TowerSync(tower) => {
-            let tower = match archive_tower_sync_from_solana(&tower, slot_to_block_id, vote_hashes)
-            {
-                Ok(tower) => tower,
-                Err(_) => return Ok(ArchiveV2HotInstructionData::UnknownVote(data.to_vec())),
-            };
-            ArchiveV2HotInstructionData::VoteTowerSync(tower)
+        14 => {
+            let wire = read_compact_vote_state_update(&mut cursor)?;
+            let block_id = cursor.read_pubkey()?;
+            cursor.ensure_eof()?;
+            let (update, last_slot) =
+                compact_wire_vote_update(wire, slot_to_block_id, vote_hashes)?;
+            let block_id_hash =
+                vote_hashes.ref_block_id_hash(last_slot, block_id, slot_to_block_id)?;
+            ArchiveV2HotInstructionData::VoteTowerSync(ArchiveV2VoteTowerSync {
+                update,
+                block_id_hash,
+            })
         }
-        VoteInstruction::TowerSyncSwitch(tower, switch_proof_hash) => {
-            let tower = match archive_tower_sync_from_solana(&tower, slot_to_block_id, vote_hashes)
-            {
-                Ok(tower) => tower,
-                Err(_) => return Ok(ArchiveV2HotInstructionData::UnknownVote(data.to_vec())),
-            };
-            let switch_proof_hash = vote_hashes.ref_aux_hash(switch_proof_hash.to_bytes());
+        15 => {
+            let wire = read_compact_vote_state_update(&mut cursor)?;
+            let block_id = cursor.read_pubkey()?;
+            let switch_proof_hash = cursor.read_pubkey()?;
+            cursor.ensure_eof()?;
+            let (update, last_slot) =
+                compact_wire_vote_update(wire, slot_to_block_id, vote_hashes)?;
+            let block_id_hash =
+                vote_hashes.ref_block_id_hash(last_slot, block_id, slot_to_block_id)?;
+            let switch_proof_hash = vote_hashes.ref_aux_hash(switch_proof_hash);
             ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
-                tower,
+                tower: ArchiveV2VoteTowerSync {
+                    update,
+                    block_id_hash,
+                },
                 switch_proof_hash,
             }
         }
-        _ => ArchiveV2HotInstructionData::Raw(data.to_vec()),
+        _ => return Ok(None),
     };
-    Ok(parsed)
+    Ok(Some(parsed))
 }
 
 fn try_parse_historical_tower_sync_instruction_data(
@@ -3456,55 +3525,6 @@ fn try_parse_hot_system_instruction_data_inner(
     Ok(Some(parsed))
 }
 
-fn archive_tower_sync_from_solana(
-    tower: &SolanaTowerSync,
-    slot_to_block_id: &GxHashMap<u64, u32>,
-    vote_hashes: &mut VoteHashRegistryBuilder,
-) -> Result<ArchiveV2VoteTowerSync> {
-    let (update, last_slot) = archive_vote_state_update_from_parts(
-        tower.root,
-        tower.lockouts.iter().map(|lockout| {
-            Ok((
-                lockout.slot(),
-                u8::try_from(lockout.confirmation_count())
-                    .context("vote confirmation count exceeds u8::MAX")?,
-            ))
-        }),
-        tower.hash.to_bytes(),
-        tower.timestamp,
-        slot_to_block_id,
-        vote_hashes,
-    )?;
-    let block_id_hash =
-        vote_hashes.ref_block_id_hash(last_slot, tower.block_id.to_bytes(), slot_to_block_id)?;
-    Ok(ArchiveV2VoteTowerSync {
-        update,
-        block_id_hash,
-    })
-}
-
-fn archive_vote_state_update_from_solana(
-    update: &SolanaVoteStateUpdate,
-    slot_to_block_id: &GxHashMap<u64, u32>,
-    vote_hashes: &mut VoteHashRegistryBuilder,
-) -> Result<ArchiveV2VoteStateUpdate> {
-    Ok(archive_vote_state_update_from_parts(
-        update.root,
-        update.lockouts.iter().map(|lockout| {
-            Ok((
-                lockout.slot(),
-                u8::try_from(lockout.confirmation_count())
-                    .context("vote confirmation count exceeds u8::MAX")?,
-            ))
-        }),
-        update.hash.to_bytes(),
-        update.timestamp,
-        slot_to_block_id,
-        vote_hashes,
-    )?
-    .0)
-}
-
 fn archive_vote_state_update_from_parts<I>(
     root: Option<u64>,
     lockouts: I,
@@ -3569,6 +3589,46 @@ impl<'a> VoteInstructionCursor<'a> {
             self.bytes.len().saturating_sub(self.pos)
         );
         Ok(())
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        Ok(self.read_array::<1>()?[0])
+    }
+
+    fn read_short_vec_len(&mut self) -> Result<usize> {
+        let mut len = 0usize;
+        for i in 0..3 {
+            let byte = self.read_u8()?;
+            if i == 2 && byte > 0x03 {
+                anyhow::bail!("short_vec length overflows u16");
+            }
+            if i > 0 && byte == 0 {
+                anyhow::bail!("non-canonical short_vec encoding");
+            }
+            len |= usize::from(byte & 0x7f) << (7 * i);
+            if byte & 0x80 == 0 {
+                return Ok(len);
+            }
+        }
+        anyhow::bail!("short_vec length exceeds 3 bytes")
+    }
+
+    fn read_var_u64(&mut self) -> Result<u64> {
+        let mut value = 0u64;
+        for i in 0..10 {
+            let byte = self.read_u8()?;
+            if i == 9 && byte > 1 {
+                anyhow::bail!("varint overflows u64");
+            }
+            if i > 0 && byte == 0 {
+                anyhow::bail!("non-canonical varint encoding");
+            }
+            value |= u64::from(byte & 0x7f) << (7 * i);
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        anyhow::bail!("varint exceeds 10 bytes")
     }
 
     fn read_u32_le(&mut self) -> Result<u32> {
@@ -4521,15 +4581,15 @@ fn trim_hot_reusable_vec<T>(buf: &mut Vec<T>) {
 }
 
 fn vote_program_id_bytes() -> [u8; 32] {
-    solana_pubkey::pubkey!("Vote111111111111111111111111111111111111111").to_bytes()
+    VOTE_PROGRAM_ID
 }
 
 fn compute_budget_program_id_bytes() -> [u8; 32] {
-    solana_pubkey::pubkey!("ComputeBudget111111111111111111111111111111").to_bytes()
+    COMPUTE_BUDGET_PROGRAM_ID
 }
 
 fn system_program_id_bytes() -> [u8; 32] {
-    solana_pubkey::pubkey!("11111111111111111111111111111111").to_bytes()
+    SYSTEM_PROGRAM_ID
 }
 
 const LIVE_PUBKEY_RUN_READER_BUFFER_SIZE: usize = 64 << 10;
@@ -4558,4 +4618,157 @@ pub(crate) fn load_blockhash_registry_plain(path: &Path) -> Result<Vec<[u8; 32]>
         hashes.push(hash);
     }
     Ok(hashes)
+}
+
+#[cfg(test)]
+mod vote_parser_tests {
+    use super::*;
+    use blockzilla_compact_v2_reader::signed_message::{
+        InstructionDataEncoding, reconstruct_instruction_data_candidates,
+    };
+
+    fn round_trip_compact(expected: ArchiveV2HotInstructionData) {
+        let candidates = reconstruct_instruction_data_candidates(&expected, None).unwrap();
+        let bytes = candidates[0].bytes.as_ref();
+        let slot_to_block_id = GxHashMap::with_hasher(GxBuildHasher::default());
+        let mut vote_hashes = VoteHashRegistryBuilder::default();
+        let parsed =
+            parse_hot_vote_instruction_data(bytes, &slot_to_block_id, &mut vote_hashes).unwrap();
+        assert_eq!(
+            wincode::serialize(&parsed).unwrap(),
+            wincode::serialize(&expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn parses_all_four_compact_vote_variants_matching_reconstructor() {
+        let update_with_root = ArchiveV2VoteStateUpdate {
+            root: Some(1_000),
+            lockout_offsets: vec![
+                ArchiveV2VoteLockoutOffset {
+                    offset: 1,
+                    confirmation_count: 3,
+                },
+                ArchiveV2VoteLockoutOffset {
+                    offset: 300,
+                    confirmation_count: 2,
+                },
+                ArchiveV2VoteLockoutOffset {
+                    offset: 100_000,
+                    confirmation_count: 1,
+                },
+            ],
+            hash: ArchiveV2VoteHashRef::Raw([0x11; 32]),
+            timestamp: Some(1_700_000_000),
+        };
+        let update_no_root = ArchiveV2VoteStateUpdate {
+            root: None,
+            lockout_offsets: vec![ArchiveV2VoteLockoutOffset {
+                offset: 42,
+                confirmation_count: 1,
+            }],
+            hash: ArchiveV2VoteHashRef::Raw([0x22; 32]),
+            timestamp: None,
+        };
+        round_trip_compact(ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(
+            update_with_root.clone(),
+        ));
+        round_trip_compact(ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(
+            update_no_root.clone(),
+        ));
+        round_trip_compact(
+            ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch {
+                update: update_with_root.clone(),
+                switch_proof_hash: ArchiveV2VoteHashRef::Raw([0x33; 32]),
+            },
+        );
+        round_trip_compact(ArchiveV2HotInstructionData::VoteTowerSync(
+            ArchiveV2VoteTowerSync {
+                update: update_with_root.clone(),
+                block_id_hash: ArchiveV2VoteHashRef::Raw([0x44; 32]),
+            },
+        ));
+        round_trip_compact(ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
+            tower: ArchiveV2VoteTowerSync {
+                update: update_no_root,
+                block_id_hash: ArchiveV2VoteHashRef::Raw([0x55; 32]),
+            },
+            switch_proof_hash: ArchiveV2VoteHashRef::Raw([0x66; 32]),
+        });
+    }
+
+    #[test]
+    fn parses_historical_tower_sync_and_rejects_trailing_or_noncanonical_bytes() {
+        let expected = ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
+            tower: ArchiveV2VoteTowerSync {
+                update: ArchiveV2VoteStateUpdate {
+                    root: Some(500),
+                    lockout_offsets: vec![ArchiveV2VoteLockoutOffset {
+                        offset: 7,
+                        confirmation_count: 2,
+                    }],
+                    hash: ArchiveV2VoteHashRef::Raw([0x77; 32]),
+                    timestamp: Some(12345),
+                },
+                block_id_hash: ArchiveV2VoteHashRef::Raw([0x88; 32]),
+            },
+            switch_proof_hash: ArchiveV2VoteHashRef::Raw([0x99; 32]),
+        };
+        let candidates = reconstruct_instruction_data_candidates(&expected, None).unwrap();
+        let historical = candidates
+            .iter()
+            .find(|c| c.encoding == InstructionDataEncoding::VoteTowerHistorical)
+            .expect("historical TowerSync candidate");
+        let slot_to_block_id = GxHashMap::with_hasher(GxBuildHasher::default());
+        let mut vote_hashes = VoteHashRegistryBuilder::default();
+        let parsed = parse_hot_vote_instruction_data(
+            historical.bytes.as_ref(),
+            &slot_to_block_id,
+            &mut vote_hashes,
+        )
+        .unwrap();
+        assert_eq!(
+            wincode::serialize(&parsed).unwrap(),
+            wincode::serialize(&expected).unwrap()
+        );
+
+        // Trailing byte must preserve raw bytes as UnknownVote without mutating vote_hashes.
+        let mut with_trailing = candidates[0].bytes.to_vec();
+        with_trailing.push(0x00);
+        let mut untouched_hashes = VoteHashRegistryBuilder::default();
+        let parsed = parse_hot_vote_instruction_data(
+            &with_trailing,
+            &slot_to_block_id,
+            &mut untouched_hashes,
+        )
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            ArchiveV2HotInstructionData::UnknownVote(ref raw) if raw == &with_trailing
+        ));
+        assert_eq!(untouched_hashes.bank_hash_raw, 0);
+        assert_eq!(untouched_hashes.block_id_raw, 0);
+        assert!(untouched_hashes.rows.is_empty());
+
+        // Non-canonical varint (trailing 0x00 continuation byte) must fall back to UnknownVote.
+        let mut non_canonical = Vec::new();
+        non_canonical.extend_from_slice(&12u32.to_le_bytes());
+        non_canonical.extend_from_slice(&u64::MAX.to_le_bytes());
+        non_canonical.push(1); // 1 lockout
+        non_canonical.extend_from_slice(&[0x80, 0x00]); // non-canonical varint 0
+        non_canonical.push(1); // confirmation_count
+        non_canonical.extend_from_slice(&[0xaa; 32]);
+        non_canonical.push(0); // timestamp = None
+        let parsed = parse_hot_vote_instruction_data(
+            &non_canonical,
+            &slot_to_block_id,
+            &mut untouched_hashes,
+        )
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            ArchiveV2HotInstructionData::UnknownVote(ref raw) if raw == &non_canonical
+        ));
+        assert_eq!(untouched_hashes.bank_hash_raw, 0);
+    }
 }

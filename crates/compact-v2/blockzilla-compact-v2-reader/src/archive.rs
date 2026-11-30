@@ -309,6 +309,31 @@ impl RangeSource for CompactV2HttpObjectSet {
         self.cache
             .read_range_into_slice(object, offset, destination)
     }
+
+    fn read_range_into_cancellable(
+        &self,
+        object: &str,
+        offset: u64,
+        length: usize,
+        destination: &mut Vec<u8>,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> std::result::Result<(), SourceError> {
+        self.require_object(object)?;
+        self.cache
+            .read_range_into_cancellable(object, offset, length, destination, cancelled)
+    }
+
+    fn read_range_into_slice_cancellable(
+        &self,
+        object: &str,
+        offset: u64,
+        destination: &mut [u8],
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> std::result::Result<(), SourceError> {
+        self.require_object(object)?;
+        self.cache
+            .read_range_into_slice_cancellable(object, offset, destination, cancelled)
+    }
 }
 
 impl CompactV2HttpObjectSet {
@@ -581,11 +606,14 @@ impl CompactV2Archive {
         // source's own request concurrency. Each range is written and checked
         // as before, so the cache files are identical.
         let download_concurrency = http.recommended_read_concurrency();
-        let cache = CachedHttpRangeSource::with_parallel_options(
+        let cache = CachedHttpRangeSource::with_pinned_identities_and_parallel_options(
             http,
             &generation_cache,
             &cached_objects,
-            HttpRangeCacheOptions::default(),
+            HttpRangeCacheOptions {
+                download_range_bytes: 16 << 20,
+                ..HttpRangeCacheOptions::default()
+            },
             download_concurrency,
         )
         .map_err(Error::RangeSource)?;

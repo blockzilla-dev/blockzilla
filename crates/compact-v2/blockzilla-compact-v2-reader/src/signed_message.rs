@@ -14,7 +14,7 @@ use blockzilla_archive_v2::{
     ArchiveV2VoteTowerSync,
 };
 use blockzilla_compact::CompactMessageHeader;
-use solana_signature::Signature;
+use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use thiserror::Error;
 
 const VERSIONED_MESSAGE_PREFIX: u8 = 0x80;
@@ -401,6 +401,14 @@ pub fn verify_ed25519_signatures(
     verify_ed25519_signatures_from(signed_message, signer_pubkeys, signatures, 0)
 }
 
+fn verify_ed25519_signature(signer: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool {
+    let Ok(verifying_key) = VerifyingKey::from_bytes(signer) else {
+        return false;
+    };
+    let signature = Ed25519Signature::from_bytes(signature);
+    verifying_key.verify_strict(message, &signature).is_ok()
+}
+
 fn verify_ed25519_signatures_from(
     signed_message: &[u8],
     signer_pubkeys: &[[u8; 32]],
@@ -413,7 +421,7 @@ fn verify_ed25519_signatures_from(
         .enumerate()
         .skip(first_unverified)
     {
-        if !Signature::from(*signature).verify(signer, signed_message) {
+        if !verify_ed25519_signature(signer, signature, signed_message) {
             return Err(SignedMessageError::SignatureVerificationFailed { signer_index });
         }
     }
@@ -448,8 +456,7 @@ pub fn select_signed_message_candidate_ed25519(
     let first_signer = signer_pubkeys
         .first()
         .ok_or(SignedMessageError::NoSignatures)?;
-    let first_signature = Signature::from(*first_signature);
-    // `Signature::verify` uses `ed25519_dalek::VerifyingKey::verify_strict`,
+    // `verify_ed25519_signature` uses `ed25519_dalek::VerifyingKey::verify_strict`,
     // which rejects weak/small-order public keys, small-order R points, and
     // non-canonical scalars. In the prime-order subgroup, one `(signer, sig)`
     // pair cannot verify two distinct messages without a SHA-512 mod-L
@@ -467,7 +474,7 @@ pub fn select_signed_message_candidate_ed25519(
         message,
         max_combinations,
         distinct_candidates,
-        |signed_message| first_signature.verify(first_signer, signed_message),
+        |signed_message| verify_ed25519_signature(first_signer, first_signature, signed_message),
     )?;
     verify_ed25519_signatures_from(&selected.signed_message, signer_pubkeys, signatures, 1)?;
     Ok(selected)

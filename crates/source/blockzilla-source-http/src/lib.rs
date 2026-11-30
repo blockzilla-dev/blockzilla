@@ -3,27 +3,18 @@
 mod retry;
 mod s3;
 mod signing;
+mod transport;
 
 use std::{
     collections::HashMap,
     fmt,
-    io::Read,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
-use reqwest::{
-    Method, StatusCode,
-    blocking::{Client, Request, Response},
-    header::{
-        ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap,
-        HeaderValue, RANGE,
-    },
-    redirect,
-};
 use url::Url;
 
 use blockzilla_source::{RangeSource, SourceError, SourceResult, validate_object_name};
@@ -31,12 +22,18 @@ use blockzilla_source::{RangeSource, SourceError, SourceResult, validate_object_
 use retry::RetryCause;
 pub use retry::{HttpRetryPolicy, HttpRetryStats};
 pub use s3::{S3Credentials, S3PayloadHash, S3SigV4Signer};
+use signing::OutgoingHeader;
 pub use signing::{HttpRequestSigner, HttpRequestToSign};
+pub use transport::HttpJsonClient;
+use transport::{
+    HttpResponse, OriginTransport, ResponseHead, TransportError, validate_header_value,
+};
 
 // Existing archive-gateway route contract; not a dependency on the V2 decoder.
 const GENERATION_MANIFEST_FILE: &str = "archive-v2-generation.json";
 
 const DEFAULT_MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const CANCEL_SLEEP_SLICE: Duration = Duration::from_millis(25);
 
 /// Exact HTTP work completed by one source and all its clones.
 ///
@@ -152,16 +149,16 @@ impl Default for HttpRangeSourceOptions {
 
 /// Blocking HTTP Range source for the Blockzilla read gateway.
 ///
-/// The secret is held only as an already-redacted header value or inside a
+/// The secret is held only in a private field redacted in `Debug` or inside a
 /// request signer. `Debug` never prints either. Redirects and ambient HTTP
 /// proxies are disabled so a bearer token or a signed request cannot be
 /// forwarded to a different origin.
 #[derive(Clone)]
 pub struct HttpRangeSource {
-    client: Client,
+    transport: OriginTransport,
     base_url: Url,
     epoch: u64,
-    authorization: Option<HeaderValue>,
+    authorization: Option<String>,
     signer: Option<Arc<dyn HttpRequestSigner>>,
     max_manifest_bytes: usize,
     object_path_layout: HttpObjectPathLayout,
@@ -297,20 +294,21 @@ impl HttpRangeSource {
             Some("") => {
                 return Err(SourceError::Protocol("bearer token is empty".into()));
             }
-            Some(token) => Some(HeaderValue::from_str(&format!("Bearer {token}")).map_err(
-                |_| SourceError::Protocol("bearer token contains invalid header bytes".into()),
-            )?),
+            Some(token) => {
+                let value = format!("Bearer {token}");
+                if !validate_header_value(&value) {
+                    return Err(SourceError::Protocol(
+                        "bearer token contains invalid header bytes".into(),
+                    ));
+                }
+                Some(value)
+            }
             None => None,
         };
-        let client = Client::builder()
-            .connect_timeout(options.connect_timeout)
-            .timeout(options.request_timeout)
-            .redirect(redirect::Policy::none())
-            .no_proxy()
-            .build()
-            .map_err(|error| SourceError::Protocol(format!("build HTTP range client: {error}")))?;
+        let transport =
+            OriginTransport::new(&base_url, options.connect_timeout, options.request_timeout)?;
         Ok(Self {
-            client,
+            transport,
             base_url,
             epoch,
             authorization,
@@ -375,6 +373,26 @@ impl HttpRangeSource {
             .ok_or_else(|| SourceError::NotFound(object.to_owned()))
     }
 
+    /// Return an already-pinned strong identity verified earlier on this source,
+    /// avoiding a redundant network HEAD request when the caller just probed
+    /// the same object.
+    pub fn pinned_strong_identity(&self, object: &str) -> SourceResult<Option<HttpObjectIdentity>> {
+        validate_object_name(object).map_err(|_| SourceError::InvalidName(object.to_owned()))?;
+        let objects = self.observed_objects.lock().map_err(|_| {
+            SourceError::Protocol("HTTP object-identity binding cache is poisoned".into())
+        })?;
+        match objects.get(object) {
+            Some(ObservedObjectIdentity::Present {
+                length,
+                strong_etag: Some(strong_etag),
+            }) => Ok(Some(HttpObjectIdentity {
+                length: *length,
+                strong_etag: strong_etag.clone(),
+            })),
+            _ => Ok(None),
+        }
+    }
+
     fn record_head_request(&self) {
         self.counters.head_requests.fetch_add(1, Ordering::Relaxed);
     }
@@ -383,13 +401,13 @@ impl HttpRangeSource {
         self.counters.get_requests.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn record_retry(&self, method: &Method, cause: RetryCause) {
+    fn record_retry(&self, method: &str, cause: RetryCause) {
         let counters = self.counters.as_ref();
         let counter = match cause {
             RetryCause::Transport => &counters.transport_error_retries,
             RetryCause::RateLimited => &counters.rate_limited_retries,
             RetryCause::ServerError => {
-                if *method == Method::GET {
+                if method == "GET" {
                     counters
                         .server_error_retries
                         .fetch_add(1, Ordering::Relaxed);
@@ -483,38 +501,40 @@ impl HttpRangeSource {
         require_strong_etag: bool,
     ) -> SourceResult<Option<HttpObjectIdentity>> {
         let url = self.object_url(object)?;
-        self.request_with_retry(Method::HEAD, &url, None, |response| {
-            self.head_response_identity(&response, object, require_strong_etag)
+        self.request_with_retry("HEAD", object, &url, None, None, |response| {
+            self.head_response_identity(&response.head, object, require_strong_etag)
                 .map_err(AttemptError::Final)
         })
     }
 
     fn head_response_identity(
         &self,
-        response: &Response,
+        head: &ResponseHead,
         object: &str,
         require_strong_etag: bool,
     ) -> SourceResult<Option<HttpObjectIdentity>> {
-        if response.status() == StatusCode::NOT_FOUND {
+        if head.status == 404 {
             self.bind_object_absence(object)?;
             return Ok(None);
         }
-        if response.status() != StatusCode::OK {
+        if head.status != 200 {
             return Err(SourceError::Protocol(format!(
                 "HEAD for {object} returned HTTP {}",
-                response.status()
+                head.status_display()
             )));
         }
-        let value = response.headers().get(CONTENT_LENGTH).ok_or_else(|| {
-            SourceError::Protocol(format!("HEAD for {object} omitted Content-Length"))
-        })?;
-        let value = value.to_str().map_err(|_| {
+        let value = head
+            .header_str("content-length")
+            .ok_or_else(|| {
+                SourceError::Protocol(format!("HEAD for {object} omitted Content-Length"))
+            })?
+            .map_err(|_| {
+                SourceError::Protocol(format!("HEAD for {object} has invalid Content-Length"))
+            })?;
+        let length = value.trim().parse::<u64>().map_err(|_| {
             SourceError::Protocol(format!("HEAD for {object} has invalid Content-Length"))
         })?;
-        let length = value.parse::<u64>().map_err(|_| {
-            SourceError::Protocol(format!("HEAD for {object} has invalid Content-Length"))
-        })?;
-        let strong_etag = strong_etag(response.headers(), object)?;
+        let strong_etag = strong_etag(head, object)?;
         if require_strong_etag && strong_etag.is_none() {
             return Err(SourceError::Protocol(format!(
                 "HEAD for {object} requires one exact strong ETag"
@@ -564,17 +584,22 @@ impl HttpRangeSource {
     /// read and sign the complete request.
     fn send_once(
         &self,
-        method: &Method,
+        method: &str,
+        object: &str,
         url: &Url,
-        range: Option<&HeaderValue>,
-    ) -> Result<Response, SendError> {
-        let mut headers = HeaderMap::with_capacity(8);
-        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        range: Option<&str>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<HttpResponse, SendError> {
+        if is_cancelled(cancelled) {
+            return Err(SendError::Final(cancelled_io_error(object)));
+        }
+        let mut headers = Vec::with_capacity(8);
+        headers.push(OutgoingHeader::new("accept-encoding", "identity", false));
         if let Some(range) = range {
-            headers.insert(RANGE, range.clone());
+            headers.push(OutgoingHeader::new("range", range, false));
         }
         if let Some(value) = &self.authorization {
-            headers.insert(AUTHORIZATION, value.clone());
+            headers.push(OutgoingHeader::new("authorization", value.as_str(), true));
         }
         if let Some(signer) = &self.signer {
             signer
@@ -585,20 +610,20 @@ impl HttpRangeSource {
                 })
                 .map_err(SendError::Final)?;
         }
-        let mut request = Request::new(method.clone(), url.clone());
-        *request.headers_mut() = headers;
-        if *method == Method::HEAD {
+        if method == "HEAD" {
             self.record_head_request();
         } else {
             self.record_get_request();
         }
-        self.client.execute(request).map_err(|error| {
-            if is_transient_transport_error(&error) {
-                SendError::Transport(error)
-            } else {
-                SendError::Final(sanitize_http_error(error))
-            }
-        })
+        self.transport
+            .send_request_headers_cancellable(method, url.path(), &headers, None, cancelled)
+            .map_err(|error| match error {
+                TransportError::Cancelled => SendError::Final(cancelled_io_error(object)),
+                TransportError::Transport(io_error) => SendError::Transport(io_error),
+                TransportError::Protocol(message) => {
+                    SendError::Final(SourceError::Protocol(message))
+                }
+            })
     }
 
     /// Send one call with the retry policy. `handle` checks each response
@@ -613,10 +638,12 @@ impl HttpRangeSource {
     /// the result.
     fn request_with_retry<T>(
         &self,
-        method: Method,
+        method: &str,
+        object: &str,
         url: &Url,
-        range: Option<&HeaderValue>,
-        mut handle: impl FnMut(Response) -> Result<T, AttemptError>,
+        range: Option<&str>,
+        cancelled: Option<&AtomicBool>,
+        mut handle: impl FnMut(HttpResponse) -> Result<T, AttemptError>,
     ) -> SourceResult<T> {
         let policy = self.retry_policy;
         let mut body_attempt = 0_u32;
@@ -625,17 +652,23 @@ impl HttpRangeSource {
             // Response retries done in this body attempt.
             let mut retry = 0_u32;
             let response = loop {
+                if is_cancelled(cancelled) {
+                    return Err(cancelled_io_error(object));
+                }
                 let can_retry = retry.saturating_add(1) < policy.max_attempts;
-                let (cause, delay) = match self.send_once(&method, url, range) {
+                let (cause, delay) = match self.send_once(method, object, url, range, cancelled) {
                     Err(SendError::Final(error)) => return Err(error),
-                    Err(SendError::Transport(_)) if can_retry => {
+                    Err(SendError::Transport(_)) if can_retry && !is_cancelled(cancelled) => {
                         (RetryCause::Transport, policy.backoff(retry))
                     }
-                    Err(SendError::Transport(error)) => return Err(sanitize_http_error(error)),
+                    Err(SendError::Transport(error)) => {
+                        return Err(
+                            TransportError::Transport(error).into_source_error(Some(object))
+                        );
+                    }
                     Ok(response) => {
-                        self.check_origin(&response)?;
-                        let status_retry = if can_retry {
-                            policy.status_retry(&response, retry)
+                        let status_retry = if can_retry && !is_cancelled(cancelled) {
+                            policy.status_retry(&response.head, retry)
                         } else {
                             None
                         };
@@ -652,32 +685,21 @@ impl HttpRangeSource {
                         }
                     }
                 };
-                if !delay.is_zero() {
-                    std::thread::sleep(delay);
-                }
-                self.record_retry(&method, cause);
+                sleep_cancellable(delay, object, cancelled)?;
+                self.record_retry(method, cause);
                 retry += 1;
             };
             match handle(response) {
                 Ok(value) => return Ok(value),
-                Err(AttemptError::Body(_)) if can_retry_body => {
+                Err(AttemptError::Body(_)) if can_retry_body && !is_cancelled(cancelled) => {
                     // Start over at the original offset, at once. A partial
                     // body never enters a cache.
-                    self.record_retry(&method, RetryCause::IncompleteBody);
+                    self.record_retry(method, RetryCause::IncompleteBody);
                     body_attempt += 1;
                 }
                 Err(AttemptError::Body(error) | AttemptError::Final(error)) => return Err(error),
             }
         }
-    }
-
-    fn check_origin(&self, response: &Response) -> SourceResult<()> {
-        if response.url().origin() != self.base_url.origin() {
-            return Err(SourceError::Protocol(
-                "gateway response crossed origin".into(),
-            ));
-        }
-        Ok(())
     }
 
     fn full_manifest(&self, expected_length: usize) -> SourceResult<Vec<u8>> {
@@ -688,44 +710,52 @@ impl HttpRangeSource {
             )));
         }
         let url = self.object_url(GENERATION_MANIFEST_FILE)?;
-        self.request_with_retry(Method::GET, &url, None, |mut response| {
-            self.check_manifest_response(&response, expected_length)
-                .map_err(AttemptError::Final)?;
-            let mut bytes = Vec::new();
-            let result = read_bounded_into(
-                &mut response,
-                expected_length,
-                GENERATION_MANIFEST_FILE,
-                &mut bytes,
-            );
-            self.record_returned_body(bytes.len());
-            result.map_err(|error| body_attempt_error(error, expected_length))?;
-            Ok(bytes)
-        })
+        self.request_with_retry(
+            "GET",
+            GENERATION_MANIFEST_FILE,
+            &url,
+            None,
+            None,
+            |mut response| {
+                self.check_manifest_response(&response.head, expected_length)
+                    .map_err(AttemptError::Final)?;
+                let mut bytes = Vec::new();
+                let mut body_bytes = 0usize;
+                let result = response.read_exact_into_vec(
+                    expected_length,
+                    GENERATION_MANIFEST_FILE,
+                    &mut bytes,
+                    &mut body_bytes,
+                );
+                self.record_returned_body(body_bytes);
+                result.map_err(|error| body_attempt_error(error, expected_length))?;
+                Ok(bytes)
+            },
+        )
     }
 
     fn check_manifest_response(
         &self,
-        response: &Response,
+        head: &ResponseHead,
         expected_length: usize,
     ) -> SourceResult<()> {
-        if response.status() == StatusCode::NOT_FOUND {
+        if head.status == 404 {
             self.bind_object_absence(GENERATION_MANIFEST_FILE)?;
             return Err(SourceError::NotFound(GENERATION_MANIFEST_FILE.to_owned()));
         }
-        if response.status() != StatusCode::OK {
+        if head.status != 200 {
             return Err(SourceError::Protocol(format!(
                 "manifest GET returned HTTP {}",
-                response.status()
+                head.status_display()
             )));
         }
-        let response_etag = strong_etag(response.headers(), GENERATION_MANIFEST_FILE)?;
+        let response_etag = strong_etag(head, GENERATION_MANIFEST_FILE)?;
         self.bind_object_identity(
             GENERATION_MANIFEST_FILE,
             expected_length as u64,
             response_etag.as_deref(),
         )?;
-        enforce_content_length(response, expected_length)
+        enforce_content_length(head, expected_length)
     }
 
     /// Read one exact range with the retry policy. `read_body` fills the
@@ -736,7 +766,8 @@ impl HttpRangeSource {
         object: &str,
         offset: u64,
         length: usize,
-        mut read_body: impl FnMut(&mut Response) -> (SourceResult<()>, usize),
+        cancelled: Option<&AtomicBool>,
+        mut read_body: impl FnMut(&mut HttpResponse) -> (SourceResult<()>, usize),
     ) -> SourceResult<()> {
         debug_assert!(length != 0);
         debug_assert!(object != GENERATION_MANIFEST_FILE);
@@ -748,57 +779,65 @@ impl HttpRangeSource {
             .ok_or_else(|| SourceError::Protocol(format!("range overflow for {object}")))?;
         let end_inclusive = end_exclusive - 1;
         let url = self.object_url(object)?;
-        let range = HeaderValue::from_str(&format!("bytes={offset}-{end_inclusive}"))
-            .map_err(|_| SourceError::Protocol(format!("invalid range header for {object}")))?;
-        self.request_with_retry(Method::GET, &url, Some(&range), |mut response| {
-            self.check_range_response(
-                &response,
-                object,
-                offset,
-                end_inclusive,
-                end_exclusive,
-                length,
-            )
-            .map_err(AttemptError::Final)?;
-            let (result, body_bytes) = read_body(&mut response);
-            self.record_returned_body(body_bytes);
-            result.map_err(|error| body_attempt_error(error, length))
-        })
+        let range = format!("bytes={offset}-{end_inclusive}");
+        self.request_with_retry(
+            "GET",
+            object,
+            &url,
+            Some(&range),
+            cancelled,
+            |mut response| {
+                self.check_range_response(
+                    &response.head,
+                    object,
+                    offset,
+                    end_inclusive,
+                    end_exclusive,
+                    length,
+                )
+                .map_err(AttemptError::Final)?;
+                let (result, body_bytes) = read_body(&mut response);
+                self.record_returned_body(body_bytes);
+                result.map_err(|error| body_attempt_error(error, length))
+            },
+        )
     }
 
     fn check_range_response(
         &self,
-        response: &Response,
+        head: &ResponseHead,
         object: &str,
         offset: u64,
         end_inclusive: u64,
         end_exclusive: u64,
         length: usize,
     ) -> SourceResult<()> {
-        if response.status() == StatusCode::NOT_FOUND {
+        if head.status == 404 {
             self.bind_object_absence(object)?;
             return Err(SourceError::NotFound(object.to_owned()));
         }
-        if response.status() != StatusCode::PARTIAL_CONTENT {
+        if head.status != 206 {
             return Err(SourceError::Protocol(format!(
                 "range GET for {object} returned HTTP {}, expected 206",
-                response.status()
+                head.status_display()
             )));
         }
-        enforce_content_length(response, length)?;
-        let content_range = response.headers().get(CONTENT_RANGE).ok_or_else(|| {
-            SourceError::Protocol(format!("range GET for {object} omitted Content-Range"))
-        })?;
-        let content_range = content_range.to_str().map_err(|_| {
-            SourceError::Protocol(format!("range GET for {object} has invalid Content-Range"))
-        })?;
-        let (actual_start, actual_end, total) =
-            parse_content_range(content_range).ok_or_else(|| {
+        enforce_content_length(head, length)?;
+        let content_range = head
+            .header_str("content-range")
+            .ok_or_else(|| {
+                SourceError::Protocol(format!("range GET for {object} omitted Content-Range"))
+            })?
+            .map_err(|_| {
+                SourceError::Protocol(format!("range GET for {object} has invalid Content-Range"))
+            })?;
+        let (actual_start, actual_end, total) = parse_content_range(content_range.trim())
+            .ok_or_else(|| {
                 SourceError::Protocol(format!(
                     "range GET for {object} has malformed Content-Range"
                 ))
             })?;
-        let response_etag = strong_etag(response.headers(), object)?;
+        let response_etag = strong_etag(head, object)?;
         self.bind_object_identity(object, total, response_etag.as_deref())?;
         if actual_start != offset || actual_end != end_inclusive || end_exclusive > total {
             return Err(SourceError::Protocol(format!(
@@ -807,60 +846,14 @@ impl HttpRangeSource {
         }
         Ok(())
     }
-}
 
-/// One failed attempt.
-enum AttemptError {
-    /// Stop the call with this error.
-    Final(SourceError),
-    /// A body read error or a body that ended early. The policy can retry it.
-    Body(SourceError),
-}
-
-enum SendError {
-    /// A transport failure before a response. The policy can retry it.
-    Transport(reqwest::Error),
-    /// A request that cannot be built or signed, or a permanent failure.
-    Final(SourceError),
-}
-
-fn body_attempt_error(error: SourceError, expected: usize) -> AttemptError {
-    if is_incomplete_range_body(&error, expected) {
-        AttemptError::Body(error)
-    } else {
-        AttemptError::Final(error)
-    }
-}
-
-/// Connect failures, timeouts, and resets or closed connections before a
-/// response are transient. Request-build errors are not.
-fn is_transient_transport_error(error: &reqwest::Error) -> bool {
-    !error.is_builder() && (error.is_request() || error.is_connect() || error.is_timeout())
-}
-
-impl RangeSource for HttpRangeSource {
-    fn recommended_read_concurrency(&self) -> usize {
-        8
-    }
-
-    fn size(&self, object: &str) -> SourceResult<Option<u64>> {
-        Ok(self
-            .head_identity(object, false)?
-            .map(|identity| identity.length))
-    }
-
-    fn read_range(&self, object: &str, offset: u64, length: usize) -> SourceResult<Vec<u8>> {
-        let mut bytes = Vec::new();
-        self.read_range_into(object, offset, length, &mut bytes)?;
-        Ok(bytes)
-    }
-
-    fn read_range_into(
+    fn read_range_into_internal(
         &self,
         object: &str,
         offset: u64,
         length: usize,
         destination: &mut Vec<u8>,
+        cancelled: Option<&AtomicBool>,
     ) -> SourceResult<()> {
         if length == 0 {
             let size = self
@@ -888,17 +881,25 @@ impl RangeSource for HttpRangeSource {
         }
         // A retry starts over at the original offset. The next response
         // repeats all range and object-identity checks.
-        self.read_range_attempts(object, offset, length, |response| {
-            let result = read_bounded_into(response, length, object, destination);
-            (result, destination.len())
+        self.read_range_attempts(object, offset, length, cancelled, |response| {
+            let mut body_bytes = 0usize;
+            let result = response.read_exact_into_vec_cancellable(
+                length,
+                object,
+                destination,
+                &mut body_bytes,
+                cancelled,
+            );
+            (result, body_bytes)
         })
     }
 
-    fn read_range_into_slice(
+    fn read_range_into_slice_internal(
         &self,
         object: &str,
         offset: u64,
         destination: &mut [u8],
+        cancelled: Option<&AtomicBool>,
     ) -> SourceResult<()> {
         let length = destination.len();
         if length == 0 {
@@ -925,16 +926,265 @@ impl RangeSource for HttpRangeSource {
             destination.copy_from_slice(&bytes);
             return Ok(());
         }
-        self.read_range_attempts(object, offset, length, |response| {
-            let mut body_bytes = 0_usize;
-            let result = read_bounded_into_slice(response, destination, object, &mut body_bytes);
+        self.read_range_attempts(object, offset, length, cancelled, |response| {
+            let mut body_bytes = 0usize;
+            let result = response.read_exact_into_slice_cancellable(
+                destination,
+                object,
+                &mut body_bytes,
+                cancelled,
+            );
             (result, body_bytes)
+        })
+    }
+
+    /// Open one ETag-pinned streaming `206 Partial Content` range response so
+    /// large contiguous slices can be streamed incrementally without waiting
+    /// for the entire range to buffer or incurring per-chunk HTTP round trips.
+    pub fn open_range_stream_cancellable(
+        &self,
+        object: &str,
+        offset: u64,
+        length: usize,
+        cancelled: Option<&AtomicBool>,
+    ) -> SourceResult<HttpRangeStream> {
+        if length == 0 {
+            return Err(SourceError::Protocol(format!(
+                "streaming range length for {object} must be non-zero"
+            )));
+        }
+        if object == GENERATION_MANIFEST_FILE {
+            return Err(SourceError::Protocol(
+                "streaming range reads do not support the generation manifest".into(),
+            ));
+        }
+        let length_u64 = u64::try_from(length).map_err(|_| {
+            SourceError::Protocol("requested HTTP range length does not fit u64".into())
+        })?;
+        let end_exclusive = offset
+            .checked_add(length_u64)
+            .ok_or_else(|| SourceError::Protocol(format!("range overflow for {object}")))?;
+        let end_inclusive = end_exclusive - 1;
+        let url = self.object_url(object)?;
+        let range = format!("bytes={offset}-{end_inclusive}");
+        let response =
+            self.request_with_retry("GET", object, &url, Some(&range), cancelled, |response| {
+                self.check_range_response(
+                    &response.head,
+                    object,
+                    offset,
+                    end_inclusive,
+                    end_exclusive,
+                    length,
+                )
+                .map_err(AttemptError::Final)?;
+                Ok(response)
+            })?;
+        Ok(HttpRangeStream {
+            source: self.clone(),
+            object: object.to_owned(),
+            response,
+            remaining: length,
         })
     }
 }
 
-fn strong_etag(headers: &HeaderMap, object: &str) -> SourceResult<Option<String>> {
-    let mut values = headers.get_all(ETAG).iter();
+/// Active ETag-pinned HTTP `206 Partial Content` range stream that yields
+/// caller-sized chunks incrementally from one open keep-alive TLS connection.
+pub struct HttpRangeStream {
+    source: HttpRangeSource,
+    object: String,
+    response: HttpResponse,
+    remaining: usize,
+}
+
+impl HttpRangeStream {
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    /// Read the next exact `destination.len()` bytes directly into `destination`.
+    pub fn read_chunk_exact(
+        &mut self,
+        destination: &mut [u8],
+        cancelled: Option<&AtomicBool>,
+    ) -> SourceResult<()> {
+        let len = destination.len();
+        if len > self.remaining {
+            return Err(SourceError::ShortRead {
+                object: self.object.clone(),
+                expected: len,
+                actual: self.remaining,
+            });
+        }
+        let mut body_bytes = 0usize;
+        let result = self.response.read_stream_chunk_cancellable(
+            destination,
+            &self.object,
+            &mut body_bytes,
+            cancelled,
+        );
+        self.source.record_returned_body(body_bytes);
+        result?;
+        self.remaining -= len;
+        Ok(())
+    }
+
+    /// Read the next exact `length` bytes into a reusable `Vec<u8>` without
+    /// re-zeroing already initialized storage.
+    pub fn read_chunk_into_vec(
+        &mut self,
+        length: usize,
+        destination: &mut Vec<u8>,
+        cancelled: Option<&AtomicBool>,
+    ) -> SourceResult<()> {
+        if destination.capacity() < length {
+            destination
+                .try_reserve_exact(length.saturating_sub(destination.len()))
+                .map_err(|error| {
+                    SourceError::Protocol(format!(
+                        "cannot reserve {length} stream chunk bytes for {}: {error}",
+                        self.object
+                    ))
+                })?;
+        }
+        if destination.len() < length {
+            destination.resize(length, 0);
+        } else {
+            destination.truncate(length);
+        }
+        self.read_chunk_exact(&mut destination[..length], cancelled)
+    }
+}
+
+/// One failed attempt.
+enum AttemptError {
+    /// Stop the call with this error.
+    Final(SourceError),
+    /// A body read error or a body that ended early. The policy can retry it.
+    Body(SourceError),
+}
+
+enum SendError {
+    /// A transport failure before a response. The policy can retry it.
+    Transport(std::io::Error),
+    /// A request that cannot be built or signed, cancelled, or a protocol failure.
+    Final(SourceError),
+}
+
+fn body_attempt_error(error: SourceError, expected: usize) -> AttemptError {
+    if is_incomplete_range_body(&error, expected) {
+        AttemptError::Body(error)
+    } else {
+        AttemptError::Final(error)
+    }
+}
+
+#[inline]
+fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
+    cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn cancelled_io_error(object: &str) -> SourceError {
+    SourceError::Io {
+        object: object.to_owned(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "HTTP range request cancelled",
+        ),
+    }
+}
+
+fn sleep_cancellable(
+    delay: Duration,
+    object: &str,
+    cancelled: Option<&AtomicBool>,
+) -> SourceResult<()> {
+    if delay.is_zero() {
+        return Ok(());
+    }
+    let Some(flag) = cancelled else {
+        std::thread::sleep(delay);
+        return Ok(());
+    };
+    let deadline = std::time::Instant::now() + delay;
+    loop {
+        if flag.load(Ordering::Acquire) {
+            return Err(cancelled_io_error(object));
+        }
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return Ok(());
+        };
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(CANCEL_SLEEP_SLICE));
+    }
+}
+
+impl RangeSource for HttpRangeSource {
+    fn recommended_read_concurrency(&self) -> usize {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(8)
+            .clamp(8, 32)
+    }
+
+    fn size(&self, object: &str) -> SourceResult<Option<u64>> {
+        Ok(self
+            .head_identity(object, false)?
+            .map(|identity| identity.length))
+    }
+
+    fn read_range(&self, object: &str, offset: u64, length: usize) -> SourceResult<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.read_range_into(object, offset, length, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn read_range_into(
+        &self,
+        object: &str,
+        offset: u64,
+        length: usize,
+        destination: &mut Vec<u8>,
+    ) -> SourceResult<()> {
+        self.read_range_into_internal(object, offset, length, destination, None)
+    }
+
+    fn read_range_into_slice(
+        &self,
+        object: &str,
+        offset: u64,
+        destination: &mut [u8],
+    ) -> SourceResult<()> {
+        self.read_range_into_slice_internal(object, offset, destination, None)
+    }
+
+    fn read_range_into_cancellable(
+        &self,
+        object: &str,
+        offset: u64,
+        length: usize,
+        destination: &mut Vec<u8>,
+        cancelled: &AtomicBool,
+    ) -> SourceResult<()> {
+        self.read_range_into_internal(object, offset, length, destination, Some(cancelled))
+    }
+
+    fn read_range_into_slice_cancellable(
+        &self,
+        object: &str,
+        offset: u64,
+        destination: &mut [u8],
+        cancelled: &AtomicBool,
+    ) -> SourceResult<()> {
+        self.read_range_into_slice_internal(object, offset, destination, Some(cancelled))
+    }
+}
+
+fn strong_etag(head: &ResponseHead, object: &str) -> SourceResult<Option<String>> {
+    let mut values = head.header_values("etag");
     let Some(value) = values.next() else {
         return Ok(None);
     };
@@ -943,9 +1193,13 @@ fn strong_etag(headers: &HeaderMap, object: &str) -> SourceResult<Option<String>
             "response for {object} has multiple ETag fields"
         )));
     }
-    let value = value.to_str().map_err(|_| {
-        SourceError::Protocol(format!("response for {object} has a non-ASCII ETag"))
-    })?;
+    let value = std::str::from_utf8(value)
+        .ok()
+        .filter(|s| s.is_ascii())
+        .ok_or_else(|| {
+            SourceError::Protocol(format!("response for {object} has a non-ASCII ETag"))
+        })?
+        .trim();
     let (weak, opaque) = match value.strip_prefix("W/") {
         Some(opaque) => (true, opaque),
         None => (false, value),
@@ -965,12 +1219,11 @@ fn strong_etag(headers: &HeaderMap, object: &str) -> SourceResult<Option<String>
     Ok((!weak).then(|| value.to_owned()))
 }
 
-fn enforce_content_length(response: &Response, expected: usize) -> SourceResult<()> {
-    if let Some(value) = response.headers().get(CONTENT_LENGTH) {
+fn enforce_content_length(head: &ResponseHead, expected: usize) -> SourceResult<()> {
+    if let Some(value) = head.header_str("content-length") {
         let value = value
-            .to_str()
             .ok()
-            .and_then(|value| value.parse::<u64>().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
             .ok_or_else(|| SourceError::Protocol("invalid Content-Length".into()))?;
         if value != expected as u64 {
             return Err(SourceError::Protocol(format!(
@@ -985,7 +1238,7 @@ fn is_incomplete_range_body(error: &SourceError, expected: usize) -> bool {
     match error {
         // This branch only receives errors produced while reading an already
         // validated response body. It includes transport timeouts, resets, and
-        // reqwest's IncompleteBody/UnexpectedEof error.
+        // unexpected EOFs.
         SourceError::Io { .. } => true,
         SourceError::ShortRead {
             expected: actual_expected,
@@ -994,87 +1247,6 @@ fn is_incomplete_range_body(error: &SourceError, expected: usize) -> bool {
         } => *actual_expected == expected && *actual < expected,
         _ => false,
     }
-}
-
-fn read_bounded_into(
-    response: &mut Response,
-    expected: usize,
-    object: &str,
-    destination: &mut Vec<u8>,
-) -> SourceResult<()> {
-    let allocation = expected.checked_add(1).ok_or_else(|| {
-        SourceError::Protocol(format!("response allocation bound overflows for {object}"))
-    })?;
-    destination.clear();
-    if destination.capacity() < allocation {
-        destination.try_reserve_exact(allocation).map_err(|error| {
-            SourceError::Protocol(format!(
-                "cannot reserve {allocation} bounded response bytes for {object}: {error}"
-            ))
-        })?;
-    }
-    let bound = u64::try_from(expected)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    response
-        .take(bound)
-        .read_to_end(destination)
-        .map_err(|source| SourceError::Io {
-            object: object.to_owned(),
-            source,
-        })?;
-    if destination.len() != expected {
-        return Err(SourceError::ShortRead {
-            object: object.to_owned(),
-            expected,
-            actual: destination.len(),
-        });
-    }
-    Ok(())
-}
-
-fn read_bounded_into_slice(
-    response: &mut Response,
-    destination: &mut [u8],
-    object: &str,
-    body_bytes: &mut usize,
-) -> SourceResult<()> {
-    let expected = destination.len();
-    let mut read = 0_usize;
-    *body_bytes = 0;
-    while read < expected {
-        let count = response
-            .read(&mut destination[read..])
-            .map_err(|source| SourceError::Io {
-                object: object.to_owned(),
-                source,
-            })?;
-        if count == 0 {
-            return Err(SourceError::ShortRead {
-                object: object.to_owned(),
-                expected,
-                actual: read,
-            });
-        }
-        read += count;
-        *body_bytes = read;
-    }
-    let mut extra = [0_u8; 1];
-    let extra = response
-        .read(&mut extra)
-        .map_err(|source| SourceError::Io {
-            object: object.to_owned(),
-            source,
-        })?;
-    *body_bytes = read.saturating_add(extra);
-    if extra != 0 {
-        return Err(SourceError::ShortRead {
-            object: object.to_owned(),
-            expected,
-            actual: expected.saturating_add(extra),
-        });
-    }
-    Ok(())
 }
 
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
@@ -1087,16 +1259,13 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     (start <= end && end < total).then_some((start, end, total))
 }
 
-fn sanitize_http_error(error: reqwest::Error) -> SourceError {
-    // reqwest errors can contain a URL but do not include request headers.
-    // Remove the URL so credentials can never become diagnostic data. Keep the
-    // message generic anyway: the text is the same as before the retry policy.
-    SourceError::Protocol(format!("HTTP request failed ({})", error.without_url()))
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{io::Write as _, net::TcpListener, thread};
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpListener,
+        thread,
+    };
 
     use super::*;
 
@@ -1396,19 +1565,42 @@ mod tests {
     #[test]
     fn server_error_retry_is_bounded_and_does_not_retry_protocol_errors() {
         for (response, attempts) in [
-            (&b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..], 3),
-            (&b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 100\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..], 1),
-            (&b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..], 1),
-            (&b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 2-3/4\r\nConnection: close\r\n\r\ncd"[..], 1),
+            (
+                &b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+                3,
+            ),
+            (
+                &b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 100\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+                1,
+            ),
+            (
+                &b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+                1,
+            ),
+            (
+                &b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 2-3/4\r\nConnection: close\r\n\r\ncd"[..],
+                1,
+            ),
         ] {
             let (base_url, server) = serve_once(
                 vec!["GET /gateway/v1/epochs/7/files/thing.bin HTTP/1.1"; attempts],
                 vec![response; attempts],
             );
-            let source = HttpRangeSource::with_options(base_url, 7, None, HttpRangeSourceOptions {
-                allow_insecure_http: true, ..HttpRangeSourceOptions::default()
-            }).unwrap();
-            assert!(source.read_range_into_slice("thing.bin", 1, &mut [0; 2]).is_err());
+            let source = HttpRangeSource::with_options(
+                base_url,
+                7,
+                None,
+                HttpRangeSourceOptions {
+                    allow_insecure_http: true,
+                    ..HttpRangeSourceOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                source
+                    .read_range_into_slice("thing.bin", 1, &mut [0; 2])
+                    .is_err()
+            );
             assert_eq!(source.stats().get_requests, attempts as u64);
             assert_eq!(source.stats().server_error_retries, (attempts - 1) as u64);
             assert_eq!(source.stats().returned_body_bytes, 0);
@@ -2009,7 +2201,9 @@ mod tests {
     #[test]
     fn rate_limited_retry_honours_retry_after_zero() {
         let (base_url, server) = serve_replies(vec![
-            Reply::Send(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow"),
+            Reply::Send(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow",
+            ),
             Reply::Send(RANGE_BC),
         ]);
         let source = HttpRangeSource::with_options(
@@ -2040,7 +2234,9 @@ mod tests {
     #[test]
     fn retry_after_waits_up_to_the_cap_and_longer_or_dated_values_fail_at_once() {
         let (base_url, server) = serve_replies(vec![
-            Reply::Send(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            Reply::Send(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
             Reply::Send(RANGE_BC),
         ]);
         let source =
@@ -2079,7 +2275,7 @@ mod tests {
         let cases: [(Vec<Reply>, &str, HttpRetryStats); 5] = [
             (
                 vec![Reply::Close; 4],
-                "HTTP request failed (error sending request)",
+                "HTTP request failed (",
                 HttpRetryStats {
                     transport_error_retries: 3,
                     ..HttpRetryStats::default()
@@ -2104,7 +2300,7 @@ mod tests {
             // The connection closes before Content-Length is reached.
             (
                 vec![Reply::Send(SHORT_BODY); 4],
-                "I/O error for thing.bin: request or response body error",
+                "short range read for thing.bin: got 1 bytes, expected 2",
                 HttpRetryStats {
                     incomplete_body_retries: 3,
                     ..HttpRetryStats::default()
@@ -2145,10 +2341,11 @@ mod tests {
         )
         .unwrap();
         let error = source.size("thing.bin").unwrap_err().to_string();
-        assert_eq!(
-            error,
-            "remote source protocol error: HTTP request failed (error sending request)"
+        assert!(
+            error.starts_with("remote source protocol error: HTTP request failed ("),
+            "{error}"
         );
+        assert!(!error.contains(&address.to_string()), "{error}");
         assert_eq!(source.stats().head_requests, 4);
         assert_eq!(source.retry_stats().transport_error_retries, 3);
     }
@@ -2156,9 +2353,13 @@ mod tests {
     #[test]
     fn transport_retry_keeps_the_pinned_identity() {
         let (base_url, server) = serve_replies(vec![
-            Reply::Send(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"),
+            Reply::Send(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            ),
             Reply::Close,
-            Reply::Send(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 1-2/4\r\nETag: \"v2\"\r\nConnection: close\r\n\r\nbc"),
+            Reply::Send(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 1-2/4\r\nETag: \"v2\"\r\nConnection: close\r\n\r\nbc",
+            ),
         ]);
         let source =
             HttpRangeSource::with_options(base_url, 7, None, fast_retry_options(3)).unwrap();
@@ -2175,11 +2376,21 @@ mod tests {
     fn head_and_manifest_calls_retry_transient_failures() {
         let (base_url, server) = serve_replies(vec![
             Reply::Close,
-            Reply::Send(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-            Reply::Send(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"),
-            Reply::Send(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-            Reply::Send(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nte"),
-            Reply::Send(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\ntest"),
+            Reply::Send(
+                b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+            Reply::Send(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            ),
+            Reply::Send(
+                b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+            Reply::Send(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nte",
+            ),
+            Reply::Send(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\ntest",
+            ),
         ]);
         let source =
             HttpRangeSource::with_options(base_url, 7, None, fast_retry_options(3)).unwrap();
@@ -2223,9 +2434,8 @@ mod tests {
             HttpRangeSource::with_options(base_url, 7, None, fast_retry_options(1)).unwrap();
         let error = source.read_range("thing.bin", 1, 2).unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("HTTP request failed (error sending request)")
+            error.to_string().contains("HTTP request failed ("),
+            "{error}"
         );
         assert_eq!(source.stats().get_requests, 1);
         assert_eq!(source.retry_stats().total(), 0);
@@ -2249,8 +2459,12 @@ mod tests {
         const SECRET: &str = "r2-test-secret-key";
         const TOKEN: &str = "r2-test-session/token+value=";
         let (base_url, server) = serve_replies(vec![
-            Reply::Send(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"),
-            Reply::Send(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            Reply::Send(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            ),
+            Reply::Send(
+                b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
             Reply::Send(RANGE_BC),
         ]);
         let credentials = S3Credentials::new(
@@ -2394,5 +2608,179 @@ mod tests {
         assert!(error.to_string().contains("test signer refused"));
         assert_eq!(source.stats().requests(), 0);
         assert_eq!(source.retry_stats().total(), 0);
+    }
+
+    #[test]
+    fn keep_alive_reuses_single_tcp_connection_and_reconnects_when_stale() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            // Connection 1 serves HEAD + GET over keep-alive, then closes idle.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            for response in [
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: keep-alive\r\n\r\n"[..],
+                &b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 0-1/4\r\nETag: \"v1\"\r\nConnection: keep-alive\r\n\r\nab"[..],
+            ] {
+                let mut req = Vec::new();
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert_ne!(n, 0);
+                    req.extend_from_slice(&buf[..n]);
+                }
+                stream.write_all(response).unwrap();
+            }
+            drop(stream);
+
+            // Connection 2 handles transparent reconnect after idle close.
+            let (mut stream2, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream2.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                req.extend_from_slice(&buf[..n]);
+            }
+            stream2
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 2-3/4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\ncd",
+                )
+                .unwrap();
+        });
+
+        let source = HttpRangeSource::with_options(
+            format!("http://{address}/gateway"),
+            7,
+            None,
+            HttpRangeSourceOptions {
+                allow_insecure_http: true,
+                ..HttpRangeSourceOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(source.strong_identity("thing.bin").unwrap().length, 4);
+        assert_eq!(
+            source.pinned_strong_identity("thing.bin").unwrap(),
+            Some(HttpObjectIdentity {
+                length: 4,
+                strong_etag: "\"v1\"".into(),
+            })
+        );
+        assert_eq!(source.read_range("thing.bin", 0, 2).unwrap(), b"ab");
+        // Give the server thread a brief moment to close the idle socket so
+        // the third request exercises transparent stale-connection recovery.
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(source.read_range("thing.bin", 2, 2).unwrap(), b"cd");
+        assert_eq!(source.stats().head_requests, 1);
+        assert_eq!(source.stats().get_requests, 2);
+        assert_eq!(source.stats().returned_body_bytes, 4);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_conflicting_transfer_encoding_and_content_length() {
+        let (base_url, server) = serve_once(
+            vec!["GET /gateway/v1/epochs/7/files/thing.bin HTTP/1.1"],
+            vec![
+                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\nContent-Range: bytes 0-1/4\r\nConnection: close\r\n\r\n2\r\nab\r\n0\r\n\r\n",
+            ],
+        );
+        let source = HttpRangeSource::with_options(
+            base_url,
+            7,
+            None,
+            HttpRangeSourceOptions {
+                allow_insecure_http: true,
+                ..HttpRangeSourceOptions::default()
+            },
+        )
+        .unwrap();
+        let error = source.read_range("thing.bin", 0, 2).unwrap_err();
+        assert!(error.to_string().contains("Transfer-Encoding"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancellable_range_read_aborts_immediately_when_flag_is_set() {
+        let source = HttpRangeSource::with_options(
+            "http://127.0.0.1:9",
+            7,
+            None,
+            HttpRangeSourceOptions {
+                allow_insecure_http: true,
+                ..HttpRangeSourceOptions::default()
+            },
+        )
+        .unwrap();
+        let cancelled = AtomicBool::new(true);
+        let mut buf = Vec::new();
+        let err = source
+            .read_range_into_cancellable("thing.bin", 0, 16, &mut buf, &cancelled)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SourceError::Io { source, .. } if source.kind() == std::io::ErrorKind::Interrupted
+        ));
+        assert_eq!(source.stats().get_requests, 0);
+    }
+
+    #[test]
+    fn streaming_range_yields_exact_chunks_and_recycles_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            // One keep-alive TCP connection serves an 8-byte streamed range and
+            // then immediately handles a follow-up 4-byte range once drained.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            for response in [
+                &b"HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nContent-Range: bytes 0-7/16\r\nETag: \"v1\"\r\nConnection: keep-alive\r\n\r\nabcdefgh"[..],
+                &b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 8-11/16\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nijkl"[..],
+            ] {
+                let mut req = Vec::new();
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert_ne!(n, 0);
+                    req.extend_from_slice(&buf[..n]);
+                }
+                stream.write_all(response).unwrap();
+            }
+        });
+
+        let source = HttpRangeSource::with_options(
+            format!("http://{address}/gateway"),
+            7,
+            None,
+            HttpRangeSourceOptions {
+                allow_insecure_http: true,
+                ..HttpRangeSourceOptions::default()
+            },
+        )
+        .unwrap();
+
+        let cancelled = AtomicBool::new(false);
+        let mut range_stream = source
+            .open_range_stream_cancellable("thing.bin", 0, 8, Some(&cancelled))
+            .unwrap();
+        assert_eq!(range_stream.remaining(), 8);
+
+        let mut chunk = Vec::new();
+        range_stream
+            .read_chunk_into_vec(4, &mut chunk, Some(&cancelled))
+            .unwrap();
+        assert_eq!(chunk, b"abcd");
+        assert_eq!(range_stream.remaining(), 4);
+
+        range_stream
+            .read_chunk_into_vec(4, &mut chunk, Some(&cancelled))
+            .unwrap();
+        assert_eq!(chunk, b"efgh");
+        assert_eq!(range_stream.remaining(), 0);
+
+        // Draining the stream returned the keep-alive connection to the pool, so
+        // this second request completes on the same accepted TCP connection.
+        assert_eq!(source.read_range("thing.bin", 8, 4).unwrap(), b"ijkl");
+        assert_eq!(source.stats().get_requests, 2);
+        assert_eq!(source.stats().returned_body_bytes, 12);
+        server.join().unwrap();
     }
 }

@@ -5,22 +5,20 @@
 //! by the separate source adapter.
 
 pub mod blockmarker;
+#[cfg(feature = "protobuf")]
 mod convert_metadata;
+#[cfg(feature = "protobuf")]
 pub mod metadata_decoder;
 pub mod short_vec;
 pub mod slot_meta;
 pub mod stored_transaction;
 pub mod versioned_transaction;
 
-pub mod confirmed_block {
-    include!(concat!(
-        env!("OUT_DIR"),
-        "/solana.storage.confirmed_block.rs"
-    ));
-}
+#[cfg(feature = "protobuf")]
+#[path = "generated/solana.storage.confirmed_block.rs"]
+pub mod confirmed_block;
 
+#[cfg(feature = "protobuf")]
 #[doc(hidden)]
-pub mod confirmed_block_borrowed {
-    #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
-    include!(concat!(env!("OUT_DIR"), "/quick-protobuf/mod.rs"));
-}
+#[path = "generated/quick_protobuf/mod.rs"]
+pub mod confirmed_block_borrowed;
