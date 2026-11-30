@@ -1,14 +1,22 @@
 //! Solana getBlock with Base64 transaction wire bytes and normal RPC metadata.
 
 use super::*;
-use std::borrow::Cow;
 use vote_proof::signed_message::{
-    self, ResolvedAddressTableLookup, SignedInstruction, SignedMessage, SignedMessageError,
-    SignedMessageVersion, SignedTransactionConfig, VoteHashResolver, reconstruct_instruction_data,
-    serialize_signed_message,
+    self, SignedMessage, SignedMessageError, SignedMessageVersion, SignedTransactionConfig,
+    VoteHashResolver, reconstruct_instruction_data, serialize_signed_message,
 };
 
 const MAX_TRANSACTION_WIRE_BYTES: usize = 65_536;
+const VERSIONED_MESSAGE_PREFIX: u8 = 0x80;
+const V0_MESSAGE_VERSION: u8 = 0;
+
+#[derive(Default)]
+struct WireScratch {
+    static_keys: Vec<[u8; 32]>,
+    lookup_keys: Vec<[u8; 32]>,
+    reconstructed_ix: Vec<u8>,
+    wire_message: Vec<u8>,
+}
 
 pub(super) async fn stream_full_value_into(
     source: &WorkerSource,
@@ -34,14 +42,20 @@ pub(super) async fn stream_full_value_into(
     }
     writer.raw(b",\"transactions\":[");
     let mut signature_index = 0usize;
+    let mut scratch = WireScratch {
+        static_keys: Vec::with_capacity(64),
+        lookup_keys: Vec::with_capacity(8),
+        reconstructed_ix: Vec::new(),
+        wire_message: Vec::with_capacity(1232),
+    };
     for (index, row) in fetched.block.tx_rows.iter().enumerate() {
         if index != 0 {
             writer.raw(b",");
         }
-        let signatures = transaction_signature_bytes(fetched, row, signature_index)?;
-        let mut message = decode_message(&fetched.block, row, fetched.message_schema)?;
+        let signatures = transaction_signature_bytes(fetched, &row, signature_index)?;
+        let mut message = decode_message(&fetched.block, &row, fetched.message_schema)?;
         vote_proof::resolve_message(&mut message, &mut resolver, signatures).await?;
-        let (wire_message, required) = message_wire_bytes(&message, &mut resolver).await?;
+        let required = fill_message_wire_bytes(&message, &mut resolver, &mut scratch).await?;
         if usize::from(required) != usize::from(row.signature_count) {
             return Err(format!(
                 "transaction {} signature count differs from its message header",
@@ -53,11 +67,11 @@ pub(super) async fn stream_full_value_into(
             writer,
             signatures,
             required,
-            &wire_message,
+            &scratch.wire_message,
             matches!(message, ArchiveV2HotMessagePayload::V1(_)),
         )?;
         writer.raw(b"\",\"base64\"],\"meta\":");
-        let metadata = decode_metadata(&fetched.block, row, fetched.metadata_schema)?;
+        let metadata = decode_metadata(&fetched.block, &row, fetched.metadata_schema)?;
         stream_metadata_value(writer, &mut resolver, metadata.as_ref(), config.rewards).await?;
         writer.raw(b",\"version\":");
         stream_message_version_value(writer, &message);
@@ -101,10 +115,11 @@ impl VoteHashResolver for VoteHashes<'_, '_> {
     }
 }
 
-async fn message_wire_bytes(
+async fn fill_message_wire_bytes(
     message: &ArchiveV2HotMessagePayload,
     resolver: &mut Resolver<'_>,
-) -> std::result::Result<(Vec<u8>, u8), String> {
+    scratch: &mut WireScratch,
+) -> std::result::Result<u8, String> {
     let (header, keys, hash, instructions, lookups) = match message {
         ArchiveV2HotMessagePayload::Legacy(message) => (
             message.header,
@@ -128,65 +143,278 @@ async fn message_wire_bytes(
             &[][..],
         ),
     };
-    let mut static_keys = Vec::with_capacity(keys.len());
+    scratch.static_keys.clear();
+    scratch.static_keys.reserve(keys.len());
     for key in keys {
-        static_keys.push(resolver.resolve_pubkey_bytes(*key).await?);
+        scratch
+            .static_keys
+            .push(resolver.resolve_pubkey_bytes(*key).await?);
     }
     let recent_blockhash = resolver.resolve_recent_blockhash_bytes(hash).await?;
-    let mut resolved_lookups = Vec::with_capacity(lookups.len());
-    for lookup in lookups {
-        resolved_lookups.push(ResolvedAddressTableLookup {
-            account_key: resolver.resolve_pubkey_bytes(lookup.account_key).await?,
-            writable_indexes: &lookup.writable_indexes,
-            readonly_indexes: &lookup.readonly_indexes,
-        });
-    }
-    let version = match message {
-        ArchiveV2HotMessagePayload::Legacy(_) => SignedMessageVersion::Legacy,
-        ArchiveV2HotMessagePayload::V0(_) => SignedMessageVersion::V0 {
-            address_table_lookups: &resolved_lookups,
-        },
-        ArchiveV2HotMessagePayload::V1(message) => SignedMessageVersion::V1 {
-            config: SignedTransactionConfig {
-                priority_fee: message.config.priority_fee,
-                compute_unit_limit: message.config.compute_unit_limit,
-                loaded_accounts_data_size_limit: message.config.loaded_accounts_data_size_limit,
-                heap_size: message.config.heap_size,
+
+    if let ArchiveV2HotMessagePayload::V1(v1) = message {
+        let vote_hashes = VoteHashes(resolver);
+        let data = instructions
+            .iter()
+            .map(|instruction| match &instruction.data {
+                ArchiveV2HotInstructionData::Raw(bytes)
+                | ArchiveV2HotInstructionData::UnknownSystem(bytes)
+                | ArchiveV2HotInstructionData::UnknownVote(bytes) => {
+                    Ok(std::borrow::Cow::Borrowed(bytes.as_slice()))
+                }
+                value => reconstruct_instruction_data(value, Some(&vote_hashes))
+                    .map(std::borrow::Cow::Owned)
+                    .map_err(|error| format!("reconstruct transaction instruction: {error}")),
+            })
+            .collect::<std::result::Result<Vec<_>, String>>()?;
+        let wire_instructions = instructions
+            .iter()
+            .zip(&data)
+            .map(
+                |(instruction, data)| vote_proof::signed_message::SignedInstruction {
+                    program_id_index: instruction.program_id_index,
+                    accounts: &instruction.accounts,
+                    data,
+                },
+            )
+            .collect::<Vec<_>>();
+        scratch.wire_message = serialize_signed_message(&SignedMessage {
+            version: SignedMessageVersion::V1 {
+                config: SignedTransactionConfig {
+                    priority_fee: v1.config.priority_fee,
+                    compute_unit_limit: v1.config.compute_unit_limit,
+                    loaded_accounts_data_size_limit: v1.config.loaded_accounts_data_size_limit,
+                    heap_size: v1.config.heap_size,
+                },
             },
-        },
+            header,
+            static_account_keys: &scratch.static_keys,
+            recent_blockhash,
+            instructions: &wire_instructions,
+        })
+        .map_err(|error| format!("serialize transaction message: {error}"))?;
+        return Ok(header.num_required_signatures);
+    }
+
+    let is_v0 = matches!(message, ArchiveV2HotMessagePayload::V0(_));
+    scratch.lookup_keys.clear();
+    if is_v0 {
+        scratch.lookup_keys.reserve(lookups.len());
+        for lookup in lookups {
+            scratch
+                .lookup_keys
+                .push(resolver.resolve_pubkey_bytes(lookup.account_key).await?);
+        }
+    }
+
+    serialize_legacy_or_v0_into(
+        header,
+        &scratch.static_keys,
+        recent_blockhash,
+        instructions,
+        is_v0,
+        lookups,
+        &scratch.lookup_keys,
+        resolver,
+        &mut scratch.reconstructed_ix,
+        &mut scratch.wire_message,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(header.num_required_signatures)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serialize_legacy_or_v0_into(
+    header: blockzilla_compact::CompactMessageHeader,
+    static_keys: &[[u8; 32]],
+    recent_blockhash: [u8; 32],
+    instructions: &[blockzilla_archive_v2::ArchiveV2HotInstruction],
+    is_v0: bool,
+    lookups: &[OwnedCompactAddressTableLookup],
+    lookup_keys: &[[u8; 32]],
+    resolver: &Resolver<'_>,
+    ix_scratch: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> std::result::Result<(), String> {
+    let fmt_err = |e: SignedMessageError| format!("serialize transaction message: {e}");
+    let required = header.num_required_signatures;
+    if !is_v0 && required & VERSIONED_MESSAGE_PREFIX != 0 {
+        return Err(fmt_err(
+            SignedMessageError::LegacyRequiredSignaturesSetVersionBit { required },
+        ));
+    }
+    if usize::from(required) > static_keys.len() {
+        return Err(fmt_err(
+            SignedMessageError::RequiredSignaturesExceedStaticKeys {
+                required,
+                static_keys: static_keys.len(),
+            },
+        ));
+    }
+    let readonly_signed = header.num_readonly_signed_accounts;
+    if readonly_signed > required {
+        return Err(fmt_err(SignedMessageError::ReadonlySignedExceedRequired {
+            readonly: readonly_signed,
+            required,
+        }));
+    }
+    if readonly_signed == required {
+        return Err(fmt_err(SignedMessageError::NoWritableFeePayer {
+            readonly: readonly_signed,
+            required,
+        }));
+    }
+    let unsigned_static = static_keys.len().saturating_sub(usize::from(required));
+    let readonly_unsigned = header.num_readonly_unsigned_accounts;
+    if usize::from(readonly_unsigned) > unsigned_static {
+        return Err(fmt_err(
+            SignedMessageError::ReadonlyUnsignedExceedUnsignedStatic {
+                readonly: readonly_unsigned,
+                unsigned_static,
+            },
+        ));
+    }
+    let loaded = if is_v0 {
+        lookups
+            .iter()
+            .enumerate()
+            .try_fold(0usize, |count, (idx, lookup)| {
+                if lookup.writable_indexes.is_empty() && lookup.readonly_indexes.is_empty() {
+                    return Err(SignedMessageError::EmptyAddressTableLookup { lookup: idx });
+                }
+                count
+                    .checked_add(lookup.writable_indexes.len())
+                    .and_then(|n| n.checked_add(lookup.readonly_indexes.len()))
+                    .ok_or(SignedMessageError::MessageAccountCountOverflow)
+            })
+            .map_err(fmt_err)?
+    } else {
+        0
     };
+    let account_count = static_keys
+        .len()
+        .checked_add(loaded)
+        .ok_or_else(|| fmt_err(SignedMessageError::MessageAccountCountOverflow))?;
+    if account_count > usize::from(u8::MAX) + 1 {
+        return Err(fmt_err(
+            SignedMessageError::MessageAccountCountExceedsIndexRange {
+                actual: account_count,
+            },
+        ));
+    }
+
+    out.clear();
+    if is_v0 {
+        out.push(VERSIONED_MESSAGE_PREFIX | V0_MESSAGE_VERSION);
+    }
+    out.extend_from_slice(&[
+        header.num_required_signatures,
+        header.num_readonly_signed_accounts,
+        header.num_readonly_unsigned_accounts,
+    ]);
+    push_short_vec_len(out, static_keys.len(), "static account keys").map_err(fmt_err)?;
+    for key in static_keys {
+        out.extend_from_slice(key);
+    }
+    out.extend_from_slice(&recent_blockhash);
+    push_short_vec_len(out, instructions.len(), "instructions").map_err(fmt_err)?;
+
     let vote_hashes = VoteHashes(resolver);
-    let data = instructions
-        .iter()
-        .map(|instruction| match &instruction.data {
+    for (instruction_index, instruction) in instructions.iter().enumerate() {
+        if usize::from(instruction.program_id_index) >= account_count {
+            return Err(fmt_err(
+                SignedMessageError::MessageAccountIndexOutOfBounds {
+                    instruction: instruction_index,
+                    field: "program",
+                    index: instruction.program_id_index,
+                    account_count,
+                },
+            ));
+        }
+        if instruction.program_id_index == 0 {
+            return Err(fmt_err(SignedMessageError::ProgramIdIsFeePayer {
+                instruction: instruction_index,
+            }));
+        }
+        if is_v0 && usize::from(instruction.program_id_index) >= static_keys.len() {
+            return Err(fmt_err(SignedMessageError::V0ProgramIdIsLoaded {
+                instruction: instruction_index,
+                index: instruction.program_id_index,
+                static_account_count: static_keys.len(),
+            }));
+        }
+        for &index in &instruction.accounts {
+            if usize::from(index) >= account_count {
+                return Err(fmt_err(
+                    SignedMessageError::MessageAccountIndexOutOfBounds {
+                        instruction: instruction_index,
+                        field: "account",
+                        index,
+                        account_count,
+                    },
+                ));
+            }
+        }
+        let data_slice: &[u8] = match &instruction.data {
             ArchiveV2HotInstructionData::Raw(bytes)
             | ArchiveV2HotInstructionData::UnknownSystem(bytes)
-            | ArchiveV2HotInstructionData::UnknownVote(bytes) => {
-                Ok(Cow::Borrowed(bytes.as_slice()))
+            | ArchiveV2HotInstructionData::UnknownVote(bytes) => bytes.as_slice(),
+            value => {
+                *ix_scratch = reconstruct_instruction_data(value, Some(&vote_hashes))
+                    .map_err(|error| format!("reconstruct transaction instruction: {error}"))?;
+                ix_scratch.as_slice()
             }
-            value => reconstruct_instruction_data(value, Some(&vote_hashes))
-                .map(Cow::Owned)
-                .map_err(|error| format!("reconstruct transaction instruction: {error}")),
-        })
-        .collect::<std::result::Result<Vec<_>, String>>()?;
-    let wire_instructions = instructions
-        .iter()
-        .zip(&data)
-        .map(|(instruction, data)| SignedInstruction {
-            program_id_index: instruction.program_id_index,
-            accounts: &instruction.accounts,
-            data,
-        })
-        .collect::<Vec<_>>();
-    let bytes = serialize_signed_message(&SignedMessage {
-        version,
-        header,
-        static_account_keys: &static_keys,
-        recent_blockhash,
-        instructions: &wire_instructions,
-    })
-    .map_err(|error| format!("serialize transaction message: {error}"))?;
-    Ok((bytes, header.num_required_signatures))
+        };
+        out.push(instruction.program_id_index);
+        push_short_vec_len(out, instruction.accounts.len(), "instruction accounts")
+            .map_err(fmt_err)?;
+        out.extend_from_slice(&instruction.accounts);
+        push_short_vec_len(out, data_slice.len(), "instruction data").map_err(fmt_err)?;
+        out.extend_from_slice(data_slice);
+    }
+
+    if is_v0 {
+        push_short_vec_len(out, lookups.len(), "address-table lookups").map_err(fmt_err)?;
+        for (lookup, key) in lookups.iter().zip(lookup_keys) {
+            out.extend_from_slice(key);
+            push_short_vec_len(
+                out,
+                lookup.writable_indexes.len(),
+                "writable lookup indexes",
+            )
+            .map_err(fmt_err)?;
+            out.extend_from_slice(&lookup.writable_indexes);
+            push_short_vec_len(
+                out,
+                lookup.readonly_indexes.len(),
+                "readonly lookup indexes",
+            )
+            .map_err(fmt_err)?;
+            out.extend_from_slice(&lookup.readonly_indexes);
+        }
+    }
+    Ok(())
+}
+
+fn push_short_vec_len(
+    out: &mut Vec<u8>,
+    len: usize,
+    field: &'static str,
+) -> Result<(), SignedMessageError> {
+    let mut value = u16::try_from(len)
+        .map_err(|_| SignedMessageError::ShortVecLengthTooLarge { field, actual: len })?;
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn write_transaction_base64(
@@ -262,7 +490,6 @@ mod tests {
             use_dense_slot_index: true,
             cache: None,
             object_sizes: Rc::new(RefCell::new(BTreeMap::new())),
-            signature_locator: None,
             message_schema_overrides: BTreeMap::new(),
             metadata_schema_override: None,
             cache_write_bytes: Rc::new(Cell::new(0)),
@@ -364,7 +591,7 @@ mod tests {
             },
             row,
             decoded_len: message_bytes.len() + metadata_bytes.len(),
-            block: ArchiveV2HotBlockBlob {
+            block: HotBlockData::from(ArchiveV2HotBlockBlob {
                 consensus_block_id: None,
                 block_markers: Vec::new(),
                 header: ArchiveV2HotBlockHeader {
@@ -389,30 +616,32 @@ mod tests {
                 }],
                 message_bytes,
                 metadata_bytes,
-            },
-            access: Some(FetchedAccess::Full(ArchiveV2BlockAccessBlob {
-                version: WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
-                flags: 0,
-                blockhash: [11; 32],
-                previous_blockhash: [10; 32],
-                signature_counts: vec![1],
-                signatures: vec![77; 64],
-                pubkeys: vec![
-                    ArchiveV2BlockAccessPubkey {
-                        id: 1,
-                        pubkey: [41; 32],
-                    },
-                    ArchiveV2BlockAccessPubkey {
-                        id: 2,
-                        pubkey: [42; 32],
-                    },
-                ],
-                blockhashes: vec![ArchiveV2BlockAccessBlockhash {
-                    id: 0,
-                    blockhash: [10; 32],
-                }],
-                vote_hashes: vec![],
-            })),
+            }),
+            access: Some(FetchedAccess::Full(FullAccessData::from(
+                ArchiveV2BlockAccessBlob {
+                    version: WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
+                    flags: 0,
+                    blockhash: [11; 32],
+                    previous_blockhash: [10; 32],
+                    signature_counts: vec![1],
+                    signatures: vec![77; 64],
+                    pubkeys: vec![
+                        ArchiveV2BlockAccessPubkey {
+                            id: 1,
+                            pubkey: [41; 32],
+                        },
+                        ArchiveV2BlockAccessPubkey {
+                            id: 2,
+                            pubkey: [42; 32],
+                        },
+                    ],
+                    blockhashes: vec![ArchiveV2BlockAccessBlockhash {
+                        id: 0,
+                        blockhash: [10; 32],
+                    }],
+                    vote_hashes: vec![],
+                },
+            ))),
             message_schema: MessageSchema::Current,
             metadata_schema: MetadataSchema::Current,
         }
@@ -482,7 +711,7 @@ mod tests {
             assert_eq!(entry["meta"]["status"]["Err"], "InsufficientFundsForFee");
             assert_eq!(
                 entry["meta"]["innerInstructions"][0]["instructions"][0]["data"],
-                bs58::encode([9, 8]).into_string()
+                "gs"
             );
             assert!(json.get("rewards").is_none());
             assert_eq!(

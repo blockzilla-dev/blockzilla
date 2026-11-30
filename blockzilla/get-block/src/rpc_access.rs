@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{cell::Cell, rc::Rc};
@@ -135,6 +136,7 @@ pub(crate) fn api_key_digest(key: &str) -> String {
     hex_lower(&digest)
 }
 
+#[cfg(test)]
 pub(crate) fn rpc_method_for_metrics(value: &Value) -> &'static str {
     if value.is_array() {
         return "batch";
@@ -142,7 +144,6 @@ pub(crate) fn rpc_method_for_metrics(value: &Value) -> &'static str {
     match value.get("method").and_then(Value::as_str) {
         Some("getBlock") => "getBlock",
         Some("getBlockTime") => "getBlockTime",
-        Some("getTransaction") => "getTransaction",
         Some("getVersion") => "getVersion",
         Some(_) => "other",
         None => "invalid",

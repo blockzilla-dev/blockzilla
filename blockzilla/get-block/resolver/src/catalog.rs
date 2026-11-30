@@ -143,17 +143,30 @@ impl PinnedFile {
         calls: &mut u64,
         bytes: &mut u64,
     ) -> Result<Vec<u8>> {
+        let mut data = Vec::with_capacity(length);
+        self.read_into(offset, length, &mut data, calls, bytes)?;
+        Ok(data)
+    }
+
+    fn read_into(
+        &self,
+        offset: u64,
+        length: usize,
+        data: &mut Vec<u8>,
+        calls: &mut u64,
+        bytes: &mut u64,
+    ) -> Result<()> {
         ensure!(
             offset
                 .checked_add(length as u64)
                 .is_some_and(|end| end <= self.stamp.bytes),
             "local index range exceeds its pinned length"
         );
-        let mut data = vec![0u8; length];
+        data.resize(length, 0);
         let mut at = 0;
         while at < length {
             *calls = calls.checked_add(1).context("pread call count overflows")?;
-            match self.file.read_at(&mut data[at..], offset + at as u64) {
+            match self.file.read_at(&mut data[at..length], offset + at as u64) {
                 Ok(0) => return Err(anyhow!("short pinned local index read")),
                 Ok(count) => {
                     at += count;
@@ -165,7 +178,7 @@ impl PinnedFile {
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok(data)
+        Ok(())
     }
 }
 
@@ -396,17 +409,19 @@ impl Catalog {
         epoch.check_files()?;
         let mut pread_calls = 0u64;
         let mut pread_bytes = 0u64;
-        let tables = slot_references::resolve(
+        let mut scratch = Vec::with_capacity(64 * 1024);
+        let tables = slot_references::resolve_with_scratch(
             refs,
             &row,
             &epoch.identities,
             epoch.tail_schema,
-            |name, offset, length| {
+            &mut scratch,
+            |name, offset, length, buf| {
                 epoch
                     .files
                     .get(name)
                     .ok_or_else(|| "requested table is not locally admitted".to_string())?
-                    .read(offset, length, &mut pread_calls, &mut pread_bytes)
+                    .read_into(offset, length, buf, &mut pread_calls, &mut pread_bytes)
                     .map_err(|e| e.to_string())
             },
         )

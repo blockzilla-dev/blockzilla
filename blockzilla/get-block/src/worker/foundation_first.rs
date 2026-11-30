@@ -98,6 +98,7 @@ pub(super) enum Outcome {
 pub(super) enum ResolveOutcome {
     Resolved {
         checked: CheckedResolution,
+        #[cfg_attr(not(test), allow(dead_code))]
         bytes: Vec<u8>,
     },
     Unavailable(Unavailable),
@@ -175,6 +176,7 @@ enum Metadata {
     Unavailable {
         length: usize,
         digest: [u8; 32],
+        #[cfg_attr(not(test), allow(dead_code))]
         status: u16,
     },
     NotCached {

@@ -11,7 +11,6 @@ use blockzilla_archive_v2::{
 };
 use blockzilla_bank_stream_v2 as v2;
 use bytes::Bytes;
-use std::borrow::Cow;
 
 const MAX_ROOT_BYTES: usize = 4096;
 const MAX_HOT_BYTES: usize = 32 * 1024 * 1024;
@@ -45,12 +44,9 @@ pub(super) fn decode(
         blob.len(),
         slot,
     )?;
-    let decoded = hot_bytes(blob, flags, &row)?;
+    let decoded = hot_bytes(&payload.wire, blob, flags, &row)?;
     let decoded_len = decoded.len();
-    let block = owned_hot_block(&decoded, &row, &payload)?;
-    // Release the decompression allocation before building the access tables.
-    // In raw mode this is only a borrowed view into the original frame.
-    drop(decoded);
+    let block = decode_native_hot_block(decoded, &row, &payload)?;
     let access = access(&payload, &row, &block)?;
     source.record_elapsed(
         "native_block_decode",
@@ -220,16 +216,17 @@ fn index(
     Ok((flags, row))
 }
 
-fn hot_bytes<'a>(
-    bytes: &'a [u8],
+fn hot_bytes(
+    wire: &Bytes,
+    bytes: &[u8],
     flags: u32,
     row: &ArchiveV2HotBlockIndexRow,
-) -> std::result::Result<Cow<'a, [u8]>, String> {
+) -> std::result::Result<Bytes, String> {
     if flags == 2 {
         if bytes.len() != row.uncompressed_len as usize {
             return Err("native raw hot length differs from its index".into());
         }
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(wire.slice_ref(bytes));
     }
     let mut decoder = StreamingDecoder::new_with_max_window_size(bytes, MAX_HOT_BYTES as u64)
         .map_err(|error| format!("native zstd header is invalid: {error}"))?;
@@ -241,85 +238,111 @@ fn hot_bytes<'a>(
     if decoded.len() != row.uncompressed_len as usize || !decoder.into_inner().is_empty() {
         return Err("native zstd length or trailing bytes differ from its index".into());
     }
-    Ok(Cow::Owned(decoded))
+    Ok(Bytes::from(decoded))
 }
 
-fn owned_hot_block(
-    bytes: &[u8],
+fn decode_native_hot_block(
+    bytes: Bytes,
     row: &ArchiveV2HotBlockIndexRow,
     payload: &v2::Frame,
-) -> std::result::Result<ArchiveV2HotBlockBlob, String> {
-    let block = deserialize_archive_v2_hot_block_blob_borrowed_current_with_preallocation_limit::<
-        1_048_576,
-    >(bytes)
-    .map_err(|error| format!("native current hot block is invalid: {error}"))?;
-    let bank = &payload.envelope.event.bank;
-    if block.header.slot != bank.slot
-        || block.header.parent_slot != bank.parent_slot
-        || block.header.block_height != payload.envelope.event.block_height
-        || block.header.blockhash_id != 0
-        || block.header.previous_blockhash_id != 0
-        || block.tx_count != row.tx_count
-        || block.tx_rows_len() != row.tx_count as usize
-    {
-        return Err("native hot block identity or transaction count differs from its frame".into());
-    }
-    let mut tx_rows = Vec::with_capacity(row.tx_count as usize);
-    let (mut message_end, mut metadata_end, mut signatures) = (0usize, 0usize, 0u32);
-    for (ordinal, tx) in block.tx_rows().enumerate() {
-        if tx.tx_index as usize != ordinal
-            || tx.reserved != [0; 3]
-            || tx.flags & !2047 != 0
-            || tx.flags
-                & (ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK | ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK)
-                != 0
-            || tx.message_offset as usize != message_end
-            || tx.metadata_offset as usize != metadata_end
-            || tx.signature_count == 0
-            || (tx.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0
-                && (tx.metadata_len != 0 || tx.flags & ARCHIVE_V2_TX_FLAG_HAS_ERROR != 0))
+) -> std::result::Result<HotBlockData, String> {
+    let (
+        header,
+        tx_count,
+        tx_rows_wire,
+        message_bytes,
+        metadata_bytes,
+        consensus_block_id,
+        block_markers,
+    ) = {
+        let block =
+            deserialize_archive_v2_hot_block_blob_borrowed_current_with_preallocation_limit::<
+                1_048_576,
+            >(&bytes)
+            .map_err(|error| format!("native current hot block is invalid: {error}"))?;
+        let bank = &payload.envelope.event.bank;
+        if block.header.slot != bank.slot
+            || block.header.parent_slot != bank.parent_slot
+            || block.header.block_height != payload.envelope.event.block_height
+            || block.header.blockhash_id != 0
+            || block.header.previous_blockhash_id != 0
+            || block.tx_count != row.tx_count
+            || block.tx_rows_len() != row.tx_count as usize
         {
-            return Err("native transaction row, flags or contiguous regions are invalid".into());
+            return Err(
+                "native hot block identity or transaction count differs from its frame".into(),
+            );
         }
-        message_end = message_end
-            .checked_add(tx.message_len as usize)
-            .ok_or_else(|| "native message region overflows".to_string())?;
-        metadata_end = metadata_end
-            .checked_add(tx.metadata_len as usize)
-            .ok_or_else(|| "native metadata region overflows".to_string())?;
-        if message_end > block.message_bytes.len() || metadata_end > block.metadata_bytes.len() {
-            return Err("native transaction region is outside its hot block".into());
+        let (mut message_end, mut metadata_end, mut signatures) = (0usize, 0usize, 0u32);
+        for (ordinal, tx) in block.tx_rows().enumerate() {
+            if tx.tx_index as usize != ordinal
+                || tx.reserved != [0; 3]
+                || tx.flags & !2047 != 0
+                || tx.flags
+                    & (ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK
+                        | ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK)
+                    != 0
+                || tx.message_offset as usize != message_end
+                || tx.metadata_offset as usize != metadata_end
+                || tx.signature_count == 0
+                || (tx.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0
+                    && (tx.metadata_len != 0 || tx.flags & ARCHIVE_V2_TX_FLAG_HAS_ERROR != 0))
+            {
+                return Err(
+                    "native transaction row, flags or contiguous regions are invalid".into(),
+                );
+            }
+            message_end = message_end
+                .checked_add(tx.message_len as usize)
+                .ok_or_else(|| "native message region overflows".to_string())?;
+            metadata_end = metadata_end
+                .checked_add(tx.metadata_len as usize)
+                .ok_or_else(|| "native metadata region overflows".to_string())?;
+            if message_end > block.message_bytes.len() || metadata_end > block.metadata_bytes.len()
+            {
+                return Err("native transaction region is outside its hot block".into());
+            }
+            signatures = signatures
+                .checked_add(u32::from(tx.signature_count))
+                .ok_or_else(|| "native signature count overflows".to_string())?;
         }
-        signatures = signatures
-            .checked_add(u32::from(tx.signature_count))
-            .ok_or_else(|| "native signature count overflows".to_string())?;
-        tx_rows.push(tx);
-    }
-    if message_end != block.message_bytes.len()
-        || metadata_end != block.metadata_bytes.len()
-        || signatures != row.signature_count
-    {
-        return Err(
-            "native transaction regions or signatures have trailing or missing bytes".into(),
-        );
-    }
-    // This renderer owns the lanes and markers. Materialize them at this boundary.
-    Ok(ArchiveV2HotBlockBlob {
-        tx_count: block.tx_count,
-        tx_rows,
-        message_bytes: block.message_bytes.to_vec(),
-        metadata_bytes: block.metadata_bytes.to_vec(),
-        header: block.header,
-        consensus_block_id: block.consensus_block_id,
-        block_markers: block.block_markers.to_vec(),
+        if message_end != block.message_bytes.len()
+            || metadata_end != block.metadata_bytes.len()
+            || signatures != row.signature_count
+        {
+            return Err(
+                "native transaction regions or signatures have trailing or missing bytes".into(),
+            );
+        }
+        let tx_rows_slice = bytes.slice_ref(block.tx_rows_wire().as_flattened());
+        let msg_slice = bytes.slice_ref(block.message_bytes);
+        let meta_slice = bytes.slice_ref(block.metadata_bytes);
+        (
+            block.header,
+            block.tx_count,
+            tx_rows_slice,
+            msg_slice,
+            meta_slice,
+            block.consensus_block_id,
+            block.block_markers.to_vec(),
+        )
+    };
+    Ok(HotBlockData {
+        header,
+        tx_count,
+        tx_rows: HotTxRows::Wire(tx_rows_wire),
+        message_bytes,
+        metadata_bytes,
+        consensus_block_id,
+        block_markers,
     })
 }
 
 fn access(
     payload: &v2::Frame,
     row: &ArchiveV2HotBlockIndexRow,
-    block: &ArchiveV2HotBlockBlob,
-) -> std::result::Result<ArchiveV2BlockAccessBlob, String> {
+    block: &HotBlockData,
+) -> std::result::Result<FullAccessData, String> {
     let bank = &payload.envelope.event.bank;
     let registry = object(payload, "registry.bin")?;
     let blockhashes = object(payload, "blockhash_registry.bin")?;
@@ -369,13 +392,13 @@ fn access(
             });
         }
     }
-    let access = ArchiveV2BlockAccessBlob {
+    let access = FullAccessData {
         version: WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
         flags: 0,
         blockhash: bank.blockhash,
         previous_blockhash: bank.parent_blockhash,
         signature_counts: block.tx_rows.iter().map(|tx| tx.signature_count).collect(),
-        signatures: signatures.to_vec(),
+        signatures: payload.wire.slice_ref(signatures),
         pubkeys,
         // Native produced-only registries use ID0 for this block and ID-1
         // for the one predecessor carried by the independent tail.
@@ -423,7 +446,6 @@ mod tests {
             use_dense_slot_index: true,
             cache: None,
             object_sizes: Rc::new(RefCell::new(BTreeMap::new())),
-            signature_locator: None,
             message_schema_overrides: BTreeMap::new(),
             metadata_schema_override: None,
             cache_write_bytes: Rc::new(Cell::new(0)),

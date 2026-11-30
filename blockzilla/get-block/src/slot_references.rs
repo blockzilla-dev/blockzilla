@@ -4,22 +4,24 @@ use crate::archive_schema::{self, MessageSchema, MetadataSchema};
 use crate::slot_resolution::{
     CheckedResolution, LocatorV1, MESSAGE_CURRENT, MESSAGE_MAY24, METADATA_CURRENT,
     METADATA_LEGACY, NamedSourceObject, ResolutionV1, SourceObjectIdentity,
+    validate_resolved_table_membership,
 };
 use blockzilla_archive_v2::{
     ARCHIVE_V2_TX_FLAG_HAS_METADATA, ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK,
     ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK, ArchiveV2BlockAccessBlockhash, ArchiveV2BlockAccessPubkey,
-    ArchiveV2BlockAccessVoteHash, ArchiveV2HotBlockBlob, ArchiveV2HotBlockIndexRow,
-    ArchiveV2HotInstructionData, ArchiveV2HotMessagePayload, ArchiveV2VoteHashRef,
+    ArchiveV2BlockAccessVoteHash, ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader,
+    ArchiveV2HotBlockIndexRow, ArchiveV2HotInstructionData, ArchiveV2HotMessagePayload,
+    ArchiveV2HotTxRow, ArchiveV2VoteHashRef, BorrowedArchiveV2HotBlockBlob,
+    deserialize_archive_v2_hot_block_blob, deserialize_archive_v2_hot_block_blob_borrowed_current,
 };
 use blockzilla_primitives::CompactPubkey;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_FAMILY_IDS: usize = 65_536;
 pub const MAX_TRANSACTIONS: usize = 65_536;
 pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TABLE_WINDOW: usize = 64 * 1024;
-const MAX_RECORD_GAP: u64 = 8;
+const MAX_RECORD_GAP_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,6 +135,42 @@ fn region(bytes: &[u8], offset: u32, length: u32) -> Result<&[u8], String> {
         .ok_or_else(|| "reference region exceeds hot payload".into())
 }
 
+/// Collect every reference needed by full RPC rendering from an already borrowed current-schema
+/// hot-block view without copying transaction rows, messages, or metadata.
+pub fn collect_borrowed(
+    block: &BorrowedArchiveV2HotBlockBlob<'_>,
+    hot: &ArchiveV2HotBlockIndexRow,
+    message_schema: u8,
+    metadata_schema: u8,
+) -> Result<SlotReferences, String> {
+    collect_from_parts(
+        &block.header,
+        block.tx_count,
+        block.tx_rows_len(),
+        block.tx_rows(),
+        block.message_bytes,
+        block.metadata_bytes,
+        hot,
+        message_schema,
+        metadata_schema,
+    )
+}
+
+/// Collect every reference needed by full RPC rendering without copying current-schema message or
+/// metadata regions out of the decompressed hot-block buffer.
+pub fn collect_hot_bytes(
+    bytes: &[u8],
+    hot: &ArchiveV2HotBlockIndexRow,
+    message_schema: u8,
+    metadata_schema: u8,
+) -> Result<SlotReferences, String> {
+    if let Ok(borrowed) = deserialize_archive_v2_hot_block_blob_borrowed_current(bytes) {
+        return collect_borrowed(&borrowed, hot, message_schema, metadata_schema);
+    }
+    let owned = deserialize_archive_v2_hot_block_blob(bytes).map_err(|e| e.to_string())?;
+    collect(&owned, hot, message_schema, metadata_schema)
+}
+
 /// Collect every reference needed by full RPC rendering, not just message accounts.
 pub fn collect(
     block: &ArchiveV2HotBlockBlob,
@@ -140,10 +178,64 @@ pub fn collect(
     message_schema: u8,
     metadata_schema: u8,
 ) -> Result<SlotReferences, String> {
-    if block.header.slot != hot.slot
-        || block.tx_count != hot.tx_count
-        || block.tx_rows.len() != hot.tx_count as usize
-        || block.tx_rows.len() > MAX_TRANSACTIONS
+    collect_from_parts(
+        &block.header,
+        block.tx_count,
+        block.tx_rows.len(),
+        block.tx_rows.iter().copied(),
+        &block.message_bytes,
+        &block.metadata_bytes,
+        hot,
+        message_schema,
+        metadata_schema,
+    )
+}
+
+fn compact_sorted<T: Ord>(values: &mut Vec<T>, label: &str) -> Result<(), String> {
+    values.sort_unstable();
+    values.dedup();
+    if values.len() > MAX_FAMILY_IDS {
+        return Err(format!("{label} exceeds its bound"));
+    }
+    Ok(())
+}
+
+fn compact_votes(votes: &mut Vec<(u32, u8)>) -> Result<(), String> {
+    if votes.len() > 1 {
+        votes.sort_unstable_by_key(|(id, _)| *id);
+        let mut write = 0usize;
+        for read in 1..votes.len() {
+            if votes[write].0 == votes[read].0 {
+                votes[write].1 |= votes[read].1;
+            } else {
+                write += 1;
+                votes[write] = votes[read];
+            }
+        }
+        votes.truncate(write + 1);
+    }
+    if votes.len() > MAX_FAMILY_IDS {
+        return Err("reference family exceeds its bound".into());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_from_parts(
+    header: &ArchiveV2HotBlockHeader,
+    tx_count: u32,
+    tx_rows_len: usize,
+    tx_rows: impl IntoIterator<Item = ArchiveV2HotTxRow>,
+    message_bytes: &[u8],
+    metadata_bytes: &[u8],
+    hot: &ArchiveV2HotBlockIndexRow,
+    message_schema: u8,
+    metadata_schema: u8,
+) -> Result<SlotReferences, String> {
+    if header.slot != hot.slot
+        || tx_count != hot.tx_count
+        || tx_rows_len != hot.tx_count as usize
+        || tx_rows_len > MAX_TRANSACTIONS
     {
         return Err("hot block identity differs from reference source row".into());
     }
@@ -159,35 +251,36 @@ pub fn collect(
     };
     let mut refs = SlotReferences {
         slot: hot.slot,
-        parent_slot: block.header.parent_slot,
-        blockhash_id: block.header.blockhash_id,
-        previous_blockhash_id: block.header.previous_blockhash_id,
-        signature_counts: Vec::with_capacity(block.tx_rows.len()),
+        parent_slot: header.parent_slot,
+        blockhash_id: header.blockhash_id,
+        previous_blockhash_id: header.previous_blockhash_id,
+        signature_counts: Vec::with_capacity(tx_rows_len),
         pubkeys: Vec::new(),
         blockhashes: Vec::new(),
         votes: Vec::new(),
     };
-    let mut hashes = BTreeSet::from([refs.current_hash_id()?]);
+    let mut hashes = Vec::with_capacity(64);
+    hashes.push(refs.current_hash_id()?);
     if let Some(id) = refs.parent_hash_id()? {
-        hashes.insert(id);
+        hashes.push(id);
     }
-    let mut pubkeys = BTreeSet::new();
-    let mut votes = BTreeMap::<u32, u8>::new();
-    let key = |value: CompactPubkey, out: &mut BTreeSet<u32>| -> Result<(), String> {
+    let mut pubkeys = Vec::with_capacity(tx_rows_len.saturating_mul(8).min(MAX_FAMILY_IDS));
+    let mut votes = Vec::<(u32, u8)>::new();
+    let push_key = |value: CompactPubkey, out: &mut Vec<u32>| -> Result<(), String> {
         if let CompactPubkey::Id(id) = value {
-            out.insert(id);
-            if out.len() > MAX_FAMILY_IDS {
-                return Err("pubkey reference family exceeds its bound".into());
+            out.push(id);
+            if out.len() >= MAX_FAMILY_IDS * 2 {
+                compact_sorted(out, "pubkey reference family")?;
             }
         }
         Ok(())
     };
-    if let Some(rewards) = &block.header.rewards {
+    if let Some(rewards) = &header.rewards {
         for reward in &rewards.decoded {
-            key(reward.pubkey, &mut pubkeys)?;
+            push_key(reward.pubkey, &mut pubkeys)?;
         }
     }
-    for (index, row) in block.tx_rows.iter().enumerate() {
+    for (index, row) in tx_rows.into_iter().enumerate() {
         if row.tx_index as usize != index
             || row.reserved != [0; 3]
             || row.flags
@@ -201,7 +294,7 @@ pub fn collect(
         refs.signature_counts.push(row.signature_count);
         let message = archive_schema::decode_message(
             message_schema,
-            region(&block.message_bytes, row.message_offset, row.message_len)?,
+            region(message_bytes, row.message_offset, row.message_len)?,
         )?;
         let (accounts, recent, instructions, required) = match &message {
             ArchiveV2HotMessagePayload::Legacy(v) => (
@@ -212,7 +305,7 @@ pub fn collect(
             ),
             ArchiveV2HotMessagePayload::V0(v) => {
                 for lookup in &v.address_table_lookups {
-                    key(lookup.account_key, &mut pubkeys)?;
+                    push_key(lookup.account_key, &mut pubkeys)?;
                 }
                 (
                     &v.account_keys,
@@ -232,26 +325,33 @@ pub fn collect(
             return Err("message signature count differs from hot transaction row".into());
         }
         for value in accounts {
-            key(*value, &mut pubkeys)?;
+            push_key(*value, &mut pubkeys)?;
         }
         if let blockzilla_compact::OwnedCompactRecentBlockhash::Id(id) = recent {
-            hashes.insert(*id);
+            hashes.push(*id);
+            if hashes.len() >= MAX_FAMILY_IDS * 2 {
+                compact_sorted(&mut hashes, "reference family")?;
+            }
         }
         for instruction in instructions {
-            let mut vote = |value: ArchiveV2VoteHashRef, mask: u8| {
+            let mut push_vote = |value: ArchiveV2VoteHashRef, mask: u8| -> Result<(), String> {
                 if let ArchiveV2VoteHashRef::Block(id) = value {
-                    *votes.entry(id).or_default() |= mask;
+                    votes.push((id, mask));
+                    if votes.len() >= MAX_FAMILY_IDS * 2 {
+                        compact_votes(&mut votes)?;
+                    }
                 }
+                Ok(())
             };
             match &instruction.data {
                 ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(v)
                 | ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch {
                     update: v, ..
-                } => vote(v.hash, 1),
+                } => push_vote(v.hash, 1)?,
                 ArchiveV2HotInstructionData::VoteTowerSync(v)
                 | ArchiveV2HotInstructionData::VoteTowerSyncSwitch { tower: v, .. } => {
-                    vote(v.update.hash, 1);
-                    vote(v.block_id_hash, 2);
+                    push_vote(v.update.hash, 1)?;
+                    push_vote(v.block_id_hash, 2)?;
                 }
                 _ => {}
             }
@@ -259,14 +359,14 @@ pub fn collect(
         if row.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA != 0 {
             let meta = archive_schema::decode_metadata(
                 metadata_schema,
-                region(&block.metadata_bytes, row.metadata_offset, row.metadata_len)?,
+                region(metadata_bytes, row.metadata_offset, row.metadata_len)?,
             )?;
             for value in meta
                 .loaded_writable_addresses
                 .iter()
                 .chain(&meta.loaded_readonly_addresses)
             {
-                key(*value, &mut pubkeys)?;
+                push_key(*value, &mut pubkeys)?;
             }
             for balance in meta
                 .pre_token_balances
@@ -277,28 +377,28 @@ pub fn collect(
                     .into_iter()
                     .flatten()
                 {
-                    key(value, &mut pubkeys)?;
+                    push_key(value, &mut pubkeys)?;
                 }
             }
             for reward in &meta.rewards {
-                key(reward.pubkey, &mut pubkeys)?;
+                push_key(reward.pubkey, &mut pubkeys)?;
             }
             if let Some(value) = meta.return_data {
-                key(value.program_id, &mut pubkeys)?;
+                push_key(value.program_id, &mut pubkeys)?;
             }
             if let Some(logs) = meta.logs {
                 logs.try_for_each_pubkey(|value| {
-                    key(value, &mut pubkeys)?;
+                    push_key(value, &mut pubkeys)?;
                     Ok::<(), String>(())
                 })?;
             }
         }
-        if hashes.len() > MAX_FAMILY_IDS || votes.len() > MAX_FAMILY_IDS {
-            return Err("reference family exceeds its bound".into());
-        }
     }
-    refs.pubkeys = pubkeys.into_iter().collect();
-    refs.blockhashes = hashes.into_iter().collect();
+    compact_sorted(&mut pubkeys, "pubkey reference family")?;
+    compact_sorted(&mut hashes, "reference family")?;
+    compact_votes(&mut votes)?;
+    refs.pubkeys = pubkeys;
+    refs.blockhashes = hashes;
     refs.votes = votes
         .into_iter()
         .map(|(block_id, mask)| VoteReference {
@@ -342,6 +442,17 @@ impl ResolvedTables {
         {
             return Err("resolved block identity differs from locator".into());
         }
+        validate_resolved_table_membership(
+            &self.pubkeys,
+            &self.blockhashes,
+            &self.vote_hashes,
+            &references.pubkeys,
+            &references.blockhashes,
+            references
+                .votes
+                .iter()
+                .map(|v| (v.block_id, v.bank_hash, v.block_id_hash)),
+        )?;
         let value = ResolutionV1::from_resolved_tables(
             locator,
             objects,
@@ -349,15 +460,6 @@ impl ResolvedTables {
             &self.pubkeys,
             &self.blockhashes,
             &self.vote_hashes,
-        )?;
-        value.validate_membership(
-            &references.pubkeys,
-            &references.blockhashes,
-            &references
-                .votes
-                .iter()
-                .map(|v| (v.block_id, v.bank_hash, v.block_id_hash))
-                .collect::<Vec<_>>(),
         )?;
         Ok(value)
     }
@@ -375,48 +477,57 @@ fn identity<'a>(
     Ok(&value.identity)
 }
 
-/// Sorted nearby reads are joined into bounded 64 KiB windows, avoiding one read per key.
-fn fixed<const N: usize>(
+/// Sorted nearby reads are joined into bounded 64 KiB windows across OS-page gaps,
+/// reusing a single caller-supplied scratch buffer without per-window heap allocations.
+fn fixed_into<const N: usize, T>(
     name: &str,
-    ids: &[u64],
+    len: usize,
+    id_at: impl Fn(usize) -> u64,
     object: &SourceObjectIdentity,
-    read: &mut impl FnMut(&str, u64, usize) -> Result<Vec<u8>, String>,
-) -> Result<BTreeMap<u64, [u8; N]>, String> {
+    scratch: &mut Vec<u8>,
+    read_into: &mut impl FnMut(&str, u64, usize, &mut Vec<u8>) -> Result<(), String>,
+    mut map_record: impl FnMut(usize, &[u8; N]) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
     if !object.length.is_multiple_of(N as u64)
-        || ids.len() > MAX_FAMILY_IDS
-        || !ids.windows(2).all(|v| v[0] < v[1])
-        || ids.last().is_some_and(|id| *id >= object.length / N as u64)
+        || len > MAX_FAMILY_IDS
+        || !(0..len.saturating_sub(1)).all(|i| id_at(i) < id_at(i + 1))
+        || (len > 0 && id_at(len - 1) >= object.length / N as u64)
     {
         return Err(format!("invalid {name} table length or ID range"));
     }
-    let mut out = BTreeMap::new();
+    let mut out = Vec::with_capacity(len);
     let mut at = 0;
-    while at < ids.len() {
+    while at < len {
+        let first_id = id_at(at);
         let mut end = at;
-        while end + 1 < ids.len()
-            && ids[end + 1] - ids[end] <= MAX_RECORD_GAP
-            && (ids[end + 1] - ids[at] + 1) * N as u64 <= MAX_TABLE_WINDOW as u64
-        {
+        while end + 1 < len {
+            let cur_id = id_at(end);
+            let next_id = id_at(end + 1);
+            if (next_id - cur_id - 1) * N as u64 > MAX_RECORD_GAP_BYTES
+                || (next_id - first_id + 1) * N as u64 > MAX_TABLE_WINDOW as u64
+            {
+                break;
+            }
             end += 1;
         }
-        let offset = ids[at]
+        let last_id = id_at(end);
+        let offset = first_id
             .checked_mul(N as u64)
             .ok_or("table offset overflow")?;
-        let length = usize::try_from((ids[end] - ids[at] + 1) * N as u64)
+        let length = usize::try_from((last_id - first_id + 1) * N as u64)
             .map_err(|_| "table length overflow")?;
-        let bytes = read(name, offset, length)?;
-        if bytes.len() != length {
+        read_into(name, offset, length, scratch)?;
+        if scratch.len() != length {
             return Err(format!("short {name} table window"));
         }
-        for id in &ids[at..=end] {
+        for idx in at..=end {
+            let id = id_at(idx);
             let start =
-                usize::try_from((id - ids[at]) * N as u64).map_err(|_| "table index overflow")?;
-            out.insert(
-                *id,
-                bytes[start..start + N]
-                    .try_into()
-                    .expect("checked fixed table window"),
-            );
+                usize::try_from((id - first_id) * N as u64).map_err(|_| "table index overflow")?;
+            let record: &[u8; N] = scratch[start..start + N]
+                .try_into()
+                .expect("checked fixed table window");
+            out.push(map_record(idx, record)?);
         }
         at = end + 1;
     }
@@ -432,35 +543,66 @@ pub fn resolve(
     tail_schema: TailSchema,
     mut read: impl FnMut(&str, u64, usize) -> Result<Vec<u8>, String>,
 ) -> Result<ResolvedTables, String> {
+    let mut scratch = Vec::new();
+    resolve_with_scratch(
+        references,
+        hot,
+        objects,
+        tail_schema,
+        &mut scratch,
+        |name, offset, length, buf| {
+            *buf = read(name, offset, length)?;
+            Ok(())
+        },
+    )
+}
+
+/// Resolve typed IDs using a caller-reusable window buffer (`scratch`) so zero per-window
+/// heap buffers or intermediate maps are allocated.
+pub fn resolve_with_scratch(
+    references: &SlotReferences,
+    hot: &ArchiveV2HotBlockIndexRow,
+    objects: &[NamedSourceObject],
+    tail_schema: TailSchema,
+    scratch: &mut Vec<u8>,
+    mut read_into: impl FnMut(&str, u64, usize, &mut Vec<u8>) -> Result<(), String>,
+) -> Result<ResolvedTables, String> {
     references.validate(hot)?;
     if objects.len() > 32 || objects.windows(2).any(|v| v[0].name >= v[1].name) {
         return Err("table source objects must be bounded, sorted and unique".into());
     }
-    let key_ids: Vec<_> = references
-        .pubkeys
-        .iter()
-        .map(|id| u64::from(*id) - 1)
-        .collect();
-    let keys = fixed::<32>(
+    let pubkeys = fixed_into::<32, _>(
         "registry.bin",
-        &key_ids,
+        references.pubkeys.len(),
+        |i| u64::from(references.pubkeys[i]) - 1,
         identity(objects, "registry.bin")?,
-        &mut read,
+        scratch,
+        &mut read_into,
+        |i, record| {
+            Ok(ArchiveV2BlockAccessPubkey {
+                id: references.pubkeys[i],
+                pubkey: *record,
+            })
+        },
     )?;
-    let hash_ids: Vec<_> = references
-        .blockhashes
-        .iter()
-        .filter(|id| **id >= 0)
-        .map(|id| *id as u64)
-        .collect();
-    let hashes = fixed::<32>(
+    let pos_start = references.blockhashes.partition_point(|id| *id < 0);
+    let pos_hashes = &references.blockhashes[pos_start..];
+    let current_hashes = fixed_into::<32, _>(
         "blockhash_registry.bin",
-        &hash_ids,
+        pos_hashes.len(),
+        |i| pos_hashes[i] as u64,
         identity(objects, "blockhash_registry.bin")?,
-        &mut read,
+        scratch,
+        &mut read_into,
+        |i, record| {
+            Ok(ArchiveV2BlockAccessBlockhash {
+                id: pos_hashes[i],
+                blockhash: *record,
+            })
+        },
     )?;
     let mut tail = Vec::new();
-    if references.blockhashes.first().is_some_and(|id| *id < 0) {
+    if pos_start > 0 {
         let source = identity(objects, "prev_blockhash_tail.bin")?;
         let width = match tail_schema {
             TailSchema::HashOnly32 => 32,
@@ -470,13 +612,19 @@ pub fn resolve(
         {
             return Err("previous hash tail length differs from its declared schema".into());
         }
-        let bytes = read("prev_blockhash_tail.bin", 0, source.length as usize)?;
-        if bytes.len() as u64 != source.length {
+        read_into(
+            "prev_blockhash_tail.bin",
+            0,
+            source.length as usize,
+            scratch,
+        )?;
+        if scratch.len() as u64 != source.length {
             return Err("short previous hash tail".into());
         }
+        tail.reserve(scratch.len() / width as usize);
         let epoch_first = references.slot / 432_000 * 432_000;
         let mut previous_slot = None;
-        for record in bytes.chunks_exact(width as usize) {
+        for record in scratch.chunks_exact(width as usize) {
             let slot = if width == 40 {
                 let slot =
                     u64::from_le_bytes(record[32..40].try_into().expect("checked tail width"));
@@ -499,27 +647,29 @@ pub fn resolve(
             ));
         }
     }
-    let mut blockhashes = Vec::with_capacity(references.blockhashes.len());
-    for id in &references.blockhashes {
-        let value = if *id >= 0 {
-            *hashes.get(&(*id as u64)).ok_or("missing current hash ID")?
-        } else {
+    let blockhashes = if pos_start == 0 {
+        current_hashes
+    } else {
+        let mut combined = Vec::with_capacity(references.blockhashes.len());
+        for id in &references.blockhashes[..pos_start] {
             let ordinal = (tail.len() as i64)
                 .checked_add(i64::from(*id))
                 .filter(|n| *n >= 0)
                 .ok_or("previous hash ID exceeds tail")? as usize;
-            tail.get(ordinal).ok_or("previous hash ID exceeds tail")?.0
-        };
-        blockhashes.push(ArchiveV2BlockAccessBlockhash {
-            id: *id,
-            blockhash: value,
-        });
-    }
+            let value = tail.get(ordinal).ok_or("previous hash ID exceeds tail")?.0;
+            combined.push(ArchiveV2BlockAccessBlockhash {
+                id: *id,
+                blockhash: value,
+            });
+        }
+        combined.extend(current_hashes);
+        combined
+    };
     let hash = |id| {
         blockhashes
-            .iter()
-            .find(|v| v.id == id)
-            .map(|v| v.blockhash)
+            .binary_search_by_key(&id, |v| v.id)
+            .ok()
+            .map(|i| blockhashes[i].blockhash)
             .ok_or("missing resolved header hash".to_string())
     };
     let blockhash = hash(references.current_hash_id()?)?;
@@ -537,50 +687,34 @@ pub fn resolve(
     {
         return Err("legacy predecessor tail slot differs from actual parent".into());
     }
-    let vote_ids: Vec<_> = references
-        .votes
-        .iter()
-        .map(|v| u64::from(v.block_id))
-        .collect();
-    let votes = if vote_ids.is_empty() {
-        BTreeMap::new()
+    let vote_hashes = if references.votes.is_empty() {
+        Vec::new()
     } else {
-        fixed::<65>(
+        fixed_into::<65, _>(
             "vote_hash_registry.bin",
-            &vote_ids,
+            references.votes.len(),
+            |i| u64::from(references.votes[i].block_id),
             identity(objects, "vote_hash_registry.bin")?,
-            &mut read,
+            scratch,
+            &mut read_into,
+            |i, record| {
+                let request = &references.votes[i];
+                if record[0] & !3 != 0
+                    || (request.bank_hash && record[0] & 1 == 0)
+                    || (request.block_id_hash && record[0] & 2 == 0)
+                {
+                    return Err("vote record omits a required hash or has unknown flags".into());
+                }
+                Ok(ArchiveV2BlockAccessVoteHash {
+                    block_id: request.block_id,
+                    bank_hash: (record[0] & 1 != 0)
+                        .then(|| record[1..33].try_into().expect("checked vote width")),
+                    block_id_hash: (record[0] & 2 != 0)
+                        .then(|| record[33..65].try_into().expect("checked vote width")),
+                })
+            },
         )?
     };
-    let mut vote_hashes = Vec::with_capacity(references.votes.len());
-    for request in &references.votes {
-        let record = votes
-            .get(&u64::from(request.block_id))
-            .ok_or("missing vote hash ID")?;
-        if record[0] & !3 != 0
-            || (request.bank_hash && record[0] & 1 == 0)
-            || (request.block_id_hash && record[0] & 2 == 0)
-        {
-            return Err("vote record omits a required hash or has unknown flags".into());
-        }
-        vote_hashes.push(ArchiveV2BlockAccessVoteHash {
-            block_id: request.block_id,
-            bank_hash: (record[0] & 1 != 0)
-                .then(|| record[1..33].try_into().expect("checked vote width")),
-            block_id_hash: (record[0] & 2 != 0)
-                .then(|| record[33..65].try_into().expect("checked vote width")),
-        });
-    }
-    let pubkeys = references
-        .pubkeys
-        .iter()
-        .map(|id| {
-            Ok(ArchiveV2BlockAccessPubkey {
-                id: *id,
-                pubkey: *keys.get(&(u64::from(*id) - 1)).ok_or("missing pubkey ID")?,
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
     Ok(ResolvedTables {
         blockhash,
         previous_blockhash,
@@ -602,6 +736,7 @@ mod tests {
         CompactTokenBalance, LogEvent, OwnedCompactAddressTableLookup, OwnedCompactRecentBlockhash,
     };
     use blockzilla_primitives::wincode_leb128_config;
+    use std::collections::BTreeMap;
 
     fn reward(id: u32) -> CompactReward {
         CompactReward {
@@ -796,6 +931,10 @@ mod tests {
             serde_json::from_slice::<SlotReferences>(&json).unwrap(),
             refs
         );
+        let mut raw_hot = wincode::config::serialize(&block, wincode_leb128_config()).unwrap();
+        assert_eq!(collect_hot_bytes(&raw_hot, &hot, 0, 0).unwrap(), refs);
+        raw_hot.push(0xff);
+        assert!(collect_hot_bytes(&raw_hot, &hot, 0, 0).is_err());
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! A byte-bounded cache for immutable archive data, never authentication state.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, rc::Rc};
 
 pub(crate) struct ArchiveByteCache {
-    entries: VecDeque<(String, Vec<u8>)>,
+    entries: VecDeque<(String, Rc<[u8]>)>,
     bytes: usize,
     limit: usize,
     entry_limit: usize,
@@ -19,18 +19,23 @@ impl ArchiveByteCache {
         }
     }
 
-    pub(crate) fn get(&mut self, key: &str) -> Option<Vec<u8>> {
+    pub(crate) fn get_shared(&mut self, key: &str) -> Option<Rc<[u8]>> {
         let index = self
             .entries
             .iter()
             .position(|(candidate, _)| candidate == key)?;
         let entry = self.entries.remove(index)?;
-        let value = entry.1.clone();
+        let value = Rc::clone(&entry.1);
         self.entries.push_back(entry);
         Some(value)
     }
 
-    pub(crate) fn insert(&mut self, key: String, bytes: Vec<u8>) {
+    #[cfg(test)]
+    pub(crate) fn get(&mut self, key: &str) -> Option<Vec<u8>> {
+        self.get_shared(key).map(|bytes| bytes.as_ref().to_vec())
+    }
+
+    pub(crate) fn insert_shared(&mut self, key: String, bytes: Rc<[u8]>) {
         let cost = key.len().saturating_add(bytes.len());
         if cost > self.limit || self.entry_limit == 0 {
             return;
@@ -52,6 +57,10 @@ impl ArchiveByteCache {
         }
         self.bytes += cost;
         self.entries.push_back((key, bytes));
+    }
+
+    pub(crate) fn insert(&mut self, key: String, bytes: Vec<u8>) {
+        self.insert_shared(key, Rc::from(bytes));
     }
 }
 

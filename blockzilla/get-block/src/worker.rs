@@ -2,7 +2,7 @@ use crate::archive_cache::ArchiveByteCache;
 use crate::archive_schema::{MessageSchema, MetadataSchema};
 use crate::rpc_access::{
     BackendReadTracker, DirectCacheVariant, RpcApiKeyRecord, api_key_digest, direct_cache_identity,
-    parse_bearer_key, public_get_block_enabled, rpc_method_for_metrics,
+    parse_bearer_key, public_get_block_enabled,
 };
 use crate::storage_metrics::{StorageBackend, StorageMetrics, StorageSnapshot};
 mod base58;
@@ -20,7 +20,6 @@ mod resolution;
 mod response_fill;
 mod stored;
 mod stream_parts;
-mod transaction;
 mod vote_proof;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -49,7 +48,7 @@ use futures_channel::mpsc;
 use futures_util::{SinkExt, StreamExt, future};
 use ruzstd::decoding::StreamingDecoder;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
@@ -57,7 +56,9 @@ use std::{
     io::{Read, Write},
     rc::Rc,
 };
-use wasm_bindgen::{JsCast, JsValue};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsCast;
+use wasm_bindgen::JsValue;
 use wincode::{SchemaRead, io::Reader};
 use worker::{
     AnalyticsEngineDataPointBuilder, AnalyticsEngineDataset, Bucket, Cache, Fetch, Headers, Method,
@@ -74,7 +75,6 @@ const ERROR_CACHE_CONTROL: &str = "no-store";
 const LOG_MESSAGES_BYTES_LIMIT: usize = 10 * 1000;
 const RPC_API_KEYS_BINDING: &str = "BZ_RPC_API_KEYS";
 const RPC_METRICS_BINDING: &str = "BZ_RPC_METRICS";
-const RPC_REQUEST_BODY_MAX_BYTES: usize = 1024 * 1024;
 const MAX_ARCHIVE_RANGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DECODED_BLOCK_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CACHED_RANGE_BYTES: usize = 1024 * 1024;
@@ -100,19 +100,12 @@ fn base58_32(bytes: &[u8; 32]) -> String {
     unsafe { String::from_utf8_unchecked(buf[..len].to_vec()) }
 }
 
+#[cfg(test)]
 fn base58_64(bytes: &[u8; 64]) -> String {
     let mut buf = [0u8; five8::BASE58_ENCODED_64_MAX_LEN];
     let len = five8::encode_64(bytes, &mut buf) as usize;
     // five8 writes only Bitcoin base58 alphabet bytes, which are valid UTF-8.
     unsafe { String::from_utf8_unchecked(buf[..len].to_vec()) }
-}
-
-fn base58_bytes(bytes: &[u8]) -> String {
-    match bytes.len() {
-        32 => base58_32(bytes.try_into().expect("checked 32-byte base58 input")),
-        64 => base58_64(bytes.try_into().expect("checked 64-byte base58 input")),
-        _ => base58::encode(bytes),
-    }
 }
 
 const JSON_STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -192,6 +185,7 @@ impl JsonByteWriter {
         }
     }
 
+    #[cfg(test)]
     fn sent_bytes(&self) -> usize {
         match &self.output {
             JsonByteOutput::Buffered(_) => 0,
@@ -206,6 +200,7 @@ impl JsonByteWriter {
         }
     }
 
+    #[cfg_attr(not(any(test, feature = "cli")), allow(dead_code))]
     fn capacity(&self) -> usize {
         match &self.output {
             JsonByteOutput::Buffered(out) => out.capacity(),
@@ -298,6 +293,18 @@ impl JsonByteWriter {
         let len = five8::encode_64(bytes, output) as usize;
         quoted[len + 1] = b'"';
         self.raw(&quoted[..len + 2]);
+    }
+
+    fn quoted_base58_bytes(&mut self, bytes: &[u8]) {
+        match bytes.len() {
+            32 => self.base58_32(bytes.try_into().expect("checked 32-byte base58 input")),
+            64 => self.base58_64(bytes.try_into().expect("checked 64-byte base58 input")),
+            _ => {
+                self.raw(b"\"");
+                base58::encode_into(bytes, |chunk| self.raw(chunk));
+                self.raw(b"\"");
+            }
+        }
     }
 
     fn quoted_ui_amount(&mut self, digits: &[u8], decimals: u8) {
@@ -462,15 +469,13 @@ mod json_writer_tests {
         let mut expected = Vec::new();
         for key in &keys {
             writer.base58_32(key);
-            expected
-                .extend_from_slice(&serde_json::to_vec(&bs58::encode(key).into_string()).unwrap());
+            expected.extend_from_slice(&serde_json::to_vec(&base58_32(key)).unwrap());
         }
         for value in 0u32..1024 {
             let mut key = [99; 32];
             key[..4].copy_from_slice(&value.to_le_bytes());
             writer.base58_32(&key);
-            expected
-                .extend_from_slice(&serde_json::to_vec(&bs58::encode(key).into_string()).unwrap());
+            expected.extend_from_slice(&serde_json::to_vec(&base58_32(&key)).unwrap());
         }
         assert_eq!(writer.encoded_keys.len(), ENCODED_JSON_KEYS);
         assert!(std::mem::size_of::<EncodedJsonKey>() * ENCODED_JSON_KEYS <= 20 * 1024);
@@ -485,7 +490,7 @@ mod json_writer_tests {
             assert!(writer.encoded_keys.is_empty());
             assert_eq!(
                 writer.into_inner(),
-                serde_json::to_vec(&bs58::encode(signature).into_string()).unwrap()
+                serde_json::to_vec(&base58_64(&signature)).unwrap()
             );
         }
     }
@@ -703,18 +708,6 @@ fn stream_instruction_error(
     }
 }
 
-fn transaction_error_value(
-    err: Option<&StoredTransactionError>,
-) -> std::result::Result<Value, String> {
-    let Some(err) = err else {
-        return Ok(Value::Null);
-    };
-    let mut w = JsonByteWriter::with_capacity(64);
-    stream_stored_transaction_error(&mut w, err)?;
-    serde_json::from_slice(&w.into_inner())
-        .map_err(|err| format!("parse transaction error JSON: {err}"))
-}
-
 #[derive(Clone)]
 struct ProfileHandle(Rc<RefCell<RequestProfile>>);
 
@@ -898,12 +891,6 @@ async fn main(req: Request, env: worker::Env, ctx: worker::Context) -> Result<Re
 }
 
 async fn route_request(req: Request, env: worker::Env, ctx: worker::Context) -> Result<Response> {
-    if req.method() == Method::Post
-        && req.path() == "/"
-        && optional_var(&env, "BZ_HTTP_GET_ONLY").as_deref() != Some("true")
-    {
-        return handle_rpc(req, env).await;
-    }
     if req.method() != Method::Get {
         let mut response = json_error(405, "method_not_allowed", "Use HTTP GET")?;
         response.headers_mut().set("Allow", "GET")?;
@@ -2076,7 +2063,6 @@ fn canonical_block_cache_key(
 }
 
 async fn handle_info(_req: Request, ctx: RouteContext<()>) -> Result<Response> {
-    let get_only = optional_var(&ctx.env, "BZ_HTTP_GET_ONLY").as_deref() == Some("true");
     let mut info = json!({
         "ok": true,
         "name": "blockzilla-get-block",
@@ -2092,7 +2078,7 @@ async fn handle_info(_req: Request, ctx: RouteContext<()>) -> Result<Response> {
         },
         "recommended": "GET /block/:slot.bin",
         "json_compatibility": ["GET /block/:slot.json", "GET /block-lite/:slot.json"],
-        "methods": if get_only { vec!["GET"] } else { vec!["GET", "POST"] },
+        "methods": ["GET"],
         "json_rpc": { "route": "GET /block/:slot.json", "id": 1, "method": "getBlock", "transaction_encoding": "base64", "supported_transaction_encodings": ["base64"] },
         "binary_formats": { ".bin": "Blockzilla getBlock Wincode bundle", ".proto.bin": "not implemented" },
         "archive_source": "compact-v2",
@@ -2100,12 +2086,9 @@ async fn handle_info(_req: Request, ctx: RouteContext<()>) -> Result<Response> {
     });
     if public_get_block_enabled(optional_var(&ctx.env, "BZ_GET_BLOCK_PUBLIC").as_deref()) {
         info["authentication"] = json!(
-            "Public and free for GET /block/:slot and GET /block-lite/:slot; POST and resolution routes require an API key"
+            "Public and free for GET /block/:slot and GET /block-lite/:slot; resolution routes require an API key"
         );
         info["public_get_block"] = json!({ "enabled": true, "free": true });
-    }
-    if !get_only {
-        info["transaction_rpc"] = json!({ "route": "POST /", "method": "getTransaction", "encodings": ["json", "base64"] });
     }
     if let Some(generation) = optional_var(&ctx.env, "BZ_RESOLUTION_GENERATION") {
         info["slot_resolution"] = json!({
@@ -2281,434 +2264,6 @@ fn parse_bool_query_value(value: &str) -> Option<bool> {
 fn invalid_slot_response() -> Response {
     json_error(400, "invalid_slot", "slot must be an unsigned integer")
         .unwrap_or_else(|_| Response::error("Invalid slot", 400).unwrap())
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RpcRequest {
-    jsonrpc: Option<String>,
-    id: Option<Value>,
-    method: Option<String>,
-    params: Option<Value>,
-}
-
-#[derive(Debug)]
-struct RpcError {
-    code: i64,
-    message: String,
-}
-
-impl RpcError {
-    fn invalid_params(message: impl Into<String>) -> Self {
-        Self {
-            code: -32602,
-            message: message.into(),
-        }
-    }
-
-    fn method_not_found(method: &str) -> Self {
-        Self {
-            code: -32601,
-            message: format!("Method not found: {method}"),
-        }
-    }
-
-    fn internal(message: impl Into<String>) -> Self {
-        Self {
-            code: -32000,
-            message: message.into(),
-        }
-    }
-
-    fn skipped_slot(slot: u64) -> Self {
-        Self {
-            code: -32009,
-            message: format!("Slot {slot} was skipped, or missing in long-term storage"),
-        }
-    }
-}
-
-struct RpcExecution {
-    response: Response,
-    method: &'static str,
-    outcome: &'static str,
-    request_bytes: usize,
-    billable_backend_reads: u8,
-    storage: StorageSnapshot,
-}
-
-enum RpcBodyReadError {
-    TooLarge,
-    Read,
-}
-
-async fn handle_rpc(mut req: Request, env: worker::Env) -> Result<Response> {
-    let request_started = now_ms();
-    let profile = request_profile(&req);
-    let api_key = match authenticate_api_request(&req, &env).await {
-        Ok(record) => record,
-        Err(RpcAuthError::Unauthorized) => return api_unauthorized_response(),
-        Err(RpcAuthError::Unavailable) => {
-            return json_error_profiled(
-                503,
-                "rpc_unavailable",
-                "RPC authentication is temporarily unavailable",
-                profile.as_ref(),
-            );
-        }
-    };
-    let metrics = match rpc_metrics(&env, profile.as_ref()) {
-        Ok(metrics) => metrics,
-        Err(response) => return Ok(response),
-    };
-
-    let body_started = now_ms();
-    let body = match read_rpc_body(&mut req).await {
-        Ok(body) => body,
-        Err(RpcBodyReadError::TooLarge) => {
-            let execution = RpcExecution {
-                response: json_error_profiled(
-                    413,
-                    "request_too_large",
-                    "JSON-RPC request bodies are limited to 1 MiB",
-                    profile.as_ref(),
-                )?,
-                method: "invalid",
-                outcome: "request_too_large",
-                request_bytes: RPC_REQUEST_BODY_MAX_BYTES,
-                billable_backend_reads: 0,
-                storage: StorageSnapshot::default(),
-            };
-            return finish_metered_rpc(
-                execution,
-                &api_key,
-                &metrics,
-                request_started,
-                profile.as_ref(),
-            );
-        }
-        Err(RpcBodyReadError::Read) => {
-            let execution = RpcExecution {
-                response: json_error_profiled(
-                    400,
-                    "invalid_request_body",
-                    "Could not read the JSON-RPC request body",
-                    profile.as_ref(),
-                )?,
-                method: "invalid",
-                outcome: "body_read_error",
-                request_bytes: 0,
-                billable_backend_reads: 0,
-                storage: StorageSnapshot::default(),
-            };
-            return finish_metered_rpc(
-                execution,
-                &api_key,
-                &metrics,
-                request_started,
-                profile.as_ref(),
-            );
-        }
-    };
-
-    if let Some(profile) = profile.as_ref() {
-        profile.record_elapsed(
-            "request_body",
-            body_started,
-            body.len() as u64,
-            "json_rpc",
-            None,
-        );
-    }
-    let rpc_started = now_ms();
-    let request_bytes = body.len();
-    let execution = match execute_rpc_body(body, &env, profile.clone(), rpc_started).await {
-        Ok(execution) => execution,
-        Err(err) => {
-            console_error!(
-                "{}",
-                json!({
-                    "event": "rpc_request_error",
-                    "keyId": api_key.key_id.as_str(),
-                    "error": err.to_string(),
-                })
-            );
-            RpcExecution {
-                response: json_error_profiled(
-                    500,
-                    "internal_error",
-                    "The JSON-RPC request could not be completed",
-                    profile.as_ref(),
-                )?,
-                method: "invalid",
-                outcome: "internal_error",
-                request_bytes,
-                billable_backend_reads: 0,
-                storage: StorageSnapshot::default(),
-            }
-        }
-    };
-
-    finish_metered_rpc(
-        execution,
-        &api_key,
-        &metrics,
-        request_started,
-        profile.as_ref(),
-    )
-}
-
-async fn execute_rpc_body(
-    body: Vec<u8>,
-    env: &worker::Env,
-    profile: Option<ProfileHandle>,
-    rpc_started: f64,
-) -> Result<RpcExecution> {
-    let request_bytes = body.len();
-    let parsed = serde_json::from_slice::<Value>(&body);
-    let method = parsed
-        .as_ref()
-        .map(rpc_method_for_metrics)
-        .unwrap_or("invalid");
-    let value = match parsed {
-        Ok(value) => value,
-        Err(err) => {
-            if let Some(profile) = profile.as_ref() {
-                profile.record_elapsed("rpc_total", rpc_started, 0, "parse_error", None);
-            }
-            return Ok(RpcExecution {
-                response: json_rpc_response_profiled(
-                    error_response(Value::Null, -32700, err.to_string()),
-                    profile.as_ref(),
-                )?,
-                method,
-                outcome: "parse_error",
-                request_bytes,
-                billable_backend_reads: 0,
-                storage: StorageSnapshot::default(),
-            });
-        }
-    };
-
-    if value.is_array() {
-        if let Some(profile) = profile.as_ref() {
-            profile.record_elapsed("rpc_total", rpc_started, 0, "batch_rejected", None);
-        }
-        return Ok(RpcExecution {
-            response: json_rpc_response_profiled(
-                error_response(
-                    Value::Null,
-                    -32600,
-                    "JSON-RPC batch requests are not supported; submit one request per HTTP call for predictable pricing",
-                ),
-                profile.as_ref(),
-            )?,
-            method,
-            outcome: "batch_rejected",
-            request_bytes,
-            billable_backend_reads: 0,
-            storage: StorageSnapshot::default(),
-        });
-    }
-
-    // POST is reserved for getTransaction. Block requests retain their GET
-    // transport and cache contract.
-    if let Some(other) = value
-        .get("method")
-        .and_then(Value::as_str)
-        .filter(|method| *method != "getTransaction")
-    {
-        return Ok(RpcExecution {
-            response: json_rpc_response_profiled(
-                error_response(
-                    value.get("id").cloned().unwrap_or(Value::Null),
-                    -32601,
-                    format!("Method not found: {other}"),
-                ),
-                profile.as_ref(),
-            )?,
-            method,
-            outcome: "rpc_error",
-            request_bytes,
-            billable_backend_reads: 0,
-            storage: StorageSnapshot::default(),
-        });
-    }
-    if let Some(local_response) = local_rpc_response(&value) {
-        let outcome = if local_response.get("error").is_some() {
-            "rpc_error"
-        } else {
-            "ok"
-        };
-        if let Some(profile) = profile.as_ref() {
-            profile.record_elapsed("rpc_total", rpc_started, 0, "local", None);
-        }
-        return Ok(RpcExecution {
-            response: json_rpc_response_profiled(local_response, profile.as_ref())?,
-            method,
-            outcome,
-            request_bytes,
-            billable_backend_reads: 0,
-            storage: StorageSnapshot::default(),
-        });
-    }
-
-    let source = match WorkerSource::from_env(env, profile.clone()) {
-        Ok(source) => source,
-        Err(err) => {
-            if let Some(profile) = profile.as_ref() {
-                profile.record_elapsed("rpc_total", rpc_started, 0, "config_error", None);
-            }
-            return Ok(RpcExecution {
-                response: json_rpc_response_profiled(
-                    error_response(Value::Null, -32000, err),
-                    profile.as_ref(),
-                )?,
-                method,
-                outcome: "config_error",
-                request_bytes,
-                billable_backend_reads: 0,
-                storage: StorageSnapshot::default(),
-            });
-        }
-    };
-
-    match handle_one_streamed(&source, &value).await {
-        Ok(Some(StreamedRpcBody::Buffered(bytes))) => {
-            source.record_elapsed(
-                "rpc_total",
-                rpc_started,
-                bytes.len() as u64,
-                "single_streamed",
-                None,
-            );
-            return Ok(RpcExecution {
-                response: json_bytes_response_profiled(
-                    bytes,
-                    ERROR_CACHE_CONTROL,
-                    profile.as_ref(),
-                )?,
-                method,
-                outcome: "ok",
-                request_bytes,
-                billable_backend_reads: source.billable_backend_reads(),
-                storage: source.storage_metrics.snapshot(),
-            });
-        }
-        Ok(Some(StreamedRpcBody::Stream(body))) => {
-            source.record_elapsed("rpc_total", rpc_started, 0, "single_stream_body", None);
-            return Ok(RpcExecution {
-                response: json_stream_response_profiled(
-                    body,
-                    ERROR_CACHE_CONTROL,
-                    profile.as_ref(),
-                )?,
-                method,
-                outcome: "ok",
-                request_bytes,
-                billable_backend_reads: source.billable_backend_reads(),
-                storage: source.storage_metrics.snapshot(),
-            });
-        }
-        Ok(None) => {}
-        Err(response) => {
-            source.record_elapsed("rpc_total", rpc_started, 0, "single_streamed_error", None);
-            return Ok(RpcExecution {
-                response: json_rpc_response_profiled(response, profile.as_ref())?,
-                method,
-                outcome: "rpc_error",
-                request_bytes,
-                billable_backend_reads: source.billable_backend_reads(),
-                storage: source.storage_metrics.snapshot(),
-            });
-        }
-    }
-
-    let value = handle_one(&source, value).await;
-    let outcome = if value.get("error").is_some() {
-        "rpc_error"
-    } else {
-        "ok"
-    };
-    source.record_elapsed("rpc_total", rpc_started, 0, "single", None);
-    Ok(RpcExecution {
-        response: json_rpc_response_profiled(value, profile.as_ref())?,
-        method,
-        outcome,
-        request_bytes,
-        billable_backend_reads: source.billable_backend_reads(),
-        storage: source.storage_metrics.snapshot(),
-    })
-}
-
-// Return a complete local response when the request cannot or should not
-// touch archive storage. `None` is reserved for a fully validated archive
-// method, so only that path needs WorkerSource configuration.
-fn local_rpc_response(value: &Value) -> Option<Value> {
-    let request: RpcRequest = match serde_json::from_value(value.clone()) {
-        Ok(request) => request,
-        Err(err) => return Some(error_response(Value::Null, -32600, err.to_string())),
-    };
-    let id = request.id.clone().unwrap_or(Value::Null);
-    if request.jsonrpc.as_deref() != Some("2.0") {
-        return Some(error_response(
-            id,
-            -32600,
-            "Invalid Request: jsonrpc must be \"2.0\"",
-        ));
-    }
-    let Some(method) = request.method.as_deref() else {
-        return Some(error_response(
-            id,
-            -32600,
-            "Invalid Request: missing method",
-        ));
-    };
-    if request.params.as_ref().is_some_and(contains_json_parsed) {
-        return Some(error_response(
-            id,
-            -32602,
-            "The jsonParsed encoding is not supported by this archive RPC",
-        ));
-    }
-
-    let validation = match method {
-        "getTransaction" => crate::transaction_rpc::parse_params(request.params.as_ref())
-            .map(|_| ())
-            .map_err(|error| RpcError {
-                code: error.code,
-                message: error.message,
-            }),
-        "getBlock" => get_block_params(&request).map(|_| ()),
-        "getBlockTime" => params_array(&request).and_then(|params| {
-            params
-                .first()
-                .and_then(Value::as_u64)
-                .map(|_| ())
-                .ok_or_else(|| {
-                    RpcError::invalid_params("getBlockTime requires slot as first parameter")
-                })
-        }),
-        "getVersion" => {
-            return Some(success_response(
-                id,
-                json!({
-                    "solana-core": concat!("blockzilla-get-block/", env!("CARGO_PKG_VERSION"))
-                }),
-            ));
-        }
-        _ => {
-            return Some(error_response(
-                id,
-                -32601,
-                format!("Method not found: {method}"),
-            ));
-        }
-    };
-
-    match validation {
-        Ok(()) => None,
-        Err(err) => Some(error_response(id, err.code, err.message)),
-    }
 }
 
 const AUTH_CHECK_TTL_MS: f64 = 5_000.0;
@@ -3087,16 +2642,6 @@ enum RpcAuthError {
     Unavailable,
 }
 
-async fn authenticate_api_request(
-    req: &Request,
-    env: &worker::Env,
-) -> std::result::Result<RpcApiKeyRecord, RpcAuthError> {
-    // Keep the existing POST/getTransaction contract: each call reads KV.
-    authenticate_api_key_with_cache_policy(req, env, false)
-        .await
-        .map(|authenticated| authenticated.record)
-}
-
 async fn authenticate_api_key_with_cache_policy(
     req: &Request,
     env: &worker::Env,
@@ -3467,60 +3012,6 @@ mod auth_check_cache_tests {
     }
 }
 
-async fn read_rpc_body(req: &mut Request) -> std::result::Result<Vec<u8>, RpcBodyReadError> {
-    let content_length = req
-        .headers()
-        .get("Content-Length")
-        .map_err(|_| RpcBodyReadError::Read)?
-        .and_then(|value| value.parse::<usize>().ok());
-    if content_length.is_some_and(|length| length > RPC_REQUEST_BODY_MAX_BYTES) {
-        return Err(RpcBodyReadError::TooLarge);
-    }
-    if content_length == Some(0) {
-        return Ok(Vec::new());
-    }
-    let mut stream = req.stream().map_err(|_| RpcBodyReadError::Read)?;
-    let mut body = Vec::with_capacity(content_length.unwrap_or(0));
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| RpcBodyReadError::Read)?;
-        if body.len().saturating_add(chunk.len()) > RPC_REQUEST_BODY_MAX_BYTES {
-            return Err(RpcBodyReadError::TooLarge);
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
-fn finish_metered_rpc(
-    execution: RpcExecution,
-    api_key: &RpcApiKeyRecord,
-    metrics: &Option<AnalyticsEngineDataset>,
-    request_started: f64,
-    profile: Option<&ProfileHandle>,
-) -> Result<Response> {
-    let metering = MeteredRequest::new(
-        execution.method,
-        execution.outcome,
-        "uncached",
-        "json_rpc",
-        execution.request_bytes,
-        execution.billable_backend_reads,
-    )
-    .with_storage(execution.storage);
-    let mut response = finish_metered_response(
-        execution.response,
-        api_key,
-        metrics,
-        metering,
-        request_started,
-        profile,
-    )?;
-    response
-        .headers_mut()
-        .set("Cache-Control", "private, no-store")?;
-    Ok(response)
-}
-
 struct MeteredRequest {
     method: &'static str,
     outcome: &'static str,
@@ -3696,206 +3187,6 @@ fn api_unauthorized_response() -> Result<Response> {
     Ok(response)
 }
 
-enum StreamedRpcBody {
-    Buffered(Vec<u8>),
-    Stream(mpsc::Receiver<std::result::Result<Vec<u8>, worker::Error>>),
-}
-
-async fn handle_one_streamed(
-    source: &WorkerSource,
-    value: &Value,
-) -> std::result::Result<Option<StreamedRpcBody>, Value> {
-    let Ok(request) = serde_json::from_value::<RpcRequest>(value.clone()) else {
-        return Ok(None);
-    };
-    let id = request.id.clone().unwrap_or(Value::Null);
-    if request.jsonrpc.as_deref() != Some("2.0") {
-        return Ok(None);
-    }
-    if request.params.as_ref().is_some_and(contains_json_parsed) {
-        return Ok(None);
-    }
-    let Some(method) = request.method.as_deref() else {
-        return Ok(None);
-    };
-
-    match method {
-        "getBlock" => {
-            let Ok((slot, config)) = get_block_params(&request) else {
-                return Ok(None);
-            };
-            if !should_stream_get_block(config) {
-                return Ok(None);
-            }
-
-            let block = match fetch_block(source, slot, access_fetch_mode(config)).await {
-                Ok(Some(block)) => block,
-                Ok(None) => {
-                    let err = RpcError::skipped_slot(slot);
-                    return Err(error_response(id, err.code, err.message));
-                }
-                Err(err) => {
-                    let err = RpcError::internal(format!("failed to decode slot {slot}: {err}"));
-                    return Err(error_response(id, err.code, err.message));
-                }
-            };
-            let body = stream_json_rpc_get_block_success_body(source.clone(), id, block, config);
-            Ok(Some(StreamedRpcBody::Stream(body)))
-        }
-        "getBlockTime" => {
-            let params = match params_array(&request) {
-                Ok(params) => params,
-                Err(_) => return Ok(None),
-            };
-            let Some(slot) = params.first().and_then(Value::as_u64) else {
-                return Ok(None);
-            };
-            let block = match fetch_block(source, slot, AccessFetchMode::None).await {
-                Ok(Some(block)) => block,
-                Ok(None) => {
-                    let err = RpcError::skipped_slot(slot);
-                    return Err(error_response(id, err.code, err.message));
-                }
-                Err(err) => {
-                    let err = RpcError::internal(format!("failed to decode slot {slot}: {err}"));
-                    return Err(error_response(id, err.code, err.message));
-                }
-            };
-            let result = stream_block_time_value(source, block.block.header.block_time);
-            stream_json_rpc_success(&id, result)
-                .map(|bytes| Some(StreamedRpcBody::Buffered(bytes)))
-                .map_err(|err| {
-                    let err = RpcError::internal(format!(
-                        "failed to encode response for slot {slot}: {err}"
-                    ));
-                    error_response(id, err.code, err.message)
-                })
-        }
-        "getVersion" => {
-            let started = now_ms();
-            let mut result = Vec::with_capacity(64);
-            result.extend_from_slice(br#"{"solana-core":"blockzilla-get-block/"#);
-            result.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
-            result.extend_from_slice(br#""}"#);
-            source.record_elapsed(
-                "render_streamed_version",
-                started,
-                result.len() as u64,
-                "version",
-                None,
-            );
-            stream_json_rpc_success(&id, result)
-                .map(|bytes| Some(StreamedRpcBody::Buffered(bytes)))
-                .map_err(|err| {
-                    let err = RpcError::internal(format!("failed to encode response: {err}"));
-                    error_response(id, err.code, err.message)
-                })
-        }
-        _ => Ok(None),
-    }
-}
-
-async fn handle_one(source: &WorkerSource, value: Value) -> Value {
-    let request: RpcRequest = match serde_json::from_value(value) {
-        Ok(request) => request,
-        Err(err) => return error_response(Value::Null, -32600, err.to_string()),
-    };
-    let id = request.id.clone().unwrap_or(Value::Null);
-
-    if request.jsonrpc.as_deref() != Some("2.0") {
-        return error_response(id, -32600, "Invalid Request: jsonrpc must be \"2.0\"");
-    }
-    let Some(method) = request.method.as_deref() else {
-        return error_response(id, -32600, "Invalid Request: missing method");
-    };
-
-    if request.params.as_ref().is_some_and(contains_json_parsed) {
-        return error_response(
-            id,
-            -32602,
-            "The jsonParsed encoding is not supported by this archive RPC",
-        );
-    }
-
-    let result = match method {
-        "getTransaction" => transaction::handle(source, &request).await,
-        "getBlock" => handle_get_block(source, &request).await,
-        "getBlockTime" => handle_get_block_time(source, &request).await,
-        "getVersion" => Ok(json!({
-            "solana-core": concat!("blockzilla-get-block/", env!("CARGO_PKG_VERSION"))
-        })),
-        _ => Err(RpcError::method_not_found(method)),
-    };
-
-    match result {
-        Ok(result) => success_response(id, result),
-        Err(err) => error_response(id, err.code, err.message),
-    }
-}
-
-fn should_stream_get_block(config: GetBlockConfig) -> bool {
-    match config.transaction_details {
-        TransactionDetails::Full
-        | TransactionDetails::None
-        | TransactionDetails::Signatures
-        | TransactionDetails::Accounts => true,
-    }
-}
-
-async fn handle_get_block(
-    source: &WorkerSource,
-    request: &RpcRequest,
-) -> std::result::Result<Value, RpcError> {
-    let (slot, config) = get_block_params(request)?;
-    let Some(block) = fetch_block(source, slot, access_fetch_mode(config))
-        .await
-        .map_err(|err| RpcError::internal(format!("failed to decode slot {slot}: {err}")))?
-    else {
-        return Err(RpcError::skipped_slot(slot));
-    };
-    render_block_value(source, &block, config, None)
-        .await
-        .map_err(|err| RpcError::internal(format!("failed to decode slot {slot}: {err}")))
-}
-
-async fn handle_get_block_time(
-    source: &WorkerSource,
-    request: &RpcRequest,
-) -> std::result::Result<Value, RpcError> {
-    let params = params_array(request)?;
-    let slot = params
-        .first()
-        .and_then(Value::as_u64)
-        .ok_or_else(|| RpcError::invalid_params("getBlockTime requires slot as first parameter"))?;
-    let Some(block) = fetch_block(source, slot, AccessFetchMode::None)
-        .await
-        .map_err(|err| RpcError::internal(format!("failed to decode slot {slot}: {err}")))?
-    else {
-        return Err(RpcError::skipped_slot(slot));
-    };
-    Ok(rpc_block_time(block.block.header.block_time)
-        .map(Value::from)
-        .unwrap_or(Value::Null))
-}
-
-fn get_block_params(request: &RpcRequest) -> std::result::Result<(u64, GetBlockConfig), RpcError> {
-    let params = params_array(request)?;
-    let slot = params
-        .first()
-        .and_then(Value::as_u64)
-        .ok_or_else(|| RpcError::invalid_params("getBlock requires slot as first parameter"))?;
-    let config = parse_get_block_config(params.get(1)).map_err(RpcError::invalid_params)?;
-    Ok((slot, config))
-}
-
-fn params_array(request: &RpcRequest) -> std::result::Result<Vec<Value>, RpcError> {
-    match request.params.as_ref() {
-        None => Ok(Vec::new()),
-        Some(Value::Array(items)) => Ok(items.clone()),
-        Some(_) => Err(RpcError::invalid_params("params must be an array")),
-    }
-}
-
 fn success_response(id: Value, result: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -3946,171 +3237,22 @@ fn json_stream_response_profiled(
 #[derive(Debug, Clone, Copy)]
 enum TransactionDetails {
     Full,
-    Signatures,
-    None,
-    Accounts,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct GetBlockConfig {
+    #[allow(dead_code)]
     transaction_details: TransactionDetails,
     rewards: bool,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AccessFetchMode {
     None,
     BlockhashOnly,
     Signatures,
     Full,
-}
-
-fn access_fetch_mode(config: GetBlockConfig) -> AccessFetchMode {
-    if config.rewards {
-        return AccessFetchMode::Full;
-    }
-    match config.transaction_details {
-        TransactionDetails::None => AccessFetchMode::BlockhashOnly,
-        TransactionDetails::Signatures => AccessFetchMode::Signatures,
-        TransactionDetails::Full | TransactionDetails::Accounts => AccessFetchMode::Full,
-    }
-}
-
-fn parse_get_block_config(value: Option<&Value>) -> std::result::Result<GetBlockConfig, String> {
-    let mut config = GetBlockConfig {
-        transaction_details: TransactionDetails::Full,
-        rewards: true,
-    };
-
-    match value {
-        None => {}
-        Some(Value::String(encoding)) if encoding == "json" => {}
-        Some(Value::String(encoding)) if encoding == "jsonParsed" => {
-            return Err("The jsonParsed encoding is not supported by this archive RPC".to_string());
-        }
-        Some(Value::String(encoding)) => {
-            return Err(format!("unsupported transaction encoding {encoding}"));
-        }
-        Some(Value::Object(map)) => {
-            if let Some(encoding) = map.get("encoding").and_then(Value::as_str) {
-                match encoding {
-                    "json" => {}
-                    "jsonParsed" => {
-                        return Err(
-                            "The jsonParsed encoding is not supported by this archive RPC"
-                                .to_string(),
-                        );
-                    }
-                    _ => return Err(format!("unsupported transaction encoding {encoding}")),
-                }
-            }
-            if let Some(details) = map.get("transactionDetails").and_then(Value::as_str) {
-                config.transaction_details = match details {
-                    "full" => TransactionDetails::Full,
-                    "signatures" => TransactionDetails::Signatures,
-                    "none" => TransactionDetails::None,
-                    "accounts" => TransactionDetails::Accounts,
-                    _ => return Err(format!("unsupported transactionDetails {details}")),
-                };
-            }
-            if let Some(rewards) = map.get("rewards") {
-                config.rewards = rewards
-                    .as_bool()
-                    .ok_or_else(|| "rewards must be a boolean".to_string())?;
-            }
-        }
-        Some(_) => return Err("getBlock config must be a string or object".to_string()),
-    }
-
-    Ok(config)
-}
-
-fn contains_json_parsed(value: &Value) -> bool {
-    match value {
-        Value::String(value) => value == "jsonParsed",
-        Value::Array(items) => items.iter().any(contains_json_parsed),
-        Value::Object(map) => map.values().any(contains_json_parsed),
-        _ => false,
-    }
-}
-
-async fn handle_probe_first(req: Request, ctx: RouteContext<()>) -> Result<Response> {
-    handle_probe(req, ctx, None).await
-}
-
-async fn handle_probe_slot(req: Request, ctx: RouteContext<()>) -> Result<Response> {
-    let Some(slot) = ctx.param("slot") else {
-        return json_error(400, "invalid_slot", "missing slot");
-    };
-    let slot = match slot.parse::<u64>() {
-        Ok(slot) => slot,
-        Err(_) => return json_error(400, "invalid_slot", "slot must be an unsigned integer"),
-    };
-    handle_probe(req, ctx, Some(slot)).await
-}
-
-async fn handle_probe(req: Request, ctx: RouteContext<()>, slot: Option<u64>) -> Result<Response> {
-    let profile = request_profile(&req);
-    let probe_started = now_ms();
-    let source = match WorkerSource::from_env(&ctx.env, profile.clone()) {
-        Ok(source) => source,
-        Err(err) => return json_error_profiled(500, "config_error", &err, profile.as_ref()),
-    };
-    let epoch = query_epoch(&req).unwrap_or(10);
-    let selected_slot = slot.unwrap_or(epoch * SLOTS_PER_EPOCH);
-    match fetch_block(&source, selected_slot, AccessFetchMode::None).await {
-        Ok(Some(block)) => {
-            source.record_elapsed("probe_total", probe_started, 0, "ok", None);
-            cached_json_response_profiled(
-                &json!({
-                    "source": {
-                        "epoch": block.epoch,
-                        "prefix": source.archive_prefix,
-                    },
-                    "indexRow": {
-                        "slotOffset": block.block.header.slot % SLOTS_PER_EPOCH,
-                        "blockOffset": block.index_row.block_offset,
-                        "blockLen": block.index_row.block_len,
-                        "accessOffset": block.index_row.access_offset,
-                        "accessLen": block.index_row.access_len,
-                    },
-                    "block": {
-                        "slot": block.block.header.slot,
-                        "parentSlot": block.block.header.parent_slot,
-                        "blockTime": block.block.header.block_time,
-                        "blockHeight": block.block.header.block_height,
-                        "txCount": block.block.tx_count,
-                        "decodedTxRows": block.block.tx_rows.len(),
-                        "messageBytes": block.block.message_bytes.len(),
-                        "metadataBytes": block.block.metadata_bytes.len(),
-                    }
-                }),
-                ERROR_CACHE_CONTROL,
-                profile.as_ref(),
-            )
-        }
-        Ok(None) => {
-            source.record_elapsed("probe_total", probe_started, 0, "missing", None);
-            json_error_profiled(
-                404,
-                "missing_slot",
-                "slot not found in Blockzilla archive",
-                profile.as_ref(),
-            )
-        }
-        Err(err) => {
-            console_error!("probe failed: {}", err);
-            source.record_elapsed("probe_total", probe_started, 0, "error", None);
-            json_error_profiled(502, "probe_error", &err, profile.as_ref())
-        }
-    }
-}
-
-fn query_epoch(req: &Request) -> Option<u64> {
-    let url = req.url().ok()?;
-    url.query_pairs()
-        .find(|(key, _)| key == "epoch")
-        .and_then(|(_, value)| value.parse().ok())
 }
 
 async fn render_route_block_bytes(
@@ -4126,15 +3268,30 @@ async fn render_route_block_bytes(
         transaction_details: TransactionDetails::Full,
         rewards: request.include_rewards,
     };
-    let bytes = match mode {
-        RouteBlockMode::Full => {
-            let mut writer = JsonByteWriter::with_capacity(block.decoded_len.saturating_mul(3));
-            block_base64::stream_full_value_into(source, &block, config, &mut writer).await?;
-            writer.into_inner()
-        }
-        RouteBlockMode::Lite => stream_get_block_lite_value(source, &block, config).await?,
+    let full_access = block
+        .access
+        .as_ref()
+        .and_then(FetchedAccess::full)
+        .ok_or_else(|| "route block rendering requires full block access".to_string())?;
+    let capacity = match mode {
+        RouteBlockMode::Full => full_json_capacity_hint(&block, full_access),
+        RouteBlockMode::Lite => block
+            .decoded_len
+            .saturating_add(full_access.signatures.len().saturating_mul(2))
+            .saturating_add(4096),
     };
-    stream_json_rpc_success(&Value::from(1), bytes).map(Some)
+    let mut writer = JsonByteWriter::with_capacity(capacity);
+    stream_json_rpc_success_prefix(&mut writer);
+    match mode {
+        RouteBlockMode::Full => {
+            block_base64::stream_full_value_into(source, &block, config, &mut writer).await?;
+        }
+        RouteBlockMode::Lite => {
+            stream_get_block_lite_value_into(source, &block, config, &mut writer).await?;
+        }
+    }
+    stream_json_rpc_success_suffix(&mut writer, &Value::from(1))?;
+    Ok(Some(writer.into_inner()))
 }
 
 async fn render_route_block_response(
@@ -4143,15 +3300,6 @@ async fn render_route_block_response(
     mode: RouteBlockMode,
     locator: Option<&str>,
 ) -> std::result::Result<Option<Response>, String> {
-    if mode == RouteBlockMode::Lite {
-        return render_route_block_bytes(source, request, mode, locator)
-            .await?
-            .map(|bytes| {
-                json_bytes_response_profiled(bytes, BLOCK_CACHE_CONTROL, source.profile.as_ref())
-                    .map_err(|e| e.to_string())
-            })
-            .transpose();
-    }
     let Some(block) = fetch_direct_json_block(source, request.slot, locator).await? else {
         return Ok(None);
     };
@@ -4159,14 +3307,7 @@ async fn render_route_block_response(
         transaction_details: TransactionDetails::Full,
         rewards: request.include_rewards,
     };
-    let body = stream_json_rpc_get_block_success_body_with_policy(
-        source.clone(),
-        Value::from(1),
-        block,
-        config,
-        true,
-        true,
-    );
+    let body = stream_route_block_success_body(source.clone(), Value::from(1), block, config, mode);
     let mut response =
         json_stream_response_profiled(body, BLOCK_CACHE_CONTROL, source.profile.as_ref())
             .map_err(|e| e.to_string())?;
@@ -4358,12 +3499,235 @@ async fn foundation_binary_response(
     }
 }
 
+pub(crate) enum HotTxRows {
+    Wire(bytes::Bytes),
+    Owned(Vec<ArchiveV2HotTxRow>),
+}
+
+impl HotTxRows {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Wire(bytes) => bytes.len() / blockzilla_archive_v2::ARCHIVE_V2_HOT_TX_ROW_LEN,
+            Self::Owned(rows) => rows.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> HotTxRowIter<'_> {
+        match self {
+            Self::Wire(bytes) => {
+                let (chunks, rem) =
+                    bytes.as_chunks::<{ blockzilla_archive_v2::ARCHIVE_V2_HOT_TX_ROW_LEN }>();
+                debug_assert!(rem.is_empty());
+                HotTxRowIter::Wire(chunks.iter())
+            }
+            Self::Owned(rows) => HotTxRowIter::Owned(rows.iter()),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a HotTxRows {
+    type Item = ArchiveV2HotTxRow;
+    type IntoIter = HotTxRowIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+pub(crate) enum HotTxRowIter<'a> {
+    Wire(core::slice::Iter<'a, [u8; blockzilla_archive_v2::ARCHIVE_V2_HOT_TX_ROW_LEN]>),
+    Owned(core::slice::Iter<'a, ArchiveV2HotTxRow>),
+}
+
+#[inline]
+fn tx_row_from_wire_bytes(
+    bytes: &[u8; blockzilla_archive_v2::ARCHIVE_V2_HOT_TX_ROW_LEN],
+) -> ArchiveV2HotTxRow {
+    ArchiveV2HotTxRow {
+        tx_index: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        flags: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        message_offset: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+        message_len: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+        metadata_offset: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+        metadata_len: u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+        signature_count: bytes[24],
+        reserved: [bytes[25], bytes[26], bytes[27]],
+    }
+}
+
+impl Iterator for HotTxRowIter<'_> {
+    type Item = ArchiveV2HotTxRow;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Wire(iter) => iter.next().map(tx_row_from_wire_bytes),
+            Self::Owned(iter) => iter.next().copied(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Wire(iter) => iter.size_hint(),
+            Self::Owned(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for HotTxRowIter<'_> {}
+
+pub(crate) struct HotBlockData {
+    pub(crate) header: blockzilla_archive_v2::ArchiveV2HotBlockHeader,
+    pub(crate) tx_count: u32,
+    pub(crate) tx_rows: HotTxRows,
+    pub(crate) message_bytes: bytes::Bytes,
+    pub(crate) metadata_bytes: bytes::Bytes,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) consensus_block_id: Option<[u8; 32]>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) block_markers: Vec<Vec<u8>>,
+}
+
+impl From<ArchiveV2HotBlockBlob> for HotBlockData {
+    fn from(blob: ArchiveV2HotBlockBlob) -> Self {
+        Self {
+            header: blob.header,
+            tx_count: blob.tx_count,
+            tx_rows: HotTxRows::Owned(blob.tx_rows),
+            message_bytes: bytes::Bytes::from(blob.message_bytes),
+            metadata_bytes: bytes::Bytes::from(blob.metadata_bytes),
+            consensus_block_id: blob.consensus_block_id,
+            block_markers: blob.block_markers,
+        }
+    }
+}
+
+impl HotBlockData {
+    pub(crate) fn decode_bytes(bytes: bytes::Bytes) -> std::result::Result<Self, String> {
+        let parsed = {
+            blockzilla_archive_v2::deserialize_archive_v2_hot_block_blob_borrowed_current(&bytes)
+                .ok()
+                .map(|borrowed| {
+                    let tx_rows = bytes.slice_ref(borrowed.tx_rows_wire().as_flattened());
+                    let message_bytes = bytes.slice_ref(borrowed.message_bytes);
+                    let metadata_bytes = bytes.slice_ref(borrowed.metadata_bytes);
+                    (
+                        borrowed.header,
+                        borrowed.tx_count,
+                        tx_rows,
+                        message_bytes,
+                        metadata_bytes,
+                        borrowed.consensus_block_id,
+                        borrowed.block_markers.to_vec(),
+                    )
+                })
+        };
+        if let Some((
+            header,
+            tx_count,
+            tx_rows,
+            message_bytes,
+            metadata_bytes,
+            consensus_block_id,
+            block_markers,
+        )) = parsed
+        {
+            return Ok(Self {
+                header,
+                tx_count,
+                tx_rows: HotTxRows::Wire(tx_rows),
+                message_bytes,
+                metadata_bytes,
+                consensus_block_id,
+                block_markers,
+            });
+        }
+        deserialize_archive_v2_hot_block_blob(&bytes)
+            .map(Self::from)
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn into_owned(self) -> ArchiveV2HotBlockBlob {
+        let tx_rows = match self.tx_rows {
+            HotTxRows::Owned(rows) => rows,
+            HotTxRows::Wire(bytes) => {
+                let (chunks, _) =
+                    bytes.as_chunks::<{ blockzilla_archive_v2::ARCHIVE_V2_HOT_TX_ROW_LEN }>();
+                chunks.iter().map(tx_row_from_wire_bytes).collect()
+            }
+        };
+        ArchiveV2HotBlockBlob {
+            header: self.header,
+            tx_count: self.tx_count,
+            tx_rows,
+            message_bytes: Vec::from(self.message_bytes),
+            metadata_bytes: Vec::from(self.metadata_bytes),
+            consensus_block_id: self.consensus_block_id,
+            block_markers: self.block_markers,
+        }
+    }
+
+    pub(crate) fn collect_references(
+        &self,
+        hot: &ArchiveV2HotBlockIndexRow,
+        message_schema: u8,
+        metadata_schema: u8,
+    ) -> std::result::Result<crate::slot_references::SlotReferences, String> {
+        crate::slot_references::collect_from_parts(
+            &self.header,
+            self.tx_count,
+            self.tx_rows.len(),
+            self.tx_rows.iter(),
+            &self.message_bytes,
+            &self.metadata_bytes,
+            hot,
+            message_schema,
+            metadata_schema,
+        )
+    }
+}
+
+pub(crate) struct FullAccessData {
+    pub(crate) version: u16,
+    pub(crate) flags: u32,
+    pub(crate) blockhash: [u8; 32],
+    pub(crate) previous_blockhash: [u8; 32],
+    pub(crate) signature_counts: Vec<u8>,
+    pub(crate) signatures: bytes::Bytes,
+    pub(crate) pubkeys: Vec<ArchiveV2BlockAccessPubkey>,
+    pub(crate) blockhashes: Vec<ArchiveV2BlockAccessBlockhash>,
+    pub(crate) vote_hashes: Vec<blockzilla_archive_v2::ArchiveV2BlockAccessVoteHash>,
+}
+
+impl From<ArchiveV2BlockAccessBlob> for FullAccessData {
+    fn from(value: ArchiveV2BlockAccessBlob) -> Self {
+        Self {
+            version: value.version,
+            flags: value.flags,
+            blockhash: value.blockhash,
+            previous_blockhash: value.previous_blockhash,
+            signature_counts: value.signature_counts,
+            signatures: bytes::Bytes::from(value.signatures),
+            pubkeys: value.pubkeys,
+            blockhashes: value.blockhashes,
+            vote_hashes: value.vote_hashes,
+        }
+    }
+}
+
 struct FetchedHotBlock {
+    #[allow(dead_code)]
     epoch: u64,
+    #[allow(dead_code)]
     index_row: ArchiveV2GetBlockIndexRow,
+    #[allow(dead_code)]
     row: ArchiveV2HotBlockIndexRow,
     decoded_len: usize,
-    block: ArchiveV2HotBlockBlob,
+    block: HotBlockData,
     access: Option<FetchedAccess>,
     message_schema: MessageSchema,
     metadata_schema: MetadataSchema,
@@ -4452,12 +3816,12 @@ impl TryFrom<LegacyCompactMetaV1> for CompactMetaV1 {
 }
 
 enum FetchedAccess {
-    Full(ArchiveV2BlockAccessBlob),
+    Full(FullAccessData),
     Lite(FetchedAccessLite),
 }
 
 impl FetchedAccess {
-    fn full(&self) -> Option<&ArchiveV2BlockAccessBlob> {
+    fn full(&self) -> Option<&FullAccessData> {
         match self {
             Self::Full(access) => Some(access),
             Self::Lite(_) => None,
@@ -4569,6 +3933,7 @@ async fn fetch_block_bundle_bytes(
     };
     let bytes = wincode::config::serialize(&bundle, wincode_leb128_config())
         .map_err(|err| format!("encode blockzilla getBlock bundle for slot {slot}: {err}"))?;
+    drop(bundle);
     source.record_elapsed(
         "bundle_encode",
         started,
@@ -4664,13 +4029,15 @@ async fn fetch_block_from_get_block_index(
     let (compressed, access_bytes) = future::try_join(block_fetch, access_fetch).await?;
 
     let block_bytes = decode_zstd_block_bytes(source, slot, &compressed)?;
+    drop(compressed);
+    let decoded_len = block_bytes.len();
     let started = now_ms();
-    let block: ArchiveV2HotBlockBlob = deserialize_archive_v2_hot_block_blob(&block_bytes)
+    let block = HotBlockData::decode_bytes(bytes::Bytes::from(block_bytes))
         .map_err(|err| format!("decode Blockzilla hot block for slot {slot}: {err}"))?;
     source.record_elapsed(
         "wincode_decode",
         started,
-        block_bytes.len() as u64,
+        decoded_len as u64,
         "hot_block",
         None,
     );
@@ -4689,7 +4056,7 @@ async fn fetch_block_from_get_block_index(
             acc.checked_add(u32::from(row.signature_count))
         })
         .ok_or_else(|| format!("slot {slot} signature count overflow"))?;
-    let uncompressed_len = u32::try_from(block_bytes.len())
+    let uncompressed_len = u32::try_from(decoded_len)
         .map_err(|_| format!("slot {slot} decoded block exceeds u32::MAX"))?;
     let row = ArchiveV2HotBlockIndexRow {
         block_id: u32::MAX,
@@ -4710,7 +4077,7 @@ async fn fetch_block_from_get_block_index(
     source.record_elapsed(
         "fetch_block_total",
         total_started,
-        block_bytes.len() as u64,
+        decoded_len as u64,
         "ok_direct",
         None,
     );
@@ -4718,7 +4085,7 @@ async fn fetch_block_from_get_block_index(
         epoch,
         index_row,
         row,
-        decoded_len: block_bytes.len(),
+        decoded_len,
         block,
         access,
         message_schema: MessageSchema::Current,
@@ -4794,7 +4161,7 @@ fn decode_block_access_bytes(
     let started = now_ms();
     let access = match mode {
         AccessFetchMode::Full => {
-            let access = decode_full_access_blob(bytes, hot_row.slot)?;
+            let access: FullAccessData = decode_full_access_blob(bytes, hot_row.slot)?.into();
             validate_access_blob(&access, hot_row)?;
             FetchedAccess::Full(access)
         }
@@ -4929,7 +4296,7 @@ fn validate_lite_access_blob(
 }
 
 fn validate_access_blob(
-    access: &ArchiveV2BlockAccessBlob,
+    access: &FullAccessData,
     hot_row: &ArchiveV2HotBlockIndexRow,
 ) -> std::result::Result<(), String> {
     if access.version != WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION && access.version != 1 {
@@ -4971,120 +4338,6 @@ fn validate_access_blob(
     Ok(())
 }
 
-async fn render_block_value(
-    source: &WorkerSource,
-    fetched: &FetchedHotBlock,
-    config: GetBlockConfig,
-    route_mode: Option<RouteBlockMode>,
-) -> std::result::Result<Value, String> {
-    let render_started = now_ms();
-    let mut resolver = Resolver::new(
-        source,
-        fetched.access.as_ref().and_then(FetchedAccess::full),
-    );
-    let blockhash = match fetched.access.as_ref() {
-        Some(access) => base58_32(access.blockhash()),
-        None => {
-            resolver
-                .resolve_blockhash_id(fetched.block.header.blockhash_id as i32)
-                .await?
-        }
-    };
-    let previous_blockhash = match fetched.access.as_ref() {
-        Some(access) => base58_32(access.previous_blockhash()),
-        None => {
-            resolver
-                .resolve_blockhash_id(fetched.block.header.previous_blockhash_id as i32)
-                .await?
-        }
-    };
-
-    let mut out = Map::new();
-    out.insert("blockhash".to_string(), Value::String(blockhash));
-    out.insert(
-        "previousBlockhash".to_string(),
-        Value::String(previous_blockhash),
-    );
-    out.insert(
-        "parentSlot".to_string(),
-        Value::from(fetched.block.header.parent_slot),
-    );
-    out.insert(
-        "blockTime".to_string(),
-        rpc_block_time(fetched.block.header.block_time)
-            .map(Value::from)
-            .unwrap_or(Value::Null),
-    );
-    out.insert(
-        "blockHeight".to_string(),
-        fetched
-            .block
-            .header
-            .block_height
-            .map(Value::from)
-            .unwrap_or(Value::Null),
-    );
-    if config.rewards {
-        out.insert(
-            "numRewardPartitions".into(),
-            fetched
-                .block
-                .header
-                .rewards
-                .as_ref()
-                .and_then(|rewards| rewards.num_partitions)
-                .map(Value::from)
-                .unwrap_or(Value::Null),
-        );
-        out.insert(
-            "rewards".to_string(),
-            rewards_value(&mut resolver, fetched.block.header.rewards.as_ref()).await?,
-        );
-    }
-
-    match route_mode {
-        Some(RouteBlockMode::Lite) => {
-            out.insert(
-                "transactions".to_string(),
-                transactions_value(&mut resolver, fetched, true, false).await?,
-            );
-        }
-        None | Some(RouteBlockMode::Full) => match config.transaction_details {
-            TransactionDetails::Full => {
-                out.insert(
-                    "transactions".to_string(),
-                    transactions_value(&mut resolver, fetched, false, true).await?,
-                );
-            }
-            TransactionDetails::Accounts => {
-                out.insert(
-                    "transactions".to_string(),
-                    account_transactions_value(&mut resolver, fetched, config.rewards).await?,
-                );
-            }
-            TransactionDetails::Signatures => {
-                out.insert(
-                    "signatures".to_string(),
-                    signatures_value(&resolver, fetched).await?,
-                );
-            }
-            TransactionDetails::None => {}
-        },
-    }
-    source.record_elapsed("render_total", render_started, 0, "json_value", None);
-    Ok(Value::Object(out))
-}
-
-fn stream_json_rpc_success(id: &Value, result: Vec<u8>) -> std::result::Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(result.len().saturating_add(96));
-    out.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"result\":");
-    out.extend_from_slice(&result);
-    out.extend_from_slice(b",\"id\":");
-    serde_json::to_writer(&mut out, id).map_err(|err| format!("encode JSON-RPC id: {err}"))?;
-    out.push(b'}');
-    Ok(out)
-}
-
 fn stream_json_rpc_success_prefix(w: &mut JsonByteWriter) {
     w.raw(b"{\"jsonrpc\":\"2.0\",\"result\":");
 }
@@ -5100,22 +4353,12 @@ fn stream_json_rpc_success_suffix(
     Ok(())
 }
 
-fn stream_json_rpc_get_block_success_body(
+fn stream_route_block_success_body(
     source: WorkerSource,
     id: Value,
     fetched: FetchedHotBlock,
     config: GetBlockConfig,
-) -> mpsc::Receiver<std::result::Result<Vec<u8>, worker::Error>> {
-    stream_json_rpc_get_block_success_body_with_policy(source, id, fetched, config, false, false)
-}
-
-fn stream_json_rpc_get_block_success_body_with_policy(
-    source: WorkerSource,
-    id: Value,
-    fetched: FetchedHotBlock,
-    config: GetBlockConfig,
-    abort_render_errors: bool,
-    base64_transactions: bool,
+    mode: RouteBlockMode,
 ) -> mpsc::Receiver<std::result::Result<Vec<u8>, worker::Error>> {
     let (sender, receiver) = mpsc::channel(4);
     let mut error_sender = sender.clone();
@@ -5124,10 +4367,13 @@ fn stream_json_rpc_get_block_success_body_with_policy(
         let mut w = JsonByteWriter::channel(JSON_STREAM_CHUNK_BYTES, sender);
         let result = async {
             stream_json_rpc_success_prefix(&mut w);
-            if base64_transactions {
-                block_base64::stream_full_value_into(&source, &fetched, config, &mut w).await?;
-            } else {
-                stream_get_block_value_into(&source, &fetched, config, &mut w).await?;
+            match mode {
+                RouteBlockMode::Full => {
+                    block_base64::stream_full_value_into(&source, &fetched, config, &mut w).await?;
+                }
+                RouteBlockMode::Lite => {
+                    stream_get_block_lite_value_into(&source, &fetched, config, &mut w).await?;
+                }
             }
             stream_json_rpc_success_suffix(&mut w, &id)?;
             Ok::<(), String>(())
@@ -5150,22 +4396,9 @@ fn stream_json_rpc_get_block_success_body_with_policy(
             Err(err) => {
                 let message = format!("failed to stream getBlock response: {err}");
                 console_error!("{message}");
-                if !abort_render_errors && w.sent_bytes() == 0 {
-                    let fallback = serde_json::to_vec(&error_response(id, -32000, message.clone()))
-                        .map_err(|err| worker::Error::RustError(err.to_string()));
-                    match fallback {
-                        Ok(bytes) => {
-                            let _ = error_sender.send(Ok(bytes)).await;
-                        }
-                        Err(err) => {
-                            let _ = error_sender.send(Err(err)).await;
-                        }
-                    }
-                } else {
-                    let _ = error_sender
-                        .send(Err(worker::Error::RustError(message)))
-                        .await;
-                }
+                let _ = error_sender
+                    .send(Err(worker::Error::RustError(message)))
+                    .await;
                 source.record_elapsed(
                     "render_streamed_get_block",
                     started,
@@ -5199,256 +4432,7 @@ async fn stream_resolved_recent_blockhash_value(
     Ok(())
 }
 
-fn stream_block_time_value(source: &WorkerSource, block_time: Option<i64>) -> Vec<u8> {
-    let started = now_ms();
-    let mut w = JsonByteWriter::with_capacity(20);
-    w.option_i64(rpc_block_time(block_time));
-    let out = w.into_inner();
-    source.record_elapsed(
-        "render_streamed_block_time",
-        started,
-        out.len() as u64,
-        "block_time",
-        None,
-    );
-    out
-}
-
-async fn stream_get_block_value_into(
-    source: &WorkerSource,
-    fetched: &FetchedHotBlock,
-    config: GetBlockConfig,
-    w: &mut JsonByteWriter,
-) -> std::result::Result<(), String> {
-    match config.transaction_details {
-        TransactionDetails::Full => {
-            return stream_get_block_full_value_into(source, fetched, config, w).await;
-        }
-        TransactionDetails::Accounts => {
-            return stream_get_block_accounts_value_into(source, fetched, config, w).await;
-        }
-        TransactionDetails::None | TransactionDetails::Signatures => {}
-    }
-
-    let started = now_ms();
-    let start_len = w.len();
-    let access = fetched
-        .access
-        .as_ref()
-        .ok_or_else(|| "streamed getBlock path requires block access".to_string())?;
-    w.raw(b"{\"blockhash\":");
-    w.base58_32(access.blockhash());
-    w.raw(b",\"previousBlockhash\":");
-    w.base58_32(access.previous_blockhash());
-    w.raw(b",\"parentSlot\":");
-    w.u64(fetched.block.header.parent_slot);
-    w.raw(b",\"blockTime\":");
-    w.option_i64(rpc_block_time(fetched.block.header.block_time));
-    w.raw(b",\"blockHeight\":");
-    w.option_u64(fetched.block.header.block_height);
-    if config.rewards {
-        let mut resolver = Resolver::new(
-            source,
-            fetched.access.as_ref().and_then(FetchedAccess::full),
-        );
-        w.raw(b",\"rewards\":");
-        stream_rewards_value(w, &mut resolver, fetched.block.header.rewards.as_ref()).await?;
-        stream_reward_partitions(w, fetched.block.header.rewards.as_ref());
-    }
-
-    if matches!(config.transaction_details, TransactionDetails::Signatures) {
-        w.raw(b",\"signatures\":[");
-        let mut signature_index = 0usize;
-        let mut first = true;
-        for row in &fetched.block.tx_rows {
-            if row.signature_count > 0 {
-                let start = signature_index
-                    .checked_mul(SIGNATURE_BYTES as usize)
-                    .ok_or_else(|| "signature byte offset overflow".to_string())?;
-                let end = start
-                    .checked_add(SIGNATURE_BYTES as usize)
-                    .ok_or_else(|| "signature byte end overflow".to_string())?;
-                let signature = access.signatures().get(start..end).ok_or_else(|| {
-                    "signature sidecar ended before first transaction signature".to_string()
-                })?;
-                if !first {
-                    w.raw(b",");
-                }
-                first = false;
-                w.base58_64(signature.try_into().expect("checked signature len"));
-                if signature_index & 0x3ff == 0x3ff {
-                    w.flush_chunk_async().await?;
-                }
-            }
-            signature_index = signature_index
-                .checked_add(usize::from(row.signature_count))
-                .ok_or_else(|| "signature index overflow".to_string())?;
-        }
-        w.raw(b"]");
-    }
-
-    w.raw(b"}");
-    let detail = match config.transaction_details {
-        TransactionDetails::Signatures => "signatures",
-        TransactionDetails::None => "none",
-        TransactionDetails::Full | TransactionDetails::Accounts => unreachable!("handled above"),
-    };
-    source.record_elapsed(
-        "render_streamed_get_block",
-        started,
-        w.len().saturating_sub(start_len) as u64,
-        detail,
-        None,
-    );
-    Ok(())
-}
-
-async fn stream_get_block_full_value(
-    source: &WorkerSource,
-    fetched: &FetchedHotBlock,
-    config: GetBlockConfig,
-) -> std::result::Result<Vec<u8>, String> {
-    let full_access = fetched
-        .access
-        .as_ref()
-        .and_then(FetchedAccess::full)
-        .ok_or_else(|| "streamed full getBlock path requires full block access".to_string())?;
-    let estimated = full_json_capacity_hint(fetched, full_access);
-    let mut w = JsonByteWriter::with_capacity(estimated);
-    stream_get_block_full_value_into(source, fetched, config, &mut w).await?;
-    Ok(w.into_inner())
-}
-
-async fn stream_get_block_full_value_into(
-    source: &WorkerSource,
-    fetched: &FetchedHotBlock,
-    config: GetBlockConfig,
-    w: &mut JsonByteWriter,
-) -> std::result::Result<(), String> {
-    let started = now_ms();
-    let start_len = w.len();
-    let full_access = fetched
-        .access
-        .as_ref()
-        .and_then(FetchedAccess::full)
-        .ok_or_else(|| "streamed full getBlock path requires full block access".to_string())?;
-    let access = fetched
-        .access
-        .as_ref()
-        .ok_or_else(|| "streamed full getBlock path requires block access".to_string())?;
-    let mut resolver = Resolver::new(source, Some(full_access));
-
-    write_block_header_fields(w, fetched, access);
-    if config.rewards {
-        w.raw(b",\"rewards\":");
-        stream_rewards_value(w, &mut resolver, fetched.block.header.rewards.as_ref()).await?;
-        stream_reward_partitions(w, fetched.block.header.rewards.as_ref());
-    }
-    w.raw(b",\"transactions\":[");
-
-    let mut signature_index = 0usize;
-    for (index, row) in fetched.block.tx_rows.iter().enumerate() {
-        if index > 0 {
-            w.raw(b",");
-        }
-        stream_full_transaction_entry(
-            w,
-            &mut resolver,
-            fetched,
-            row,
-            &mut signature_index,
-            config.rewards,
-        )
-        .await?;
-        if index & 0x3f == 0x3f || w.pending_bytes() >= JSON_STREAM_CHUNK_BYTES {
-            w.flush_chunk_async().await?;
-        }
-    }
-
-    w.raw(b"]}");
-    let detail = format!(
-        "full capacity={} slack={}",
-        w.capacity(),
-        w.capacity()
-            .saturating_sub(w.len().saturating_sub(start_len))
-    );
-    source.record_elapsed(
-        "render_streamed_get_block",
-        started,
-        w.len().saturating_sub(start_len) as u64,
-        detail,
-        None,
-    );
-    Ok(())
-}
-
-async fn stream_get_block_accounts_value_into(
-    source: &WorkerSource,
-    fetched: &FetchedHotBlock,
-    config: GetBlockConfig,
-    w: &mut JsonByteWriter,
-) -> std::result::Result<(), String> {
-    let started = now_ms();
-    let start_len = w.len();
-    let full_access = fetched
-        .access
-        .as_ref()
-        .and_then(FetchedAccess::full)
-        .ok_or_else(|| "streamed accounts getBlock path requires full block access".to_string())?;
-    let access = fetched
-        .access
-        .as_ref()
-        .ok_or_else(|| "streamed accounts getBlock path requires block access".to_string())?;
-    let mut resolver = Resolver::new(source, Some(full_access));
-
-    write_block_header_fields(w, fetched, access);
-    if config.rewards {
-        w.raw(b",\"rewards\":");
-        stream_rewards_value(w, &mut resolver, fetched.block.header.rewards.as_ref()).await?;
-        stream_reward_partitions(w, fetched.block.header.rewards.as_ref());
-    }
-    w.raw(b",\"transactions\":[");
-
-    let mut signature_index = 0usize;
-    for (index, row) in fetched.block.tx_rows.iter().enumerate() {
-        if index > 0 {
-            w.raw(b",");
-        }
-        stream_accounts_transaction_entry(
-            w,
-            &mut resolver,
-            fetched,
-            row,
-            &mut signature_index,
-            config.rewards,
-        )
-        .await?;
-        if index & 0x3f == 0x3f || w.pending_bytes() >= JSON_STREAM_CHUNK_BYTES {
-            w.flush_chunk_async().await?;
-        }
-    }
-
-    w.raw(b"]}");
-    let detail = format!(
-        "accounts capacity={} slack={}",
-        w.capacity(),
-        w.capacity()
-            .saturating_sub(w.len().saturating_sub(start_len))
-    );
-    source.record_elapsed(
-        "render_streamed_get_block",
-        started,
-        w.len().saturating_sub(start_len) as u64,
-        detail,
-        None,
-    );
-    Ok(())
-}
-
-fn full_json_capacity_hint(
-    fetched: &FetchedHotBlock,
-    full_access: &ArchiveV2BlockAccessBlob,
-) -> usize {
+fn full_json_capacity_hint(fetched: &FetchedHotBlock, full_access: &FullAccessData) -> usize {
     fetched
         .decoded_len
         .saturating_mul(7)
@@ -5457,12 +4441,14 @@ fn full_json_capacity_hint(
         .saturating_add(4096)
 }
 
-async fn stream_get_block_lite_value(
+async fn stream_get_block_lite_value_into(
     source: &WorkerSource,
     fetched: &FetchedHotBlock,
     config: GetBlockConfig,
-) -> std::result::Result<Vec<u8>, String> {
+    w: &mut JsonByteWriter,
+) -> std::result::Result<(), String> {
     let started = now_ms();
+    let start_len = w.len();
     let full_access = fetched
         .access
         .as_ref()
@@ -5472,18 +4458,13 @@ async fn stream_get_block_lite_value(
         .access
         .as_ref()
         .ok_or_else(|| "streamed lite block route requires block access".to_string())?;
-    let estimated = fetched
-        .decoded_len
-        .saturating_add(full_access.signatures.len().saturating_mul(2))
-        .saturating_add(4096);
-    let mut w = JsonByteWriter::with_capacity(estimated);
     let mut resolver = Resolver::new(source, Some(full_access));
 
-    write_block_header_fields(&mut w, fetched, access);
+    write_block_header_fields(w, fetched, access);
     if config.rewards {
         w.raw(b",\"rewards\":");
-        stream_rewards_value(&mut w, &mut resolver, fetched.block.header.rewards.as_ref()).await?;
-        stream_reward_partitions(&mut w, fetched.block.header.rewards.as_ref());
+        stream_rewards_value(w, &mut resolver, fetched.block.header.rewards.as_ref()).await?;
+        stream_reward_partitions(w, fetched.block.header.rewards.as_ref());
     }
     w.raw(b",\"transactions\":[");
 
@@ -5492,20 +4473,22 @@ async fn stream_get_block_lite_value(
         if index > 0 {
             w.raw(b",");
         }
-        stream_lite_transaction_entry(&mut w, &mut resolver, fetched, row, &mut signature_index)
+        stream_lite_transaction_entry(w, &mut resolver, fetched, &row, &mut signature_index)
             .await?;
+        if index & 0x3f == 0x3f || w.pending_bytes() >= JSON_STREAM_CHUNK_BYTES {
+            w.flush_chunk_async().await?;
+        }
     }
 
     w.raw(b"]}");
-    let out = w.into_inner();
     source.record_elapsed(
         "render_streamed_route_block",
         started,
-        out.len() as u64,
+        w.len().saturating_sub(start_len) as u64,
         "lite",
         None,
     );
-    Ok(out)
+    Ok(())
 }
 
 fn write_block_header_fields(
@@ -5523,35 +4506,6 @@ fn write_block_header_fields(
     w.option_i64(rpc_block_time(fetched.block.header.block_time));
     w.raw(b",\"blockHeight\":");
     w.option_u64(fetched.block.header.block_height);
-}
-
-async fn stream_full_transaction_entry(
-    w: &mut JsonByteWriter,
-    resolver: &mut Resolver<'_>,
-    fetched: &FetchedHotBlock,
-    row: &ArchiveV2HotTxRow,
-    signature_index: &mut usize,
-    include_rewards: bool,
-) -> std::result::Result<(), String> {
-    let mut message = decode_message(&fetched.block, row, fetched.message_schema)?;
-    vote_proof::resolve_message(
-        &mut message,
-        resolver,
-        transaction_signature_bytes(fetched, row, *signature_index)?,
-    )
-    .await?;
-    let meta = decode_metadata(&fetched.block, row, fetched.metadata_schema)?;
-
-    w.raw(b"{\"transaction\":{\"signatures\":");
-    stream_transaction_signatures(w, fetched, row, signature_index)?;
-    w.raw(b",\"message\":");
-    stream_message_value(w, resolver, &message, false).await?;
-    w.raw(b"},\"meta\":");
-    stream_metadata_value(w, resolver, meta.as_ref(), include_rewards).await?;
-    w.raw(b",\"version\":");
-    stream_message_version_value(w, &message);
-    w.raw(b"}");
-    Ok(())
 }
 
 async fn stream_lite_transaction_entry(
@@ -5574,71 +4528,6 @@ async fn stream_lite_transaction_entry(
     w.raw(b",\"message\":");
     stream_message_value(w, resolver, &message, true).await?;
     w.raw(b"}}");
-    Ok(())
-}
-
-async fn stream_accounts_transaction_entry(
-    w: &mut JsonByteWriter,
-    resolver: &mut Resolver<'_>,
-    fetched: &FetchedHotBlock,
-    row: &ArchiveV2HotTxRow,
-    signature_index: &mut usize,
-    include_rewards: bool,
-) -> std::result::Result<(), String> {
-    let message = decode_account_message_lite(&fetched.block, row, fetched.message_schema)?;
-    let meta = decode_metadata(&fetched.block, row, fetched.metadata_schema)?;
-    let meta_lite = meta.as_ref().map(account_meta_lite_from_compact);
-
-    w.raw(b"{\"transaction\":");
-    stream_account_transaction_lite_value(
-        w,
-        resolver,
-        &message,
-        meta_lite.as_ref(),
-        fetched,
-        row,
-        signature_index,
-    )
-    .await?;
-    w.raw(b",\"meta\":");
-    stream_account_metadata_value(w, resolver, meta.as_ref(), include_rewards).await?;
-    w.raw(b",\"version\":");
-    stream_account_message_version_value(w, &message.version);
-    w.raw(b"}");
-    Ok(())
-}
-
-async fn stream_account_transaction_lite_value(
-    w: &mut JsonByteWriter,
-    resolver: &mut Resolver<'_>,
-    message: &AccountMessageLite,
-    meta: Option<&AccountMetaLite>,
-    fetched: &FetchedHotBlock,
-    row: &ArchiveV2HotTxRow,
-    signature_index: &mut usize,
-) -> std::result::Result<(), String> {
-    let (loaded_writable, loaded_readonly) = meta
-        .map(|meta| {
-            (
-                meta.loaded_writable_addresses.as_slice(),
-                meta.loaded_readonly_addresses.as_slice(),
-            )
-        })
-        .unwrap_or((&[], &[]));
-    w.raw(b"{\"accountKeys\":");
-    stream_account_key_objects_value(
-        resolver,
-        w,
-        message.header,
-        &message.account_keys,
-        &message.program_id_indices,
-        loaded_writable,
-        loaded_readonly,
-    )
-    .await?;
-    w.raw(b",\"signatures\":");
-    stream_transaction_signatures(w, fetched, row, signature_index)?;
-    w.raw(b"}");
     Ok(())
 }
 
@@ -5942,11 +4831,7 @@ async fn stream_instruction_array_value(
         w.raw(b",\"accounts\":");
         w.u8_array(&instruction.accounts);
         w.raw(b",\"data\":");
-        let data = instruction_data_base58(&instruction.data, Some(resolver))?;
-        // Instruction data is base58, so the string is already JSON-safe ASCII.
-        w.raw(b"\"");
-        w.raw(data.as_bytes());
-        w.raw(b"\"");
+        stream_instruction_data_base58(w, &instruction.data, Some(resolver))?;
         w.raw(b",\"stackHeight\":1}");
     }
     w.raw(b"]");
@@ -6018,44 +4903,15 @@ async fn stream_return_data_value(
 ) -> std::result::Result<(), String> {
     w.raw(b"{\"programId\":");
     stream_resolved_pubkey_value(w, resolver, return_data.program_id).await?;
-    w.raw(b",\"data\":[");
-    w.string(&BASE64.encode(&return_data.data))?;
-    w.raw(br#","base64"]}"#);
-    Ok(())
-}
-
-async fn stream_account_metadata_value(
-    w: &mut JsonByteWriter,
-    resolver: &mut Resolver<'_>,
-    meta: Option<&CompactMetaV1>,
-    include_rewards: bool,
-) -> std::result::Result<(), String> {
-    let Some(meta) = meta else {
-        w.raw(b"null");
-        return Ok(());
-    };
-
-    let decoded_err = meta.err.as_ref();
-
-    w.raw(b"{\"err\":");
-    stream_optional_transaction_error(w, decoded_err)?;
-    w.raw(b",\"status\":");
-    stream_transaction_status(w, decoded_err)?;
-    w.raw(b",\"fee\":");
-    w.u64(meta.fee);
-    w.raw(b",\"preBalances\":");
-    w.u64_array(&meta.pre_balances);
-    w.raw(b",\"postBalances\":");
-    w.u64_array(&meta.post_balances);
-    w.raw(b",\"preTokenBalances\":");
-    stream_token_balances_value(w, resolver, &meta.pre_token_balances, false).await?;
-    w.raw(b",\"postTokenBalances\":");
-    stream_token_balances_value(w, resolver, &meta.post_token_balances, false).await?;
-    if include_rewards {
-        w.raw(b",\"rewards\":");
-        stream_compact_rewards_value(w, resolver, &meta.rewards).await?;
+    w.raw(b",\"data\":[\"");
+    {
+        let mut encoder = base64::write::EncoderWriter::new(&mut *w, &BASE64);
+        encoder
+            .write_all(&return_data.data)
+            .and_then(|_| encoder.finish().map(|_| ()))
+            .map_err(|err| format!("encode returnData base64: {err}"))?;
     }
-    w.raw(b"}");
+    w.raw(br#"","base64"]}"#);
     Ok(())
 }
 
@@ -6471,10 +5327,7 @@ fn stream_inner_instructions_value(
             w.raw(b",\"accounts\":");
             w.u8_array(&instruction.accounts);
             w.raw(b",\"data\":");
-            let data = base58_bytes(&instruction.data);
-            w.raw(b"\"");
-            w.raw(data.as_bytes());
-            w.raw(b"\"");
+            w.quoted_base58_bytes(&instruction.data);
             w.raw(b",\"stackHeight\":");
             w.option_u64(instruction.stack_height.map(u64::from));
             w.raw(b"}");
@@ -6531,47 +5384,6 @@ async fn stream_compact_reward_value(
     Ok(())
 }
 
-fn stream_account_metadata_lite_value(
-    w: &mut JsonByteWriter,
-    meta: Option<&AccountMetaLite>,
-    include_rewards: bool,
-) -> std::result::Result<(), String> {
-    let Some(meta) = meta else {
-        w.raw(b"null");
-        return Ok(());
-    };
-
-    let decoded_err = meta.err.as_ref();
-
-    w.raw(b"{\"err\":");
-    stream_optional_transaction_error(w, decoded_err)?;
-    w.raw(b",\"status\":");
-    stream_transaction_status(w, decoded_err)?;
-    w.raw(b",\"fee\":");
-    w.u64(meta.fee);
-    w.raw(b",\"preBalances\":");
-    w.u64_array(&meta.pre_balances);
-    w.raw(b",\"postBalances\":");
-    w.u64_array(&meta.post_balances);
-    w.raw(b",\"preTokenBalances\":");
-    stream_token_balances_lite_value(w, meta.pre_token_balance_count);
-    w.raw(b",\"postTokenBalances\":");
-    stream_token_balances_lite_value(w, meta.post_token_balance_count);
-    if include_rewards {
-        w.raw(b",\"rewards\":null");
-    }
-    w.raw(b"}");
-    Ok(())
-}
-
-fn stream_token_balances_lite_value(w: &mut JsonByteWriter, count: usize) {
-    if count == 0 {
-        w.raw(b"null");
-    } else {
-        w.raw(b"[]");
-    }
-}
-
 async fn stream_rewards_value(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
@@ -6622,6 +5434,7 @@ fn stream_message_version_value(w: &mut JsonByteWriter, message: &ArchiveV2HotMe
     }
 }
 
+#[cfg(test)]
 fn stream_account_message_version_value(w: &mut JsonByteWriter, version: &AccountMessageVersion) {
     match version {
         AccountMessageVersion::Legacy => w.raw(br#""legacy""#),
@@ -6630,37 +5443,7 @@ fn stream_account_message_version_value(w: &mut JsonByteWriter, version: &Accoun
     }
 }
 
-async fn account_transactions_value(
-    resolver: &mut Resolver<'_>,
-    fetched: &FetchedHotBlock,
-    include_rewards: bool,
-) -> std::result::Result<Value, String> {
-    let started = now_ms();
-    let signatures = resolver.read_block_signatures(&fetched.row).await?;
-    let mut signature_index = 0usize;
-    let mut out = Vec::with_capacity(fetched.block.tx_rows.len());
-    for row in &fetched.block.tx_rows {
-        let tx_signatures =
-            take_signatures(&signatures, &mut signature_index, row.signature_count)?;
-        let message = decode_account_message_lite(&fetched.block, row, fetched.message_schema)?;
-        let meta = decode_metadata(&fetched.block, row, fetched.metadata_schema)?;
-        let meta_lite = meta.as_ref().map(account_meta_lite_from_compact);
-        out.push(json!({
-            "transaction": account_transaction_lite_value(resolver, &message, meta_lite.as_ref(), tx_signatures).await?,
-            "meta": account_metadata_value(resolver, meta.as_ref(), include_rewards).await?,
-            "version": message.version.value(),
-        }));
-    }
-    resolver.source.record_elapsed(
-        "render_transactions",
-        started,
-        0,
-        "account_transactions",
-        None,
-    );
-    Ok(Value::Array(out))
-}
-
+#[cfg(test)]
 struct AccountMessageLite {
     header: blockzilla_compact::CompactMessageHeader,
     account_keys: Vec<CompactPubkey>,
@@ -6668,6 +5451,7 @@ struct AccountMessageLite {
     version: AccountMessageVersion,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 enum AccountMessageVersion {
     Legacy,
@@ -6675,6 +5459,7 @@ enum AccountMessageVersion {
     V1,
 }
 
+#[cfg(test)]
 impl AccountMessageVersion {
     fn value(&self) -> Value {
         match self {
@@ -6685,244 +5470,16 @@ impl AccountMessageVersion {
     }
 }
 
-struct AccountMetaLite {
-    err: Option<StoredTransactionError>,
-    fee: u64,
-    pre_balances: Vec<u64>,
-    post_balances: Vec<u64>,
-    pre_token_balance_count: usize,
-    post_token_balance_count: usize,
-    loaded_writable_addresses: Vec<CompactPubkey>,
-    loaded_readonly_addresses: Vec<CompactPubkey>,
-}
-
-fn account_meta_lite_from_compact(meta: &CompactMetaV1) -> AccountMetaLite {
-    AccountMetaLite {
-        err: meta.err.clone(),
-        fee: meta.fee,
-        pre_balances: meta.pre_balances.clone(),
-        post_balances: meta.post_balances.clone(),
-        pre_token_balance_count: meta.pre_token_balances.len(),
-        post_token_balance_count: meta.post_token_balances.len(),
-        loaded_writable_addresses: meta.loaded_writable_addresses.clone(),
-        loaded_readonly_addresses: meta.loaded_readonly_addresses.clone(),
-    }
-}
-
-async fn transactions_value(
-    resolver: &mut Resolver<'_>,
-    fetched: &FetchedHotBlock,
-    lite: bool,
-    include_meta: bool,
-) -> std::result::Result<Value, String> {
-    let started = now_ms();
-    let signatures = resolver.read_block_signatures(&fetched.row).await?;
-    let mut signature_index = 0usize;
-    let mut out = Vec::with_capacity(fetched.block.tx_rows.len());
-    for row in &fetched.block.tx_rows {
-        let tx_signatures =
-            take_signatures(&signatures, &mut signature_index, row.signature_count)?;
-        let mut message = decode_message(&fetched.block, row, fetched.message_schema)?;
-        vote_proof::resolve_message(
-            &mut message,
-            resolver,
-            transaction_signature_bytes(
-                fetched,
-                row,
-                signature_index - usize::from(row.signature_count),
-            )?,
-        )
-        .await?;
-        let transaction =
-            transaction_value(resolver, &message, tx_signatures, !include_meta).await?;
-        if lite {
-            out.push(json!({ "transaction": transaction }));
-            continue;
-        }
-        let meta = if include_meta {
-            decode_metadata(&fetched.block, row, fetched.metadata_schema)?
-        } else {
-            None
-        };
-        out.push(json!({
-            "transaction": transaction,
-            "meta": metadata_value(resolver, meta.as_ref()).await?,
-            "version": message_version_value(&message),
-        }));
-    }
-    resolver
-        .source
-        .record_elapsed("render_transactions", started, 0, "transactions", None);
-    Ok(Value::Array(out))
-}
-
-async fn account_transaction_value(
-    resolver: &mut Resolver<'_>,
-    message: &ArchiveV2HotMessagePayload,
-    meta: Option<&CompactMetaV1>,
-    signatures: Vec<String>,
-) -> std::result::Result<Value, String> {
-    let account_keys = match message {
-        ArchiveV2HotMessagePayload::Legacy(message) => {
-            let program_id_indices = message_program_id_indices(&message.instructions);
-            let (loaded_writable, loaded_readonly) = meta
-                .map(|meta| {
-                    (
-                        meta.loaded_writable_addresses.as_slice(),
-                        meta.loaded_readonly_addresses.as_slice(),
-                    )
-                })
-                .unwrap_or((&[], &[]));
-            account_key_objects_value(
-                resolver,
-                message.header,
-                &message.account_keys,
-                &program_id_indices,
-                loaded_writable,
-                loaded_readonly,
-            )
-            .await?
-        }
-        ArchiveV2HotMessagePayload::V0(message) => {
-            let program_id_indices = message_program_id_indices(&message.instructions);
-            let (loaded_writable, loaded_readonly) = meta
-                .map(|meta| {
-                    (
-                        meta.loaded_writable_addresses.as_slice(),
-                        meta.loaded_readonly_addresses.as_slice(),
-                    )
-                })
-                .unwrap_or((&[], &[]));
-            account_key_objects_value(
-                resolver,
-                message.header,
-                &message.account_keys,
-                &program_id_indices,
-                loaded_writable,
-                loaded_readonly,
-            )
-            .await?
-        }
-        ArchiveV2HotMessagePayload::V1(message) => {
-            let program_id_indices = message_program_id_indices(&message.instructions);
-            account_key_objects_value(
-                resolver,
-                message.header,
-                &message.account_keys,
-                &program_id_indices,
-                &[],
-                &[],
-            )
-            .await?
-        }
-    };
-    Ok(json!({
-        "accountKeys": account_keys,
-        "signatures": signatures,
-    }))
-}
-
-async fn account_transaction_lite_value(
-    resolver: &mut Resolver<'_>,
-    message: &AccountMessageLite,
-    meta: Option<&AccountMetaLite>,
-    signatures: Vec<String>,
-) -> std::result::Result<Value, String> {
-    let (loaded_writable, loaded_readonly) = meta
-        .map(|meta| {
-            (
-                meta.loaded_writable_addresses.as_slice(),
-                meta.loaded_readonly_addresses.as_slice(),
-            )
-        })
-        .unwrap_or((&[], &[]));
-    Ok(json!({
-        "accountKeys": account_key_objects_value(
-            resolver,
-            message.header,
-            &message.account_keys,
-            &message.program_id_indices,
-            loaded_writable,
-            loaded_readonly,
-        ).await?,
-        "signatures": signatures,
-    }))
-}
-
-fn take_signatures(
-    signatures: &[String],
-    index: &mut usize,
-    count: u8,
-) -> std::result::Result<Vec<String>, String> {
-    let start = *index;
-    let end = start
-        .checked_add(usize::from(count))
-        .ok_or_else(|| "signature index overflow".to_string())?;
-    let values = signatures
-        .get(start..end)
-        .ok_or_else(|| "signature sidecar ended before block row signatures".to_string())?
-        .to_vec();
-    *index = end;
-    Ok(values)
-}
-
-async fn signatures_value(
-    resolver: &Resolver<'_>,
-    fetched: &FetchedHotBlock,
-) -> std::result::Result<Value, String> {
-    let started = now_ms();
-    if let Some(access) = fetched.access.as_ref() {
-        let mut signature_index = 0usize;
-        let mut out = Vec::with_capacity(fetched.block.tx_rows.len());
-        for row in &fetched.block.tx_rows {
-            if row.signature_count > 0 {
-                let start = signature_index
-                    .checked_mul(SIGNATURE_BYTES as usize)
-                    .ok_or_else(|| "signature byte offset overflow".to_string())?;
-                let end = start
-                    .checked_add(SIGNATURE_BYTES as usize)
-                    .ok_or_else(|| "signature byte end overflow".to_string())?;
-                let signature = access.signatures().get(start..end).ok_or_else(|| {
-                    "signature sidecar ended before first transaction signature".to_string()
-                })?;
-                out.push(Value::String(base58_64(
-                    signature.try_into().expect("checked signature len"),
-                )));
-            }
-            signature_index = signature_index
-                .checked_add(usize::from(row.signature_count))
-                .ok_or_else(|| "signature index overflow".to_string())?;
-        }
-        resolver
-            .source
-            .record_elapsed("render_signatures", started, 0, "signatures", None);
-        return Ok(Value::Array(out));
-    }
-
-    let signatures = resolver.read_block_signatures(&fetched.row).await?;
-    let mut index = 0usize;
-    let mut out = Vec::with_capacity(fetched.block.tx_rows.len());
-    for row in &fetched.block.tx_rows {
-        if row.signature_count == 0 {
-            continue;
-        }
-        let signature = signatures
-            .get(index)
-            .ok_or_else(|| {
-                "signature sidecar ended before first transaction signature".to_string()
-            })?
-            .clone();
-        out.push(Value::String(signature));
-        index += usize::from(row.signature_count);
-    }
-    resolver
-        .source
-        .record_elapsed("render_signatures", started, 0, "signatures", None);
-    Ok(Value::Array(out))
-}
-
 fn decode_message(
-    block: &ArchiveV2HotBlockBlob,
+    block: &HotBlockData,
+    row: &ArchiveV2HotTxRow,
+    schema: MessageSchema,
+) -> std::result::Result<ArchiveV2HotMessagePayload, String> {
+    decode_message_bytes(&block.message_bytes, row, schema)
+}
+
+fn decode_message_bytes(
+    message_bytes: &[u8],
     row: &ArchiveV2HotTxRow,
     schema: MessageSchema,
 ) -> std::result::Result<ArchiveV2HotMessagePayload, String> {
@@ -6933,7 +5490,7 @@ fn decode_message(
         ));
     }
     let bytes = region_slice(
-        &block.message_bytes,
+        message_bytes,
         row.message_offset,
         row.message_len,
         "message",
@@ -6944,7 +5501,15 @@ fn decode_message(
 }
 
 fn decode_metadata(
-    block: &ArchiveV2HotBlockBlob,
+    block: &HotBlockData,
+    row: &ArchiveV2HotTxRow,
+    schema: MetadataSchema,
+) -> std::result::Result<Option<CompactMetaV1>, String> {
+    decode_metadata_bytes(&block.metadata_bytes, row, schema)
+}
+
+fn decode_metadata_bytes(
+    metadata_bytes: &[u8],
     row: &ArchiveV2HotTxRow,
     schema: MetadataSchema,
 ) -> std::result::Result<Option<CompactMetaV1>, String> {
@@ -6958,7 +5523,7 @@ fn decode_metadata(
         ));
     }
     let bytes = region_slice(
-        &block.metadata_bytes,
+        metadata_bytes,
         row.metadata_offset,
         row.metadata_len,
         "metadata",
@@ -6969,36 +5534,7 @@ fn decode_metadata(
         .map_err(|err| format!("decode metadata tx_index {}: {err}", row.tx_index))
 }
 
-fn decode_account_message_lite(
-    block: &ArchiveV2HotBlockBlob,
-    row: &ArchiveV2HotTxRow,
-    schema: MessageSchema,
-) -> std::result::Result<AccountMessageLite, String> {
-    let message = decode_message(block, row, schema)?;
-    let version = match &message {
-        ArchiveV2HotMessagePayload::Legacy(_) => AccountMessageVersion::Legacy,
-        ArchiveV2HotMessagePayload::V0(_) => AccountMessageVersion::V0,
-        ArchiveV2HotMessagePayload::V1(_) => AccountMessageVersion::V1,
-    };
-    let (header, account_keys, instructions) = match message {
-        ArchiveV2HotMessagePayload::Legacy(message) => {
-            (message.header, message.account_keys, message.instructions)
-        }
-        ArchiveV2HotMessagePayload::V0(message) => {
-            (message.header, message.account_keys, message.instructions)
-        }
-        ArchiveV2HotMessagePayload::V1(message) => {
-            (message.header, message.account_keys, message.instructions)
-        }
-    };
-    Ok(AccountMessageLite {
-        header,
-        account_keys,
-        program_id_indices: message_program_id_indices(&instructions),
-        version,
-    })
-}
-
+#[cfg(test)]
 fn decode_account_message_lite_bytes(
     bytes: &[u8],
     tx_index: u32,
@@ -7065,420 +5601,11 @@ fn decode_account_message_lite_bytes(
     })
 }
 
-fn decode_account_metadata_lite(
-    block: &ArchiveV2HotBlockBlob,
-    row: &ArchiveV2HotTxRow,
-) -> std::result::Result<Option<AccountMetaLite>, String> {
-    if row.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0 || row.metadata_len == 0 {
-        return Ok(None);
-    }
-    if row.flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK != 0 {
-        return Ok(None);
-    }
-    let bytes = region_slice(
-        &block.metadata_bytes,
-        row.metadata_offset,
-        row.metadata_len,
-        "metadata",
-        row.tx_index,
-    )?;
-    decode_account_metadata_lite_bytes(bytes)
-        .map(Some)
-        .map_err(|err| format!("decode accounts metadata tx_index {}: {err}", row.tx_index))
-}
-
-fn decode_account_metadata_lite_bytes(
-    bytes: &[u8],
-) -> std::result::Result<AccountMetaLite, String> {
-    let mut reader = bytes;
-    let err = read_wincode_value(&mut reader)?;
-    let fee = read_wincode_value(&mut reader)?;
-    let pre_balances = read_wincode_value(&mut reader)?;
-    let post_balances = read_wincode_value(&mut reader)?;
-    skip_option_inner_instructions(&mut reader)?;
-    skip_option_log_stream(&mut reader)?;
-    let pre_token_balance_count = skip_token_balances(&mut reader)?;
-    let post_token_balance_count = skip_token_balances(&mut reader)?;
-    skip_rewards(&mut reader)?;
-    let loaded_writable_addresses = read_wincode_value(&mut reader)?;
-    let loaded_readonly_addresses = read_wincode_value(&mut reader)?;
-    skip_option_return_data(&mut reader)?;
-    skip_option_u64(&mut reader)?;
-    skip_option_u64(&mut reader)?;
-    Ok(AccountMetaLite {
-        err,
-        fee,
-        pre_balances,
-        post_balances,
-        pre_token_balance_count,
-        post_token_balance_count,
-        loaded_writable_addresses,
-        loaded_readonly_addresses,
-    })
-}
-
 fn read_wincode_value<'de, T>(reader: &mut impl Reader<'de>) -> std::result::Result<T, String>
 where
     T: SchemaRead<'de, WincodeLeb128Config, Dst = T>,
 {
     T::get(reader.by_ref()).map_err(|err| err.to_string())
-}
-
-fn read_wincode_len<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<usize, String> {
-    let len: u64 = read_wincode_value(reader)?;
-    usize::try_from(len).map_err(|_| "wincode length does not fit usize".to_string())
-}
-
-fn skip_raw_bytes<'de>(
-    reader: &mut impl Reader<'de>,
-    len: usize,
-) -> std::result::Result<(), String> {
-    reader
-        .take_scoped(len)
-        .map(|_| ())
-        .map_err(|err| err.to_string())
-}
-
-fn read_option_tag<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<u8, String> {
-    let tag: u8 = read_wincode_value(reader)?;
-    match tag {
-        0 | 1 => Ok(tag),
-        _ => Err(format!("invalid option tag {tag}")),
-    }
-}
-
-fn skip_option_u8<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<(), String> {
-    if read_option_tag(reader)? == 1 {
-        let _: u8 = read_wincode_value(reader)?;
-    }
-    Ok(())
-}
-
-fn skip_option_u32<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<(), String> {
-    if read_option_tag(reader)? == 1 {
-        let _: u32 = read_wincode_value(reader)?;
-    }
-    Ok(())
-}
-
-fn skip_option_u64<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<(), String> {
-    if read_option_tag(reader)? == 1 {
-        let _: u64 = read_wincode_value(reader)?;
-    }
-    Ok(())
-}
-
-fn skip_byte_vec<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<(), String> {
-    let len = read_wincode_len(reader)?;
-    skip_raw_bytes(reader, len)
-}
-
-fn skip_u32_vec<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<(), String> {
-    let len = read_wincode_len(reader)?;
-    for _ in 0..len {
-        let _: u32 = read_wincode_value(reader)?;
-    }
-    Ok(())
-}
-
-fn skip_option_inner_instructions<'de>(
-    reader: &mut impl Reader<'de>,
-) -> std::result::Result<(), String> {
-    if read_option_tag(reader)? == 1 {
-        let len = read_wincode_len(reader)?;
-        for _ in 0..len {
-            skip_inner_instructions(reader)?;
-        }
-    }
-    Ok(())
-}
-
-fn skip_inner_instructions<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<(), String> {
-    let _: u32 = read_wincode_value(reader)?;
-    let len = read_wincode_len(reader)?;
-    for _ in 0..len {
-        let _: u32 = read_wincode_value(reader)?;
-        skip_byte_vec(reader)?;
-        skip_byte_vec(reader)?;
-        skip_option_u32(reader)?;
-    }
-    Ok(())
-}
-
-fn skip_option_log_stream<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<(), String> {
-    if read_option_tag(reader)? == 1 {
-        skip_log_events(reader)?;
-        skip_string_table(reader)?;
-        skip_data_table(reader)?;
-    }
-    Ok(())
-}
-
-fn skip_log_events<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<(), String> {
-    let len = read_wincode_len(reader)?;
-    for _ in 0..len {
-        let _: blockzilla_compact::LogEvent = read_wincode_value(reader)?;
-    }
-    Ok(())
-}
-
-fn skip_string_table<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<(), String> {
-    skip_u32_vec(reader)?;
-    skip_byte_vec(reader)
-}
-
-fn skip_data_table<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<(), String> {
-    let arrays_len = read_wincode_len(reader)?;
-    for _ in 0..arrays_len {
-        let _: u32 = read_wincode_value(reader)?;
-    }
-    skip_u32_vec(reader)?;
-    skip_byte_vec(reader)
-}
-
-fn skip_token_balances<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<usize, String> {
-    let len = read_wincode_len(reader)?;
-    for _ in 0..len {
-        let _: u32 = read_wincode_value(reader)?;
-        skip_option_compact_pubkey(reader)?;
-        skip_option_compact_pubkey(reader)?;
-        skip_option_compact_pubkey(reader)?;
-        let _: u64 = read_wincode_value(reader)?;
-        let _: u8 = read_wincode_value(reader)?;
-    }
-    Ok(len)
-}
-
-fn skip_rewards<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<(), String> {
-    let len = read_wincode_len(reader)?;
-    for _ in 0..len {
-        skip_compact_pubkey(reader)?;
-        let _: i64 = read_wincode_value(reader)?;
-        let _: u64 = read_wincode_value(reader)?;
-        let _: i32 = read_wincode_value(reader)?;
-        skip_option_u8(reader)?;
-    }
-    Ok(())
-}
-
-fn skip_option_return_data<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<(), String> {
-    if read_option_tag(reader)? == 1 {
-        skip_compact_pubkey(reader)?;
-        skip_byte_vec(reader)?;
-    }
-    Ok(())
-}
-
-fn skip_option_compact_pubkey<'de>(
-    reader: &mut impl Reader<'de>,
-) -> std::result::Result<(), String> {
-    if read_option_tag(reader)? == 1 {
-        skip_compact_pubkey(reader)?;
-    }
-    Ok(())
-}
-
-fn skip_compact_pubkey<'de>(reader: &mut impl Reader<'de>) -> std::result::Result<(), String> {
-    let id: u32 = read_wincode_value(reader)?;
-    if id == CompactPubkey::RAW_SENTINEL {
-        skip_raw_bytes(reader, 32)?;
-    }
-    Ok(())
-}
-
-async fn transaction_value(
-    resolver: &mut Resolver<'_>,
-    message: &ArchiveV2HotMessagePayload,
-    signatures: Vec<String>,
-    account_objects: bool,
-) -> std::result::Result<Value, String> {
-    Ok(json!({
-        "signatures": signatures,
-        "message": message_value(resolver, message, account_objects).await?,
-    }))
-}
-
-async fn message_value(
-    resolver: &mut Resolver<'_>,
-    message: &ArchiveV2HotMessagePayload,
-    account_objects: bool,
-) -> std::result::Result<Value, String> {
-    match message {
-        ArchiveV2HotMessagePayload::Legacy(message) => {
-            message_fields_value(
-                resolver,
-                message.header,
-                &message.account_keys,
-                &message.recent_blockhash,
-                &message.instructions,
-                None,
-                account_objects,
-                None,
-            )
-            .await
-        }
-        ArchiveV2HotMessagePayload::V0(message) => {
-            message_fields_value(
-                resolver,
-                message.header,
-                &message.account_keys,
-                &message.recent_blockhash,
-                &message.instructions,
-                Some(&message.address_table_lookups),
-                account_objects,
-                None,
-            )
-            .await
-        }
-        ArchiveV2HotMessagePayload::V1(message) => {
-            message_fields_value(
-                resolver,
-                message.header,
-                &message.account_keys,
-                &message.recent_blockhash,
-                &message.instructions,
-                None,
-                account_objects,
-                Some(&message.config),
-            )
-            .await
-        }
-    }
-}
-
-async fn message_fields_value(
-    resolver: &mut Resolver<'_>,
-    header: blockzilla_compact::CompactMessageHeader,
-    account_keys: &[CompactPubkey],
-    recent_blockhash: &OwnedCompactRecentBlockhash,
-    instructions: &[blockzilla_archive_v2::ArchiveV2HotInstruction],
-    address_table_lookups: Option<&[OwnedCompactAddressTableLookup]>,
-    account_objects: bool,
-    transaction_config: Option<&CompactTransactionConfig>,
-) -> std::result::Result<Value, String> {
-    let keys_value = if account_objects {
-        let program_id_indices = message_program_id_indices(instructions);
-        account_key_objects_value(
-            resolver,
-            header,
-            account_keys,
-            &program_id_indices,
-            &[],
-            &[],
-        )
-        .await?
-    } else {
-        compact_pubkey_array_value(resolver, account_keys).await?
-    };
-    let mut out = Map::new();
-    out.insert("accountKeys".to_string(), keys_value);
-    out.insert(
-        "instructions".to_string(),
-        instruction_array_value(instructions, Some(resolver))?,
-    );
-    out.insert(
-        "recentBlockhash".to_string(),
-        Value::String(resolver.resolve_recent_blockhash(recent_blockhash).await?),
-    );
-    out.insert(
-        "header".to_string(),
-        json!({
-            "numRequiredSignatures": header.num_required_signatures,
-            "numReadonlySignedAccounts": header.num_readonly_signed_accounts,
-            "numReadonlyUnsignedAccounts": header.num_readonly_unsigned_accounts,
-        }),
-    );
-    if let Some(lookups) = address_table_lookups {
-        let mut items = Vec::with_capacity(lookups.len());
-        for lookup in lookups {
-            items.push(json!({
-                "accountKey": resolver.resolve_pubkey(lookup.account_key).await?,
-                "writableIndexes": lookup.writable_indexes,
-                "readonlyIndexes": lookup.readonly_indexes,
-            }));
-        }
-        out.insert("addressTableLookups".to_string(), Value::Array(items));
-    }
-    if let Some(config) = transaction_config {
-        out.insert("transactionConfig".into(), transaction_config_value(config));
-    }
-    Ok(Value::Object(out))
-}
-
-async fn compact_pubkey_array_value(
-    resolver: &mut Resolver<'_>,
-    keys: &[CompactPubkey],
-) -> std::result::Result<Value, String> {
-    let mut out = Vec::with_capacity(keys.len());
-    for key in keys {
-        out.push(Value::String(resolver.resolve_pubkey(*key).await?));
-    }
-    Ok(Value::Array(out))
-}
-
-async fn account_key_objects_value(
-    resolver: &mut Resolver<'_>,
-    header: blockzilla_compact::CompactMessageHeader,
-    keys: &[CompactPubkey],
-    program_id_indices: &[u8],
-    loaded_writable_addresses: &[CompactPubkey],
-    loaded_readonly_addresses: &[CompactPubkey],
-) -> std::result::Result<Value, String> {
-    let required_signatures = header.num_required_signatures as usize;
-    let readonly_signed = header.num_readonly_signed_accounts as usize;
-    let readonly_unsigned = header.num_readonly_unsigned_accounts as usize;
-    let signed_writable = required_signatures.saturating_sub(readonly_signed);
-    let unsigned_writable_end = keys.len().saturating_sub(readonly_unsigned);
-    let mut out = Vec::new();
-    for (index, key) in keys.iter().enumerate() {
-        let signer = index < required_signatures;
-        let header_writable = if signer {
-            index < signed_writable
-        } else {
-            index < unsigned_writable_end
-        };
-        let writable = header_writable
-            && u8::try_from(index)
-                .ok()
-                .is_none_or(|index| !program_id_indices.contains(&index));
-        let pubkey = resolver.resolve_pubkey(*key).await?;
-        let writable = writable && !is_reserved_readonly_account(&pubkey);
-        out.push(json!({
-            "pubkey": pubkey,
-            "signer": signer,
-            "source": "transaction",
-            "writable": writable,
-        }));
-    }
-    for key in loaded_writable_addresses {
-        out.push(json!({
-            "pubkey": resolver.resolve_pubkey(*key).await?,
-            "signer": false,
-            "source": "lookupTable",
-            "writable": true,
-        }));
-    }
-    for key in loaded_readonly_addresses {
-        out.push(json!({
-            "pubkey": resolver.resolve_pubkey(*key).await?,
-            "signer": false,
-            "source": "lookupTable",
-            "writable": false,
-        }));
-    }
-    Ok(Value::Array(out))
-}
-
-fn message_program_id_indices(
-    instructions: &[blockzilla_archive_v2::ArchiveV2HotInstruction],
-) -> Vec<u8> {
-    let mut indices = instructions
-        .iter()
-        .map(|instruction| instruction.program_id_index)
-        .collect::<Vec<_>>();
-    indices.sort_unstable();
-    indices.dedup();
-    indices
 }
 
 fn is_reserved_readonly_account(pubkey: &str) -> bool {
@@ -7499,66 +5626,67 @@ fn is_reserved_readonly_account(pubkey: &str) -> bool {
     )
 }
 
-fn instruction_array_value(
-    instructions: &[blockzilla_archive_v2::ArchiveV2HotInstruction],
-    resolver: Option<&Resolver<'_>>,
-) -> std::result::Result<Value, String> {
-    Ok(Value::Array(
-        instructions
-            .iter()
-            .map(|instruction| {
-                Ok(json!({
-                    "programIdIndex": instruction.program_id_index,
-                    "accounts": instruction.accounts,
-                    "data": instruction_data_base58(&instruction.data, resolver)?,
-                    "stackHeight": 1,
-                }))
-            })
-            .collect::<std::result::Result<Vec<_>, String>>()?,
-    ))
-}
-
-fn instruction_data_base58(
+fn stream_instruction_data_base58(
+    w: &mut JsonByteWriter,
     data: &ArchiveV2HotInstructionData,
     resolver: Option<&Resolver<'_>>,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<(), String> {
     match data {
         ArchiveV2HotInstructionData::Raw(bytes)
         | ArchiveV2HotInstructionData::UnknownSystem(bytes)
-        | ArchiveV2HotInstructionData::UnknownVote(bytes) => Ok(base58_bytes(bytes)),
+        | ArchiveV2HotInstructionData::UnknownVote(bytes) => {
+            w.quoted_base58_bytes(bytes);
+            Ok(())
+        }
         ArchiveV2HotInstructionData::ComputeBudget(value) => {
-            let mut out = Vec::new();
-            match value {
-                blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::Unused => out.push(0),
-                blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::RequestHeapFrame(bytes) => {
-                    out.push(1);
-                    out.extend_from_slice(&bytes.to_le_bytes());
+            let mut buf = [0u8; 9];
+            let len = match value {
+                blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::Unused => {
+                    buf[0] = 0;
+                    1
                 }
-                blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::SetComputeUnitLimit(units) => {
-                    out.push(2);
-                    out.extend_from_slice(&units.to_le_bytes());
+                blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::RequestHeapFrame(
+                    bytes,
+                ) => {
+                    buf[0] = 1;
+                    buf[1..5].copy_from_slice(&bytes.to_le_bytes());
+                    5
                 }
-                blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(price) => {
-                    out.push(3);
-                    out.extend_from_slice(&price.to_le_bytes());
+                blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::SetComputeUnitLimit(
+                    units,
+                ) => {
+                    buf[0] = 2;
+                    buf[1..5].copy_from_slice(&units.to_le_bytes());
+                    5
                 }
-                blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::SetLoadedAccountsDataSizeLimit(bytes) => {
-                    out.push(4);
-                    out.extend_from_slice(&bytes.to_le_bytes());
+                blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(
+                    price,
+                ) => {
+                    buf[0] = 3;
+                    buf[1..9].copy_from_slice(&price.to_le_bytes());
+                    9
                 }
-            }
-            Ok(base58_bytes(&out))
+                blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::SetLoadedAccountsDataSizeLimit(
+                    bytes,
+                ) => {
+                    buf[0] = 4;
+                    buf[1..5].copy_from_slice(&bytes.to_le_bytes());
+                    5
+                }
+            };
+            w.quoted_base58_bytes(&buf[..len]);
+            Ok(())
         }
         ArchiveV2HotInstructionData::System(value) => {
-            Ok(base58_bytes(&system_instruction_bytes(value)))
+            w.quoted_base58_bytes(&system_instruction_bytes(value));
+            Ok(())
         }
         ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(update) => {
             let resolver = resolver.ok_or_else(|| {
                 "compact vote instruction data requires block access vote hashes".to_string()
             })?;
-            Ok(base58_bytes(&vote_update_instruction_bytes(
-                12, update, resolver,
-            )?))
+            w.quoted_base58_bytes(&vote_update_instruction_bytes(12, update, resolver)?);
+            Ok(())
         }
         ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch {
             update,
@@ -7571,15 +5699,15 @@ fn instruction_data_base58(
             out.extend_from_slice(
                 &resolver.resolve_vote_hash_ref(*switch_proof_hash, VoteHashKind::Aux)?,
             );
-            Ok(base58_bytes(&out))
+            w.quoted_base58_bytes(&out);
+            Ok(())
         }
         ArchiveV2HotInstructionData::VoteTowerSync(tower) => {
             let resolver = resolver.ok_or_else(|| {
                 "compact vote instruction data requires block access vote hashes".to_string()
             })?;
-            Ok(base58_bytes(&vote_tower_sync_instruction_bytes(
-                14, tower, resolver,
-            )?))
+            w.quoted_base58_bytes(&vote_tower_sync_instruction_bytes(14, tower, resolver)?);
+            Ok(())
         }
         ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
             tower,
@@ -7592,7 +5720,8 @@ fn instruction_data_base58(
             out.extend_from_slice(
                 &resolver.resolve_vote_hash_ref(*switch_proof_hash, VoteHashKind::Aux)?,
             );
-            Ok(base58_bytes(&out))
+            w.quoted_base58_bytes(&out);
+            Ok(())
         }
     }
 }
@@ -7791,206 +5920,11 @@ fn push_system_seed(out: &mut Vec<u8>, seed: &str) {
     out.extend_from_slice(seed.as_bytes());
 }
 
-async fn metadata_value(
-    resolver: &mut Resolver<'_>,
-    meta: Option<&CompactMetaV1>,
-) -> std::result::Result<Value, String> {
-    let Some(meta) = meta else {
-        return Ok(Value::Null);
-    };
-    let err = transaction_error_value(meta.err.as_ref())?;
-    let status = if err.is_null() {
-        json!({ "Ok": null })
-    } else {
-        json!({ "Err": err.clone() })
-    };
-    let mut out = Map::new();
-    out.insert("err".to_string(), err);
-    out.insert("status".to_string(), status);
-    out.insert("fee".to_string(), Value::from(meta.fee));
-    out.insert("preBalances".to_string(), json!(meta.pre_balances));
-    out.insert("postBalances".to_string(), json!(meta.post_balances));
-    out.insert(
-        "preTokenBalances".to_string(),
-        token_balances_value(resolver, &meta.pre_token_balances, false).await?,
-    );
-    out.insert(
-        "postTokenBalances".to_string(),
-        token_balances_value(resolver, &meta.post_token_balances, false).await?,
-    );
-    out.insert(
-        "logMessages".to_string(),
-        log_messages_value(resolver, meta.logs.as_ref()).await?,
-    );
-    out.insert(
-        "innerInstructions".to_string(),
-        inner_instructions_value(meta.inner_instructions.as_deref()),
-    );
-    out.insert(
-        "loadedAddresses".to_string(),
-        json!({
-            "writable": compact_pubkey_array_value(resolver, &meta.loaded_writable_addresses).await?,
-            "readonly": compact_pubkey_array_value(resolver, &meta.loaded_readonly_addresses).await?,
-        }),
-    );
-    if let Some(return_data) = &meta.return_data {
-        out.insert(
-            "returnData".to_string(),
-            return_data_value(resolver, return_data).await?,
-        );
-    }
-    out.insert(
-        "rewards".to_string(),
-        compact_rewards_value(resolver, &meta.rewards).await?,
-    );
-    if let Some(value) = meta.compute_units_consumed {
-        out.insert("computeUnitsConsumed".to_string(), Value::from(value));
-    }
-    if let Some(value) = meta.cost_units {
-        out.insert("costUnits".to_string(), Value::from(value));
-    }
-    Ok(Value::Object(out))
-}
-
-async fn return_data_value(
-    resolver: &mut Resolver<'_>,
-    return_data: &CompactReturnData,
-) -> std::result::Result<Value, String> {
-    Ok(json!({
-        "programId": resolver.resolve_pubkey(return_data.program_id).await?,
-        "data": [BASE64.encode(&return_data.data), "base64".to_string()],
-    }))
-}
-
-async fn account_metadata_value(
-    resolver: &mut Resolver<'_>,
-    meta: Option<&CompactMetaV1>,
-    include_rewards: bool,
-) -> std::result::Result<Value, String> {
-    let Some(meta) = meta else {
-        return Ok(Value::Null);
-    };
-    let err = transaction_error_value(meta.err.as_ref())?;
-    let status = if err.is_null() {
-        json!({ "Ok": null })
-    } else {
-        json!({ "Err": err.clone() })
-    };
-    let mut out = Map::new();
-    out.insert("err".to_string(), err);
-    out.insert("status".to_string(), status);
-    out.insert("fee".to_string(), Value::from(meta.fee));
-    out.insert("preBalances".to_string(), json!(meta.pre_balances));
-    out.insert("postBalances".to_string(), json!(meta.post_balances));
-    out.insert(
-        "preTokenBalances".to_string(),
-        token_balances_value(resolver, &meta.pre_token_balances, false).await?,
-    );
-    out.insert(
-        "postTokenBalances".to_string(),
-        token_balances_value(resolver, &meta.post_token_balances, false).await?,
-    );
-    if include_rewards {
-        out.insert(
-            "rewards".to_string(),
-            compact_rewards_value(resolver, &meta.rewards).await?,
-        );
-    }
-    Ok(Value::Object(out))
-}
-
-fn account_metadata_lite_value(
-    meta: Option<&AccountMetaLite>,
-    include_rewards: bool,
-) -> std::result::Result<Value, String> {
-    let Some(meta) = meta else {
-        return Ok(Value::Null);
-    };
-    let err = transaction_error_value(meta.err.as_ref())?;
-    let status = if err.is_null() {
-        json!({ "Ok": null })
-    } else {
-        json!({ "Err": err.clone() })
-    };
-    let mut out = json!({
-        "err": err,
-        "status": status,
-        "fee": meta.fee,
-        "preBalances": meta.pre_balances,
-        "postBalances": meta.post_balances,
-        "preTokenBalances": token_balances_lite_value(meta.pre_token_balance_count),
-        "postTokenBalances": token_balances_lite_value(meta.post_token_balance_count),
-    });
-    if include_rewards && let Value::Object(map) = &mut out {
-        map.insert("rewards".to_string(), Value::Null);
-    }
-    Ok(out)
-}
-
-fn token_balances_lite_value(_count: usize) -> Value {
-    json!([])
-}
-
-async fn token_balances_value(
-    resolver: &mut Resolver<'_>,
-    balances: &[blockzilla_compact::CompactTokenBalance],
-    ui_amount_null: bool,
-) -> std::result::Result<Value, String> {
-    let mut out = Vec::with_capacity(balances.len());
-    for balance in balances {
-        out.push(token_balance_value(resolver, balance, ui_amount_null).await?);
-    }
-    Ok(Value::Array(out))
-}
-
-async fn token_balance_value(
-    resolver: &mut Resolver<'_>,
-    balance: &blockzilla_compact::CompactTokenBalance,
-    ui_amount_null: bool,
-) -> std::result::Result<Value, String> {
-    let mut out = Map::new();
-    out.insert(
-        "accountIndex".to_string(),
-        Value::from(u64::from(balance.account_index)),
-    );
-    if let Some(mint) = balance.mint {
-        out.insert(
-            "mint".to_string(),
-            Value::String(resolver.resolve_pubkey(mint).await?),
-        );
-    }
-    if let Some(owner) = balance.owner {
-        out.insert(
-            "owner".to_string(),
-            Value::String(resolver.resolve_pubkey(owner).await?),
-        );
-    }
-    if let Some(program_id) = balance.program_id {
-        out.insert(
-            "programId".to_string(),
-            Value::String(resolver.resolve_pubkey(program_id).await?),
-        );
-    }
-    out.insert(
-        "uiTokenAmount".to_string(),
-        ui_token_amount_value(balance.amount, balance.decimals, ui_amount_null),
-    );
-    Ok(Value::Object(out))
-}
-
-fn ui_token_amount_value(amount: u64, decimals: u8, _ui_amount_null: bool) -> Value {
-    json!({
-        "amount": amount.to_string(),
-        "decimals": decimals,
-        "uiAmount": if amount == 0 { Value::Null } else { json!(ui_amount_number(amount, decimals)) },
-        "uiAmountString": ui_amount_string(amount, decimals),
-    })
-}
-
 fn ui_amount_number(amount: u64, decimals: u8) -> f64 {
     (amount as f64) / 10f64.powi(i32::from(decimals))
 }
 
+#[cfg(test)]
 fn ui_amount_string(amount: u64, decimals: u8) -> String {
     if decimals == 0 {
         return amount.to_string();
@@ -8014,108 +5948,7 @@ fn ui_amount_string(amount: u64, decimals: u8) -> String {
     }
 }
 
-async fn log_messages_value(
-    resolver: &mut Resolver<'_>,
-    logs: Option<&CompactLogStream>,
-) -> std::result::Result<Value, String> {
-    let Some(logs) = logs else {
-        return Ok(Value::Null);
-    };
-    Ok(render_logs_with_resolver(resolver, logs)
-        .await
-        .map(Value::from)
-        .unwrap_or_else(|| Value::Array(Vec::new())))
-}
-
-fn inner_instructions_value(inner_instructions: Option<&[CompactInnerInstructions]>) -> Value {
-    let Some(inner_instructions) = inner_instructions else {
-        return Value::Null;
-    };
-    Value::Array(
-        inner_instructions
-            .iter()
-            .map(|group| {
-                json!({
-                    "index": group.index,
-                    "instructions": group.instructions.iter().map(inner_instruction_value).collect::<Vec<_>>(),
-                })
-            })
-            .collect(),
-    )
-}
-
-fn inner_instruction_value(instruction: &blockzilla_compact::CompactInnerInstruction) -> Value {
-    json!({
-        "programIdIndex": instruction.program_id_index,
-        "accounts": instruction.accounts,
-        "data": base58_bytes(&instruction.data),
-        "stackHeight": instruction.stack_height,
-    })
-}
-
-async fn compact_rewards_value(
-    resolver: &mut Resolver<'_>,
-    rewards: &[CompactReward],
-) -> std::result::Result<Value, String> {
-    if rewards.is_empty() {
-        return Ok(Value::Array(Vec::new()));
-    }
-    let mut out = Vec::with_capacity(rewards.len());
-    for reward in rewards {
-        out.push(compact_reward_value(resolver, reward).await?);
-    }
-    Ok(Value::Array(out))
-}
-
-async fn compact_reward_value(
-    resolver: &mut Resolver<'_>,
-    reward: &CompactReward,
-) -> std::result::Result<Value, String> {
-    Ok(json!({
-        "pubkey": resolver.resolve_pubkey(reward.pubkey).await?,
-        "lamports": reward.lamports,
-        "postBalance": reward.post_balance,
-        "rewardType": match reward.reward_type {
-            1 => Value::String("Fee".to_string()),
-            2 => Value::String("Rent".to_string()),
-            3 => Value::String("Staking".to_string()),
-            4 => Value::String("Voting".to_string()),
-            5 => Value::String("DeactivatedStake".to_string()),
-            6 => Value::String("VATDebit".to_string()),
-            _ => Value::Null,
-        },
-        "commission": reward.commission,
-    }))
-}
-
-async fn rewards_value(
-    resolver: &mut Resolver<'_>,
-    rewards: Option<&blockzilla_archive_v2::ArchiveV2HotRewards>,
-) -> std::result::Result<Value, String> {
-    let Some(rewards) = rewards else {
-        return Ok(Value::Null);
-    };
-    let mut out = Vec::with_capacity(rewards.decoded.len());
-    for reward in &rewards.decoded {
-        out.push(json!({
-            "pubkey": resolver.resolve_pubkey(reward.pubkey).await?,
-            "lamports": reward.lamports,
-            "postBalance": reward.post_balance,
-            "rewardType": match reward.reward_type {
-                1 => Value::String("Fee".to_string()),
-                2 => Value::String("Rent".to_string()),
-                3 => Value::String("Staking".to_string()),
-                4 => Value::String("Voting".to_string()),
-                5 => Value::String("DeactivatedStake".to_string()),
-                6 => Value::String("VATDebit".to_string()),
-                _ => Value::Null,
-            },
-            "commission": reward.commission,
-        }));
-    }
-    Ok(Value::Array(out))
-}
-
+#[cfg(test)]
 fn message_version_value(message: &ArchiveV2HotMessagePayload) -> Value {
     match message {
         ArchiveV2HotMessagePayload::Legacy(_) => Value::String("legacy".to_string()),
@@ -8125,13 +5958,12 @@ fn message_version_value(message: &ArchiveV2HotMessagePayload) -> Value {
 }
 
 struct Resolver<'a> {
-    source: &'a WorkerSource,
-    access: Option<&'a ArchiveV2BlockAccessBlob>,
+    access: Option<&'a FullAccessData>,
 }
 
 impl<'a> Resolver<'a> {
-    fn new(source: &'a WorkerSource, access: Option<&'a ArchiveV2BlockAccessBlob>) -> Self {
-        Self { source, access }
+    fn new(_source: &'a WorkerSource, access: Option<&'a FullAccessData>) -> Self {
+        Self { access }
     }
 
     async fn resolve_pubkey(&mut self, key: CompactPubkey) -> std::result::Result<String, String> {
@@ -8168,14 +6000,6 @@ impl<'a> Resolver<'a> {
             .map(|entry| entry.pubkey)
     }
 
-    async fn resolve_recent_blockhash(
-        &mut self,
-        value: &OwnedCompactRecentBlockhash,
-    ) -> std::result::Result<String, String> {
-        let bytes = self.resolve_recent_blockhash_bytes(value).await?;
-        Ok(base58_32(&bytes))
-    }
-
     async fn resolve_recent_blockhash_bytes(
         &mut self,
         value: &OwnedCompactRecentBlockhash,
@@ -8184,11 +6008,6 @@ impl<'a> Resolver<'a> {
             OwnedCompactRecentBlockhash::Id(id) => self.resolve_blockhash_id_bytes(*id).await,
             OwnedCompactRecentBlockhash::Nonce(bytes) => Ok(*bytes),
         }
-    }
-
-    async fn resolve_blockhash_id(&mut self, id: i32) -> std::result::Result<String, String> {
-        let bytes = self.resolve_blockhash_id_bytes(id).await?;
-        Ok(base58_32(&bytes))
     }
 
     async fn resolve_blockhash_id_bytes(
@@ -8225,11 +6044,18 @@ impl<'a> Resolver<'a> {
                         "block access is missing vote hash block id {block_id}; fallback is disabled"
                     ));
                 };
-                let Some(entry) = access
+                let entry = access
                     .vote_hashes
-                    .iter()
-                    .find(|entry| entry.block_id == block_id)
-                else {
+                    .binary_search_by_key(&block_id, |entry| entry.block_id)
+                    .ok()
+                    .map(|idx| &access.vote_hashes[idx])
+                    .or_else(|| {
+                        access
+                            .vote_hashes
+                            .iter()
+                            .find(|entry| entry.block_id == block_id)
+                    });
+                let Some(entry) = entry else {
                     return Err(format!(
                         "block access is missing vote hash block id {block_id}; fallback is disabled"
                     ));
@@ -8249,21 +6075,6 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
-    }
-
-    async fn read_block_signatures(
-        &self,
-        row: &ArchiveV2HotBlockIndexRow,
-    ) -> std::result::Result<Vec<String>, String> {
-        if let Some(access) = self.access {
-            return Ok(access
-                .signatures
-                .chunks_exact(SIGNATURE_BYTES as usize)
-                .map(|signature| base58_bytes(signature))
-                .collect());
-        }
-        let _ = row;
-        Err("block access is missing signatures; signatures file fallback is disabled".to_string())
     }
 }
 
@@ -8313,7 +6124,6 @@ struct WorkerSource {
     use_dense_slot_index: bool,
     cache: Option<ArchiveCache>,
     object_sizes: Rc<RefCell<BTreeMap<String, u64>>>,
-    signature_locator: Option<transaction::LocatorConfig>,
     message_schema_overrides: BTreeMap<u64, MessageSchema>,
     metadata_schema_override: Option<MetadataSchema>,
     cache_write_bytes: Rc<Cell<usize>>,
@@ -8419,7 +6229,6 @@ impl WorkerSource {
             use_dense_slot_index,
             cache: None,
             object_sizes: Rc::new(RefCell::new(BTreeMap::new())),
-            signature_locator: transaction::LocatorConfig::from_env(env)?,
             resolution: resolution::Config::from_env(env)?,
             native_reader,
             slot_bundle: bundle_object::Config::from_env(env)?,
@@ -8482,10 +6291,10 @@ impl WorkerSource {
     }
 
     async fn cached_bytes(&self, key: &str, expected: usize) -> Option<Vec<u8>> {
-        if let Some(bytes) = ARCHIVE_BYTES.with(|cache| cache.borrow_mut().get(key)) {
+        if let Some(bytes) = ARCHIVE_BYTES.with(|cache| cache.borrow_mut().get_shared(key)) {
             if bytes.len() == expected {
                 self.storage_metrics.memory_hit();
-                return Some(bytes);
+                return Some(bytes.as_ref().to_vec());
             }
         }
         let started = now_ms();
@@ -9045,16 +6854,6 @@ fn uri_encode_path_segment(segment: &str) -> String {
     out
 }
 
-fn short_error_body(body: &str) -> String {
-    let body = body.trim().replace(['\n', '\r', '\t'], " ");
-    const MAX_LEN: usize = 300;
-    if body.len() <= MAX_LEN {
-        body
-    } else {
-        format!("{}...", &body[..MAX_LEN])
-    }
-}
-
 fn range_fetch_profile_name(kind: StorageBackendKind, path: &str) -> &'static str {
     match kind {
         StorageBackendKind::R2 => {
@@ -9167,6 +6966,181 @@ fn add_profile_headers(headers: &Headers, profile: Option<&ProfileHandle>) -> Re
         },
     )?;
     Ok(())
+}
+
+#[cfg(feature = "cli")]
+pub mod bench_support {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct RegistryPlanStats {
+        pub page_bytes: usize,
+        pub page_count: usize,
+        pub edge_cache_probes: usize,
+        pub range_count: usize,
+        pub total_range_bytes: usize,
+    }
+
+    pub fn plan_registry_ranges_32(
+        ids: &[u64],
+        records: u64,
+        bridge_gaps: bool,
+    ) -> std::result::Result<RegistryPlanStats, String> {
+        let (page_bytes, page_count, edge_cache_probes, range_count, total_range_bytes) =
+            stored::bench_plan_registry_ranges::<32>(ids, records, bridge_gaps)?;
+        Ok(RegistryPlanStats {
+            page_bytes,
+            page_count,
+            edge_cache_probes,
+            range_count,
+            total_range_bytes,
+        })
+    }
+
+    pub fn decode_hot_block_zero_copy(
+        bytes: bytes::Bytes,
+    ) -> std::result::Result<(usize, usize, usize), String> {
+        let block = HotBlockData::decode_bytes(bytes)?;
+        let dims = (
+            block.tx_rows.len(),
+            block.message_bytes.len(),
+            block.metadata_bytes.len(),
+        );
+        std::hint::black_box(&block);
+        Ok(dims)
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct StreamRenderStats {
+        pub total_bytes: usize,
+        pub chunk_count: usize,
+        pub peak_chunk_capacity: usize,
+        pub sha256: [u8; 32],
+    }
+
+    pub fn render_base64_json_buffered(
+        hot_bytes: bytes::Bytes,
+        row: ArchiveV2HotBlockIndexRow,
+        access: ArchiveV2BlockAccessBlob,
+    ) -> std::result::Result<(usize, usize, [u8; 32]), String> {
+        let source = client::offline_source();
+        let decoded_len = hot_bytes.len();
+        let block = HotBlockData::decode_bytes(hot_bytes)?;
+        let full_access = FullAccessData::from(access);
+        let fetched = FetchedHotBlock {
+            epoch: row.slot / SLOTS_PER_EPOCH,
+            index_row: ArchiveV2GetBlockIndexRow {
+                block_offset: row.compressed_offset,
+                block_len: row.compressed_len,
+                access_offset: 0,
+                access_len: 0,
+            },
+            row,
+            decoded_len,
+            block,
+            access: Some(FetchedAccess::Full(full_access)),
+            message_schema: MessageSchema::Current,
+            metadata_schema: MetadataSchema::Current,
+        };
+        let access_ref = fetched
+            .access
+            .as_ref()
+            .and_then(FetchedAccess::full)
+            .unwrap();
+        let mut writer =
+            JsonByteWriter::with_capacity(full_json_capacity_hint(&fetched, access_ref));
+        stream_json_rpc_success_prefix(&mut writer);
+        block_base64::stream_full_value_into(
+            &source,
+            &fetched,
+            GetBlockConfig {
+                transaction_details: TransactionDetails::Full,
+                rewards: true,
+            },
+            &mut writer,
+        )
+        .now_or_never()
+        .ok_or("buffered base64 render yielded unexpectedly")??;
+        stream_json_rpc_success_suffix(&mut writer, &Value::from(1))?;
+        let peak_cap = writer.capacity();
+        let out = writer.into_inner();
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&Sha256::digest(&out));
+        Ok((out.len(), peak_cap, digest))
+    }
+
+    pub fn render_base64_json_streamed(
+        hot_bytes: bytes::Bytes,
+        row: ArchiveV2HotBlockIndexRow,
+        access: ArchiveV2BlockAccessBlob,
+    ) -> std::result::Result<StreamRenderStats, String> {
+        let source = client::offline_source();
+        let decoded_len = hot_bytes.len();
+        let block = HotBlockData::decode_bytes(hot_bytes)?;
+        let full_access = FullAccessData::from(access);
+        let fetched = FetchedHotBlock {
+            epoch: row.slot / SLOTS_PER_EPOCH,
+            index_row: ArchiveV2GetBlockIndexRow {
+                block_offset: row.compressed_offset,
+                block_len: row.compressed_len,
+                access_offset: 0,
+                access_len: 0,
+            },
+            row,
+            decoded_len,
+            block,
+            access: Some(FetchedAccess::Full(full_access)),
+            message_schema: MessageSchema::Current,
+            metadata_schema: MetadataSchema::Current,
+        };
+        let (sender, mut receiver) = mpsc::channel(1);
+        let produce = async {
+            let mut writer = JsonByteWriter::channel(JSON_STREAM_CHUNK_BYTES, sender);
+            stream_json_rpc_success_prefix(&mut writer);
+            block_base64::stream_full_value_into(
+                &source,
+                &fetched,
+                GetBlockConfig {
+                    transaction_details: TransactionDetails::Full,
+                    rewards: true,
+                },
+                &mut writer,
+            )
+            .await?;
+            stream_json_rpc_success_suffix(&mut writer, &Value::from(1))?;
+            writer.flush_chunk_async().await?;
+            Ok::<usize, String>(writer.capacity())
+        };
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut hasher = Sha256::new();
+        let mut total_bytes = 0usize;
+        let mut chunk_count = 0usize;
+        let peak_chunk_capacity = {
+            let mut produce = std::pin::pin!(produce);
+            loop {
+                let poll = produce.as_mut().poll(&mut cx);
+                while let Ok(chunk) = receiver.try_recv() {
+                    let chunk = chunk.map_err(|e| e.to_string())?;
+                    total_bytes += chunk.len();
+                    chunk_count += 1;
+                    hasher.update(&chunk);
+                }
+                if let std::task::Poll::Ready(res) = poll {
+                    break res?;
+                }
+            }
+        };
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(&hasher.finalize());
+        Ok(StreamRenderStats {
+            total_bytes,
+            chunk_count,
+            peak_chunk_capacity,
+            sha256,
+        })
+    }
 }
 
 #[cfg(test)]

@@ -74,7 +74,7 @@ pub fn inspect_resolution_parts_workload(
         max_raw_instruction_bytes: 0,
     };
     for row in &block.tx_rows {
-        let message = decode_message(&block, row, schema)?;
+        let message = decode_message(&block, &row, schema)?;
         let instructions = match &message {
             ArchiveV2HotMessagePayload::Legacy(message) => &message.instructions,
             ArchiveV2HotMessagePayload::V0(message) => &message.instructions,
@@ -177,7 +177,7 @@ pub async fn render_resolution_parts_json_profiled(
 ) -> std::result::Result<(Vec<u8>, ClientRenderProfile), String> {
     let total = StepTimer::start();
     let stage = StepTimer::start();
-    let resolution = slot_resolution::decode(resolution_bytes)?;
+    let resolution = slot_resolution::decode_checked(resolution_bytes)?;
     let locator = resolution.locator();
     let resolution_decode = stage.finish();
 
@@ -188,18 +188,14 @@ pub async fn render_resolution_parts_json_profiled(
     let source = offline_source();
     let row: ArchiveV2HotBlockIndexRow = locator.hot.into();
     let stage = StepTimer::start();
-    let (decoded, block) = stored::decode_block(&source, locator.hot.slot, &row, compressed)?;
-    let decoded_len = decoded.len();
-    // The owned block has its message and metadata regions. Release the full
-    // decompressed frame before the access tables and JSON output are allocated.
-    drop(decoded);
+    let (decoded_len, block) = stored::decode_block(&source, locator.hot.slot, &row, compressed)?;
     if block.header.parent_slot != locator.parent_slot {
         return Err("parts block parent differs from the resolution".into());
     }
     let block_decode = stage.finish();
 
     let stage = StepTimer::start();
-    let access = resolution.into_access(signatures.to_vec())?;
+    let access: FullAccessData = resolution.into_access(signatures.to_vec())?.into();
     validate_access_blob(&access, &row)?;
     if block
         .tx_rows
@@ -305,7 +301,7 @@ fn validated_parts<'a>(
     Ok((&bytes[PARTS_HEADER_LEN..hot_end], &bytes[hot_end..]))
 }
 
-fn offline_source() -> WorkerSource {
+pub(super) fn offline_source() -> WorkerSource {
     WorkerSource {
         archive_prefix: String::new(),
         backend: ArchiveBackend::S3(S3Source {
@@ -323,7 +319,6 @@ fn offline_source() -> WorkerSource {
         use_dense_slot_index: true,
         cache: None,
         object_sizes: Rc::new(RefCell::new(BTreeMap::new())),
-        signature_locator: None,
         message_schema_overrides: BTreeMap::new(),
         metadata_schema_override: None,
         cache_write_bytes: Rc::new(Cell::new(0)),

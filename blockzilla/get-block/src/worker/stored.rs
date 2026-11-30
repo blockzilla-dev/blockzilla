@@ -22,10 +22,12 @@ use futures_util::{TryStreamExt, stream};
 
 const INDEX_PAGE_ROWS: u64 = 256;
 const REGISTRY_PAGE_BYTES: usize = 64 * 1024;
+const MIN_EDGE_CACHE_PAGE_BYTES: usize = 4 * 1024;
 const MAX_REGISTRY_FAMILY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REGISTRY_COALESCE_GAP_BYTES: usize = 32 * 1024;
 const MAX_REGISTRY_RANGE_BYTES: usize = 256 * 1024;
 const MAX_REGISTRY_REQUEST_BYTES: usize = 16 * 1024 * 1024;
-const REGISTRY_CONCURRENCY: usize = 8;
+const REGISTRY_CONCURRENCY: usize = 24;
 const MAX_REFERENCES: usize = 65_536;
 const MAX_COMPRESSED_BLOCK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_UNCOMPRESSED_BLOCK_BYTES: usize = 32 * 1024 * 1024;
@@ -74,6 +76,19 @@ impl RegistryBudget {
         Ok(())
     }
 
+    fn try_reserve(&self, bytes: usize) -> bool {
+        let Some(total) = self
+            .bytes
+            .get()
+            .checked_add(bytes)
+            .filter(|total| *total <= MAX_REGISTRY_REQUEST_BYTES)
+        else {
+            return false;
+        };
+        self.bytes.set(total);
+        true
+    }
+
     async fn acquire(&self) -> RegistryPermit<'_> {
         future::poll_fn(|context| {
             let active = self.active_reads.get();
@@ -107,13 +122,13 @@ pub(super) async fn fetch_block(
     let row = location.hot;
     let schemas = select_schemas(source, epoch).await?;
     let compressed = read_compressed(source, epoch, &row).await?;
-    let (block_bytes, block) = decode_block(source, slot, &row, &compressed)?;
+    let (decoded_len, block) = decode_block(source, slot, &row, &compressed)?;
     drop(compressed);
     let access = build_access(source, epoch, &location, &block, access_mode, schemas).await?;
     source.record_elapsed(
         "fetch_block_total",
         started,
-        block_bytes.len() as u64,
+        decoded_len as u64,
         "stored",
         None,
     );
@@ -126,7 +141,7 @@ pub(super) async fn fetch_block(
             access_len: 0,
         },
         row,
-        decoded_len: block_bytes.len(),
+        decoded_len,
         block,
         access,
         message_schema: schemas.0,
@@ -147,7 +162,7 @@ pub(super) async fn fetch_bundle(
     let compressed = read_compressed(source, epoch, &row).await?;
     let mut hot_block_encoding = BlockzillaGetBlockBlobEncoding::ZstdWincode;
     let mut hot_block = compressed;
-    let block_access = if access_mode == BlockBinAccessMode::Include {
+    let access = if access_mode == BlockBinAccessMode::Include {
         let schemas = select_schemas(source, epoch).await?;
         let (_, block) = decode_block(source, slot, &row, &hot_block)?;
         let Some(FetchedAccess::Full(access)) = build_access(
@@ -162,27 +177,87 @@ pub(super) async fn fetch_bundle(
         else {
             return Err("stored binary response requires full access data".to_string());
         };
-        let access_bytes = wincode::config::serialize(&access, wincode_leb128_config())
-            .map_err(|error| format!("encode block access for slot {slot}: {error}"))?;
         if schemas.0 != MessageSchema::Current || schemas.1 != MetadataSchema::Current {
-            hot_block = normalize_historical_hot_block(block, schemas)?;
+            hot_block = normalize_historical_hot_block(block.into_owned(), schemas)?;
             hot_block_encoding = BlockzillaGetBlockBlobEncoding::Wincode;
+        } else {
+            drop(block);
         }
-        Some(access_bytes)
+        Some(access)
     } else {
         None
     };
-    let bundle = BlockzillaGetBlockBundleV1 {
-        version: WINCODE_BLOCKZILLA_GET_BLOCK_BUNDLE_VERSION,
-        slot,
-        hot_block_encoding,
-        hot_block,
-        block_access_encoding: BlockzillaGetBlockBlobEncoding::Wincode,
-        block_access,
-    };
-    wincode::config::serialize(&bundle, wincode_leb128_config())
+    encode_bundle_single_pass(slot, hot_block_encoding, &hot_block, access.as_ref())
         .map(Some)
         .map_err(|error| format!("encode stored block bundle for slot {slot}: {error}"))
+}
+
+pub(super) fn encode_bundle_single_pass(
+    slot: u64,
+    hot_block_encoding: BlockzillaGetBlockBlobEncoding,
+    hot_block: &[u8],
+    access: Option<&FullAccessData>,
+) -> std::result::Result<Vec<u8>, String> {
+    let hot_tag = match hot_block_encoding {
+        BlockzillaGetBlockBlobEncoding::Wincode => 0u8,
+        BlockzillaGetBlockBlobEncoding::ZstdWincode => 1u8,
+    };
+    let access_tuple = access.map(|a| {
+        (
+            a.version,
+            a.flags,
+            a.blockhash,
+            a.previous_blockhash,
+            a.signature_counts.as_slice(),
+            a.signatures.as_ref(),
+            a.pubkeys.as_slice(),
+            a.blockhashes.as_slice(),
+            a.vote_hashes.as_slice(),
+        )
+    });
+    let access_len = match &access_tuple {
+        Some(tuple) => {
+            let len = wincode::config::serialized_size(tuple, wincode_leb128_config())
+                .map_err(|e| e.to_string())?;
+            Some(usize::try_from(len).map_err(|_| "block access size overflow".to_string())?)
+        }
+        None => None,
+    };
+    let mut out =
+        Vec::with_capacity(32 + hot_block.len() + access_len.map(|n| n + 10).unwrap_or(0));
+    push_leb_u64(
+        &mut out,
+        u64::from(WINCODE_BLOCKZILLA_GET_BLOCK_BUNDLE_VERSION),
+    );
+    push_leb_u64(&mut out, slot);
+    out.push(hot_tag);
+    push_leb_u64(&mut out, hot_block.len() as u64);
+    out.extend_from_slice(hot_block);
+    out.push(0u8); // BlockzillaGetBlockBlobEncoding::Wincode
+    match (access_tuple, access_len) {
+        (Some(tuple), Some(len)) => {
+            out.push(1u8);
+            push_leb_u64(&mut out, len as u64);
+            wincode::config::serialize_into(&mut out, &tuple, wincode_leb128_config())
+                .map_err(|e| e.to_string())?;
+        }
+        _ => out.push(0u8),
+    }
+    Ok(out)
+}
+
+fn push_leb_u64(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
 }
 
 pub(super) fn normalize_historical_hot_block(
@@ -202,12 +277,12 @@ pub(super) fn normalize_historical_hot_block(
                 tx.tx_index
             ));
         }
-        let message = decode_message(&block, tx, schemas.0)?;
+        let message = decode_message_bytes(&block.message_bytes, tx, schemas.0)?;
         let message = wincode::config::serialize(&message, wincode_leb128_config())
             .map_err(|error| format!("normalize message tx_index {}: {error}", tx.tx_index))?;
         let mut row = *tx;
         (row.message_offset, row.message_len) = append_normalized_region(&mut messages, &message)?;
-        if let Some(meta) = decode_metadata(&block, tx, schemas.1)? {
+        if let Some(meta) = decode_metadata_bytes(&block.metadata_bytes, tx, schemas.1)? {
             let meta = wincode::config::serialize(&meta, wincode_leb128_config())
                 .map_err(|error| format!("normalize metadata tx_index {}: {error}", tx.tx_index))?;
             (row.metadata_offset, row.metadata_len) =
@@ -588,7 +663,7 @@ pub(super) fn decode_block(
     slot: u64,
     row: &ArchiveV2HotBlockIndexRow,
     compressed: &[u8],
-) -> std::result::Result<(Vec<u8>, ArchiveV2HotBlockBlob), String> {
+) -> std::result::Result<(usize, HotBlockData), String> {
     let started = now_ms();
     let mut decoder =
         StreamingDecoder::new_with_max_window_size(compressed, MAX_UNCOMPRESSED_BLOCK_BYTES as u64)
@@ -608,59 +683,93 @@ pub(super) fn decode_block(
             "slot {slot} compressed range contains bytes after its zstd frame"
         ));
     }
-    let block = deserialize_archive_v2_hot_block_blob(&bytes)
+    let decoded_len = bytes.len();
+    let block = HotBlockData::decode_bytes(bytes::Bytes::from(bytes))
         .map_err(|error| format!("decode stored hot block slot {slot}: {error}"))?;
-    validate_block(&block, row)?;
+    validate_hot_block(&block, row)?;
     source.record_elapsed(
         "stored_block_decode",
         started,
-        bytes.len() as u64,
+        decoded_len as u64,
         "zstd_wincode",
         None,
     );
-    Ok((bytes, block))
+    Ok((decoded_len, block))
 }
 
+#[cfg(test)]
 fn validate_block(
     block: &ArchiveV2HotBlockBlob,
     row: &ArchiveV2HotBlockIndexRow,
 ) -> std::result::Result<(), String> {
-    if block.header.slot != row.slot
-        || block.tx_count != row.tx_count
-        || block.tx_rows.len() != row.tx_count as usize
-    {
+    validate_hot_block_parts(
+        &block.header,
+        block.tx_count,
+        block.tx_rows.len(),
+        block.tx_rows.iter().copied(),
+        &block.message_bytes,
+        &block.metadata_bytes,
+        row,
+    )
+}
+
+fn validate_hot_block(
+    block: &HotBlockData,
+    row: &ArchiveV2HotBlockIndexRow,
+) -> std::result::Result<(), String> {
+    validate_hot_block_parts(
+        &block.header,
+        block.tx_count,
+        block.tx_rows.len(),
+        block.tx_rows.iter(),
+        &block.message_bytes,
+        &block.metadata_bytes,
+        row,
+    )
+}
+
+fn validate_hot_block_parts(
+    header: &blockzilla_archive_v2::ArchiveV2HotBlockHeader,
+    tx_count: u32,
+    tx_rows_len: usize,
+    tx_rows: impl IntoIterator<Item = ArchiveV2HotTxRow>,
+    message_bytes: &[u8],
+    metadata_bytes: &[u8],
+    row: &ArchiveV2HotBlockIndexRow,
+) -> std::result::Result<(), String> {
+    if header.slot != row.slot || tx_count != row.tx_count || tx_rows_len != row.tx_count as usize {
         return Err(
             "decoded block identity or transaction count differs from its hot index".to_string(),
         );
     }
-    if block.header.slot == 0 {
-        if block.header.parent_slot != 0 || block.header.previous_blockhash_id != 0 {
+    if header.slot == 0 {
+        if header.parent_slot != 0 || header.previous_blockhash_id != 0 {
             return Err(
                 "genesis block has an invalid parent or previous blockhash reference".to_string(),
             );
         }
-    } else if block.header.parent_slot >= block.header.slot {
+    } else if header.parent_slot >= header.slot {
         return Err("block parent slot does not precede this block".to_string());
     }
-    if block.header.previous_blockhash_id >= block.header.blockhash_id
-        && !(block.header.blockhash_id == 0 && block.header.previous_blockhash_id == 0)
+    if header.previous_blockhash_id >= header.blockhash_id
+        && !(header.blockhash_id == 0 && header.previous_blockhash_id == 0)
     {
         return Err("previous blockhash ID does not precede this block".to_string());
     }
     let mut signatures = 0u32;
-    for (index, tx) in block.tx_rows.iter().enumerate() {
+    for (index, tx) in tx_rows.into_iter().enumerate() {
         if tx.tx_index as usize != index || tx.reserved != [0; 3] {
             return Err("decoded transaction index or reserved bytes are invalid".to_string());
         }
         region_slice(
-            &block.message_bytes,
+            message_bytes,
             tx.message_offset,
             tx.message_len,
             "message",
             tx.tx_index,
         )?;
         region_slice(
-            &block.metadata_bytes,
+            metadata_bytes,
             tx.metadata_offset,
             tx.metadata_len,
             "metadata",
@@ -680,7 +789,7 @@ async fn build_access(
     source: &WorkerSource,
     epoch: u64,
     location: &LocatedRow,
-    block: &ArchiveV2HotBlockBlob,
+    block: &HotBlockData,
     mode: AccessFetchMode,
     schemas: Schemas,
 ) -> std::result::Result<Option<FetchedAccess>, String> {
@@ -718,7 +827,7 @@ async fn build_access(
             }
         }
         for tx in &block.tx_rows {
-            let message = decode_message(block, tx, schemas.0)?;
+            let message = decode_message(block, &tx, schemas.0)?;
             collect_access_message_refs(&message, &mut pubkey_ids, &mut blockhash_ids);
             collect_access_message_vote_hash_refs(&message, &mut vote_ids);
             if tx.flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK != 0 {
@@ -727,7 +836,7 @@ async fn build_access(
                     tx.tx_index
                 ));
             }
-            if let Some(meta) = decode_metadata(block, tx, schemas.1)? {
+            if let Some(meta) = decode_metadata(block, &tx, schemas.1)? {
                 collect_access_metadata_refs(&meta, &mut pubkey_ids);
             }
             if pubkey_ids.len() > MAX_REFERENCES * 16
@@ -870,9 +979,13 @@ async fn build_access(
     let pubkeys = pubkey_ids
         .into_iter()
         .map(|id| {
-            keys.get(&(u64::from(id) - 1))
-                .copied()
-                .map(|pubkey| ArchiveV2BlockAccessPubkey { id, pubkey })
+            let needle = u64::from(id) - 1;
+            keys.binary_search_by_key(&needle, |(k, _)| *k)
+                .ok()
+                .map(|idx| ArchiveV2BlockAccessPubkey {
+                    id,
+                    pubkey: keys[idx].1,
+                })
                 .ok_or_else(|| "missing resolved pubkey".to_string())
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -883,8 +996,11 @@ async fn build_access(
     let vote_hashes = vote_ids
         .into_iter()
         .map(|block_id| {
+            let needle = u64::from(block_id);
             let bytes = votes
-                .get(&u64::from(block_id))
+                .binary_search_by_key(&needle, |(k, _)| *k)
+                .ok()
+                .map(|idx| &votes[idx].1)
                 .ok_or_else(|| "missing resolved vote hash".to_string())?;
             if bytes[0] & !3 != 0 {
                 return Err("invalid vote-hash registry flags".to_string());
@@ -896,13 +1012,13 @@ async fn build_access(
             })
         })
         .collect::<std::result::Result<Vec<_>, String>>()?;
-    let access = ArchiveV2BlockAccessBlob {
+    let access = FullAccessData {
         version: WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
         flags: 0,
         blockhash,
         previous_blockhash,
         signature_counts: block.tx_rows.iter().map(|tx| tx.signature_count).collect(),
-        signatures,
+        signatures: bytes::Bytes::from(signatures),
         pubkeys,
         blockhashes,
         vote_hashes,
@@ -923,6 +1039,7 @@ struct RegistryRange {
     pages: Vec<RegistryPage>,
 }
 
+#[cfg(test)]
 fn plan_registry_pages<const N: usize>(
     ids: &[u64],
     records: u64,
@@ -979,38 +1096,102 @@ fn planned_registry_bytes<const N: usize>(
 /// Select the largest fixed page geometry that admits this registry family.
 /// Page boundaries depend only on geometry and record width, never on the
 /// particular block. Thus every selected page still has a reusable cache key.
+#[cfg(test)]
 fn plan_adaptive_registry_pages<const N: usize>(
     ids: &[u64],
     records: u64,
 ) -> std::result::Result<(Vec<RegistryPage>, usize), String> {
+    let (pages, bytes, _) = plan_adaptive_registry_pages_with_geometry::<N>(ids, records)?;
+    Ok((pages, bytes))
+}
+
+fn plan_adaptive_registry_pages_with_geometry<const N: usize>(
+    ids: &[u64],
+    records: u64,
+) -> std::result::Result<(Vec<RegistryPage>, usize, usize), String> {
     for page_bytes in [REGISTRY_PAGE_BYTES, 16 * 1024, 4 * 1024, 1024, 256, 64, N] {
         let pages = plan_registry_pages_with_size::<N>(ids, records, page_bytes)?;
         let bytes = planned_registry_bytes::<N>(&pages)?;
         if bytes <= MAX_REGISTRY_FAMILY_BYTES {
-            return Ok((pages, bytes));
+            return Ok((pages, bytes, page_bytes));
         }
     }
     Err("required registry records exceed the 4 MiB family limit".to_string())
 }
 
+#[cfg(test)]
 fn coalesce_registry_pages<const N: usize>(pages: Vec<RegistryPage>) -> Vec<RegistryRange> {
+    let budget = RegistryBudget::default();
+    coalesce_registry_pages_with_budget::<N>(pages, &budget, MAX_REGISTRY_COALESCE_GAP_BYTES)
+}
+
+fn coalesce_registry_pages_with_budget<const N: usize>(
+    pages: Vec<RegistryPage>,
+    budget: &RegistryBudget,
+    max_gap_bytes: usize,
+) -> Vec<RegistryRange> {
     let mut ranges: Vec<RegistryRange> = Vec::new();
     for page in pages {
-        if let Some(range) = ranges.last_mut()
-            && range.first + range.count == page.first
-            && (range.count + page.count) as usize * N <= MAX_REGISTRY_RANGE_BYTES
-        {
-            range.count += page.count;
-            range.pages.push(page);
-        } else {
-            ranges.push(RegistryRange {
-                first: page.first,
-                count: page.count,
-                pages: vec![page],
-            });
+        if let Some(range) = ranges.last_mut() {
+            let range_end = range.first + range.count;
+            let page_end = page.first + page.count;
+            if page.first >= range_end {
+                let gap_records = page.first - range_end;
+                let gap_bytes = (gap_records as usize).saturating_mul(N);
+                let combined_records = page_end - range.first;
+                let combined_bytes = (combined_records as usize).saturating_mul(N);
+                if gap_bytes <= max_gap_bytes
+                    && combined_bytes <= MAX_REGISTRY_RANGE_BYTES
+                    && (gap_bytes == 0 || budget.try_reserve(gap_bytes))
+                {
+                    range.count = combined_records;
+                    range.pages.push(page);
+                    continue;
+                }
+            }
         }
+        ranges.push(RegistryRange {
+            first: page.first,
+            count: page.count,
+            pages: vec![page],
+        });
     }
     ranges
+}
+
+#[cfg_attr(not(any(test, feature = "cli")), allow(dead_code))]
+pub(crate) fn bench_plan_registry_ranges<const N: usize>(
+    ids: &[u64],
+    records: u64,
+    bridge_gaps: bool,
+) -> std::result::Result<(usize, usize, usize, usize, usize), String> {
+    let budget = RegistryBudget::default();
+    let (pages, planned_bytes, page_bytes) =
+        plan_adaptive_registry_pages_with_geometry::<N>(ids, records)?;
+    budget.reserve(planned_bytes)?;
+    let page_count = pages.len();
+    let edge_cache_probes = if page_bytes >= MIN_EDGE_CACHE_PAGE_BYTES {
+        page_count
+    } else {
+        0
+    };
+    let ranges = coalesce_registry_pages_with_budget::<N>(
+        pages,
+        &budget,
+        if bridge_gaps {
+            MAX_REGISTRY_COALESCE_GAP_BYTES
+        } else {
+            0
+        },
+    );
+    let total_range_bytes = ranges.iter().map(|r| r.count as usize * N).sum::<usize>();
+    Ok((
+        page_bytes,
+        page_count,
+        edge_cache_probes,
+        ranges.len(),
+        total_range_bytes,
+    ))
 }
 
 fn extract_records<const N: usize>(
@@ -1035,9 +1216,9 @@ async fn read_records<const N: usize>(
     ids: &[u64],
     budget: &RegistryBudget,
     known_size: Option<u64>,
-) -> std::result::Result<BTreeMap<u64, [u8; N]>, String> {
+) -> std::result::Result<Vec<(u64, [u8; N])>, String> {
     if ids.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(Vec::new());
     }
     if ids.len() > MAX_REFERENCES {
         return Err("too many registry records".to_string());
@@ -1052,40 +1233,65 @@ async fn read_records<const N: usize>(
     if !size.is_multiple_of(N as u64) {
         return Err(format!("registry {path} has an invalid record width"));
     }
-    let (pages, planned_bytes) = plan_adaptive_registry_pages::<N>(ids, size / N as u64)?;
+    let (pages, planned_bytes, selected_page_bytes) =
+        plan_adaptive_registry_pages_with_geometry::<N>(ids, size / N as u64)?;
     budget.reserve(planned_bytes)?;
-    // Cache keys always refer to one canonical page. A backend read may join
-    // adjacent cache misses, without changing the cache representation.
-    let cached = stream::iter(pages.into_iter().map(|page| async move {
-        let _permit = budget.acquire().await;
-        let key = source.range_cache_key(path, page.first * N as u64, page.count as usize * N);
-        let records = if let Some(key) = key {
-            source
-                .cached_bytes(&key, page.count as usize * N)
-                .await
-                .map(|bytes| extract_records::<N>(&bytes, page.first, &page.ids))
-                .transpose()?
-        } else {
-            None
-        };
-        Ok::<_, String>((page, records))
-    }))
-    .buffer_unordered(REGISTRY_CONCURRENCY)
-    .try_collect::<Vec<_>>()
-    .await?;
-    let mut out = BTreeMap::new();
+    let use_edge_cache = selected_page_bytes >= MIN_EDGE_CACHE_PAGE_BYTES;
+    let mut out = Vec::with_capacity(ids.len());
     let mut missing = Vec::new();
-    for (page, records) in cached {
-        if let Some(records) = records {
-            out.extend(records);
-        } else {
-            missing.push(page);
+    if use_edge_cache {
+        // Cache keys always refer to one canonical page. A backend read may join
+        // nearby cache misses without changing the cache representation.
+        let cached = stream::iter(pages.into_iter().map(|page| async move {
+            let _permit = budget.acquire().await;
+            let key = source.range_cache_key(path, page.first * N as u64, page.count as usize * N);
+            let records = if let Some(key) = key {
+                source
+                    .cached_bytes(&key, page.count as usize * N)
+                    .await
+                    .map(|bytes| extract_records::<N>(&bytes, page.first, &page.ids))
+                    .transpose()?
+            } else {
+                None
+            };
+            Ok::<_, String>((page, records))
+        }))
+        .buffer_unordered(REGISTRY_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
+        for (page, records) in cached {
+            if let Some(records) = records {
+                out.extend(records);
+            } else {
+                missing.push(page);
+            }
+        }
+        missing.sort_unstable_by_key(|page| page.first);
+    } else {
+        // Sub-4KiB adaptive pages skip Edge Cache subrequests (the full block
+        // response is cached at the route level), checking only isolate RAM.
+        for page in pages {
+            let expected = page.count as usize * N;
+            let mem_hit = source
+                .range_cache_key(path, page.first * N as u64, expected)
+                .and_then(|key| {
+                    ARCHIVE_BYTES.with(|cache| {
+                        cache
+                            .borrow_mut()
+                            .get_shared(&key)
+                            .filter(|b| b.len() == expected)
+                    })
+                });
+            if let Some(bytes) = mem_hit {
+                source.storage_metrics.memory_hit();
+                out.extend(extract_records::<N>(&bytes, page.first, &page.ids)?);
+            } else {
+                missing.push(page);
+            }
         }
     }
-    // Cache probes finish in arbitrary order. Restore registry order before
-    // joining adjacent missing pages into bounded backend ranges.
-    missing.sort_unstable_by_key(|page| page.first);
-    let ranges = coalesce_registry_pages::<N>(missing);
+    let ranges =
+        coalesce_registry_pages_with_budget::<N>(missing, budget, MAX_REGISTRY_COALESCE_GAP_BYTES);
     let batches = stream::iter(ranges.into_iter().map(|range| async move {
         let _permit = budget.acquire().await;
         let bytes = source
@@ -1100,7 +1306,11 @@ async fn read_records<const N: usize>(
             if let Some(key) =
                 source.range_cache_key(path, page.first * N as u64, page.count as usize * N)
             {
-                source.cache_bytes(key, page_bytes);
+                if use_edge_cache {
+                    source.cache_bytes(key, page_bytes);
+                } else if page_bytes.len() <= 64 * 1024 {
+                    ARCHIVE_BYTES.with(|cache| cache.borrow_mut().insert(key, page_bytes.to_vec()));
+                }
             }
             records.extend(extract_records::<N>(page_bytes, page.first, &page.ids)?);
         }
@@ -1109,7 +1319,10 @@ async fn read_records<const N: usize>(
     .buffer_unordered(REGISTRY_CONCURRENCY)
     .try_collect::<Vec<_>>()
     .await?;
-    out.extend(batches.into_iter().flatten());
+    for batch in batches {
+        out.extend(batch);
+    }
+    out.sort_unstable_by_key(|(id, _)| *id);
     Ok(out)
 }
 
@@ -1171,8 +1384,11 @@ async fn resolve_blockhashes(
     let mut out = BTreeMap::new();
     for id in ids {
         let hash = if *id >= 0 {
-            *positive
-                .get(&(*id as u64))
+            let needle = *id as u64;
+            positive
+                .binary_search_by_key(&needle, |(k, _)| *k)
+                .ok()
+                .map(|idx| positive[idx].1)
                 .ok_or_else(|| "missing current blockhash".to_string())?
         } else {
             let index = i64::try_from(tail.len()).unwrap() + i64::from(*id);
@@ -1879,16 +2095,18 @@ mod tests {
         assert_eq!(normalized.tx_rows[1].signature_count, 2);
         for row in &normalized.tx_rows {
             let ArchiveV2HotMessagePayload::Legacy(message) =
-                decode_message(&normalized, row, MessageSchema::Current).unwrap()
+                decode_message_bytes(&normalized.message_bytes, row, MessageSchema::Current)
+                    .unwrap()
             else {
                 panic!("expected legacy message");
             };
             assert!(
                 matches!(&message.instructions[0].data, ArchiveV2HotInstructionData::System(blockzilla_archive_v2::ArchiveV2SystemInstructionData::AllocateWithSeed { space: 200, seed, .. }) if seed == "1")
             );
-            let meta = decode_metadata(&normalized, row, MetadataSchema::Current)
-                .unwrap()
-                .unwrap();
+            let meta =
+                decode_metadata_bytes(&normalized.metadata_bytes, row, MetadataSchema::Current)
+                    .unwrap()
+                    .unwrap();
             assert_eq!(meta.fee, 10_000);
             assert!(matches!(
                 meta.err,
@@ -1899,5 +2117,92 @@ mod tests {
             ));
             assert_eq!(meta.compute_units_consumed, Some(2_100));
         }
+    }
+
+    #[test]
+    fn single_pass_bundle_matches_wincode_bundle_byte_for_byte() {
+        let hot = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9];
+        let access_blob = ArchiveV2BlockAccessBlob {
+            version: WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
+            flags: 3,
+            blockhash: [0x11; 32],
+            previous_blockhash: [0x22; 32],
+            signature_counts: vec![1, 2],
+            signatures: vec![0xaa; 192],
+            pubkeys: vec![ArchiveV2BlockAccessPubkey {
+                id: 7,
+                pubkey: [0x33; 32],
+            }],
+            blockhashes: vec![ArchiveV2BlockAccessBlockhash {
+                id: 9,
+                blockhash: [0x44; 32],
+            }],
+            vote_hashes: vec![ArchiveV2BlockAccessVoteHash {
+                block_id: 12,
+                bank_hash: Some([0x55; 32]),
+                block_id_hash: Some([0x66; 32]),
+            }],
+        };
+        let access_bytes =
+            wincode::config::serialize(&access_blob, wincode_leb128_config()).unwrap();
+        let full_access = FullAccessData::from(access_blob);
+
+        for (encoding, with_access) in [
+            (BlockzillaGetBlockBlobEncoding::ZstdWincode, true),
+            (BlockzillaGetBlockBlobEncoding::Wincode, true),
+            (BlockzillaGetBlockBlobEncoding::ZstdWincode, false),
+        ] {
+            let expected = wincode::config::serialize(
+                &BlockzillaGetBlockBundleV1 {
+                    version: WINCODE_BLOCKZILLA_GET_BLOCK_BUNDLE_VERSION,
+                    slot: 438_782_541,
+                    hot_block_encoding: encoding,
+                    hot_block: hot.clone(),
+                    block_access_encoding: BlockzillaGetBlockBlobEncoding::Wincode,
+                    block_access: with_access.then(|| access_bytes.clone()),
+                },
+                wincode_leb128_config(),
+            )
+            .unwrap();
+            let actual = encode_bundle_single_pass(
+                438_782_541,
+                encoding,
+                &hot,
+                with_access.then_some(&full_access),
+            )
+            .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn gap_bridging_coalesces_dense_scatter_and_skips_tiny_edge_cache() {
+        let mut ids = Vec::with_capacity(2_000);
+        // 1,600 clustered recent accounts with <= 256-record (8 KiB) gaps,
+        // plus 400 scattered historical accounts forcing 1 KiB page geometry.
+        for i in 0..1_600u64 {
+            ids.push(50_000_000 + i * 160);
+        }
+        for i in 0..400u64 {
+            ids.push(i * 100_000);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let records = 120_000_000u64;
+
+        let (page_bytes, page_count, edge_probes_before, ranges_before, _) =
+            bench_plan_registry_ranges::<32>(&ids, records, false).unwrap();
+        let (_, _, edge_probes_after, ranges_after, bytes_after) =
+            bench_plan_registry_ranges::<32>(&ids, records, true).unwrap();
+
+        assert!(page_bytes < MIN_EDGE_CACHE_PAGE_BYTES);
+        assert_eq!(edge_probes_before, 0);
+        assert_eq!(edge_probes_after, 0);
+        assert!(ranges_before > 1_500, "ranges_before={ranges_before}");
+        assert!(
+            ranges_after < page_count / 3,
+            "ranges_after={ranges_after} page_count={page_count}"
+        );
+        assert!(bytes_after <= MAX_REGISTRY_REQUEST_BYTES);
     }
 }

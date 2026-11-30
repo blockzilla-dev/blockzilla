@@ -438,17 +438,16 @@ fn decode_checked_bundle(
     if frame.hot.len() != row.compressed_len as usize {
         return Err("bundle hot length differs from source provenance".into());
     }
-    let (decoded, block) = stored::decode_block(source, slot, &row, frame.hot)?;
-    let decoded_len = decoded.len();
-    drop(decoded);
+    let (decoded_len, block) = stored::decode_block(source, slot, &row, frame.hot)?;
     if block.header.parent_slot != identity.parent_slot {
         return Err("bundle parent differs from source provenance".into());
     }
     let access_started = now_ms();
-    let access: ArchiveV2BlockAccessBlob = wincode::config::deserialize_exact(
+    let access: FullAccessData = wincode::config::deserialize_exact::<ArchiveV2BlockAccessBlob, _>(
         frame.access,
         blockzilla_primitives::bounded_wincode_leb128_config::<MAX_BUNDLE_BYTES>(),
     )
+    .map(FullAccessData::from)
     .map_err(|e| format!("decode admitted bundle access: {e}"))?;
     validate_access_blob(&access, &row)?;
     if access.version != WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION

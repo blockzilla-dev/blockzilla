@@ -8,6 +8,32 @@ const KEY_PATTERN = /^compact-v2\/blockzilla-20261004\/epoch-(0|[1-9][0-9]*)\/(a
 const ETAG_PATTERN = /^"[0-9a-fA-F]{32}(?:-[1-9][0-9]*)?"$/;
 const DECIMAL_PATTERN = /^(0|[1-9][0-9]*)$/;
 const encoder = new TextEncoder();
+let cachedSecret = null;
+let cachedSecretByteLen = 0;
+let cachedHmacKey = null;
+
+async function hmacKeyForSecret(secret) {
+  if (secret === cachedSecret && cachedHmacKey !== null) return cachedHmacKey;
+  const encoded = encoder.encode(secret);
+  const key = await crypto.subtle.importKey('raw', encoded, { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  cachedSecret = secret;
+  cachedSecretByteLen = encoded.length;
+  cachedHmacKey = key;
+  return key;
+}
+
+function secretByteLength(secret) {
+  if (secret === cachedSecret && cachedHmacKey !== null) return cachedSecretByteLen;
+  return encoder.encode(secret).length;
+}
+
+function decodeHex32(signature) {
+  const bytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) {
+    bytes[i] = Number.parseInt(signature.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
 
 class ReaderError extends Error {
   constructor(status, code) { super(code); this.status = status; this.code = code; }
@@ -70,8 +96,8 @@ async function authenticate(request, env, fields) {
   const expiry = Number(expires);
   const now = Math.floor(Date.now() / 1000);
   if (!Number.isSafeInteger(expiry) || expiry <= now || expiry > now + MAX_AUTH_FUTURE_SECONDS) throw new ReaderError(401, 'unauthorized');
-  const bytes = Uint8Array.from(signature.match(/../g), value => Number.parseInt(value, 16));
-  const key = await crypto.subtle.importKey('raw', encoder.encode(env.BZ_READER_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  const bytes = decodeHex32(signature);
+  const key = await hmacKeyForSecret(env.BZ_READER_SECRET);
   const valid = await crypto.subtle.verify('HMAC', key, bytes, encoder.encode(canonicalRangeMessage(expires, fields)));
   if (!valid) throw new ReaderError(401, 'unauthorized');
 }
@@ -85,7 +111,8 @@ export default {
       if (url.pathname !== '/v1/range') return errorResponse(404, 'not_found', gets);
       // Reject missing authentication before parsing a range or touching a binding.
       if (!request.headers.has('X-BZ-Reader-Expires') || !request.headers.has('X-BZ-Reader-Signature')) return errorResponse(401, 'unauthorized', gets);
-      if (typeof env.BZ_READER_SECRET !== 'string' || encoder.encode(env.BZ_READER_SECRET).length < 32 || encoder.encode(env.BZ_READER_SECRET).length > 1024
+      const secretLen = typeof env.BZ_READER_SECRET === 'string' ? secretByteLength(env.BZ_READER_SECRET) : 0;
+      if (secretLen < 32 || secretLen > 1024
           || !env.FOUNDATION_ARCHIVE || typeof env.FOUNDATION_ARCHIVE.get !== 'function') return errorResponse(503, 'reader_unavailable', gets);
       const { fields, offset, length, objectLength } = parseRangeFields(url);
       const authStarted = performance.now();
