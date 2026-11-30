@@ -76,6 +76,77 @@ pub(super) async fn resolve_message(
     apply_selection(message, selected)
 }
 
+/// Resolve an ambiguous `VoteTowerSync` message and return its already-verified
+/// serialized wire bytes directly so `block_base64` skips a second pass of key
+/// resolution and message serialization.
+pub(super) async fn resolve_message_wire(
+    message: &ArchiveV2HotMessagePayload,
+    resolver: &mut Resolver<'_>,
+    signatures: &[u8],
+    resolved_keys: &mut Vec<[u8; 32]>,
+    lookup_keys: &mut Vec<[u8; 32]>,
+    wire_message: &mut Vec<u8>,
+) -> std::result::Result<Option<u8>, String> {
+    if !instructions(message).iter().any(|ix| ambiguous(&ix.data)) {
+        return Ok(None);
+    }
+
+    let (header, static_keys, recent_hash, lookups) = match message {
+        ArchiveV2HotMessagePayload::Legacy(message) => (
+            message.header,
+            &message.account_keys,
+            &message.recent_blockhash,
+            &[][..],
+        ),
+        ArchiveV2HotMessagePayload::V0(message) => (
+            message.header,
+            &message.account_keys,
+            &message.recent_blockhash,
+            message.address_table_lookups.as_slice(),
+        ),
+        ArchiveV2HotMessagePayload::V1(message) => (
+            message.header,
+            &message.account_keys,
+            &message.recent_blockhash,
+            &[][..],
+        ),
+    };
+    let signatures = checked_signatures(header.num_required_signatures, signatures)?;
+    if static_keys.len() > 256 {
+        return Err("TowerSync signed message has more than 256 static account keys".into());
+    }
+    resolved_keys.clear();
+    resolved_keys.reserve(static_keys.len());
+    for key in static_keys {
+        resolved_keys.push(resolver.resolve_pubkey_bytes(*key).await?);
+    }
+    let recent_hash = resolver.resolve_recent_blockhash_bytes(recent_hash).await?;
+    lookup_keys.clear();
+    lookup_keys.reserve(lookups.len());
+    for lookup in lookups {
+        lookup_keys.push(resolver.resolve_pubkey_bytes(lookup.account_key).await?);
+    }
+    let resolved_lookups: Vec<ResolvedAddressTableLookup<'_>> = lookups
+        .iter()
+        .zip(lookup_keys.iter())
+        .map(|(lookup, &account_key)| ResolvedAddressTableLookup {
+            account_key,
+            writable_indexes: &lookup.writable_indexes,
+            readonly_indexes: &lookup.readonly_indexes,
+        })
+        .collect();
+    let selected = select_message(
+        message,
+        resolved_keys,
+        recent_hash,
+        &resolved_lookups,
+        &VoteResolver(resolver),
+        &signatures,
+    )?;
+    *wire_message = selected.signed_message;
+    Ok(Some(header.num_required_signatures))
+}
+
 fn checked_signatures(required: u8, bytes: &[u8]) -> std::result::Result<Vec<[u8; 64]>, String> {
     let expected = usize::from(required)
         .checked_mul(64)

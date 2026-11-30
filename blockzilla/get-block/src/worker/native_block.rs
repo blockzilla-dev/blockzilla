@@ -333,6 +333,7 @@ fn decode_native_hot_block(
         tx_rows: HotTxRows::Wire(tx_rows_wire),
         message_bytes,
         metadata_bytes,
+        predecoded: RefCell::new(None),
         consensus_block_id,
         block_markers,
     })

@@ -1,7 +1,17 @@
 use anyhow::{Context, Result, ensure};
-use blockzilla_resolution_service::{catalog::Catalog, http, recent::RecentClient};
-use clap::Parser;
+use blockzilla_resolution_service::{
+    catalog::{Catalog, StartupVerify},
+    http,
+    recent::RecentClient,
+};
+use clap::{Parser, ValueEnum};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+
+#[derive(Clone, Copy, ValueEnum)]
+enum StartupVerifyArg {
+    Sha256,
+    Metadata,
+}
 
 #[derive(Parser)]
 struct Args {
@@ -17,6 +27,9 @@ struct Args {
     cache_mib: usize,
     #[arg(long, default_value_t = 16)]
     max_concurrent: usize,
+    /// Startup index verification mode (`sha256` or `metadata`).
+    #[arg(long, value_enum, default_value_t = StartupVerifyArg::Sha256)]
+    startup_verify: StartupVerifyArg,
     /// Read original retained frames through the existing read-only BankSource.
     #[arg(long)]
     recent_config: Option<PathBuf>,
@@ -39,7 +52,15 @@ async fn main() -> Result<()> {
         "result caching is disabled; --cache-mib must be 0"
     );
     let token = std::fs::read_to_string(&args.token_file).context("read private token file")?;
-    let catalog = Arc::new(Catalog::load(&args.mirror_root, &args.catalog)?);
+    let verify = match args.startup_verify {
+        StartupVerifyArg::Sha256 => StartupVerify::Sha256,
+        StartupVerifyArg::Metadata => StartupVerify::Metadata,
+    };
+    let catalog = Arc::new(Catalog::load_with_verification(
+        &args.mirror_root,
+        &args.catalog,
+        verify,
+    )?);
     let recent = args
         .recent_config
         .as_deref()

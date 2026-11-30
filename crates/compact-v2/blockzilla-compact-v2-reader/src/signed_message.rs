@@ -449,9 +449,26 @@ pub fn select_signed_message_candidate_ed25519(
         .first()
         .ok_or(SignedMessageError::NoSignatures)?;
     let first_signature = Signature::from(*first_signature);
-    let selected = select_signed_message_candidate(message, max_combinations, |signed_message| {
-        first_signature.verify(first_signer, signed_message)
-    })?;
+    // `Signature::verify` uses `ed25519_dalek::VerifyingKey::verify_strict`,
+    // which rejects weak/small-order public keys, small-order R points, and
+    // non-canonical scalars. In the prime-order subgroup, one `(signer, sig)`
+    // pair cannot verify two distinct messages without a SHA-512 mod-L
+    // collision, so we can stop at the first verified candidate whenever each
+    // instruction's candidate byte slices are pairwise distinct.
+    let distinct_candidates = message.instructions.iter().all(|ix| {
+        ix.data_candidates.len() <= 1
+            || ix.data_candidates.iter().enumerate().all(|(i, a)| {
+                ix.data_candidates[i + 1..]
+                    .iter()
+                    .all(|b| a.bytes != b.bytes)
+            })
+    });
+    let selected = select_signed_message_candidate_inner(
+        message,
+        max_combinations,
+        distinct_candidates,
+        |signed_message| first_signature.verify(first_signer, signed_message),
+    )?;
     verify_ed25519_signatures_from(&selected.signed_message, signer_pubkeys, signatures, 1)?;
     Ok(selected)
 }
@@ -466,6 +483,18 @@ pub fn select_signed_message_candidate_ed25519(
 pub fn select_signed_message_candidate<F>(
     message: &SignedMessageCandidates<'_>,
     max_combinations: usize,
+    verify: F,
+) -> Result<SelectedSignedMessage, SignedMessageError>
+where
+    F: FnMut(&[u8]) -> bool,
+{
+    select_signed_message_candidate_inner(message, max_combinations, false, verify)
+}
+
+fn select_signed_message_candidate_inner<F>(
+    message: &SignedMessageCandidates<'_>,
+    max_combinations: usize,
+    stop_on_first_verified: bool,
     mut verify: F,
 ) -> Result<SelectedSignedMessage, SignedMessageError>
 where
@@ -521,6 +550,9 @@ where
                 instruction_data,
                 signed_message,
             };
+            if stop_on_first_verified {
+                return Ok(candidate);
+            }
             if let Some(previous) = &selected {
                 if previous != &candidate {
                     return Err(SignedMessageError::MultipleVerifiedMessageCandidates);

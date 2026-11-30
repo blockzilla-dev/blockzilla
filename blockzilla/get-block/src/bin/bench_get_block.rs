@@ -25,6 +25,7 @@ use blockzilla_get_block::{
     worker::bench_support::{
         decode_hot_block_zero_copy, plan_registry_ranges_32, plan_registry_ranges_32_s3,
         render_base64_json_buffered, render_base64_json_streamed,
+        render_base64_json_streamed_after_collect,
     },
 };
 use blockzilla_primitives::{CompactPubkey, wincode_leb128_config};
@@ -737,8 +738,27 @@ fn main() {
         stream_samples_ms.push(t0.elapsed().as_secs_f64() * 1e3);
     }
 
+    let (_, pre_check) = render_base64_json_streamed_after_collect(
+        fixture.hot_bytes.clone(),
+        fixture.hot_row,
+        clone_access(&fixture.access),
+    )
+    .unwrap();
+    assert_eq!(buf_sha, pre_check.sha256, "Predecoded JSON SHA-256 parity");
+
+    let mut pre_samples_ms = Vec::with_capacity(25);
+    for _ in 0..25 {
+        let hot = fixture.hot_bytes.clone();
+        let access = clone_access(&fixture.access);
+        let (render_ms, stats) =
+            render_base64_json_streamed_after_collect(hot, fixture.hot_row, access).unwrap();
+        black_box(stats);
+        pre_samples_ms.push(render_ms);
+    }
+
     let buf_med_ms = median_us(buf_samples_ms);
     let stream_med_ms = median_us(stream_samples_ms);
+    let pre_med_ms = median_us(pre_samples_ms);
     let json_mib = buf_bytes as f64 / (1024.0 * 1024.0);
     println!(
         "## 3. Worker Base64 JSON Rendering ({:.2} MiB JSON output, SHA-256 verified identical)",
@@ -753,11 +773,18 @@ fn main() {
         buf_peak_cap as f64 / (1024.0 * 1024.0)
     );
     println!(
-        "| Streamed `JsonByteWriter::channel(64 KiB)` | **{:.2} ms** | **{:.1} MiB/s** | {} | **{:.1} KiB** |\n",
+        "| Streamed `JsonByteWriter::channel(64 KiB)` | **{:.2} ms** | **{:.1} MiB/s** | {} | **{:.1} KiB** |",
         stream_med_ms,
         json_mib / (stream_med_ms * 1e-3),
         stream_check.chunk_count,
         stream_check.peak_chunk_capacity as f64 / 1024.0
+    );
+    println!(
+        "| Streamed + predecoded reuse (Foundation path) | **{:.2} ms** | **{:.1} MiB/s** | {} | **{:.1} KiB** |\n",
+        pre_med_ms,
+        json_mib / (pre_med_ms * 1e-3),
+        pre_check.chunk_count,
+        pre_check.peak_chunk_capacity as f64 / 1024.0
     );
 
     // 4. Foundation Native Resolver Pipeline (owned BTree collect vs zero-copy Vec collect + scratch pread + single-pass encode).

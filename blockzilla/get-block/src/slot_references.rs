@@ -220,6 +220,11 @@ fn compact_votes(votes: &mut Vec<(u32, u8)>) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) type PredecodedTxList = Vec<(
+    ArchiveV2HotMessagePayload,
+    Option<blockzilla_compact::CompactMetaV1>,
+)>;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_from_parts(
     header: &ArchiveV2HotBlockHeader,
@@ -231,6 +236,33 @@ pub(crate) fn collect_from_parts(
     hot: &ArchiveV2HotBlockIndexRow,
     message_schema: u8,
     metadata_schema: u8,
+) -> Result<SlotReferences, String> {
+    collect_from_parts_retaining(
+        header,
+        tx_count,
+        tx_rows_len,
+        tx_rows,
+        message_bytes,
+        metadata_bytes,
+        hot,
+        message_schema,
+        metadata_schema,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_from_parts_retaining(
+    header: &ArchiveV2HotBlockHeader,
+    tx_count: u32,
+    tx_rows_len: usize,
+    tx_rows: impl IntoIterator<Item = ArchiveV2HotTxRow>,
+    message_bytes: &[u8],
+    metadata_bytes: &[u8],
+    hot: &ArchiveV2HotBlockIndexRow,
+    message_schema: u8,
+    metadata_schema: u8,
+    mut retained: Option<&mut PredecodedTxList>,
 ) -> Result<SlotReferences, String> {
     if header.slot != hot.slot
         || tx_count != hot.tx_count
@@ -356,7 +388,7 @@ pub(crate) fn collect_from_parts(
                 _ => {}
             }
         }
-        if row.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA != 0 {
+        let decoded_meta = if row.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA != 0 {
             let meta = archive_schema::decode_metadata(
                 metadata_schema,
                 region(metadata_bytes, row.metadata_offset, row.metadata_len)?,
@@ -383,15 +415,21 @@ pub(crate) fn collect_from_parts(
             for reward in &meta.rewards {
                 push_key(reward.pubkey, &mut pubkeys)?;
             }
-            if let Some(value) = meta.return_data {
+            if let Some(value) = &meta.return_data {
                 push_key(value.program_id, &mut pubkeys)?;
             }
-            if let Some(logs) = meta.logs {
+            if let Some(logs) = &meta.logs {
                 logs.try_for_each_pubkey(|value| {
                     push_key(value, &mut pubkeys)?;
                     Ok::<(), String>(())
                 })?;
             }
+            Some(meta)
+        } else {
+            None
+        };
+        if let Some(out) = retained.as_deref_mut() {
+            out.push((message, decoded_meta));
         }
     }
     compact_sorted(&mut pubkeys, "pubkey reference family")?;
