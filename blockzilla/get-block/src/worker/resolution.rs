@@ -129,7 +129,7 @@ pub(super) fn covered(source: &WorkerSource, slot: u64) -> bool {
 async fn load(
     source: &WorkerSource,
     slot: u64,
-) -> std::result::Result<(CheckedResolution, Vec<u8>), String> {
+) -> std::result::Result<(CheckedResolution, std::rc::Rc<[u8]>), String> {
     let load_started = now_ms();
     let config = source
         .resolution
@@ -149,7 +149,7 @@ async fn load(
     });
     let mut cached = cache_key.as_ref().and_then(|key| {
         ARCHIVE_BYTES
-            .with(|cache| cache.borrow_mut().get(key))
+            .with(|cache| cache.borrow_mut().get_shared(key))
             .filter(|bytes| {
                 (slot_resolution::HEADER_LEN..=slot_resolution::MAX_RESOLUTION_BYTES)
                     .contains(&bytes.len())
@@ -174,14 +174,14 @@ async fn load(
                 if let Ok(bytes) = response.bytes().await {
                     if Some(bytes.len()) == length {
                         source.storage_metrics.edge_hit();
-                        cached = Some(bytes);
+                        cached = Some(std::rc::Rc::from(bytes));
                     }
                 }
             }
         }
     }
     let from_cache = cached.is_some();
-    let bytes = if let Some(bytes) = cached {
+    let bytes: std::rc::Rc<[u8]> = if let Some(bytes) = cached {
         bytes
     } else {
         source.backend_read.mark();
@@ -224,7 +224,7 @@ async fn load(
         if bytes.len() != size {
             return Err("resolution body length differs from its object".into());
         }
-        bytes
+        std::rc::Rc::from(bytes)
     };
     let decode_started = now_ms();
     let payload = slot_resolution::payload_for_digest(&bytes)?;
@@ -238,7 +238,7 @@ async fn load(
             source.cache_bytes(key.clone(), &bytes);
         }
         if bytes.len() <= 256 * 1024 {
-            ARCHIVE_BYTES.with(|cache| cache.borrow_mut().insert(key, bytes.clone()));
+            ARCHIVE_BYTES.with(|cache| cache.borrow_mut().insert_shared(key, bytes.clone()));
         }
     }
     source.record_elapsed(
@@ -328,7 +328,7 @@ pub(super) async fn fetch_block_with_hint(
 }
 
 struct DecodedHotBlock {
-    block: ArchiveV2HotBlockBlob,
+    block: HotBlockData,
     decoded_len: usize,
 }
 
@@ -362,15 +362,12 @@ async fn read_foundation_hot(
     )
     .await?;
     let hot_sha256 = hex_lower(&native_hash::sha256(&compressed).await?);
-    let (decoded, block) = stored::decode_block(source, slot, &row, &compressed)?;
-    let decoded_len = decoded.len();
-    drop(decoded);
+    let (decoded_len, block) = stored::decode_block(source, slot, &row, &compressed)?;
     if !retain_compressed {
         compressed = Vec::new();
     }
     let started = now_ms();
-    let references =
-        crate::slot_references::collect(&block, &row, route.message_schema, route.metadata_schema)?;
+    let references = block.collect_references(&row, route.message_schema, route.metadata_schema)?;
     source.record_elapsed(
         "foundation_collect_ids",
         started,
@@ -534,7 +531,7 @@ pub(super) async fn foundation_archive_binary_response_for_hash(
         (
             0u8,
             stored::normalize_historical_hot_block(
-                hot.block,
+                hot.block.into_owned(),
                 (
                     if route.message_schema == 0 {
                         MessageSchema::Current
@@ -800,16 +797,13 @@ async fn read_block_sources(
             .await?;
             // Decode as soon as the hot range is ready. The signature and
             // hinted resolution I/O can remain in flight during this work.
-            let (block_bytes, block) = stored::decode_block(source, slot, &row, &compressed)?;
+            let (decoded_len, block) = stored::decode_block(source, slot, &row, &compressed)?;
             if block.header.parent_slot != locator.parent_slot {
                 return Err("hot block parent differs from resolution".into());
             }
-            // The owned parsed block is sufficient. Do not retain compressed
-            // or decompressed copies while another branch is still pending.
-            Ok(DecodedHotBlock {
-                block,
-                decoded_len: block_bytes.len(),
-            })
+            // The zero-copy hot view is sufficient. Drop compressed bytes
+            // immediately while another branch is still pending.
+            Ok(DecodedHotBlock { block, decoded_len })
         },
         pinned_bytes(
             source,
@@ -854,7 +848,7 @@ fn assemble_fetched_block(
     require_matching_locator(resolution.locator_ref(), locator)?;
     let row: ArchiveV2HotBlockIndexRow = locator.hot.into();
     let access_started = now_ms();
-    let access = resolution.into_access(signatures)?;
+    let access: FullAccessData = resolution.into_access(signatures)?.into();
     validate_access_blob(&access, &row)?;
     if hot
         .block
@@ -1558,7 +1552,7 @@ pub(super) async fn index_response(
         .as_ref()
         .ok_or("resolution is not configured")?;
     let token = config.token(&resolution.locator())?;
-    let mut response = Response::from_bytes(bytes).map_err(|e| e.to_string())?;
+    let mut response = Response::from_bytes(bytes.to_vec()).map_err(|e| e.to_string())?;
     response
         .headers_mut()
         .set(

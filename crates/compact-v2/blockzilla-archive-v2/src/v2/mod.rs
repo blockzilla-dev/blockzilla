@@ -530,6 +530,20 @@ impl BorrowedArchiveV2HotBlockBlobWithoutRewards<'_> {
 }
 
 impl BorrowedArchiveV2HotBlockBlob<'_> {
+    /// Exact fixed-width transaction rows in the source block.
+    #[inline]
+    pub fn tx_rows_wire(&self) -> &[[u8; ARCHIVE_V2_HOT_TX_ROW_LEN]] {
+        // SAFETY: `ArchiveV2HotTxRowWire` is `#[repr(C)]` with size 28, alignment 1, and pure byte fields.
+        unsafe {
+            core::slice::from_raw_parts(
+                self.tx_rows
+                    .as_ptr()
+                    .cast::<[u8; ARCHIVE_V2_HOT_TX_ROW_LEN]>(),
+                self.tx_rows.len(),
+            )
+        }
+    }
+
     #[inline]
     pub fn tx_rows_len(&self) -> usize {
         self.tx_rows.len()

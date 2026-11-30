@@ -7,7 +7,6 @@ mod slot_lookup;
 pub mod slot_references;
 pub mod slot_resolution;
 mod storage_metrics;
-pub mod transaction_rpc;
 
 #[cfg(feature = "worker")]
 pub mod worker;

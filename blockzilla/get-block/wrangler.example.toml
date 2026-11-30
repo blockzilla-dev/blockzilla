@@ -22,11 +22,6 @@ BZ_R2_BUCKET_BINDING = "BZ_ARCHIVE_BUCKET"
 # matching BZ_NATIVE_READER_SECRET with Wrangler secrets. Cross-account HTTP
 # also needs global_fetch_strictly_public in compatibility_flags.
 # BZ_NATIVE_READER_URL = "https://reader.example.workers.dev/v1/range"
-# Enable getTransaction only after its catalog and per-epoch generation
-# manifests are published. Supply BZ_SIGNATURE_INDEX_TOKEN as a Worker secret.
-# BZ_HTTP_GET_ONLY must be absent or false for the POST route.
-# BZ_SIGNATURE_INDEX_URL = "https://signature-index.example.com"
-# BZ_SIGNATURE_CATALOG_DIGEST = "replace-with-lowercase-64-character-sha256"
 
 [[r2_buckets]]
 binding = "BZ_ARCHIVE_BUCKET"

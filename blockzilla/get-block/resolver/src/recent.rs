@@ -247,7 +247,10 @@ impl RecentClient {
             bank_id: Some(bank),
             source_session: Some(self.config.source.session_id.clone()),
         };
-        let RecentOutcome::Hit { frame, metadata } = self.read(slot, &request)? else {
+        let expected_hash = request.validate(slot, &self.config.source)?;
+        let RecentOutcome::Hit { frame, metadata } =
+            self.read_with_source(&source, slot, &request, &expected_hash)?
+        else {
             anyhow::bail!("finalized_frame_disappeared");
         };
         ensure!(
@@ -315,8 +318,18 @@ impl RecentClient {
     pub fn read(&self, slot: u64, request: &RecentRequest) -> Result<RecentOutcome> {
         let expected_hash = request.validate(slot, &self.config.source)?;
         let source = self.open()?;
+        self.read_with_source(&source, slot, request, &expected_hash)
+    }
+
+    fn read_with_source(
+        &self,
+        source: &BankSource,
+        slot: u64,
+        request: &RecentRequest,
+        expected_hash: &[u8; 32],
+    ) -> Result<RecentOutcome> {
         let frame = if request.commitment == "finalized" {
-            source.retained_finalized_block(slot, &expected_hash)?
+            source.retained_finalized_block(slot, expected_hash)?
         } else {
             let sha = v2::parse_cursor(request.cursor.as_deref().expect("checked cursor"))?.2;
             source.retained_chunk(sha)?
@@ -333,7 +346,7 @@ impl RecentClient {
             frame.source == self.config.source
                 && event.kind == "block"
                 && event.bank.slot == slot
-                && event.bank.blockhash == expected_hash
+                && event.bank.blockhash == *expected_hash
                 && request.bank_id.is_none_or(|id| id == event.bank.bank_id)
                 && request
                     .cursor
@@ -362,7 +375,9 @@ impl RecentClient {
 
 pub fn encode_hash(hash: &[u8; 32]) -> String {
     // Base58 is native identity metadata only. The block stays Compact V2.
-    bs58::encode(hash).into_string()
+    let mut buf = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+    let len = five8::encode_32(hash, &mut buf) as usize;
+    String::from_utf8(buf[..len].to_vec()).expect("five8 alphabet is ASCII")
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ pub(crate) fn frame() -> Vec<u8> {
     };
     let body = wincode::config::serialize(&bundle, blockzilla_primitives::wincode_leb128_config())
         .unwrap();
-    let metadata = json!({"version":1,"slot":100,"parent_slot":99,"blockhash":bs58::encode([9;32]).into_string(),"previous_blockhash":bs58::encode([8;32]).into_string(),"tx_count":0,"hot":{"block_id":1,"slot":100,"compressed_offset":0,"compressed_len":2,"uncompressed_len":1,"tx_count":0,"first_tx_ordinal":0,"first_signature_ordinal":0,"signature_count":0},"sha256":hex::encode(Sha256::digest(&body)),"length":body.len(),"message_schema":0,"metadata_schema":0,"rooted":true,"metadata_complete":true});
+    let metadata = json!({"version":1,"slot":100,"parent_slot":99,"blockhash":crate::recent::encode_hash(&[9;32]),"previous_blockhash":crate::recent::encode_hash(&[8;32]),"tx_count":0,"hot":{"block_id":1,"slot":100,"compressed_offset":0,"compressed_len":2,"uncompressed_len":1,"tx_count":0,"first_tx_ordinal":0,"first_signature_ordinal":0,"signature_count":0},"sha256":hex::encode(Sha256::digest(&body)),"length":body.len(),"message_schema":0,"metadata_schema":0,"rooted":true,"metadata_complete":true});
     framed(&metadata, &body)
 }
 

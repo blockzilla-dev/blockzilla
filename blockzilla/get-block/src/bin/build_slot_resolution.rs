@@ -23,6 +23,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[allow(dead_code)]
 #[path = "../archive_schema.rs"]
 mod archive_schema;
 
@@ -176,9 +177,11 @@ fn build(descriptor: Descriptor, bundle: BlockzillaGetBlockBundleV1) -> Result<R
         ),
     ] {
         if let Some(expected) = expected {
-            let value = bs58::decode(expected).into_vec()?;
+            let mut value = [0u8; 32];
+            five8::decode_32(expected, &mut value)
+                .map_err(|_| anyhow::anyhow!("descriptor {name} is not valid 32-byte base58"))?;
             ensure!(
-                value.as_slice() == actual,
+                value == actual,
                 "descriptor {name} differs from the source bundle"
             );
         }

@@ -462,7 +462,6 @@ dependencies = [
  "blockzilla-primitives",
  "blockzilla-program-logs",
  "blockzilla-registry",
- "bs58",
  "bytes",
  "clap 4.6.6",
  "ed25519-dalek 3.0.0",

@@ -5,10 +5,12 @@ use blockzilla_archive_v2::{
     ArchiveV2BlockAccessVoteHash, ArchiveV2HotBlockIndexRow,
     WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
 };
-use blockzilla_primitives::{bounded_wincode_leb128_config, wincode_leb128_config};
+use blockzilla_primitives::{
+    BoundedWincodeLeb128Config, bounded_wincode_leb128_config, wincode_leb128_config,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use wincode::{SchemaRead, SchemaWrite};
+use wincode::{SchemaRead, SchemaWrite, config::Config, io::Reader, len::SeqLen};
 
 pub const HEADER_LEN: usize = 96;
 pub const MAX_RESOLUTION_BYTES: usize = 4 * 1024 * 1024;
@@ -179,6 +181,12 @@ impl LocatorV1 {
 
     pub fn wincode_bytes(&self) -> Result<Vec<u8>, String> {
         wincode::config::serialize(self, wincode_leb128_config()).map_err(|e| e.to_string())
+    }
+
+    pub fn wincode_len(&self) -> Result<usize, String> {
+        let len = wincode::config::serialized_size(self, wincode_leb128_config())
+            .map_err(|e| e.to_string())?;
+        usize::try_from(len).map_err(|_| "resolution locator length overflows".into())
     }
 }
 
@@ -391,6 +399,7 @@ impl ResolutionV1 {
         vote_hashes: &[ArchiveV2BlockAccessVoteHash],
     ) -> Result<Self, String> {
         source_objects.sort_by(|a, b| a.name.cmp(&b.name));
+        validate_suffix_slices(pubkeys, blockhashes, vote_hashes, &source_objects)?;
         let access_suffix = wincode::config::serialize(
             &(pubkeys, blockhashes, vote_hashes),
             wincode_leb128_config(),
@@ -404,7 +413,7 @@ impl ResolutionV1 {
             access_prefix,
             access_suffix,
         };
-        result.validate(
+        result.validate_envelope(
             &result.locator.source_prefix,
             &result.locator.generation,
             result.locator.hot.slot,
@@ -434,7 +443,7 @@ impl ResolutionV1 {
 
     pub fn validate(&self, prefix: &str, generation: &str, slot: u64) -> Result<(), String> {
         self.validate_envelope(prefix, generation, slot)?;
-        self.checked_suffix()?;
+        validate_suffix_bytes(&self.access_suffix, &self.source_objects)?;
         Ok(())
     }
 
@@ -499,40 +508,12 @@ impl ResolutionV1 {
             bounded_wincode_leb128_config::<MAX_RESOLUTION_BYTES>(),
         )
         .map_err(|e| format!("decode resolution tables: {e}"))?;
-        if suffix.pubkeys.len() > 65_536
-            || suffix.blockhashes.len() > 65_536
-            || suffix.vote_hashes.len() > 65_536
-        {
-            return Err("resolution has too many dictionary entries".into());
-        }
-        if suffix.pubkeys.iter().any(|v| v.id == 0)
-            || !suffix.pubkeys.windows(2).all(|v| v[0].id < v[1].id)
-            || !suffix.blockhashes.windows(2).all(|v| v[0].id < v[1].id)
-            || !suffix
-                .vote_hashes
-                .windows(2)
-                .all(|v| v[0].block_id < v[1].block_id)
-            || suffix
-                .vote_hashes
-                .iter()
-                .any(|v| v.bank_hash.is_none() && v.block_id_hash.is_none())
-        {
-            return Err("resolution dictionaries must have unique sorted valid IDs".into());
-        }
-        if let Some(registry) = self
-            .source_objects
-            .iter()
-            .find(|v| v.name == "registry.bin")
-        {
-            if !registry.identity.length.is_multiple_of(32)
-                || suffix
-                    .pubkeys
-                    .iter()
-                    .any(|v| u64::from(v.id) > registry.identity.length / 32)
-            {
-                return Err("resolution pubkey dictionary exceeds the source registry".into());
-            }
-        }
+        validate_suffix_slices(
+            &suffix.pubkeys,
+            &suffix.blockhashes,
+            &suffix.vote_hashes,
+            &self.source_objects,
+        )?;
         Ok(suffix)
     }
 
@@ -575,40 +556,156 @@ impl ResolutionV1 {
     }
 }
 
-fn validate_suffix_membership(
-    suffix: &AccessSuffix,
+fn validate_suffix_slices(
+    pubkeys: &[ArchiveV2BlockAccessPubkey],
+    blockhashes: &[ArchiveV2BlockAccessBlockhash],
+    vote_hashes: &[ArchiveV2BlockAccessVoteHash],
+    source_objects: &[NamedSourceObject],
+) -> Result<(), String> {
+    if pubkeys.len() > 65_536 || blockhashes.len() > 65_536 || vote_hashes.len() > 65_536 {
+        return Err("resolution has too many dictionary entries".into());
+    }
+    if pubkeys.iter().any(|v| v.id == 0)
+        || !pubkeys.windows(2).all(|v| v[0].id < v[1].id)
+        || !blockhashes.windows(2).all(|v| v[0].id < v[1].id)
+        || !vote_hashes
+            .windows(2)
+            .all(|v| v[0].block_id < v[1].block_id)
+        || vote_hashes
+            .iter()
+            .any(|v| v.bank_hash.is_none() && v.block_id_hash.is_none())
+    {
+        return Err("resolution dictionaries must have unique sorted valid IDs".into());
+    }
+    if let Some(registry) = source_objects.iter().find(|v| v.name == "registry.bin") {
+        if !registry.identity.length.is_multiple_of(32)
+            || pubkeys
+                .iter()
+                .any(|v| u64::from(v.id) > registry.identity.length / 32)
+        {
+            return Err("resolution pubkey dictionary exceeds the source registry".into());
+        }
+    }
+    Ok(())
+}
+
+/// Validate Wincode-encoded `(pubkeys, blockhashes, vote_hashes)` in place with zero heap
+/// allocations while enforcing the exact wire grammar and ordering rules of `AccessSuffix`.
+fn validate_suffix_bytes(bytes: &[u8], source_objects: &[NamedSourceObject]) -> Result<(), String> {
+    type Cfg = BoundedWincodeLeb128Config<MAX_RESOLUTION_BYTES>;
+    type Len = <Cfg as Config>::LengthEncoding;
+    let registry_max_id = match source_objects.iter().find(|v| v.name == "registry.bin") {
+        Some(registry) => {
+            if !registry.identity.length.is_multiple_of(32) {
+                return Err("resolution pubkey dictionary exceeds the source registry".into());
+            }
+            Some(registry.identity.length / 32)
+        }
+        None => None,
+    };
+    let mut remaining = bytes;
+    let pubkey_count =
+        <Len as SeqLen<Cfg>>::read_prealloc_check::<ArchiveV2BlockAccessPubkey>(remaining.by_ref())
+            .map_err(|e| format!("decode resolution tables: {e}"))?;
+    let mut prev_pubkey = None::<u32>;
+    for _ in 0..pubkey_count {
+        let entry = <ArchiveV2BlockAccessPubkey as SchemaRead<'_, Cfg>>::get(remaining.by_ref())
+            .map_err(|e| format!("decode resolution tables: {e}"))?;
+        if entry.id == 0 || prev_pubkey.is_some_and(|prev| prev >= entry.id) {
+            return Err("resolution dictionaries must have unique sorted valid IDs".into());
+        }
+        if registry_max_id.is_some_and(|max_id| u64::from(entry.id) > max_id) {
+            return Err("resolution pubkey dictionary exceeds the source registry".into());
+        }
+        prev_pubkey = Some(entry.id);
+    }
+    let hash_count = <Len as SeqLen<Cfg>>::read_prealloc_check::<ArchiveV2BlockAccessBlockhash>(
+        remaining.by_ref(),
+    )
+    .map_err(|e| format!("decode resolution tables: {e}"))?;
+    let mut prev_hash = None::<i32>;
+    for _ in 0..hash_count {
+        let entry = <ArchiveV2BlockAccessBlockhash as SchemaRead<'_, Cfg>>::get(remaining.by_ref())
+            .map_err(|e| format!("decode resolution tables: {e}"))?;
+        if prev_hash.is_some_and(|prev| prev >= entry.id) {
+            return Err("resolution dictionaries must have unique sorted valid IDs".into());
+        }
+        prev_hash = Some(entry.id);
+    }
+    let vote_count = <Len as SeqLen<Cfg>>::read_prealloc_check::<ArchiveV2BlockAccessVoteHash>(
+        remaining.by_ref(),
+    )
+    .map_err(|e| format!("decode resolution tables: {e}"))?;
+    let mut prev_vote = None::<u32>;
+    for _ in 0..vote_count {
+        let entry = <ArchiveV2BlockAccessVoteHash as SchemaRead<'_, Cfg>>::get(remaining.by_ref())
+            .map_err(|e| format!("decode resolution tables: {e}"))?;
+        if prev_vote.is_some_and(|prev| prev >= entry.block_id)
+            || (entry.bank_hash.is_none() && entry.block_id_hash.is_none())
+        {
+            return Err("resolution dictionaries must have unique sorted valid IDs".into());
+        }
+        prev_vote = Some(entry.block_id);
+    }
+    if !remaining.is_empty() {
+        return Err(format!(
+            "decode resolution tables: {}",
+            wincode::error::trailing_bytes()
+        ));
+    }
+    if pubkey_count > 65_536 || hash_count > 65_536 || vote_count > 65_536 {
+        return Err("resolution has too many dictionary entries".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_resolved_table_membership(
+    resolved_pubkeys: &[ArchiveV2BlockAccessPubkey],
+    resolved_hashes: &[ArchiveV2BlockAccessBlockhash],
+    resolved_votes: &[ArchiveV2BlockAccessVoteHash],
     pubkeys: &[u32],
     hashes: &[i32],
-    votes: &[(u32, bool, bool)],
+    votes: impl IntoIterator<Item = (u32, bool, bool)>,
 ) -> Result<(), String> {
     for id in pubkeys {
-        if suffix.pubkeys.binary_search_by_key(id, |v| v.id).is_err() {
+        if resolved_pubkeys.binary_search_by_key(id, |v| v.id).is_err() {
             return Err(format!("resolution is missing pubkey ID {id}"));
         }
     }
     for id in hashes {
-        if suffix
-            .blockhashes
-            .binary_search_by_key(id, |v| v.id)
-            .is_err()
-        {
+        if resolved_hashes.binary_search_by_key(id, |v| v.id).is_err() {
             return Err(format!("resolution is missing blockhash ID {id}"));
         }
     }
     for (id, bank, block) in votes {
-        let entry = suffix
-            .vote_hashes
-            .binary_search_by_key(id, |v| v.block_id)
+        let entry = resolved_votes
+            .binary_search_by_key(&id, |v| v.block_id)
             .ok()
-            .map(|n| &suffix.vote_hashes[n])
+            .map(|n| &resolved_votes[n])
             .ok_or_else(|| format!("resolution is missing vote-hash block {id}"))?;
-        if (*bank && entry.bank_hash.is_none()) || (*block && entry.block_id_hash.is_none()) {
+        if (bank && entry.bank_hash.is_none()) || (block && entry.block_id_hash.is_none()) {
             return Err(format!(
                 "resolution vote-hash block {id} is missing a required column"
             ));
         }
     }
     Ok(())
+}
+
+fn validate_suffix_membership(
+    suffix: &AccessSuffix,
+    pubkeys: &[u32],
+    hashes: &[i32],
+    votes: &[(u32, bool, bool)],
+) -> Result<(), String> {
+    validate_resolved_table_membership(
+        &suffix.pubkeys,
+        &suffix.blockhashes,
+        &suffix.vote_hashes,
+        pubkeys,
+        hashes,
+        votes.iter().copied(),
+    )
 }
 
 fn access_prefix_bytes(locator: &LocatorV1, counts: &[u8]) -> Result<Vec<u8>, String> {
@@ -632,22 +729,30 @@ pub fn encode(value: &ResolutionV1) -> Result<Vec<u8>, String> {
         &value.locator.generation,
         value.locator.hot.slot,
     )?;
-    let payload =
-        wincode::config::serialize(value, wincode_leb128_config()).map_err(|e| e.to_string())?;
-    if payload.len() > MAX_RESOLUTION_BYTES - HEADER_LEN {
+    let payload_len = usize::try_from(
+        wincode::config::serialized_size(value, wincode_leb128_config())
+            .map_err(|e| e.to_string())?,
+    )
+    .map_err(|_| "resolution object exceeds four MiB")?;
+    if payload_len > MAX_RESOLUTION_BYTES - HEADER_LEN {
         return Err("resolution object exceeds four MiB".into());
     }
     let (prefix_offset, suffix_offset) = segment_offsets(
-        payload.len(),
+        payload_len,
         value.access_prefix.len(),
         value.access_suffix.len(),
     )?;
-    let mut output = vec![0; HEADER_LEN];
+    let locator_len = value.locator.wincode_len()?;
+    let mut output = Vec::with_capacity(HEADER_LEN + payload_len);
+    output.resize(HEADER_LEN, 0);
+    wincode::config::serialize_into(&mut output, value, wincode_leb128_config())
+        .map_err(|e| e.to_string())?;
+    let digest = Sha256::digest(&output[HEADER_LEN..]);
     output[..8].copy_from_slice(MAGIC);
     output[8..10].copy_from_slice(&VERSION.to_le_bytes());
     output[10..12].copy_from_slice(&(HEADER_LEN as u16).to_le_bytes());
     for (offset, number) in [
-        (16, payload.len()),
+        (16, payload_len),
         (20, prefix_offset),
         (24, value.access_prefix.len()),
         (28, suffix_offset),
@@ -659,9 +764,8 @@ pub fn encode(value: &ResolutionV1) -> Result<Vec<u8>, String> {
     output[37] = value.locator.metadata_schema;
     output[40..48].copy_from_slice(&value.locator.epoch.to_le_bytes());
     output[48..56].copy_from_slice(&value.locator.hot.slot.to_le_bytes());
-    output[56..88].copy_from_slice(&Sha256::digest(&payload));
-    output[88..92].copy_from_slice(&(value.locator.wincode_bytes()?.len() as u32).to_le_bytes());
-    output.extend_from_slice(&payload);
+    output[56..88].copy_from_slice(&digest);
+    output[88..92].copy_from_slice(&(locator_len as u32).to_le_bytes());
     Ok(output)
 }
 
@@ -723,7 +827,7 @@ pub fn decode_checked_with_payload_digest(
         || bytes[37] != value.locator.metadata_schema
         || u64::from_le_bytes(bytes[40..48].try_into().unwrap()) != value.locator.epoch
         || u64::from_le_bytes(bytes[48..56].try_into().unwrap()) != value.locator.hot.slot
-        || read_u32(bytes, 88) != value.locator.wincode_bytes()?.len()
+        || read_u32(bytes, 88) != value.locator.wincode_len()?
     {
         return Err("resolution header and decoded descriptor differ".into());
     }

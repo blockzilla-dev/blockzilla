@@ -536,7 +536,7 @@ fn work(
         .map_err(|_| Failure::plain(StatusCode::SERVICE_UNAVAILABLE, "CPU clock unavailable"))?;
     let body = VerifiedBody::new(bytes, Some(expected_sha))
         .map_err(|_| Failure::plain(StatusCode::BAD_REQUEST, "request SHA256 differs"))?;
-    let (request, mut profile) = match input {
+    let (request, mut profile, checked_pending) = match input {
         Input::Ids => {
             let value: ResolveRequestV1 = serde_json::from_slice(body.bytes()).map_err(|_| {
                 Failure::plain(StatusCode::BAD_REQUEST, "invalid typed resolution request")
@@ -547,6 +547,7 @@ fn work(
                     request_sha: body.profile(),
                     ..Profile::default()
                 },
+                false,
             )
         }
         Input::Hot(slot) => {
@@ -561,31 +562,34 @@ fn work(
                 }
                 Err(_) => return Err(Failure::tagged(slot, StatusCode::CONFLICT, "incomplete")),
             };
-            direct::collect_hot(source, &body).map_err(|error| {
+            let (request, profile) = direct::collect_hot(source, &body).map_err(|error| {
                 eprintln!("hot block resolution rejected slot={slot}: {error:#}");
                 Failure::tagged(slot, StatusCode::CONFLICT, "hash_mismatch")
-            })?
+            })?;
+            (request, profile, true)
         }
     };
     let slot = request.references.slot;
     request
         .validate(catalog.source_prefix(), catalog.generation(), slot)
         .map_err(|_| Failure::tagged(slot, StatusCode::CONFLICT, "source_changed"))?;
-    match catalog.pending(slot) {
-        Ok(Some(pending)) if pending == request.source => {}
-        Ok(None) => {
-            return Err(Failure::tagged(
-                slot,
-                StatusCode::NOT_FOUND,
-                "coverage_unavailable",
-            ));
-        }
-        _ => {
-            return Err(Failure::tagged(
-                slot,
-                StatusCode::CONFLICT,
-                "source_changed",
-            ));
+    if !checked_pending {
+        match catalog.pending(slot) {
+            Ok(Some(pending)) if pending == request.source => {}
+            Ok(None) => {
+                return Err(Failure::tagged(
+                    slot,
+                    StatusCode::NOT_FOUND,
+                    "coverage_unavailable",
+                ));
+            }
+            _ => {
+                return Err(Failure::tagged(
+                    slot,
+                    StatusCode::CONFLICT,
+                    "source_changed",
+                ));
+            }
         }
     }
     let stage = Clock::start()
@@ -602,7 +606,7 @@ fn work(
     let locator = URL_SAFE_NO_PAD.encode(
         resolved
             .resolution
-            .locator()
+            .locator
             .wincode_bytes()
             .map_err(|_| Failure::tagged(slot, StatusCode::CONFLICT, "source_changed"))?,
     );
@@ -781,6 +785,7 @@ fn resolved_response(
         headers.insert(name, value.parse().expect("validated protocol header"));
     }
     let p = &value.profile;
+    let mut num_buf = itoa::Buffer::new();
     for (name, value) in [
         ("x-bz-foundation-pread-calls", value.calls),
         ("x-bz-foundation-pread-bytes", value.bytes),
@@ -829,7 +834,8 @@ fn resolved_response(
     ] {
         headers.insert(
             name,
-            value.to_string().parse().expect("numeric profile header"),
+            axum::http::HeaderValue::from_str(num_buf.format(value))
+                .expect("numeric profile header"),
         );
     }
     reply

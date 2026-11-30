@@ -1,7 +1,9 @@
 //! Direct native request work, with elapsed and per-thread CPU measurements.
 use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
-use blockzilla_archive_v2::deserialize_archive_v2_hot_block_blob;
+use blockzilla_archive_v2::{
+    deserialize_archive_v2_hot_block_blob, deserialize_archive_v2_hot_block_blob_borrowed_current,
+};
 use blockzilla_get_block::{
     foundation_protocol::{PendingLocatorV1, ResolveRequestV1},
     slot_references,
@@ -138,19 +140,38 @@ pub fn collect_hot(
     );
     profile.decompress = clock.finish()?;
     let clock = Clock::start()?;
-    let block = deserialize_archive_v2_hot_block_blob(&decoded)
-        .context("decode complete stored hot block")?;
-    profile.hot_decode = clock.finish()?;
-    let clock = Clock::start()?;
-    let references = slot_references::collect(
-        &block,
-        &source.hot.into(),
-        source.message_schema,
-        source.metadata_schema,
-    )
-    .map_err(anyhow::Error::msg)
-    .context("collect all typed references without raw fallback omission")?;
-    profile.collect = clock.finish()?;
+    let references = match deserialize_archive_v2_hot_block_blob_borrowed_current(&decoded) {
+        Ok(borrowed) => {
+            profile.hot_decode = clock.finish()?;
+            let clock = Clock::start()?;
+            let refs = slot_references::collect_borrowed(
+                &borrowed,
+                &source.hot.into(),
+                source.message_schema,
+                source.metadata_schema,
+            )
+            .map_err(anyhow::Error::msg)
+            .context("collect all typed references without raw fallback omission")?;
+            profile.collect = clock.finish()?;
+            refs
+        }
+        Err(_) => {
+            let block = deserialize_archive_v2_hot_block_blob(&decoded)
+                .context("decode complete stored hot block")?;
+            profile.hot_decode = clock.finish()?;
+            let clock = Clock::start()?;
+            let refs = slot_references::collect(
+                &block,
+                &source.hot.into(),
+                source.message_schema,
+                source.metadata_schema,
+            )
+            .map_err(anyhow::Error::msg)
+            .context("collect all typed references without raw fallback omission")?;
+            profile.collect = clock.finish()?;
+            refs
+        }
+    };
     let request = ResolveRequestV1 {
         version: 1,
         source,
