@@ -146,7 +146,9 @@ fn ledger_helper_busy_gate_is_held_until_the_original_child_is_reaped() {
         std::thread::spawn(move || client.read(100))
     };
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !config.ledger.join("helper.pid").exists() {
+    while fs::read_to_string(config.ledger.join("helper.pid"))
+        .map_or(true, |pid| pid.trim().is_empty())
+    {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     }

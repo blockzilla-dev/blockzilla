@@ -495,41 +495,34 @@ fn fixed_into<const N: usize, T>(
     {
         return Err(format!("invalid {name} table length or ID range"));
     }
+    let ranges = crate::range_resolver::plan_ranges_by::<N>(
+        len,
+        &id_at,
+        object.length / N as u64,
+        crate::range_resolver::RangePlanConfig {
+            request_overhead_bytes: MAX_RECORD_GAP_BYTES as usize,
+            max_range_bytes: MAX_TABLE_WINDOW,
+            max_total_bytes: 16 * 1024 * 1024,
+        },
+    )
+    .map_err(|err| format!("invalid {name} table length or ID range: {err}"))?;
     let mut out = Vec::with_capacity(len);
-    let mut at = 0;
-    while at < len {
-        let first_id = id_at(at);
-        let mut end = at;
-        while end + 1 < len {
-            let cur_id = id_at(end);
-            let next_id = id_at(end + 1);
-            if (next_id - cur_id - 1) * N as u64 > MAX_RECORD_GAP_BYTES
-                || (next_id - first_id + 1) * N as u64 > MAX_TABLE_WINDOW as u64
-            {
-                break;
-            }
-            end += 1;
-        }
-        let last_id = id_at(end);
-        let offset = first_id
-            .checked_mul(N as u64)
-            .ok_or("table offset overflow")?;
-        let length = usize::try_from((last_id - first_id + 1) * N as u64)
-            .map_err(|_| "table length overflow")?;
+    for range in ranges {
+        let offset = range.byte_offset::<N>().ok_or("table offset overflow")?;
+        let length = range.byte_len::<N>().ok_or("table length overflow")?;
         read_into(name, offset, length, scratch)?;
         if scratch.len() != length {
             return Err(format!("short {name} table window"));
         }
-        for idx in at..=end {
+        for idx in range.id_range {
             let id = id_at(idx);
-            let start =
-                usize::try_from((id - first_id) * N as u64).map_err(|_| "table index overflow")?;
+            let start = usize::try_from((id - range.first_record) * N as u64)
+                .map_err(|_| "table index overflow")?;
             let record: &[u8; N] = scratch[start..start + N]
                 .try_into()
                 .expect("checked fixed table window");
             out.push(map_record(idx, record)?);
         }
-        at = end + 1;
     }
     Ok(out)
 }

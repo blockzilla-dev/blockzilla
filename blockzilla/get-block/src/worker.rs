@@ -3246,7 +3246,7 @@ struct GetBlockConfig {
     rewards: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AccessFetchMode {
     None,
@@ -6133,6 +6133,88 @@ struct WorkerSource {
     foundation_lookup: Option<foundation_first::Config>,
     // Request-local transport state. This cell is never stored in a global cache.
     foundation_prepared: Rc<RefCell<Option<foundation_first::Outcome>>>,
+    index_mirror: Option<IndexMirror>,
+}
+
+#[derive(Clone)]
+struct IndexMirror {
+    bucket: Bucket,
+    binding: String,
+    prefix: String,
+    // Request-local epoch/path state so missing epochs skip repeat R2 probes
+    // within one request while newly published epochs become visible immediately.
+    epoch_present: Rc<RefCell<BTreeMap<u64, bool>>>,
+    present_paths: Rc<RefCell<std::collections::BTreeSet<String>>>,
+    absent_paths: Rc<RefCell<std::collections::BTreeSet<String>>>,
+}
+
+impl IndexMirror {
+    fn from_env(
+        env: &worker::Env,
+        archive_prefix: &str,
+    ) -> std::result::Result<Option<Self>, String> {
+        let Some(binding) = optional_var(env, "BZ_INDEX_MIRROR_BUCKET_BINDING") else {
+            return Ok(None);
+        };
+        let prefix = optional_var(env, "BZ_INDEX_MIRROR_PREFIX")
+            .unwrap_or_else(|| archive_prefix.to_string())
+            .trim_matches('/')
+            .to_string();
+        if prefix.len() > 512
+            || prefix
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .any(|s| s == "." || s == "..")
+        {
+            return Err("BZ_INDEX_MIRROR_PREFIX is invalid".into());
+        }
+        let bucket = env
+            .bucket(&binding)
+            .map_err(|err| format!("missing R2 index mirror binding {binding}: {err}"))?;
+        Ok(Some(Self {
+            bucket,
+            binding,
+            prefix,
+            epoch_present: Rc::new(RefCell::new(BTreeMap::new())),
+            present_paths: Rc::new(RefCell::new(std::collections::BTreeSet::new())),
+            absent_paths: Rc::new(RefCell::new(std::collections::BTreeSet::new())),
+        }))
+    }
+
+    fn resolve_target(&self, archive_prefix: &str, path: &str) -> Option<(u64, String, bool)> {
+        let trimmed = path.trim_start_matches('/');
+        let rel = if archive_prefix.is_empty() {
+            trimmed
+        } else {
+            trimmed.strip_prefix(archive_prefix)?.strip_prefix('/')?
+        };
+        let (epoch_dir, file) = rel.split_once('/')?;
+        if file.contains('/') {
+            return None;
+        }
+        let epoch = epoch_dir.strip_prefix("epoch-")?.parse::<u64>().ok()?;
+        // Option B keeps large block/signature payloads on the primary archive backend
+        // and mirrors only the small deduplicated index, registry, and marker files.
+        if file == ARCHIVE_V2_BLOCKS_FILE
+            || file == blockzilla_archive_v2::ARCHIVE_V2_SIGNATURES_FILE
+            || file == ARCHIVE_V2_BLOCK_ACCESS_FILE
+        {
+            return None;
+        }
+        if self.epoch_present.borrow().get(&epoch) == Some(&false)
+            || self.absent_paths.borrow().contains(path)
+        {
+            return None;
+        }
+        let is_anchor = file == blockzilla_archive_v2::ARCHIVE_V2_BLOCK_INDEX_FILE
+            || file == crate::slot_index::SLOT_INDEX_FILE;
+        let mirror_key = if self.prefix.is_empty() {
+            format!("epoch-{epoch}/{file}")
+        } else {
+            format!("{}/epoch-{epoch}/{file}", self.prefix)
+        };
+        Some((epoch, mirror_key, is_anchor))
+    }
 }
 
 #[derive(Clone)]
@@ -6141,14 +6223,15 @@ enum ArchiveBackend {
     S3(S3Source),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct S3Source {
     endpoint: String,
-    host: String,
-    bucket: String,
+    encoded_bucket_prefix: String,
+    canonical_host_prefix: String,
     region: String,
     access_key: String,
     secret_key: String,
+    cached_signing_key: Rc<RefCell<Option<([u8; 8], [u8; 32])>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -6212,6 +6295,13 @@ impl WorkerSource {
         };
         let native_reader = native_reader::Config::from_env(env, &archive_prefix)?;
         let foundation_lookup = foundation_first::Config::from_env(env, &archive_prefix)?;
+        let index_mirror = IndexMirror::from_env(env, &archive_prefix)?.filter(|mirror| {
+            !matches!(
+                &backend,
+                ArchiveBackend::R2 { binding, .. }
+                    if binding == &mirror.binding && mirror.prefix == archive_prefix
+            )
+        });
         Ok(Self {
             archive_prefix,
             backend,
@@ -6234,7 +6324,18 @@ impl WorkerSource {
             slot_bundle: bundle_object::Config::from_env(env)?,
             foundation_lookup,
             foundation_prepared: Rc::new(RefCell::new(None)),
+            index_mirror,
         })
+    }
+
+    fn is_r2_backed_path(&self, path: &str) -> bool {
+        match &self.backend {
+            ArchiveBackend::R2 { .. } => true,
+            ArchiveBackend::S3(_) => self
+                .index_mirror
+                .as_ref()
+                .is_some_and(|mirror| mirror.present_paths.borrow().contains(path)),
+        }
     }
 
     fn billable_backend_reads(&self) -> u8 {
@@ -6291,6 +6392,15 @@ impl WorkerSource {
     }
 
     async fn cached_bytes(&self, key: &str, expected: usize) -> Option<Vec<u8>> {
+        self.cached_bytes_for_path(None, key, expected).await
+    }
+
+    async fn cached_bytes_for_path(
+        &self,
+        path: Option<&str>,
+        key: &str,
+        expected: usize,
+    ) -> Option<Vec<u8>> {
         if let Some(bytes) = ARCHIVE_BYTES.with(|cache| cache.borrow_mut().get_shared(key)) {
             if bytes.len() == expected {
                 self.storage_metrics.memory_hit();
@@ -6308,8 +6418,22 @@ impl WorkerSource {
                 .flatten()
                 .and_then(|value| value.parse::<usize>().ok());
             if response.status_code() == 200 && length == Some(expected) {
+                let cached_total = path.and_then(|_| {
+                    response
+                        .headers()
+                        .get("X-BZ-Object-Size")
+                        .ok()
+                        .flatten()
+                        .and_then(|value| value.parse::<u64>().ok())
+                });
                 if let Ok(bytes) = response.bytes().await {
                     if bytes.len() == expected {
+                        if let (Some(path), Some(total)) = (path, cached_total) {
+                            self.object_sizes
+                                .borrow_mut()
+                                .entry(path.to_string())
+                                .or_insert(total);
+                        }
                         if expected <= 64 * 1024 {
                             ARCHIVE_BYTES.with(|cache| {
                                 cache.borrow_mut().insert(key.to_string(), bytes.clone())
@@ -6332,6 +6456,10 @@ impl WorkerSource {
     }
 
     fn cache_bytes(&self, key: String, bytes: &[u8]) {
+        self.cache_bytes_with_size(key, bytes, None);
+    }
+
+    fn cache_bytes_with_size(&self, key: String, bytes: &[u8], object_size: Option<u64>) {
         let Some(cache) = &self.cache else {
             return;
         };
@@ -6359,6 +6487,11 @@ impl WorkerSource {
         {
             return;
         }
+        if let Some(total) = object_size {
+            let _ = response
+                .headers_mut()
+                .set("X-BZ-Object-Size", &total.to_string());
+        }
         // Complete cache writes after response creation, outside its latency.
         cache.context.wait_until(async move {
             if let Err(error) = Cache::default().put(key, response).await {
@@ -6380,13 +6513,14 @@ impl WorkerSource {
             .then(|| self.range_cache_key(path, offset, len))
             .flatten();
         if let Some(key) = &key {
-            if let Some(bytes) = self.cached_bytes(key, len).await {
+            if let Some(bytes) = self.cached_bytes_for_path(Some(path), key, len).await {
                 return Ok(bytes);
             }
         }
         let bytes = self.get_range(path, offset, len).await?;
         if let Some(key) = key {
-            self.cache_bytes(key, &bytes);
+            let known_size = self.object_sizes.borrow().get(path).copied();
+            self.cache_bytes_with_size(key, &bytes, known_size);
         }
         Ok(bytes)
     }
@@ -6412,6 +6546,37 @@ impl WorkerSource {
                 return Ok(Some(size));
             }
         }
+        let started = now_ms();
+        let file = path.rsplit('/').next().unwrap_or(path);
+        if let Some(mirror) = &self.index_mirror
+            && let Some((_, mirror_key, _)) = mirror.resolve_target(&self.archive_prefix, path)
+        {
+            self.backend_read.mark();
+            self.storage_metrics.attempt_head(StorageBackend::R2);
+            let object = mirror
+                .bucket
+                .head(&mirror_key)
+                .await
+                .map_err(|err| format!("R2 index mirror HEAD {mirror_key}: {err}"))?;
+            self.storage_metrics
+                .complete_head(StorageBackend::R2, object.is_some());
+            let status = if object.is_some() { 200 } else { 404 };
+            self.record_elapsed("r2_mirror_head", started, 0, file, Some(status));
+            if let Some(object) = object {
+                let size = object.size();
+                mirror.present_paths.borrow_mut().insert(path.to_string());
+                if let Some(key) = &key {
+                    self.cache_bytes(key.clone(), &size.to_le_bytes());
+                }
+                self.object_sizes
+                    .borrow_mut()
+                    .insert(path.to_string(), size);
+                return Ok(Some(size));
+            }
+            mirror.absent_paths.borrow_mut().insert(path.to_string());
+            // Fall through to the primary archive backend when this file is absent in the mirror.
+        }
+        let started = now_ms();
         self.backend_read.mark();
         let size = match &self.backend {
             ArchiveBackend::R2 { bucket, .. } => {
@@ -6422,6 +6587,8 @@ impl WorkerSource {
                     .map_err(|err| format!("R2 HEAD {path}: {err}"))?;
                 self.storage_metrics
                     .complete_head(StorageBackend::R2, object.is_some());
+                let status = if object.is_some() { 200 } else { 404 };
+                self.record_elapsed("r2_head", started, 0, file, Some(status));
                 object.map(|object| object.size())
             }
             ArchiveBackend::S3(source) => {
@@ -6434,9 +6601,12 @@ impl WorkerSource {
                     .send()
                     .await
                     .map_err(|err| err.to_string())?;
+                let status = response.status_code();
                 self.storage_metrics
-                    .complete_head(StorageBackend::S3, response.status_code() == 200);
-                match response.status_code() {
+                    .complete_head(StorageBackend::S3, status == 200);
+                let detail = s3_response_detail(file, response.headers(), None);
+                self.record_elapsed("s3_head", started, 0, detail, Some(status));
+                match status {
                     404 => None,
                     200 => Some(
                         response
@@ -6461,6 +6631,168 @@ impl WorkerSource {
         }
         // Do not retain missing objects: later archive publication must become visible.
         Ok(size)
+    }
+
+    async fn get_optional_marker(
+        &self,
+        path: &str,
+        max_len: usize,
+    ) -> std::result::Result<Option<(u64, Vec<u8>)>, String> {
+        if max_len == 0 || max_len > 4096 {
+            return Err("invalid schema marker read bound".to_string());
+        }
+        if let Some(mirror) = &self.index_mirror
+            && let Some((epoch, mirror_key, _)) = mirror.resolve_target(&self.archive_prefix, path)
+        {
+            let started = now_ms();
+            let detail = range_fetch_detail(path, 0, max_len);
+            self.backend_read.mark();
+            self.storage_metrics.attempt_get(StorageBackend::R2);
+            let object = mirror
+                .bucket
+                .get(&mirror_key)
+                .range(R2Range::OffsetWithLength {
+                    offset: 0,
+                    length: max_len as u64,
+                })
+                .execute()
+                .await
+                .map_err(|err| format!("R2 index mirror GET {mirror_key} {detail}: {err}"))?;
+            if let Some(object) = object {
+                mirror.present_paths.borrow_mut().insert(path.to_string());
+                let total = object.size();
+                self.remember_object_size(path, total);
+                let bytes = match object.body() {
+                    Some(body) => body.bytes().await.map_err(|err| {
+                        format!(
+                            "read R2 index mirror GET {mirror_key} via {}: {err}",
+                            mirror.binding
+                        )
+                    })?,
+                    None => Vec::new(),
+                };
+                self.storage_metrics
+                    .complete_get(StorageBackend::R2, bytes.len(), true);
+                self.record_elapsed(
+                    "r2_index_mirror",
+                    started,
+                    bytes.len() as u64,
+                    detail,
+                    Some(206),
+                );
+                return Ok(Some((total, bytes)));
+            }
+            self.storage_metrics
+                .complete_get(StorageBackend::R2, 0, false);
+            self.record_elapsed("r2_index_mirror", started, 0, detail, Some(404));
+            mirror.absent_paths.borrow_mut().insert(path.to_string());
+            if epoch > 2 {
+                return Ok(None);
+            }
+            // Epochs 0..2 require an explicit message-schema marker; fall back to S3 if absent in R2.
+        }
+        let started = now_ms();
+        let detail = range_fetch_detail(path, 0, max_len);
+        self.backend_read.mark();
+        match &self.backend {
+            ArchiveBackend::R2 { bucket, binding } => {
+                self.storage_metrics.attempt_get(StorageBackend::R2);
+                let object = bucket
+                    .get(path.trim_start_matches('/'))
+                    .range(R2Range::OffsetWithLength {
+                        offset: 0,
+                        length: max_len as u64,
+                    })
+                    .execute()
+                    .await
+                    .map_err(|err| format!("R2 GET {path} via {binding} {detail}: {err}"))?;
+                let Some(object) = object else {
+                    self.storage_metrics
+                        .complete_get(StorageBackend::R2, 0, false);
+                    self.record_elapsed("r2_other", started, 0, detail, Some(404));
+                    return Ok(None);
+                };
+                let total = object.size();
+                self.remember_object_size(path, total);
+                let bytes = match object.body() {
+                    Some(body) => body
+                        .bytes()
+                        .await
+                        .map_err(|err| format!("read R2 GET {path} via {binding}: {err}"))?,
+                    None => Vec::new(),
+                };
+                self.storage_metrics
+                    .complete_get(StorageBackend::R2, bytes.len(), true);
+                self.record_elapsed("r2_other", started, bytes.len() as u64, detail, Some(206));
+                Ok(Some((total, bytes)))
+            }
+            ArchiveBackend::S3(source) => {
+                let range = s3_range_header(0, max_len)?;
+                let (url, headers) = source.signed_get(path, Some(&range))?;
+                let request = request_with_headers(&url, headers)
+                    .map_err(|err| format!("build S3 GET {path} {range}: {err}"))?;
+                self.storage_metrics.attempt_get(StorageBackend::S3);
+                let mut response = Fetch::Request(request)
+                    .send()
+                    .await
+                    .map_err(|err| format!("S3 GET {path} {range}: {err}"))?;
+                let ttfb_ms = (now_ms() - started).max(0.0);
+                let status = response.status_code();
+                if status == 404 {
+                    self.storage_metrics
+                        .complete_get(StorageBackend::S3, 0, false);
+                    let full_detail =
+                        s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
+                    self.record_elapsed("s3_other", started, 0, full_detail, Some(404));
+                    return Ok(None);
+                }
+                if status == 416 {
+                    self.storage_metrics
+                        .complete_get(StorageBackend::S3, 0, true);
+                    let full_detail =
+                        s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
+                    self.record_elapsed("s3_other", started, 0, full_detail, Some(416));
+                    return Ok(Some((0, Vec::new())));
+                }
+                if status != 206 {
+                    let full_detail =
+                        s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
+                    self.record_elapsed("s3_other", started, 0, full_detail, Some(status));
+                    return Err(format!(
+                        "S3 GET {path} returned HTTP {status} for {range}; an exact partial response is required"
+                    ));
+                }
+                let content_range = response
+                    .headers()
+                    .get("Content-Range")
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| "S3 partial response is missing Content-Range".to_string())?;
+                let (expected_len, total) = parse_prefix_content_range(&content_range, max_len)?;
+                self.remember_object_size(path, total);
+                let full_detail = s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
+                let bytes = response
+                    .bytes()
+                    .await
+                    .map_err(|err| format!("read S3 GET {path} {range}: {err}"))?;
+                let ok_len = bytes.len() == expected_len;
+                self.storage_metrics
+                    .complete_get(StorageBackend::S3, bytes.len(), ok_len);
+                self.record_elapsed(
+                    "s3_other",
+                    started,
+                    bytes.len() as u64,
+                    full_detail,
+                    Some(206),
+                );
+                if !ok_len {
+                    return Err(format!(
+                        "S3 GET {path} returned {} bytes, expected {expected_len}",
+                        bytes.len()
+                    ));
+                }
+                Ok(Some((total, bytes)))
+            }
+        }
     }
 
     fn remember_object_size(&self, path: &str, size: u64) {
@@ -6489,12 +6821,96 @@ impl WorkerSource {
         offset: u64,
         len: usize,
     ) -> std::result::Result<Vec<u8>, String> {
+        if let Some(mirror) = &self.index_mirror
+            && let Some((epoch, mirror_key, is_anchor)) =
+                mirror.resolve_target(&self.archive_prefix, path)
+        {
+            if let Some(bytes) = self
+                .try_get_r2_mirror_range(mirror, epoch, &mirror_key, is_anchor, path, offset, len)
+                .await?
+            {
+                return Ok(bytes);
+            }
+        }
         match &self.backend {
             ArchiveBackend::R2 { bucket, binding } => {
                 self.get_r2_range(bucket, binding, path, offset, len).await
             }
             ArchiveBackend::S3(source) => self.get_s3_range(source, path, offset, len).await,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_get_r2_mirror_range(
+        &self,
+        mirror: &IndexMirror,
+        epoch: u64,
+        mirror_key: &str,
+        is_anchor: bool,
+        path: &str,
+        offset: u64,
+        len: usize,
+    ) -> std::result::Result<Option<Vec<u8>>, String> {
+        ensure_js_safe_range(offset, len)?;
+        let started = now_ms();
+        let detail = range_fetch_detail(path, offset, len);
+        self.backend_read.mark();
+        self.storage_metrics.attempt_get(StorageBackend::R2);
+        let object = mirror
+            .bucket
+            .get(mirror_key)
+            .range(R2Range::OffsetWithLength {
+                offset,
+                length: len as u64,
+            })
+            .execute()
+            .await
+            .map_err(|err| {
+                format!(
+                    "R2 index mirror GET {mirror_key} via {} {detail}: {err}",
+                    mirror.binding
+                )
+            })?;
+        let Some(object) = object else {
+            self.storage_metrics
+                .complete_get(StorageBackend::R2, 0, false);
+            self.record_elapsed("r2_index_mirror", started, 0, detail, Some(404));
+            mirror.absent_paths.borrow_mut().insert(path.to_string());
+            if is_anchor {
+                mirror.epoch_present.borrow_mut().insert(epoch, false);
+            }
+            return Ok(None);
+        };
+        if is_anchor {
+            mirror.epoch_present.borrow_mut().insert(epoch, true);
+        }
+        mirror.present_paths.borrow_mut().insert(path.to_string());
+        self.remember_object_size(path, object.size());
+        let Some(body) = object.body() else {
+            self.storage_metrics
+                .complete_get(StorageBackend::R2, 0, false);
+            self.record_elapsed("r2_index_mirror", started, 0, detail, None);
+            return Err(format!(
+                "R2 index mirror GET {mirror_key} via {} returned metadata without a body",
+                mirror.binding
+            ));
+        };
+        let bytes = body.bytes().await.map_err(|err| {
+            format!(
+                "read R2 index mirror GET {mirror_key} via {}: {err}",
+                mirror.binding
+            )
+        })?;
+        self.storage_metrics
+            .complete_get(StorageBackend::R2, bytes.len(), bytes.len() == len);
+        self.record_elapsed(
+            "r2_index_mirror",
+            started,
+            bytes.len() as u64,
+            detail,
+            Some(206),
+        );
+        Ok(Some(bytes))
     }
 
     async fn get_r2_range(
@@ -6569,9 +6985,11 @@ impl WorkerSource {
             .send()
             .await
             .map_err(|err| format!("S3 GET {path} {range}: {err}"))?;
+        let ttfb_ms = (now_ms() - started).max(0.0);
         let status = response.status_code();
         if status != 206 {
-            self.record_elapsed(&profile_name, started, 0, detail, Some(status));
+            let full_detail = s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
+            self.record_elapsed(&profile_name, started, 0, full_detail, Some(status));
             return Err(format!(
                 "S3 GET {path} returned HTTP {status} for {range}; an exact partial response is required"
             ));
@@ -6596,6 +7014,7 @@ impl WorkerSource {
         if content_length != Some(len) {
             return Err("S3 partial response has an invalid Content-Length".into());
         }
+        let full_detail = s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
         let bytes = response
             .bytes()
             .await
@@ -6606,7 +7025,7 @@ impl WorkerSource {
             &profile_name,
             started,
             bytes.len() as u64,
-            detail,
+            full_detail,
             Some(status),
         );
         Ok(bytes)
@@ -6614,6 +7033,30 @@ impl WorkerSource {
 }
 
 impl S3Source {
+    fn new(
+        endpoint: String,
+        host: &str,
+        bucket: &str,
+        region: String,
+        access_key: String,
+        secret_key: String,
+    ) -> Self {
+        let encoded_bucket_prefix = format!("/{}", uri_encode_path_segment(bucket));
+        let canonical_host_prefix = format!(
+            "host:{}\nx-amz-content-sha256:UNSIGNED-PAYLOAD\nx-amz-date:",
+            host.trim()
+        );
+        Self {
+            endpoint,
+            encoded_bucket_prefix,
+            canonical_host_prefix,
+            region,
+            access_key,
+            secret_key,
+            cached_signing_key: Rc::new(RefCell::new(None)),
+        }
+    }
+
     fn from_env(env: &worker::Env) -> std::result::Result<Self, String> {
         let endpoint = required_var(env, "BZ_S3_ENDPOINT")?
             .trim_end_matches('/')
@@ -6629,14 +7072,86 @@ impl S3Source {
         if host.is_empty() {
             return Err("BZ_S3_ENDPOINT must include a host".to_string());
         }
-        Ok(Self {
+        let bucket = required_var(env, "BZ_S3_BUCKET")?;
+        Ok(Self::new(
             endpoint,
-            host,
-            bucket: required_var(env, "BZ_S3_BUCKET")?,
-            region: required_var(env, "BZ_S3_REGION")?,
-            access_key: required_var(env, "BZ_S3_ACCESS_KEY_ID")?,
-            secret_key: required_var(env, "BZ_S3_SECRET_ACCESS_KEY")?,
-        })
+            &host,
+            &bucket,
+            required_var(env, "BZ_S3_REGION")?,
+            required_var(env, "BZ_S3_ACCESS_KEY_ID")?,
+            required_var(env, "BZ_S3_SECRET_ACCESS_KEY")?,
+        ))
+    }
+
+    fn daily_signing_key(&self, date: &[u8; 8]) -> [u8; 32] {
+        if let Some((cached_date, key)) = *self.cached_signing_key.borrow()
+            && &cached_date == date
+        {
+            return key;
+        }
+        let date_str = core::str::from_utf8(date).expect("ascii YYYYMMDD");
+        let key = signing_key(&self.secret_key, date_str, &self.region);
+        *self.cached_signing_key.borrow_mut() = Some((*date, key));
+        key
+    }
+
+    fn signed_request_parts(
+        &self,
+        method: &str,
+        path: &str,
+        date: &[u8; 8],
+        amz_date: &str,
+    ) -> (String, String) {
+        const SIGNED_HEADERS: &str = "host;x-amz-content-sha256;x-amz-date";
+        let key = path.trim_start_matches('/');
+        let mut url = String::with_capacity(
+            self.endpoint.len() + self.encoded_bucket_prefix.len() + 1 + key.len(),
+        );
+        url.push_str(&self.endpoint);
+        let uri_start = url.len();
+        url.push_str(&self.encoded_bucket_prefix);
+        url.push('/');
+        append_uri_encoded_path(&mut url, key);
+        let canonical_uri = &url[uri_start..];
+
+        let mut canonical_hasher = Sha256::new();
+        canonical_hasher.update(method.as_bytes());
+        canonical_hasher.update(b"\n");
+        canonical_hasher.update(canonical_uri.as_bytes());
+        canonical_hasher.update(b"\n\n");
+        canonical_hasher.update(self.canonical_host_prefix.as_bytes());
+        canonical_hasher.update(amz_date.as_bytes());
+        canonical_hasher.update(b"\n\nhost;x-amz-content-sha256;x-amz-date\nUNSIGNED-PAYLOAD");
+        let canonical_digest: [u8; 32] = canonical_hasher.finalize().into();
+        let canonical_hex = hex_lower_32(&canonical_digest);
+        let canonical_hex_str = core::str::from_utf8(&canonical_hex).expect("ascii hex");
+
+        let date_str = core::str::from_utf8(date).expect("ascii YYYYMMDD");
+        let mut string_to_sign =
+            String::with_capacity(36 + amz_date.len() + self.region.len() + 64 + 16);
+        string_to_sign.push_str("AWS4-HMAC-SHA256\n");
+        string_to_sign.push_str(amz_date);
+        string_to_sign.push('\n');
+        let scope_start = string_to_sign.len();
+        string_to_sign.push_str(date_str);
+        string_to_sign.push('/');
+        string_to_sign.push_str(&self.region);
+        string_to_sign.push_str("/s3/aws4_request");
+        let scope_end = string_to_sign.len();
+        string_to_sign.push('\n');
+        string_to_sign.push_str(canonical_hex_str);
+
+        let key_bytes = self.daily_signing_key(date);
+        let sig_bytes = hmac_sha256(&key_bytes, string_to_sign.as_bytes());
+        let sig_hex = hex_lower_32(&sig_bytes);
+        let sig_hex_str = core::str::from_utf8(&sig_hex).expect("ascii hex");
+        let credential_scope = &string_to_sign[scope_start..scope_end];
+
+        let authorization = format!(
+            "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={SIGNED_HEADERS}, Signature={sig_hex_str}",
+            self.access_key
+        );
+        (url, authorization)
     }
 
     fn signed_get(
@@ -6653,52 +7168,15 @@ impl S3Source {
         path: &str,
         range: Option<&str>,
     ) -> std::result::Result<(String, Headers), String> {
-        let key = path.trim_start_matches('/');
-        let canonical_uri = format!(
-            "/{}/{}",
-            uri_encode_path_segment(&self.bucket),
-            uri_encode_path(key)
-        );
-        let url = format!("{}{}", self.endpoint, canonical_uri);
-        let (date, amz_date) = amz_dates();
-        let mut signed = vec![
-            ("host".to_string(), self.host.clone()),
-            (
-                "x-amz-content-sha256".to_string(),
-                "UNSIGNED-PAYLOAD".to_string(),
-            ),
-            ("x-amz-date".to_string(), amz_date.clone()),
-        ];
-        signed.sort_by(|a, b| a.0.cmp(&b.0));
-        let canonical_headers = signed
-            .iter()
-            .map(|(name, value)| format!("{name}:{}\n", value.trim()))
-            .collect::<String>();
-        let signed_headers = signed
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect::<Vec<_>>()
-            .join(";");
-        let canonical_request = format!(
-            "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD"
-        );
-        let credential_scope = format!("{date}/{}/s3/aws4_request", self.region);
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
-            hex_lower(&Sha256::digest(canonical_request.as_bytes()))
-        );
-        let signing_key = signing_key(&self.secret_key, &date, &self.region);
-        let signature = hex_lower(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
-        let authorization = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
-            self.access_key
-        );
+        let (date, amz_date_bytes) = amz_dates_stack();
+        let amz_date = core::str::from_utf8(&amz_date_bytes).expect("ascii amz_date");
+        let (url, authorization) = self.signed_request_parts(method, path, &date, amz_date);
         let headers = Headers::new();
         headers
             .set("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
             .map_err(|err| err.to_string())?;
         headers
-            .set("x-amz-date", &amz_date)
+            .set("x-amz-date", amz_date)
             .map_err(|err| err.to_string())?;
         headers
             .set("authorization", &authorization)
@@ -6707,6 +7185,23 @@ impl S3Source {
             headers.set("range", range).map_err(|err| err.to_string())?;
         }
         Ok((url, headers))
+    }
+}
+
+fn s3_response_detail(base: &str, headers: &Headers, ttfb_ms: Option<f64>) -> String {
+    let colo = headers
+        .get("cf-ray")
+        .ok()
+        .flatten()
+        .and_then(|ray| ray.rsplit_once('-').map(|(_, colo)| colo.to_string()))
+        .filter(|colo| {
+            !colo.is_empty() && colo.len() <= 8 && colo.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+    match (ttfb_ms, colo) {
+        (Some(ttfb), Some(colo)) => format!("{base};ttfb={ttfb:.1}ms;colo={colo}"),
+        (Some(ttfb), None) => format!("{base};ttfb={ttfb:.1}ms"),
+        (None, Some(colo)) => format!("{base};colo={colo}"),
+        (None, None) => base.to_string(),
     }
 }
 
@@ -6763,6 +7258,32 @@ fn validate_content_range(value: &str, offset: u64, len: usize) -> std::result::
     Ok(())
 }
 
+fn parse_prefix_content_range(
+    value: &str,
+    max_len: usize,
+) -> std::result::Result<(usize, u64), String> {
+    let (range, total_str) = value
+        .strip_prefix("bytes ")
+        .and_then(|v| v.split_once('/'))
+        .ok_or_else(|| "invalid S3 Content-Range".to_string())?;
+    let end_str = range
+        .strip_prefix("0-")
+        .ok_or_else(|| "S3 prefix Content-Range must start at byte 0".to_string())?;
+    let end = end_str
+        .parse::<u64>()
+        .map_err(|_| "invalid S3 Content-Range end".to_string())?;
+    let total = total_str
+        .parse::<u64>()
+        .map_err(|_| "invalid S3 Content-Range total".to_string())?;
+    let expected_len = usize::try_from(end.saturating_add(1))
+        .ok()
+        .filter(|&len| {
+            len >= 1 && len <= max_len && total > end && (len == max_len || total == len as u64)
+        })
+        .ok_or_else(|| "S3 prefix Content-Range differs from the requested bound".to_string())?;
+    Ok((expected_len, total))
+}
+
 fn ensure_js_safe_range(offset: u64, len: usize) -> std::result::Result<(), String> {
     let len = len as u64;
     let end = offset
@@ -6778,7 +7299,19 @@ fn ensure_js_safe_range(offset: u64, len: usize) -> std::result::Result<(), Stri
     Ok(())
 }
 
-fn amz_dates() -> (String, String) {
+fn write_2digits(dst: &mut [u8], val: u32) {
+    dst[0] = b'0' + ((val / 10) % 10) as u8;
+    dst[1] = b'0' + (val % 10) as u8;
+}
+
+fn write_4digits(dst: &mut [u8], val: u32) {
+    dst[0] = b'0' + ((val / 1000) % 10) as u8;
+    dst[1] = b'0' + ((val / 100) % 10) as u8;
+    dst[2] = b'0' + ((val / 10) % 10) as u8;
+    dst[3] = b'0' + (val % 10) as u8;
+}
+
+fn amz_dates_stack() -> ([u8; 8], [u8; 16]) {
     let now = js_sys::Date::new_0();
     let year = now.get_utc_full_year();
     let month = now.get_utc_month() + 1;
@@ -6786,14 +7319,25 @@ fn amz_dates() -> (String, String) {
     let hour = now.get_utc_hours();
     let minute = now.get_utc_minutes();
     let second = now.get_utc_seconds();
-    (
-        format!("{year:04}{month:02}{day:02}"),
-        format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z"),
-    )
+    let mut date = [0u8; 8];
+    write_4digits(&mut date[0..4], year);
+    write_2digits(&mut date[4..6], month);
+    write_2digits(&mut date[6..8], day);
+    let mut amz_date = [0u8; 16];
+    amz_date[0..8].copy_from_slice(&date);
+    amz_date[8] = b'T';
+    write_2digits(&mut amz_date[9..11], hour);
+    write_2digits(&mut amz_date[11..13], minute);
+    write_2digits(&mut amz_date[13..15], second);
+    amz_date[15] = b'Z';
+    (date, amz_date)
 }
 
 fn signing_key(secret_key: &str, date: &str, region: &str) -> [u8; 32] {
-    let k_date = hmac_sha256(format!("AWS4{secret_key}").as_bytes(), date.as_bytes());
+    let mut secret_buf = Vec::with_capacity(4 + secret_key.len());
+    secret_buf.extend_from_slice(b"AWS4");
+    secret_buf.extend_from_slice(secret_key.as_bytes());
+    let k_date = hmac_sha256(&secret_buf, date.as_bytes());
     let k_region = hmac_sha256(&k_date, region.as_bytes());
     let k_service = hmac_sha256(&k_region, b"s3");
     hmac_sha256(&k_service, b"aws4_request")
@@ -6825,6 +7369,16 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     bytes
 }
 
+fn hex_lower_32(bytes: &[u8; 32]) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, &byte) in bytes.iter().enumerate() {
+        out[i * 2] = HEX[(byte >> 4) as usize];
+        out[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
+    out
+}
+
 fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -6835,20 +7389,29 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn uri_encode_path(path: &str) -> String {
-    path.split('/')
-        .map(uri_encode_path_segment)
-        .collect::<Vec<_>>()
-        .join("/")
+fn append_uri_encoded_path(out: &mut String, path: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
 }
 
 fn uri_encode_path_segment(segment: &str) -> String {
-    let mut out = String::new();
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(segment.len());
     for byte in segment.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             out.push(byte as char);
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
         }
     }
     out
@@ -6989,6 +7552,21 @@ pub mod bench_support {
     ) -> std::result::Result<RegistryPlanStats, String> {
         let (page_bytes, page_count, edge_cache_probes, range_count, total_range_bytes) =
             stored::bench_plan_registry_ranges::<32>(ids, records, bridge_gaps)?;
+        Ok(RegistryPlanStats {
+            page_bytes,
+            page_count,
+            edge_cache_probes,
+            range_count,
+            total_range_bytes,
+        })
+    }
+
+    pub fn plan_registry_ranges_32_s3(
+        ids: &[u64],
+        records: u64,
+    ) -> std::result::Result<RegistryPlanStats, String> {
+        let (page_bytes, page_count, edge_cache_probes, range_count, total_range_bytes) =
+            stored::bench_plan_registry_ranges_s3::<32>(ids, records)?;
         Ok(RegistryPlanStats {
             page_bytes,
             page_count,
@@ -7358,5 +7936,81 @@ mod tests {
         let limited = apply_log_messages_byte_limit(messages);
         assert_eq!(limited.len(), LOG_MESSAGES_BYTES_LIMIT);
         assert_eq!(limited.last().map(String::as_str), Some("Log truncated"));
+    }
+
+    #[test]
+    fn sigv4_streaming_signer_matches_reference_and_reuses_daily_key() {
+        let s3 = S3Source::new(
+            "https://s3.us-west-004.backblazeb2.com".to_string(),
+            "s3.us-west-004.backblazeb2.com",
+            "archive bucket",
+            "us-west-004".to_string(),
+            "AKIAIOSFODNN7EXAMPLE".to_string(),
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+        );
+        let date = b"20261130";
+        let amz_date = "20261130T161500Z";
+        let path = "/compact-v2/epoch-1015/registry+test.bin";
+        let (url, auth) = s3.signed_request_parts("GET", path, date, amz_date);
+        assert_eq!(
+            url,
+            "https://s3.us-west-004.backblazeb2.com/archive%20bucket/compact-v2/epoch-1015/registry%2Btest.bin"
+        );
+        assert!(s3.cached_signing_key.borrow().is_some());
+
+        let expected_canonical = concat!(
+            "GET\n",
+            "/archive%20bucket/compact-v2/epoch-1015/registry%2Btest.bin\n\n",
+            "host:s3.us-west-004.backblazeb2.com\n",
+            "x-amz-content-sha256:UNSIGNED-PAYLOAD\n",
+            "x-amz-date:20261130T161500Z\n\n",
+            "host;x-amz-content-sha256;x-amz-date\n",
+            "UNSIGNED-PAYLOAD",
+        );
+        let expected_sts = format!(
+            "AWS4-HMAC-SHA256\n20261130T161500Z\n20261130/us-west-004/s3/aws4_request\n{}",
+            hex_lower(&Sha256::digest(expected_canonical.as_bytes()))
+        );
+        let expected_sig = hex_lower(&hmac_sha256(
+            &signing_key(
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                "20261130",
+                "us-west-004",
+            ),
+            expected_sts.as_bytes(),
+        ));
+        assert_eq!(
+            auth,
+            format!(
+                "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261130/us-west-004/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={expected_sig}"
+            )
+        );
+        // Second call on the same UTC date hits the cached signing key.
+        let (_, auth_repeat) = s3.signed_request_parts("GET", path, date, amz_date);
+        assert_eq!(auth_repeat, auth);
+        // Next UTC date rotates the cached signing key cleanly.
+        let (_, auth_next_day) =
+            s3.signed_request_parts("GET", path, b"20261201", "20261201T000001Z");
+        assert_ne!(auth_next_day, auth);
+        assert_eq!(s3.cached_signing_key.borrow().unwrap().0, *b"20261201");
+    }
+
+    #[test]
+    fn validates_prefix_content_range_for_optional_markers() {
+        assert_eq!(
+            parse_prefix_content_range("bytes 0-51/52", 52).unwrap(),
+            (52, 52)
+        );
+        assert_eq!(
+            parse_prefix_content_range("bytes 0-51/100", 52).unwrap(),
+            (52, 100)
+        );
+        assert_eq!(
+            parse_prefix_content_range("bytes 0-9/10", 52).unwrap(),
+            (10, 10)
+        );
+        assert!(parse_prefix_content_range("bytes 0-9/52", 52).is_err());
+        assert!(parse_prefix_content_range("bytes 1-51/52", 52).is_err());
+        assert!(parse_prefix_content_range("bytes 0-52/53", 52).is_err());
     }
 }

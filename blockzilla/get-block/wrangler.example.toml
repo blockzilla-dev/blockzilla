@@ -23,6 +23,13 @@ BZ_R2_BUCKET_BINDING = "BZ_ARCHIVE_BUCKET"
 # also needs global_fetch_strictly_public in compatibility_flags.
 # BZ_NATIVE_READER_URL = "https://reader.example.workers.dev/v1/range"
 
+# Optional R2 mirror holding only the small deduplicated per-epoch index and
+# registry tables (archive-v2-blocks.index, registry.bin, blockhash_registry.bin,
+# vote_hash_registry.bin, prev_blockhash_tail.bin) when BZ_ARCHIVE_SOURCE = "s3".
+# Missing epochs or missing files fall back automatically to S3 range reads.
+# BZ_INDEX_MIRROR_BUCKET_BINDING = "BZ_RESOLUTION"
+# BZ_INDEX_MIRROR_PREFIX = "index-mirror/compact-v2/blockzilla-20261004"
+
 [[r2_buckets]]
 binding = "BZ_ARCHIVE_BUCKET"
 bucket_name = "replace-with-archive-bucket"
