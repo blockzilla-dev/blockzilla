@@ -695,8 +695,8 @@ pub(super) mod tests {
             epoch: 0,
             start_slot: 41,
             end_slot_exclusive: 43,
-            genesis_hash: bs58::encode([1; 32]).into_string(),
-            node_identity: bs58::encode([2; 32]).into_string(),
+            genesis_hash: blockzilla_primitives::encode_pubkey_base58(&[1; 32]),
+            node_identity: blockzilla_primitives::encode_pubkey_base58(&[2; 32]),
             source_receipt_sha256: "a".repeat(64),
             coverage_receipt_sha256: "b".repeat(64),
             rpc_response_sha256: "c".repeat(64),
@@ -944,7 +944,7 @@ pub(super) mod tests {
         wrong.source_receipt_sha256 = "f".repeat(64);
         assert!(validate_provenance(&root, &wrong).is_err());
         let mut wrong = r.clone();
-        wrong.node_identity = bs58::encode([9; 32]).into_string();
+        wrong.node_identity = blockzilla_primitives::encode_pubkey_base58(&[9; 32]);
         assert!(validate_provenance(&root, &wrong).is_err());
         let mut wrong = r;
         wrong.blocks[0].slot = 41;

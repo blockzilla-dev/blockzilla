@@ -8,7 +8,12 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tracing::info;
+
+macro_rules! info {
+    ($($arg:tt)*) => {
+        eprintln!("INFO {}", format_args!($($arg)*));
+    };
+}
 
 pub(crate) fn file_nonempty(path: &Path) -> bool {
     std::fs::metadata(path)

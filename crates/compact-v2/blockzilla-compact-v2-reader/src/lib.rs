@@ -17,6 +17,8 @@ pub mod descriptor;
 mod error;
 mod finalized_block;
 #[cfg(feature = "http")]
+pub mod firehose;
+#[cfg(feature = "http")]
 mod http;
 #[cfg(feature = "http")]
 mod http_cache;
@@ -68,9 +70,10 @@ pub use error::{Error, Result, SourceError};
 pub use finalized_block::FinalizedArchiveBlock;
 #[cfg(feature = "http")]
 pub use http::{
-    HttpObjectIdentity, HttpObjectPathLayout, HttpRangeSource, HttpRangeSourceOptions,
-    HttpRangeSourceStats, HttpRequestSigner, HttpRequestToSign, HttpRetryPolicy, HttpRetryStats,
-    S3Credentials, S3PayloadHash, S3SigV4Signer,
+    HttpJsonClient, HttpObjectIdentity, HttpObjectPathLayout, HttpRangeSource,
+    HttpRangeSourceOptions, HttpRangeSourceStats, HttpRangeStream, HttpRequestSigner,
+    HttpRequestToSign, HttpRetryPolicy, HttpRetryStats, S3Credentials, S3PayloadHash,
+    S3SigV4Signer,
 };
 #[cfg(feature = "http")]
 pub use http_cache::{

@@ -227,6 +227,14 @@ impl CompactV2ParallelScanConfig {
         self.full_registry_min_transactions = transactions;
         self
     }
+
+    pub const fn with_network_input(
+        mut self,
+        network_input: Option<crate::NetworkInputConfig>,
+    ) -> Self {
+        self.network_input = network_input;
+        self
+    }
 }
 
 impl Default for CompactV2ParallelScanConfig {

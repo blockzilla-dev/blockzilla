@@ -71,5 +71,21 @@ signed headers are `host`, `range` when present, and each `x-amz-*` header
 session token). `Debug` output and errors never contain the secret key or the
 session token.
 
-HTTP sources recommend up to eight concurrent reads. Each format reader applies
-its own input-buffer limit; this hint does not create threads in this crate.
+## Transport and streaming ranges
+
+`HttpRangeSource` uses a direct pooled synchronous HTTP/1.1 + `rustls` transport
+with no async runtime, no redirects, and no ambient proxy forwarding. Caller
+threads perform TCP I/O and TLS decryption on their own cores and read
+fixed-length bodies straight into caller-owned slices.
+
+- `open_range_stream_cancellable` opens one ETag-pinned `206 Partial Content`
+  `HttpRangeStream` so callers can stream large contiguous ranges incrementally
+  and recycle the keep-alive connection when drained.
+- `read_range_into_cancellable` and `read_range_into_slice_cancellable` support
+  prompt cancellation for hedged range reads.
+- `HttpJsonClient` reuses the same origin-pinned transport for bounded JSON POST
+  requests.
+
+HTTP sources recommend between 8 and 32 concurrent reads, scaled to available
+CPU cores. Each format reader applies its own input-buffer limit; this hint does
+not create threads in this crate.

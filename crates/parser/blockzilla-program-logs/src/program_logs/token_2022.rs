@@ -634,8 +634,7 @@ impl Token2022Log {
 
 #[inline]
 fn pubkey_id_to_string<R: PubkeyResolver + ?Sized>(resolver: &R, id: PubkeyId) -> String {
-    id.to_pubkey(resolver)
-        .map(|pubkey| pubkey.to_string())
+    id.to_base58(resolver)
         .unwrap_or_else(|| format!("<pubkey-id-oob:{id:?}>"))
 }
 

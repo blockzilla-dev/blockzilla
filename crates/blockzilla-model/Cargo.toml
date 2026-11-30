@@ -10,7 +10,7 @@ description = "Source-neutral ordered query API for Blockzilla archive formats"
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
-sha2 = "0.11.0"
+sha2 = { version = "0.11.0", default-features = false }
 thiserror = "2.0.20"
 
 [dev-dependencies]

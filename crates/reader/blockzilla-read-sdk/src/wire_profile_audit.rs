@@ -114,11 +114,9 @@ pub fn audit_full_generation_wire_profile<S: RangeSource>(
     }
 
     let projector = reader.message_projector();
-    let system_program = solana_pubkey::pubkey!("11111111111111111111111111111111").to_bytes();
-    let compute_budget_program =
-        solana_pubkey::pubkey!("ComputeBudget111111111111111111111111111111").to_bytes();
-    let vote_program =
-        solana_pubkey::pubkey!("Vote111111111111111111111111111111111111111").to_bytes();
+    let system_program = blockzilla_primitives::SYSTEM_PROGRAM_ID;
+    let compute_budget_program = blockzilla_primitives::COMPUTE_BUDGET_PROGRAM_ID;
+    let vote_program = blockzilla_primitives::VOTE_PROGRAM_ID;
     let known_programs =
         reader.compile_pubkey_filter([system_program, compute_budget_program, vote_program])?;
     let mut audit = FullGenerationWireProfileAudit::default();

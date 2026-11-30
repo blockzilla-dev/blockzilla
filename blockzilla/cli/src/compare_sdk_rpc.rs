@@ -3,10 +3,12 @@
 use std::{collections::BTreeMap, fs::File, io::Read, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
+use blockzilla_compact_v2_reader::HttpJsonClient;
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use url::Url;
 
 const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BLOCKS: usize = 1000;
@@ -17,7 +19,7 @@ pub(crate) struct CompareSdkRpcArgs {
     pub input: PathBuf,
     /// JSON-RPC endpoint used for finalized getBlock reads.
     #[arg(long, default_value = "http://127.0.0.1:8899")]
-    pub rpc_url: reqwest::Url,
+    pub rpc_url: Url,
     /// Save the successful comparison report to a new file.
     #[arg(long)]
     pub report: Option<PathBuf>,
@@ -343,26 +345,16 @@ fn compare(
     Ok(report)
 }
 
-fn fetch_rpc(
-    client: &reqwest::blocking::Client,
-    url: &reqwest::Url,
-    slot: u64,
-) -> Result<RpcBlock> {
+fn fetch_rpc(client: &HttpJsonClient, slot: u64) -> Result<RpcBlock> {
     let body = json!({"jsonrpc":"2.0","id":1,"method":"getBlock","params":[slot,{
         "commitment":"finalized","encoding":"json","transactionDetails":"full","rewards":false,"maxSupportedTransactionVersion":1
     }]});
-    let response = client
-        .post(url.clone())
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&body)?)
-        .send()
-        .map_err(|e| anyhow::anyhow!(e.without_url()))?;
-    ensure!(
-        response.status().is_success(),
-        "RPC HTTP status {}",
-        response.status()
-    );
-    let envelope: Value = serde_json::from_slice(&bounded_json(response)?)?;
+    let payload = serde_json::to_vec(&body)?;
+    let (status, response_bytes) = client
+        .post_json_bounded(&payload, MAX_JSON_BYTES as usize)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure!((200..300).contains(&status), "RPC HTTP status {status}");
+    let envelope: Value = serde_json::from_slice(&response_bytes)?;
     ensure!(
         envelope["jsonrpc"] == "2.0" && envelope["id"] == 1,
         "Invalid RPC response envelope"
@@ -405,13 +397,10 @@ fn run_with_output(args: CompareSdkRpcArgs, output: &mut impl std::io::Write) ->
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(args.timeout_seconds))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let report = compare(capture, digest, |slot| {
-        fetch_rpc(&client, &args.rpc_url, slot)
-    })?;
+    let timeout = Duration::from_secs(args.timeout_seconds);
+    let client = HttpJsonClient::new(&args.rpc_url, timeout.min(Duration::from_secs(10)), timeout)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let report = compare(capture, digest, |slot| fetch_rpc(&client, slot))?;
     let mut bytes = serde_json::to_vec_pretty(&report)?;
     bytes.push(b'\n');
     if let Some(path) = args.report {
@@ -575,7 +564,7 @@ mod tests {
         }
     }
 
-    fn server(body: Value, status: &str) -> (reqwest::Url, std::thread::JoinHandle<()>) {
+    fn server(body: Value, status: &str) -> (Url, std::thread::JoinHandle<()>) {
         use std::{
             io::{BufRead, BufReader, Write},
             net::TcpListener,
@@ -655,11 +644,9 @@ mod tests {
             ),
         ] {
             let (url, server) = server(body, status);
-            let client = reqwest::blocking::Client::builder()
-                .no_proxy()
-                .build()
-                .unwrap();
-            let result = fetch_rpc(&client, &url, 42);
+            let client =
+                HttpJsonClient::new(&url, Duration::from_secs(5), Duration::from_secs(5)).unwrap();
+            let result = fetch_rpc(&client, 42);
             assert_eq!(result.is_ok(), ok);
             if let Err(error) = result {
                 assert!(!format!("{error:#}").contains("not-logged"));

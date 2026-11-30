@@ -5,7 +5,7 @@ The core command tree contains:
 
 | Command | Purpose |
 | --- | --- |
-| `stream` | Read an archive epoch as ordered JSON block summaries. |
+| `stream` | Stream an archive epoch as ordered JSON block summaries or a throughput summary. |
 | `token-dump` | Export recorded token balances as JSON Lines. |
 | `wallet-dump` | Export transactions that one wallet signed. |
 | `program-dump` | Export recorded outer and inner calls of one program. |
@@ -15,7 +15,9 @@ The core command tree contains:
 
 ```sh
 cargo run --locked -p blockzilla -- --help
-blockzilla stream --epoch 900 --max-blocks 5
+blockzilla stream --epoch 200 --max-blocks 5
+blockzilla stream --epoch 200 --max-blocks 5 --no-cache
+blockzilla stream --epoch 800 --output summary --plain
 blockzilla token-dump --epoch 200 --max-blocks 20 --mint EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v > usdc.jsonl
 blockzilla token-dump --archive-url https://pub-97348740d6ef467aa2f1b4b62daa98dc.r2.dev/compact-v2/blockzilla-20261004/epoch-1094 --epoch 1094 --mint EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v
 blockzilla wallet-dump --epoch 1094 --key WALLET
@@ -23,11 +25,25 @@ blockzilla program-dump --epoch 1094 --key PROGRAM
 blockzilla inspect --epoch 900
 ```
 
-`token-dump` takes `--epoch`, `--origin`, `--archive-url`, `--s3-region`,
-`--cache-root`, `--archive-dir`, `--source-id`, `--read-concurrency`,
-`--threads`, `--first-block`, `--max-blocks`, and `--mint`. With no
-`--archive-url`, `--origin`, or `--archive-dir`, it reads the public Foundation
-directory
+`stream` writes ordered JSON Lines (`--output jsonl`, default) or verifies and
+decodes blocks with a live progress display and throughput report
+(`--output summary`). Over HTTPS, `--no-cache` (the default for
+`--output summary`) streams directly from `archive-v2-blocks.zstd` through
+ETag-pinned HTTP `206` ranges with zero local disk cache. Tune worker counts
+and depth with `--threads` (1..=128), `--net-workers` (1..=512),
+`--decode full|block`, `--segment-mb`, `--sub-batch-mb`, `--first-block`,
+`--max-blocks`, and `--plain`. Private S3-compatible buckets work with
+`--archive-url` and `--s3-region` on cached and `--no-cache` runs alike.
+
+`inspect` accepts archive location options only (`--epoch`, `--origin`,
+`--archive-url`, `--archive-base`, `--s3-region`, `--cache-root`,
+`--archive-dir`, and `--source-id`).
+
+`token-dump` takes `--epoch`, `--origin`, `--archive-url`, `--archive-base`,
+`--s3-region`, `--cache-root`, `--archive-dir`, `--source-id`,
+`--read-concurrency`, `--threads` (1..=128), `--net-workers` (1..=512),
+`--first-block`, `--max-blocks`, and `--mint`. With no `--archive-url`,
+`--origin`, or `--archive-dir`, it reads the public Foundation directory
 `https://pub-97348740d6ef467aa2f1b4b62daa98dc.r2.dev/compact-v2/blockzilla-20261004/epoch-<EPOCH>`.
 It writes one JSON line per recorded token balance. Each line includes the
 transaction signature. The command stops when execution status or token data

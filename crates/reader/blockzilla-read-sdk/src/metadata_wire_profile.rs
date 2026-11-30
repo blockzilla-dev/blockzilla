@@ -12,6 +12,7 @@ use blockzilla_archive_v2::{
     ARCHIVE_V2_DECODE_PREALLOCATION_LIMIT_BYTES, ARCHIVE_V2_TX_FLAG_HAS_ERROR,
     ARCHIVE_V2_TX_FLAG_HAS_METADATA, ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK,
     ArchiveV2WireIdentityVisitor, ArchiveV2WireRewriteLimits,
+    archive_v2_historical_source_metadata_can_try_current_only,
     rewrite_archive_v2_successful_metadata_wire,
 };
 pub use blockzilla_archive_v2::{
@@ -22,7 +23,10 @@ use blockzilla_compact::{
     CompactInnerInstructions, CompactLogStream, CompactMetaV1, CompactReturnData, CompactReward,
     CompactTokenBalance, CompactTransactionError,
 };
-use blockzilla_primitives::{CompactPubkey, bounded_wincode_leb128_config, wincode_leb128_config};
+use blockzilla_primitives::{
+    CompactPubkey, bounded_historical_source_wincode_leb128_config, bounded_wincode_leb128_config,
+    wincode_leb128_config,
+};
 use serde::{Deserialize, Serialize};
 use wincode::{SchemaRead, SchemaWrite};
 
@@ -142,15 +146,15 @@ pub enum ArchiveV2MetadataProfileAdmission {
 pub enum ArchiveV2MetadataSchemaClassification {
     /// `err=None`; current and historical wire layouts are identical.
     NoError,
-    /// Only the canonical current typed-error record is valid.
+    /// Only the current typed-error grammar accepts the record under the selected policy.
     CurrentOnly,
-    /// Only the canonical historical raw-error record is valid.
+    /// Only the historical raw-error grammar accepts the record under the selected policy.
     LegacyOnly,
-    /// Both canonical grammars decode to the same current semantic value.
+    /// Both grammars decode to the same current semantic value under the selected policy.
     BothEqual,
-    /// Both canonical grammars decode but produce different semantic values.
+    /// Both grammars decode but produce different semantic values under the selected policy.
     BothDifferent,
-    /// Neither canonical grammar accepts the complete record.
+    /// Neither grammar accepts the complete record under the selected policy.
     Invalid,
     /// The hot transaction row declares opaque metadata bytes.
     RawFallback,
@@ -268,7 +272,33 @@ impl ArchiveV2MetadataSchemaClassifier {
     pub fn classify(&mut self, input: &[u8]) -> ArchiveV2MetadataSchemaClassification {
         match input.first().copied() {
             Some(0) => self.classify_no_error(input),
-            Some(1) => self.classify_present_error(input),
+            Some(1) => self.classify_present_error(
+                input,
+                bounded_wincode_leb128_config::<ARCHIVE_V2_DECODE_PREALLOCATION_LIMIT_BYTES>(),
+                true,
+            ),
+            _ => ArchiveV2MetadataSchemaClassification::Invalid,
+        }
+    }
+
+    /// Classify a historical input using the read SDK's padded integer rules.
+    /// Publication and target verification must use the strict classifier.
+    pub fn classify_historical_source(
+        &mut self,
+        input: &[u8],
+    ) -> ArchiveV2MetadataSchemaClassification {
+        let config = bounded_historical_source_wincode_leb128_config::<
+            ARCHIVE_V2_DECODE_PREALLOCATION_LIMIT_BYTES,
+        >();
+        match input.first().copied() {
+            Some(0) if input.len() <= ARCHIVE_V2_DECODE_PREALLOCATION_LIMIT_BYTES => {
+                if wincode::config::deserialize_exact::<CompactMetaV1, _>(input, config).is_ok() {
+                    ArchiveV2MetadataSchemaClassification::NoError
+                } else {
+                    ArchiveV2MetadataSchemaClassification::Invalid
+                }
+            }
+            Some(1) => self.classify_present_error(input, config, false),
             _ => ArchiveV2MetadataSchemaClassification::Invalid,
         }
     }
@@ -296,13 +326,20 @@ impl ArchiveV2MetadataSchemaClassifier {
         }
     }
 
-    fn classify_present_error(&mut self, input: &[u8]) -> ArchiveV2MetadataSchemaClassification {
+    fn classify_present_error<C: wincode::config::Config + Copy>(
+        &mut self,
+        input: &[u8],
+        config: C,
+        require_canonical: bool,
+    ) -> ArchiveV2MetadataSchemaClassification {
         if input.len() > ARCHIVE_V2_DECODE_PREALLOCATION_LIMIT_BYTES {
             return ArchiveV2MetadataSchemaClassification::Invalid;
         }
 
-        let current_valid = self.decode_canonical_current(input);
-        let legacy_valid = self.decode_canonical_legacy(input);
+        let current_valid = self.decode_current(input, config, require_canonical);
+        let legacy_valid = (!current_valid
+            || !archive_v2_historical_source_metadata_can_try_current_only(input))
+            && self.decode_legacy(input, config, require_canonical);
         match (current_valid, legacy_valid) {
             (true, false) => ArchiveV2MetadataSchemaClassification::CurrentOnly,
             (false, true) => ArchiveV2MetadataSchemaClassification::LegacyOnly,
@@ -314,12 +351,15 @@ impl ArchiveV2MetadataSchemaClassifier {
         }
     }
 
-    fn decode_canonical_current(&mut self, input: &[u8]) -> bool {
+    fn decode_current<C: wincode::config::Config>(
+        &mut self,
+        input: &[u8],
+        config: C,
+        require_canonical: bool,
+    ) -> bool {
         self.current_canonical.clear();
-        let Ok(value) = wincode::config::deserialize_exact::<CompactMetaV1, _>(
-            input,
-            bounded_wincode_leb128_config::<ARCHIVE_V2_DECODE_PREALLOCATION_LIMIT_BYTES>(),
-        ) else {
+        let Ok(value) = wincode::config::deserialize_exact::<CompactMetaV1, _>(input, config)
+        else {
             return false;
         };
         if value.err.is_none()
@@ -332,25 +372,30 @@ impl ArchiveV2MetadataSchemaClassifier {
         {
             return false;
         }
-        self.current_canonical == input
+        !require_canonical || self.current_canonical == input
     }
 
-    fn decode_canonical_legacy(&mut self, input: &[u8]) -> bool {
+    fn decode_legacy<C: wincode::config::Config>(
+        &mut self,
+        input: &[u8],
+        config: C,
+        require_canonical: bool,
+    ) -> bool {
         self.legacy_canonical.clear();
-        let Ok(value) = wincode::config::deserialize_exact::<LegacyArchiveV2CompactMetaV1, _>(
-            input,
-            bounded_wincode_leb128_config::<ARCHIVE_V2_DECODE_PREALLOCATION_LIMIT_BYTES>(),
-        ) else {
+        let Ok(value) =
+            wincode::config::deserialize_exact::<LegacyArchiveV2CompactMetaV1, _>(input, config)
+        else {
             return false;
         };
         if value.err.is_none()
-            || wincode::config::serialize_into(
-                &mut self.legacy_canonical,
-                &value,
-                wincode_leb128_config(),
-            )
-            .is_err()
-            || self.legacy_canonical != input
+            || require_canonical
+                && (wincode::config::serialize_into(
+                    &mut self.legacy_canonical,
+                    &value,
+                    wincode_leb128_config(),
+                )
+                .is_err()
+                    || self.legacy_canonical != input)
         {
             return false;
         }
@@ -793,6 +838,33 @@ mod tests {
         );
         assert_eq!(
             classify_archive_v2_metadata_schema_exact(&no_error),
+            ArchiveV2MetadataSchemaClassification::NoError
+        );
+    }
+
+    #[test]
+    fn historical_source_classifier_admits_padding_and_rejects_divergent_decodes() {
+        let mut classifier = ArchiveV2MetadataSchemaClassifier::default();
+        let divergent = [
+            1, 4, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut padded = divergent.to_vec();
+        padded.splice(7..8, [0x82, 0]);
+        assert_eq!(
+            classifier.classify_historical_source(&padded),
+            ArchiveV2MetadataSchemaClassification::BothDifferent
+        );
+
+        let mut metadata = current_metadata(None);
+        metadata.fee = 5;
+        let mut success = wincode::config::serialize(&metadata, wincode_leb128_config()).unwrap();
+        success.splice(1..2, [success[1] | 0x80, 0]);
+        assert_eq!(
+            classifier.classify(&success),
+            ArchiveV2MetadataSchemaClassification::Invalid
+        );
+        assert_eq!(
+            classifier.classify_historical_source(&success),
             ArchiveV2MetadataSchemaClassification::NoError
         );
     }

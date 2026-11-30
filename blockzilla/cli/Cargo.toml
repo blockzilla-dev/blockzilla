@@ -27,35 +27,32 @@ name = "blockzilla"
 path = "src/main.rs"
 
 [dependencies]
-blockzilla-model = { version = "0.2.0", path = "../../crates/blockzilla-model" }
-blockzilla-compact-v2-reader = { path = "../../crates/compact-v2/blockzilla-compact-v2-reader", features = ["http"], version = "0.2.0" }
-blockzilla-archive-v2 = { path = "../../crates/compact-v2/blockzilla-archive-v2", default-features = false, version = "0.2.0" }
-blockzilla-compact = { path = "../../crates/compact-v2/blockzilla-compact", default-features = false, version = "0.2.0" }
-blockzilla-live-format = { path = "../../crates/blockzilla-live-format", default-features = false, version = "0.2.0" }
-blockzilla-primitives = { path = "../../crates/blockzilla-primitives", default-features = false, version = "0.2.0" }
-blockzilla-program-logs = { path = "../../crates/parser/blockzilla-program-logs", default-features = false, version = "0.2.0" }
-blockzilla-registry = { path = "../../crates/compact-v2/blockzilla-registry", default-features = false, version = "0.2.0" }
+blockzilla-model = { version = "0.3.0", path = "../../crates/blockzilla-model" }
+blockzilla-compact-v2-reader = { path = "../../crates/compact-v2/blockzilla-compact-v2-reader", features = ["http"], version = "0.3.0" }
+blockzilla-archive-v2 = { path = "../../crates/compact-v2/blockzilla-archive-v2", default-features = false, version = "0.3.0" }
+blockzilla-compact = { path = "../../crates/compact-v2/blockzilla-compact", default-features = false, version = "0.3.0" }
+blockzilla-live-format = { path = "../../crates/blockzilla-live-format", default-features = false, version = "0.3.0" }
+blockzilla-primitives = { path = "../../crates/blockzilla-primitives", default-features = false, version = "0.3.0" }
+blockzilla-program-logs = { path = "../../crates/parser/blockzilla-program-logs", default-features = false, version = "0.3.0" }
+blockzilla-registry = { path = "../../crates/compact-v2/blockzilla-registry", default-features = false, version = "0.3.0" }
 anyhow = "1.0.104"
-bs58 = "0.5.1"
-bincode = "1.3.3"
-# Allocation-free base58 and integer text for the token dump rows.
+# Allocation-free base58 and integer text for dump rows.
 five8 = "1.0.0"
 itoa = "1.0.18"
-clap = { version = "4.6.6", features = ["derive", "env"] }
+clap = { version = "4.6.6", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
 gxhash = "3.5.0"
-libc = "0.2.189"
 memmap2 = "0.9.11"
-rayon = "1.12.0"
-reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-sha2 = "0.11.0"
-solana-pubkey = "4.2.1"
-solana-vote-interface = { version = "=6.0.3", features = ["serde"] }
+sha2 = { version = "0.11.0", default-features = false }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
+url = "2.5.8"
 wincode = { version = "=0.6.1", features = ["derive"] }
-zstd = "0.14.0"
+zstd = { version = "0.14.0", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.189"
 
 [dev-dependencies]
 tempfile = "3.27.0"

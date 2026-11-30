@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use solana_pubkey::Pubkey;
 use wincode::{SchemaRead, SchemaWrite};
 
 use blockzilla_primitives::StrId;
@@ -202,8 +201,8 @@ fn parse_u64_commas(s: &str) -> Option<u64> {
 }
 
 #[inline]
-fn pubkey_id_to_pubkey<R: PubkeyResolver + ?Sized>(resolver: &R, id: PubkeyId) -> Pubkey {
-    id.to_pubkey(resolver)
+fn pubkey_id_to_string<R: PubkeyResolver + ?Sized>(resolver: &R, id: PubkeyId) -> String {
+    id.to_base58(resolver)
         .unwrap_or_else(|| panic!("SystemProgramLog: PubkeyId cannot be resolved: id={id:?}"))
 }
 
@@ -214,7 +213,7 @@ fn pubkey_or_string_to_string<R: PubkeyResolver + ?Sized>(
     resolver: &R,
 ) -> String {
     match v {
-        PubkeyOrString::Pubkey(id) => pubkey_id_to_pubkey(resolver, id).to_string(),
+        PubkeyOrString::Pubkey(id) => pubkey_id_to_string(resolver, id),
         PubkeyOrString::Text(sid) => st.resolve(sid).to_string(),
     }
 }
@@ -573,7 +572,7 @@ impl SystemProgramLog {
                 derived_addr,
             } => format!(
                 "Create: address {} does not match derived address {}",
-                pubkey_id_to_pubkey(resolver, *provided_addr),
+                pubkey_id_to_string(resolver, *provided_addr),
                 pubkey_or_string_to_string(*derived_addr, st, resolver),
             ),
 
@@ -582,7 +581,7 @@ impl SystemProgramLog {
                 derived_addr,
             } => format!(
                 "Transfer: 'from' address {} does not match derived address {}",
-                pubkey_id_to_pubkey(resolver, *provided_addr),
+                pubkey_id_to_string(resolver, *provided_addr),
                 pubkey_or_string_to_string(*derived_addr, st, resolver),
             ),
 
@@ -630,7 +629,7 @@ impl SystemProgramLog {
 
             Self::TransferFromMustSign { from } => format!(
                 "Transfer: `from` account {} must sign",
-                pubkey_id_to_pubkey(resolver, *from),
+                pubkey_id_to_string(resolver, *from),
             ),
 
             Self::TransferInsufficient { have, need } => {

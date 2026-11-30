@@ -7,6 +7,7 @@ use wincode::io::Reader;
 use wincode::{SchemaRead, containers, len::BincodeLen};
 
 use crate::stored_transaction::StoredTransactionError;
+#[cfg(feature = "protobuf")]
 use crate::{confirmed_block, convert_metadata};
 
 #[derive(SchemaRead, Clone)]
@@ -117,6 +118,7 @@ pub struct StoredTransactionStatusMeta {
     pub cost_units: OptionEof<u64>,
 }
 
+#[cfg(feature = "protobuf")]
 impl From<StoredTransactionStatusMeta> for confirmed_block::TransactionStatusMeta {
     fn from(m: StoredTransactionStatusMeta) -> Self {
         convert_metadata::stored_meta_to_proto(m)
@@ -145,6 +147,7 @@ pub struct StoredTransactionStatusMetaLegacyLogs {
     pub cost_units: OptionEof<u64>,
 }
 
+#[cfg(feature = "protobuf")]
 impl From<StoredTransactionStatusMetaLegacyLogs> for confirmed_block::TransactionStatusMeta {
     fn from(m: StoredTransactionStatusMetaLegacyLogs) -> Self {
         let v1 = StoredTransactionStatusMeta {

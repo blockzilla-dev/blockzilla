@@ -43,3 +43,25 @@ The reader must never be the slowest stage of an indexer. To get this:
 For example, the token dump example reads 1,000 epoch-200 blocks (676,169
 transactions, 222,326 rows) from a local copy in 0.15 s with 8 workers. The
 first version, with a sequential scan and one write per row, took 1.6-2.1 s.
+
+## Zero-cache HTTPS firehose
+
+With the `http` feature enabled, `firehose::stream_epoch_firehose` streams a
+Compact V2 epoch directly over HTTPS with zero local disk cache. It downloads
+and validates `archive-v2-blocks.index` in memory using the reader's index
+validator, opens long-lived ETag-pinned `HttpRangeStream` segments over
+`archive-v2-blocks.zstd` with straggler work-stealing and tail hedging, runs
+your per-block projector across worker threads (`FirehoseBorrowedBlock` ->
+`FirehoseProjectedBlock<T>`), and delivers results in strict global ascending
+slot order.
+
+`firehose::run_epoch_firehose` wraps `stream_epoch_firehose` with
+`project_block_summary` for verified per-block counts. `FirehoseConfig`
+supports custom epoch URLs, `first_block` and `max_blocks` bounds, and optional
+`HttpRequestSigner` credentials (such as `S3SigV4Signer`) for private buckets.
+See `examples/epoch_firehose.rs` for a minimal custom projector:
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo run --release -p blockzilla-compact-v2-reader \
+  --features http --example epoch_firehose -- 800 50
+```

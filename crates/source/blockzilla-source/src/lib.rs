@@ -2,7 +2,7 @@
 
 pub mod input_budget;
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 use thiserror::Error;
 
 pub type SourceResult<T> = std::result::Result<T, SourceError>;
@@ -75,6 +75,33 @@ pub trait RangeSource: Send + Sync {
         Ok(())
     }
 
+    /// Read an exact range into reusable caller-owned storage, stopping early
+    /// when `cancelled` becomes `true`.
+    fn read_range_into_cancellable(
+        &self,
+        object: &str,
+        offset: u64,
+        length: usize,
+        destination: &mut Vec<u8>,
+        cancelled: &AtomicBool,
+    ) -> SourceResult<()> {
+        let _ = cancelled;
+        self.read_range_into(object, offset, length, destination)
+    }
+
+    /// Read an exact range into an already initialized destination slice,
+    /// stopping early when `cancelled` becomes `true`.
+    fn read_range_into_slice_cancellable(
+        &self,
+        object: &str,
+        offset: u64,
+        destination: &mut [u8],
+        cancelled: &AtomicBool,
+    ) -> SourceResult<()> {
+        let _ = cancelled;
+        self.read_range_into_slice(object, offset, destination)
+    }
+
     fn read_all_bounded(&self, object: &str, max_length: usize) -> SourceResult<Vec<u8>> {
         let size = self
             .size(object)?
@@ -125,6 +152,27 @@ impl<T: RangeSource + ?Sized> RangeSource for Arc<T> {
         destination: &mut [u8],
     ) -> SourceResult<()> {
         (**self).read_range_into_slice(object, offset, destination)
+    }
+
+    fn read_range_into_cancellable(
+        &self,
+        object: &str,
+        offset: u64,
+        length: usize,
+        destination: &mut Vec<u8>,
+        cancelled: &AtomicBool,
+    ) -> SourceResult<()> {
+        (**self).read_range_into_cancellable(object, offset, length, destination, cancelled)
+    }
+
+    fn read_range_into_slice_cancellable(
+        &self,
+        object: &str,
+        offset: u64,
+        destination: &mut [u8],
+        cancelled: &AtomicBool,
+    ) -> SourceResult<()> {
+        (**self).read_range_into_slice_cancellable(object, offset, destination, cancelled)
     }
 }
 

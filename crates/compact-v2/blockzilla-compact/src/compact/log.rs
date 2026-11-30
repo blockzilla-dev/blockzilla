@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, str::FromStr};
+use std::collections::BTreeMap;
 
 use blockzilla_log_parser::{
     FailedReason, ParsedLogLine, classify_failed_reason, parse_custom_program_error_reason,
@@ -6,11 +6,12 @@ use blockzilla_log_parser::{
 };
 use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
-use solana_pubkey::Pubkey;
 use wincode::{SchemaRead, SchemaWrite};
 
-use blockzilla_primitives::{CompactPubkey, PubkeyCompactor, PubkeyResolver};
-use blockzilla_primitives::{DataId, ProgramId, StrId, StringTable};
+use blockzilla_primitives::{
+    CompactPubkey, DataId, ProgramId, PubkeyCompactor, PubkeyResolver, StrId, StringTable,
+    decode_pubkey_base58,
+};
 use blockzilla_program_logs::{self as program_logs, ProgramLog, system_program};
 use blockzilla_registry::KeyIndex;
 
@@ -974,8 +975,8 @@ fn could_be_system_program_log(line: &str) -> bool {
 }
 
 #[inline]
-fn pid_to_pubkey<R: PubkeyResolver + ?Sized>(resolver: &R, pid: ProgramId) -> Pubkey {
-    pid.to_pubkey(resolver)
+fn pid_to_pubkey<R: PubkeyResolver + ?Sized>(resolver: &R, pid: ProgramId) -> String {
+    pid.to_base58(resolver)
         .unwrap_or_else(|| panic!("log.rs: ProgramId cannot be resolved: pid={pid:?}"))
 }
 
@@ -1138,7 +1139,7 @@ where
                 });
             }
             ParsedLogLine::UnknownProgram { program } => {
-                if Pubkey::from_str(program).is_ok() {
+                if decode_pubkey_base58(program).is_some() {
                     events.push(LogEvent::UnknownProgram {
                         program: st.push(program),
                     });
@@ -1149,7 +1150,7 @@ where
                 }
             }
             ParsedLogLine::UnknownAccount { account } => {
-                if Pubkey::from_str(account).is_ok() {
+                if decode_pubkey_base58(account).is_some() {
                     events.push(LogEvent::UnknownAccount {
                         account: st.push(account),
                     });
@@ -1856,12 +1857,13 @@ pub fn render_logs<R: PubkeyResolver + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blockzilla_primitives::encode_pubkey_base58;
     use blockzilla_registry::KeyStore;
 
     fn key_index(keys: &[&str]) -> KeyIndex {
         KeyIndex::build(
             keys.iter()
-                .map(|key| *Pubkey::from_str(key).unwrap().as_array())
+                .map(|key| decode_pubkey_base58(key).unwrap())
                 .collect(),
         )
     }
@@ -1870,7 +1872,7 @@ mod tests {
         KeyStore {
             keys: keys
                 .iter()
-                .map(|key| *Pubkey::from_str(key).unwrap().as_array())
+                .map(|key| decode_pubkey_base58(key).unwrap())
                 .collect(),
         }
     }
@@ -1984,8 +1986,7 @@ mod tests {
 
     #[test]
     fn system_debug_address_logs_are_structured() {
-        let addr_pk = Pubkey::new_from_array([7; 32]);
-        let addr = addr_pk.to_string();
+        let addr = encode_pubkey_base58(&[7; 32]);
         let index = key_index(&[addr.as_str(), CB_PK]);
         let store = key_store(&[addr.as_str(), CB_PK]);
         let line =
@@ -2024,8 +2025,7 @@ mod tests {
 
     #[test]
     fn top_level_stake_and_loader_lines_are_structured() {
-        let program_pk = Pubkey::new_from_array([9; 32]);
-        let program = program_pk.to_string();
+        let program = encode_pubkey_base58(&[9; 32]);
         let index = key_index(&[program.as_str(), CB_PK]);
         let store = key_store(&[program.as_str(), CB_PK]);
         let lines = vec![
@@ -2049,8 +2049,7 @@ mod tests {
 
     #[test]
     fn historical_bpf_loader_lines_are_structured_and_round_trip() {
-        let program_pk = Pubkey::new_from_array([10; 32]);
-        let program = program_pk.to_string();
+        let program = encode_pubkey_base58(&[10; 32]);
         let index = key_index(&[program.as_str(), CB_PK]);
         let store = key_store(&[program.as_str(), CB_PK]);
         let lines = vec![
@@ -2114,7 +2113,7 @@ mod tests {
     fn raw_official_program_lines_use_active_program_context() {
         let stake = program_logs::stake::STR_ID;
         let loader = program_logs::loader_v3::STR_ID;
-        let deployed_pk = Pubkey::new_from_array([8; 32]).to_string();
+        let deployed_pk = encode_pubkey_base58(&[8; 32]);
         let index = key_index(&[stake, loader, deployed_pk.as_str(), CB_PK]);
         let store = key_store(&[stake, loader, deployed_pk.as_str(), CB_PK]);
         let lines = vec![
@@ -2212,7 +2211,7 @@ mod tests {
 
     #[test]
     fn runtime_privilege_escalation_is_structured() {
-        let account = Pubkey::new_from_array([3; 32]).to_string();
+        let account = encode_pubkey_base58(&[3; 32]);
         let index = key_index(&[account.as_str(), CB_PK]);
         let store = key_store(&[account.as_str(), CB_PK]);
         let lines = vec![
@@ -2240,7 +2239,7 @@ mod tests {
 
     #[test]
     fn no_active_program_official_plain_lines_still_get_binary_forms() {
-        let deployed_pk = Pubkey::new_from_array([11; 32]).to_string();
+        let deployed_pk = encode_pubkey_base58(&[11; 32]);
         let index = key_index(&[deployed_pk.as_str(), CB_PK]);
         let store = key_store(&[deployed_pk.as_str(), CB_PK]);
         let lines = vec![

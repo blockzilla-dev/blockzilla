@@ -1,41 +1,86 @@
-//! User-facing epoch scan. Archive discovery, cache binding, and ordered
-//! decoding stay in the dedicated Compact V2 reader.
+//! User-facing epoch streaming and shared archive source arguments.
+//!
+//! Supports both cached `CompactV2Archive` scans (local or remote) and direct
+//! zero-disk-cache ordered HTTPS streaming via [`run_epoch_firehose`].
 
-use std::{io::Write, num::NonZeroU32, path::PathBuf, time::Instant};
+use std::{
+    io::{self, BufWriter, IsTerminal, Write},
+    num::NonZeroU32,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
-use blockzilla_compact_v2_reader::archive::{
-    ArchiveInstructionSource, BlockSink, BlockView, CompactV2Archive, CompactV2LocalDescriptor,
-    CompactV2ParallelScanConfig, QueryError, QueryResult, ScanRequest,
+use blockzilla_compact_v2_reader::{
+    HttpObjectPathLayout, NetworkInputConfig, S3Credentials, S3SigV4Signer, SourceError,
+    archive::{
+        ArchiveInstructionSource, BlockSink, BlockView, CompactV2Archive, CompactV2LocalDescriptor,
+        CompactV2ParallelScanConfig, QueryError, QueryResult, ScanRequest,
+    },
+    firehose::{
+        DEFAULT_FOUNDATION_ARCHIVE_BASE, FirehoseConfig, FirehoseDecodeLevel, run_epoch_firehose,
+    },
 };
-use clap::Args;
-use serde::Serialize;
+use clap::{Args, ValueEnum};
 
-#[derive(Args, Debug)]
-pub(crate) struct StreamArgs {
-    #[command(flatten)]
-    pub source: EpochSourceArgs,
+const STDOUT_BUFFER_BYTES: usize = 256 * 1024;
+const SMALL_STREAM_FLUSH_LIMIT: u64 = 64;
+
+/// Output mode for `blockzilla stream`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum StreamOutput {
+    /// Emit one ordered JSON block summary per line on stdout.
+    Jsonl,
+    /// Verify and decode blocks with live progress bars and print a throughput summary box.
+    Summary,
 }
 
+/// Per-block decode depth when streaming directly over HTTPS (`--no-cache` or `--output summary`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum StreamDecodeLevel {
+    /// Decompress zstd, parse wincode, and decode every transaction message,
+    /// typed metadata, top-level instruction, and inner CPI instruction.
+    Full,
+    /// Decompress zstd, parse wincode, and iterate every transaction row.
+    Block,
+}
+
+/// Shared archive location options used by `stream`, `token-dump`, and `inspect`.
 #[derive(Args, Debug)]
-pub(crate) struct EpochSourceArgs {
-    /// Epoch to read from the public Foundation archive.
+pub(crate) struct ArchiveSourceArgs {
+    /// Epoch to read. Defaults to the public Foundation Compact V2 archive.
     #[arg(long)]
     pub epoch: u64,
-    /// Compatible HTTPS archive origin. Omit it to read the public Foundation bucket.
+    /// Compatible HTTPS archive origin (`<origin>/compact-v2/<epoch>/<object>`).
     #[arg(long, env = "BLOCKZILLA_ORIGIN", conflicts_with = "archive_dir")]
     pub origin: Option<String>,
-    /// Public HTTPS epoch directory. Omit `--archive-url` and `--origin` to read
-    /// `https://pub-97348740d6ef467aa2f1b4b62daa98dc.r2.dev/compact-v2/blockzilla-20261004/epoch-<EPOCH>`.
-    #[arg(long, env = "BLOCKZILLA_ARCHIVE_URL", conflicts_with_all = ["origin", "archive_dir"])]
+    /// Full HTTPS epoch directory URL, such as `https://archive.example.com/epoch-800`.
+    #[arg(
+        long,
+        env = "BLOCKZILLA_ARCHIVE_URL",
+        conflicts_with_all = ["origin", "archive_dir"]
+    )]
     pub archive_url: Option<String>,
+    /// Base URL holding `epoch-<N>` directories. Defaults to the public Foundation R2 archive.
+    #[arg(
+        long,
+        env = "BLOCKZILLA_ARCHIVE_BASE",
+        default_value = DEFAULT_FOUNDATION_ARCHIVE_BASE,
+        conflicts_with_all = ["origin", "archive_url", "archive_dir"]
+    )]
+    pub archive_base: String,
     /// Sign requests to --archive-url for a private S3-compatible bucket in this
     /// region (`auto` for Cloudflare R2). Credentials come from
     /// AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and the optional
     /// AWS_SESSION_TOKEN.
     #[arg(long, requires = "archive_url")]
     pub s3_region: Option<String>,
-    /// Cache directory. Relative paths are resolved from the current directory.
+    /// Cache directory for cached reads. Relative paths are resolved from the current directory.
     #[arg(long, default_value = ".blockzilla-cache")]
     pub cache_root: PathBuf,
     /// Read this local epoch directory instead of the HTTPS source.
@@ -44,13 +89,21 @@ pub(crate) struct EpochSourceArgs {
     /// Stable ID for a local archive build. Change it when you replace that build.
     #[arg(long, requires = "archive_dir")]
     pub source_id: Option<String>,
+}
+
+/// Shared scan concurrency and range options used by `stream` and `token-dump`.
+#[derive(Args, Debug)]
+pub(crate) struct ScanArgs {
     /// Concurrent block reads for --archive-dir. Use several on a NAS or disk
     /// array; 1 reads one range at a time.
     #[arg(long, default_value_t = 1, requires = "archive_dir", value_parser = clap::value_parser!(u16).range(1..=64))]
     pub read_concurrency: u16,
-    /// Decode workers (1 through 64).
-    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=64))]
-    pub threads: u16,
+    /// Decode worker threads (1 through 128). Defaults from host CPUs.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=128))]
+    pub threads: Option<u16>,
+    /// Concurrent HTTP stream/prefetch workers (1 through 512). Defaults from host CPUs.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=512))]
+    pub net_workers: Option<u16>,
     /// First block row to read. Use the next row after a saved checkpoint to
     /// resume a stream.
     #[arg(long, default_value_t = 0)]
@@ -60,12 +113,135 @@ pub(crate) struct EpochSourceArgs {
     pub max_blocks: Option<NonZeroU32>,
 }
 
-#[derive(Serialize)]
-struct BlockSummary {
+#[derive(Args, Debug)]
+pub(crate) struct StreamArgs {
+    #[command(flatten)]
+    pub source: ArchiveSourceArgs,
+    #[command(flatten)]
+    pub scan: ScanArgs,
+    /// Output format: `jsonl` block lines on stdout, or `summary` throughput & verification report.
+    #[arg(long, value_enum, default_value_t = StreamOutput::Jsonl)]
+    pub output: StreamOutput,
+    /// Decode depth for direct HTTPS streaming (defaults to `full` for `summary`, `block` for `jsonl`).
+    #[arg(long, value_enum)]
+    pub decode: Option<StreamDecodeLevel>,
+    /// Stream directly from HTTPS without writing a local disk cache (default for `--output summary` over HTTPS).
+    #[arg(long, conflicts_with = "archive_dir")]
+    pub no_cache: bool,
+    /// Target compressed HTTP range segment size in MiB (direct HTTPS streaming).
+    #[arg(long, default_value_t = 280, value_parser = clap::value_parser!(u16).range(32..=1024))]
+    pub segment_mb: u16,
+    /// Incremental frame-aligned sub-batch size in MiB (direct HTTPS streaming).
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(1..=64))]
+    pub sub_batch_mb: u16,
+    /// Disable ANSI live progress bars and print periodic plain log lines.
+    #[arg(long)]
+    pub plain: bool,
+}
+
+impl ArchiveSourceArgs {
+    pub(crate) fn resolved_epoch_url(&self) -> String {
+        if let Some(url) = &self.archive_url {
+            url.clone()
+        } else {
+            format!(
+                "{}/epoch-{}",
+                self.archive_base.trim_end_matches('/'),
+                self.epoch
+            )
+        }
+    }
+}
+
+impl ScanArgs {
+    pub(crate) fn resolved_threads(&self) -> usize {
+        self.threads.map(usize::from).unwrap_or_else(|| {
+            thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(4)
+                .clamp(4, 96)
+        })
+    }
+
+    pub(crate) fn resolved_cached_net_workers(&self) -> usize {
+        self.net_workers
+            .map(|w| usize::from(w).min(256))
+            .unwrap_or_else(|| (self.resolved_threads() * 2).clamp(16, 128))
+    }
+}
+
+/// Parallel scan settings for the selected source. With `--read-concurrency`
+/// above 1, a local archive keeps that many block reads in flight.
+pub(crate) fn parallel_scan_config(
+    source: &ArchiveSourceArgs,
+    scan: &ScanArgs,
+) -> CompactV2ParallelScanConfig {
+    let decode_workers = scan.resolved_threads();
+    if source.archive_dir.is_some() {
+        let mut config = CompactV2ParallelScanConfig::new(decode_workers);
+        if scan.read_concurrency > 1
+            && let Some(input) = config.network_input.as_mut()
+        {
+            input.workers = usize::from(scan.read_concurrency);
+        }
+        return config;
+    }
+    let net_workers = scan.resolved_cached_net_workers();
+    let max_buffer_bytes =
+        (net_workers * 32 * 1024 * 1024).clamp(256 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
+    CompactV2ParallelScanConfig::new(decode_workers).with_network_input(Some(NetworkInputConfig {
+        workers: net_workers,
+        range_bytes: 16 * 1024 * 1024,
+        max_buffer_bytes,
+    }))
+}
+
+fn write_block_summary_line<W: Write>(
+    output: &mut W,
     epoch: u64,
     block_ordinal: u32,
     slot: u64,
     transactions: u64,
+) -> std::io::Result<()> {
+    writeln!(
+        output,
+        "{{\"epoch\":{epoch},\"block_ordinal\":{block_ordinal},\"slot\":{slot},\"transactions\":{transactions}}}"
+    )
+}
+
+fn fmt_u64(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+fn fmt_tps(tps: f64) -> String {
+    if tps >= 1_000_000.0 {
+        format!("{:.2}M tx/s", tps / 1_000_000.0)
+    } else if tps >= 1_000.0 {
+        format!("{:.1}K tx/s", tps / 1_000.0)
+    } else {
+        format!("{:.0} tx/s", tps)
+    }
+}
+
+fn progress_bar(frac: f64, width: usize) -> String {
+    let filled = ((frac.clamp(0.0, 1.0) * width as f64).round() as usize).min(width);
+    let mut bar = String::with_capacity(width * 3);
+    for _ in 0..filled {
+        bar.push('█');
+    }
+    for _ in filled..width {
+        bar.push('░');
+    }
+    bar
 }
 
 struct JsonSink<W> {
@@ -73,6 +249,8 @@ struct JsonSink<W> {
     started: Instant,
     last_report: Instant,
     expected_blocks: u64,
+    flush_every_block: bool,
+    emit_jsonl: bool,
     blocks: u64,
     transactions: u64,
 }
@@ -84,19 +262,25 @@ impl<W: Write> BlockSink for JsonSink<W> {
             .map_or(block.transactions.len() as u64, |counts| {
                 counts.transactions
             });
-        let row = BlockSummary {
-            epoch: block.header.epoch,
-            block_ordinal: block.header.block_ordinal,
-            slot: block.header.slot,
-            transactions,
-        };
-        serde_json::to_writer(&mut self.output, &row).map_err(QueryError::sink)?;
-        self.output.write_all(b"\n").map_err(QueryError::sink)?;
-        // Make the completed block visible immediately to a downstream pipe.
-        self.output.flush().map_err(QueryError::sink)?;
+        if self.emit_jsonl {
+            write_block_summary_line(
+                &mut self.output,
+                block.header.epoch,
+                block.header.block_ordinal,
+                block.header.slot,
+                transactions,
+            )
+            .map_err(QueryError::sink)?;
+            if self.flush_every_block {
+                self.output.flush().map_err(QueryError::sink)?;
+            }
+        }
         self.blocks += 1;
         self.transactions += transactions;
         if self.last_report.elapsed().as_secs() >= 3 {
+            if self.emit_jsonl {
+                self.output.flush().map_err(QueryError::sink)?;
+            }
             eprintln!(
                 "Read {}/{} blocks, {} transactions in {:.1}s",
                 self.blocks,
@@ -110,74 +294,57 @@ impl<W: Write> BlockSink for JsonSink<W> {
     }
 }
 
-pub(crate) fn open(args: &EpochSourceArgs) -> Result<CompactV2Archive> {
+pub(crate) fn open(args: &ArchiveSourceArgs) -> Result<CompactV2Archive> {
+    open_with_read_concurrency(args, 1)
+}
+
+pub(crate) fn open_with_read_concurrency(
+    args: &ArchiveSourceArgs,
+    read_concurrency: usize,
+) -> Result<CompactV2Archive> {
     eprintln!("Opening epoch {}...", args.epoch);
     let archive = if let Some(root) = &args.archive_dir {
-        let root = std::fs::canonicalize(&root)
+        let root = std::fs::canonicalize(root)
             .with_context(|| format!("Cannot open archive directory {}", root.display()))?;
         let source_id = args
             .source_id
             .as_deref()
             .context("Local reads require --source-id")?;
         let descriptor = CompactV2LocalDescriptor::mainnet(args.epoch, source_id)?;
-        CompactV2Archive::open_local_with_read_concurrency(
-            root,
-            descriptor,
-            usize::from(args.read_concurrency),
-        )?
+        CompactV2Archive::open_local_with_read_concurrency(root, descriptor, read_concurrency)?
     } else {
         let cache_root = if args.cache_root.is_absolute() {
             args.cache_root.clone()
         } else {
             std::env::current_dir()?.join(&args.cache_root)
         };
-        if let Some(epoch_url) = &args.archive_url {
-            eprintln!("Source: {epoch_url}\nPreparing archive index and key registry...");
-            match &args.s3_region {
-                Some(region) => {
-                    let signer = blockzilla_compact_v2_reader::S3SigV4Signer::new(
-                        blockzilla_compact_v2_reader::S3Credentials::from_env()?,
-                        region.as_str(),
-                    )?;
-                    CompactV2Archive::open_signed_epoch_url(
-                        epoch_url,
-                        args.epoch,
-                        cache_root,
-                        std::sync::Arc::new(signer),
-                    )
-                }
-                None => CompactV2Archive::open_epoch_url(epoch_url, args.epoch, cache_root),
-            }
-            .with_context(|| format!("Cannot open epoch {} at {epoch_url}", args.epoch))?
-        } else if let Some(origin) = args.origin.as_deref() {
+        if let Some(origin) = &args.origin {
             eprintln!("Source: {origin}\nPreparing archive index and key registry...");
             CompactV2Archive::open(origin, args.epoch, cache_root)
                 .with_context(|| format!("Cannot open epoch {} at {origin}", args.epoch))?
         } else {
-            let epoch_url = blockzilla::public_epoch_url(args.epoch);
+            let epoch_url = args.resolved_epoch_url();
             eprintln!("Source: {epoch_url}\nPreparing archive index and key registry...");
-            CompactV2Archive::open_epoch_url(&epoch_url, args.epoch, cache_root)
-                .with_context(|| format!("Cannot open epoch {} at {epoch_url}", args.epoch))?
+            match &args.s3_region {
+                Some(region) => {
+                    let signer = S3SigV4Signer::new(S3Credentials::from_env()?, region.as_str())?;
+                    CompactV2Archive::open_signed_epoch_url(
+                        &epoch_url,
+                        args.epoch,
+                        cache_root,
+                        Arc::new(signer),
+                    )
+                }
+                None => CompactV2Archive::open_epoch_url(&epoch_url, args.epoch, cache_root),
+            }
+            .with_context(|| format!("Cannot open epoch {} at {epoch_url}", args.epoch))?
         }
     };
     Ok(archive)
 }
 
-/// Parallel scan settings for the selected source. With `--read-concurrency`
-/// above 1, a local archive keeps that many block reads in flight.
-pub(crate) fn parallel_config(args: &EpochSourceArgs) -> CompactV2ParallelScanConfig {
-    let mut config = CompactV2ParallelScanConfig::new(usize::from(args.threads));
-    if args.archive_dir.is_some()
-        && args.read_concurrency > 1
-        && let Some(input) = config.network_input.as_mut()
-    {
-        input.workers = usize::from(args.read_concurrency);
-    }
-    config
-}
-
-pub(crate) fn request(archive: &CompactV2Archive, args: &EpochSourceArgs) -> Result<ScanRequest> {
-    Ok(match (args.first_block, args.max_blocks) {
+pub(crate) fn request(archive: &CompactV2Archive, scan: &ScanArgs) -> Result<ScanRequest> {
+    Ok(match (scan.first_block, scan.max_blocks) {
         (0, None) => ScanRequest::all(),
         (first_block, limit) => ScanRequest::bounded(
             archive.bounded_range(first_block, limit.unwrap_or(NonZeroU32::MAX))?,
@@ -185,11 +352,340 @@ pub(crate) fn request(archive: &CompactV2Archive, args: &EpochSourceArgs) -> Res
     })
 }
 
+fn build_firehose_config(args: &StreamArgs, is_tty: bool) -> Result<FirehoseConfig> {
+    let mut config = FirehoseConfig::foundation_epoch(args.source.epoch);
+    if let Some(origin) = &args.source.origin {
+        config.epoch_url = format!("{}/compact-v2", origin.trim_end_matches('/'));
+        config.object_path_layout = HttpObjectPathLayout::FlatEpoch;
+    } else {
+        config.epoch_url = args.source.resolved_epoch_url();
+        config.object_path_layout = HttpObjectPathLayout::FlatObjects;
+    }
+    if let Some(region) = &args.source.s3_region {
+        let signer = S3SigV4Signer::new(S3Credentials::from_env()?, region.as_str())?;
+        config.signer = Some(Arc::new(signer));
+    }
+    if let Some(nw) = args.scan.net_workers {
+        config.net_workers = usize::from(nw);
+    }
+    if let Some(dw) = args.scan.threads {
+        config.decode_workers = usize::from(dw);
+    }
+    config.segment_bytes = usize::from(args.segment_mb) * 1024 * 1024;
+    config.sub_batch_bytes = usize::from(args.sub_batch_mb) * 1024 * 1024;
+    let default_decode = match args.output {
+        StreamOutput::Summary => StreamDecodeLevel::Full,
+        StreamOutput::Jsonl => StreamDecodeLevel::Block,
+    };
+    config.decode_level = match args.decode.unwrap_or(default_decode) {
+        StreamDecodeLevel::Full => FirehoseDecodeLevel::Full,
+        StreamDecodeLevel::Block => FirehoseDecodeLevel::Block,
+    };
+    config.first_block = args.scan.first_block;
+    config.max_blocks = args.scan.max_blocks.map(NonZeroU32::get);
+    config.progress_interval = match args.output {
+        StreamOutput::Summary if is_tty => Duration::from_millis(100),
+        StreamOutput::Summary => Duration::from_secs(2),
+        StreamOutput::Jsonl => Duration::from_secs(3),
+    };
+    Ok(config)
+}
+
+fn run_direct_https_stream(args: &StreamArgs) -> Result<()> {
+    let is_summary = args.output == StreamOutput::Summary;
+    let is_tty = is_summary && !args.plain && io::stdout().is_terminal();
+    let config = build_firehose_config(args, is_tty)?;
+
+    if is_summary {
+        let level_label = match config.decode_level {
+            FirehoseDecodeLevel::Full => "full (zstd + wincode + every tx msg/meta/ix/cpi)",
+            FirehoseDecodeLevel::Block => "block (zstd + wincode + every tx row)",
+        };
+        if is_tty {
+            println!("\x1b[1;36m⚡ BLOCKZILLA STREAM\x1b[0m — Cold-Start Ordered Epoch Stream");
+        } else {
+            println!("BLOCKZILLA STREAM — Cold-Start Ordered Epoch Stream");
+        }
+        println!("  Source : {}", config.epoch_url);
+        println!(
+            "  Config : epoch={} · nw={} ({} MiB segs / {} MiB chunks) · dw={} · decode={}",
+            config.epoch,
+            config.net_workers,
+            args.segment_mb,
+            args.sub_batch_mb,
+            config.decode_workers,
+            level_label
+        );
+    } else {
+        eprintln!(
+            "Streaming epoch {} directly from {} (no disk cache).",
+            args.source.epoch, config.epoch_url
+        );
+    }
+
+    let flush_every_block = args
+        .scan
+        .max_blocks
+        .is_some_and(|limit| u64::from(limit.get()) <= SMALL_STREAM_FLUSH_LIMIT);
+    let stdout = io::stdout();
+    let mut json_out =
+        (!is_summary).then(|| BufWriter::with_capacity(STDOUT_BUFFER_BYTES, stdout.lock()));
+    let printed_lines = AtomicUsize::new(0);
+
+    let report = run_epoch_firehose(
+        &config,
+        |idx| {
+            if is_summary {
+                println!(
+                    "  Index  : {} blocks · {} txs · {:.2} GiB zstd · downloaded & verified in {:.0} ms (included in total)",
+                    fmt_u64(idx.blocks),
+                    fmt_u64(idx.transactions),
+                    idx.compressed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    idx.elapsed.as_secs_f64() * 1_000.0,
+                );
+                println!();
+            } else {
+                eprintln!(
+                    "Streaming {} blocks ({} transactions). JSON summaries go to stdout.",
+                    idx.blocks, idx.transactions
+                );
+            }
+        },
+        |p| {
+            let secs = p.elapsed.as_secs_f64().max(0.001);
+            let frac_ord = (p.ordered_blocks as f64) / (p.total_blocks.max(1) as f64);
+            let frac_dec = (p.decoded_blocks as f64) / (p.total_blocks.max(1) as f64);
+            let ord_tps = p.ordered_transactions as f64 / secs;
+            let dec_tps = p.decoded_transactions as f64 / secs;
+            let gbps = (p.wire_bytes as f64) * 8.0 / 1e9 / secs;
+            let mib_s = (p.wire_bytes as f64) / (1024.0 * 1024.0) / secs;
+            let dec_gibs = (p.ordered_decoded_bytes as f64) / (1024.0 * 1024.0 * 1024.0) / secs;
+
+            if !is_summary {
+                if !p.is_final {
+                    eprintln!(
+                        "Read {}/{} blocks, {} transactions in {:.1}s ({:.2} Gbps)",
+                        p.ordered_blocks, p.total_blocks, p.ordered_transactions, secs, gbps,
+                    );
+                }
+                return;
+            }
+            if is_tty {
+                let prev = printed_lines.swap(3, Ordering::Relaxed);
+                if prev > 0 {
+                    print!("\x1b[{prev}A");
+                }
+                print!(
+                    "\x1b[2K  Ordered : [\x1b[32m{}\x1b[0m] {:5.1}%  {:>9} / {} blks  \x1b[1;32m{:>12}\x1b[0m\n",
+                    progress_bar(frac_ord, 28),
+                    frac_ord * 100.0,
+                    fmt_u64(p.ordered_blocks),
+                    fmt_u64(p.total_blocks),
+                    fmt_tps(ord_tps),
+                );
+                print!(
+                    "\x1b[2K  Decoded : [\x1b[36m{}\x1b[0m] {:5.1}%  {:>9} / {} blks  \x1b[1;36m{:>12}\x1b[0m\n",
+                    progress_bar(frac_dec, 28),
+                    frac_dec * 100.0,
+                    fmt_u64(p.decoded_blocks),
+                    fmt_u64(p.total_blocks),
+                    fmt_tps(dec_tps),
+                );
+                print!(
+                    "\x1b[2K  Wire    : \x1b[1;33m{:5.2} Gbps\x1b[0m ({:6.1} MiB/s) · dec {:4.2} GiB/s · ix {:>11} · streams {:>3} · hedges {:>3} · retries {:>2} · {:5.1}s\n",
+                    gbps,
+                    mib_s,
+                    dec_gibs,
+                    fmt_u64(p.ordered_instructions),
+                    p.active_streams,
+                    p.hedges,
+                    p.retries,
+                    secs,
+                );
+                let _ = io::stdout().flush();
+            } else if !p.is_final {
+                println!(
+                    "  [{:5.1}s] ord={:5.1}% ({:>12}) dec={:5.1}% ({:>12}) | {:5.2} Gbps ({:6.1} MiB/s) | streams={} hedges={} retries={}",
+                    secs,
+                    frac_ord * 100.0,
+                    fmt_tps(ord_tps),
+                    frac_dec * 100.0,
+                    fmt_tps(dec_tps),
+                    gbps,
+                    mib_s,
+                    p.active_streams,
+                    p.hedges,
+                    p.retries,
+                );
+            }
+        },
+        |block| {
+            if let Some(output) = json_out.as_mut() {
+                write_block_summary_line(
+                    output,
+                    args.source.epoch,
+                    block.block_ordinal,
+                    block.slot,
+                    block.transactions,
+                )
+                .map_err(|source| SourceError::Io {
+                    object: "stdout".into(),
+                    source,
+                })?;
+                if flush_every_block {
+                    output.flush().map_err(|source| SourceError::Io {
+                        object: "stdout".into(),
+                        source,
+                    })?;
+                }
+            }
+            Ok(())
+        },
+    )?;
+
+    if let Some(mut output) = json_out {
+        output.flush()?;
+        eprintln!(
+            "Stream complete: {} blocks, {} transactions in {:.1}s",
+            report.blocks,
+            report.transactions,
+            report.total_elapsed.as_secs_f64(),
+        );
+        return Ok(());
+    }
+
+    let total_secs = report.total_elapsed.as_secs_f64().max(0.001);
+    let stream_secs = report.stream_elapsed.as_secs_f64().max(0.001);
+    let cold_tps = report.transactions as f64 / total_secs;
+    let stream_tps = report.transactions as f64 / stream_secs;
+    let blk_s = report.blocks as f64 / total_secs;
+    let ix_s = report.instructions as f64 / total_secs;
+    let wire_mib_s = (report.wire_bytes as f64) / (1024.0 * 1024.0) / total_secs;
+    let wire_gbps = (report.wire_bytes as f64) * 8.0 / 1e9 / total_secs;
+    let stream_gbps = (report.stream_wire_bytes as f64) * 8.0 / 1e9 / stream_secs;
+    let dec_gibs = (report.decoded_bytes as f64) / (1024.0 * 1024.0 * 1024.0) / total_secs;
+
+    let (b_cyan, b_green, b_yellow, reset) = if is_tty {
+        ("\x1b[1;36m", "\x1b[1;32m", "\x1b[1;33m", "\x1b[0m")
+    } else {
+        ("", "", "", "")
+    };
+
+    let row = |plain: String, colored: Option<String>| {
+        let pad = 74usize.saturating_sub(plain.chars().count());
+        let body = colored.unwrap_or(plain);
+        println!(
+            "{b_cyan}║{reset}  {body}{}  {b_cyan}║{reset}",
+            " ".repeat(pad)
+        );
+    };
+
+    let title = format!(
+        "BLOCKZILLA COLD-START EPOCH {} — FULL STREAM & DECODE COMPLETE",
+        report.epoch
+    );
+    let r_tps_cold = format!(
+        "TPS (cold, incl. index) : {:>14} tx/s  ({} blk/s)",
+        fmt_u64(cold_tps.round() as u64),
+        fmt_u64(blk_s.round() as u64),
+    );
+    let r_tps_cold_c = format!(
+        "{b_green}TPS (cold, incl. index) : {:>14} tx/s{reset}  ({} blk/s)",
+        fmt_u64(cold_tps.round() as u64),
+        fmt_u64(blk_s.round() as u64),
+    );
+    let r_tps_stream = format!(
+        "TPS (stream + decode)   : {:>14} tx/s  ({} ix/s)",
+        fmt_u64(stream_tps.round() as u64),
+        fmt_u64(ix_s.round() as u64),
+    );
+    let r_net = format!(
+        "Network Throughput      : {:>6.2} Gbps ({:.1} MiB/s · stream {:.2} Gbps)",
+        wire_gbps, wire_mib_s, stream_gbps,
+    );
+    let r_net_c = format!(
+        "{b_yellow}Network Throughput      : {:>6.2} Gbps{reset} ({:.1} MiB/s · stream {:.2} Gbps)",
+        wire_gbps, wire_mib_s, stream_gbps,
+    );
+    let r_dec = format!(
+        "Decoded Throughput      : {:>6.2} GiB/s ({:.2} GiB zstd -> {:.2} GiB raw)",
+        dec_gibs,
+        report.compressed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        report.decoded_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+    let r_time = format!(
+        "Total Time (cold)       : {:>6.2}s  (index: {:.0}ms + stream/dec: {:.2}s)",
+        total_secs,
+        report.index.elapsed.as_secs_f64() * 1_000.0,
+        stream_secs,
+    );
+    let r_counts = format!(
+        "Blocks / Transactions   : {} blks  ·  {} txs",
+        fmt_u64(report.blocks),
+        fmt_u64(report.transactions),
+    );
+    let r_ixs = format!(
+        "Instructions (CPI)      : {} ix  ({} inner CPI)",
+        fmt_u64(report.instructions),
+        fmt_u64(report.inner_instructions),
+    );
+    let r_order = format!(
+        "Block Order             : STRICT GLOBAL MONOTONIC OK ({} / {})",
+        fmt_u64(report.blocks),
+        fmt_u64(report.index.blocks),
+    );
+    let r_order_c = format!(
+        "Block Order             : {b_green}STRICT GLOBAL MONOTONIC OK{reset} ({} / {})",
+        fmt_u64(report.blocks),
+        fmt_u64(report.index.blocks),
+    );
+    let r_http = format!(
+        "HTTP Stats              : {} GETs · {} hedges · {} retries · chk {:04x}",
+        report.get_requests,
+        report.hedges,
+        report.retries,
+        report.checksum & 0xffff,
+    );
+
+    println!();
+    println!(
+        "{b_cyan}╔══════════════════════════════════════════════════════════════════════════════╗{reset}"
+    );
+    row(title, None);
+    println!(
+        "{b_cyan}╠══════════════════════════════════════════════════════════════════════════════╣{reset}"
+    );
+    row(r_tps_cold, Some(r_tps_cold_c));
+    row(r_tps_stream, None);
+    row(r_net, Some(r_net_c));
+    row(r_dec, None);
+    println!(
+        "{b_cyan}╠══════════════════════════════════════════════════════════════════════════════╣{reset}"
+    );
+    row(r_time, None);
+    row(r_counts, None);
+    row(r_ixs, None);
+    row(r_order, Some(r_order_c));
+    row(r_http, None);
+    println!(
+        "{b_cyan}╚══════════════════════════════════════════════════════════════════════════════╝{reset}"
+    );
+
+    Ok(())
+}
+
 pub(crate) fn run(args: StreamArgs) -> Result<()> {
+    let use_direct_https = args.source.archive_dir.is_none()
+        && (args.no_cache || args.output == StreamOutput::Summary);
+    if use_direct_https {
+        return run_direct_https_stream(&args);
+    }
+
     let started = Instant::now();
-    let args = args.source;
-    let mut archive = open(&args)?;
-    let request = request(&archive, &args)?
+    let emit_jsonl = args.output == StreamOutput::Jsonl;
+    let mut archive =
+        open_with_read_concurrency(&args.source, usize::from(args.scan.read_concurrency))?;
+    let request = request(&archive, &args.scan)?
         .without_instructions()
         .without_primary_signatures()
         .without_required_signers()
@@ -199,17 +695,28 @@ pub(crate) fn run(args: StreamArgs) -> Result<()> {
         .map_or(u64::from(archive.identity().block_count), |range| {
             u64::from(range.block_count.get())
         });
-    eprintln!("Streaming {expected_blocks} blocks. JSON summaries go to stdout.");
-    let stdout = std::io::stdout();
+    if emit_jsonl {
+        eprintln!("Streaming {expected_blocks} blocks. JSON summaries go to stdout.");
+    } else {
+        eprintln!("Scanning {expected_blocks} local archive blocks...");
+    }
+    let stdout = io::stdout();
     let mut sink = JsonSink {
-        output: stdout.lock(),
+        output: BufWriter::with_capacity(STDOUT_BUFFER_BYTES, stdout.lock()),
         started,
         last_report: Instant::now(),
         expected_blocks,
+        flush_every_block: expected_blocks <= SMALL_STREAM_FLUSH_LIMIT,
+        emit_jsonl,
         blocks: 0,
         transactions: 0,
     };
-    let receipt = archive.scan_ordered_parallel(&request, &mut sink, parallel_config(&args))?;
+    let receipt = archive.scan_ordered_parallel(
+        &request,
+        &mut sink,
+        parallel_scan_config(&args.source, &args.scan),
+    )?;
+    sink.output.flush()?;
     archive.verify_local_unchanged()?;
     anyhow::ensure!(
         receipt.scan.blocks == expected_blocks
@@ -217,12 +724,21 @@ pub(crate) fn run(args: StreamArgs) -> Result<()> {
             && receipt.scan.transactions == sink.transactions,
         "Stream counts do not match the selected archive rows",
     );
-    eprintln!(
-        "Stream complete: {} blocks, {} transactions in {:.1}s",
-        receipt.scan.blocks,
-        receipt.scan.transactions,
-        started.elapsed().as_secs_f64(),
-    );
+    let secs = started.elapsed().as_secs_f64().max(0.001);
+    if emit_jsonl {
+        eprintln!(
+            "Stream complete: {} blocks, {} transactions in {:.1}s",
+            receipt.scan.blocks, receipt.scan.transactions, secs,
+        );
+    } else {
+        println!(
+            "Stream complete: {} blocks, {} transactions in {:.2}s ({} tx/s)",
+            fmt_u64(receipt.scan.blocks),
+            fmt_u64(receipt.scan.transactions),
+            secs,
+            fmt_u64((receipt.scan.transactions as f64 / secs).round() as u64),
+        );
+    }
     Ok(())
 }
 
@@ -239,6 +755,8 @@ mod tests {
             started: now,
             last_report: now,
             expected_blocks: 1,
+            flush_every_block: true,
+            emit_jsonl: true,
             blocks: 0,
             transactions: 0,
         };

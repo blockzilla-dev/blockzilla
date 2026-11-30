@@ -243,7 +243,7 @@ impl S3SigV4Signer {
             }
         }
         let canonical = CanonicalRequest {
-            method: method.as_str(),
+            method,
             uri: canonical_uri(url),
             query: canonical_query(url),
             headers,
@@ -525,15 +525,25 @@ fn protocol(message: impl Into<String>) -> SourceError {
 mod tests {
     use std::{collections::HashMap, time::Duration};
 
-    use reqwest::{
-        Method,
-        header::{HeaderMap, HeaderValue, RANGE},
-    };
-
     use super::*;
+    use crate::signing::OutgoingHeader;
 
     const EXAMPLE_ACCESS_KEY_ID: &str = "AKIAIOSFODNN7EXAMPLE";
     const EXAMPLE_SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+
+    fn header_value<'a>(headers: &'a [OutgoingHeader], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|header| header.name == name)
+            .map(|header| header.value.as_str())
+    }
+
+    fn header_is_sensitive(headers: &[OutgoingHeader], name: &str) -> bool {
+        headers
+            .iter()
+            .find(|header| header.name == name)
+            .is_some_and(|header| header.sensitive)
+    }
 
     fn hex_bytes(text: &str) -> Vec<u8> {
         (0..text.len())
@@ -595,14 +605,12 @@ mod tests {
         let signer = S3SigV4Signer::new(credentials, "us-east-1")
             .unwrap()
             .with_payload_hash(S3PayloadHash::EmptyBody);
-        let method = Method::GET;
         let url = Url::parse("https://examplebucket.s3.amazonaws.com/test.txt").unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(RANGE, HeaderValue::from_static("bytes=0-9"));
+        let mut headers = vec![OutgoingHeader::new("range", "bytes=0-9", false)];
         signer
             .sign_at(
                 &mut HttpRequestToSign {
-                    method: &method,
+                    method: "GET",
                     url: &url,
                     headers: &mut headers,
                 },
@@ -610,19 +618,24 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(headers["x-amz-date"], "20130524T000000Z");
         assert_eq!(
-            headers["x-amz-content-sha256"],
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            header_value(&headers, "x-amz-date"),
+            Some("20130524T000000Z")
         );
-        assert!(headers.get("x-amz-security-token").is_none());
         assert_eq!(
-            headers["authorization"],
-            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
-             SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, \
-             Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+            header_value(&headers, "x-amz-content-sha256"),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         );
-        assert!(headers["authorization"].is_sensitive());
+        assert!(header_value(&headers, "x-amz-security-token").is_none());
+        assert_eq!(
+            header_value(&headers, "authorization"),
+            Some(
+                "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
+                 SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, \
+                 Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+            )
+        );
+        assert!(header_is_sensitive(&headers, "authorization"));
 
         // The intermediate canonical request and its hash are also in the
         // AWS documentation.
@@ -665,35 +678,41 @@ mod tests {
         )
         .unwrap();
         let signer = S3SigV4Signer::for_r2(credentials);
-        let method = Method::HEAD;
         let url = Url::parse(
             "https://account.r2.cloudflarestorage.com/solana-archive-data/epoch%20200/a+b.bin",
         )
         .unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            reqwest::header::ACCEPT_ENCODING,
-            HeaderValue::from_static("identity"),
-        );
+        let mut headers = vec![OutgoingHeader::new("accept-encoding", "identity", false)];
         signer
             .sign_at(
                 &mut HttpRequestToSign {
-                    method: &method,
+                    method: "HEAD",
                     url: &url,
                     headers: &mut headers,
                 },
                 UNIX_EPOCH + Duration::from_secs(1_795_609_496),
             )
             .unwrap();
-        assert_eq!(headers["x-amz-date"], "20261125T122456Z");
-        assert_eq!(headers["x-amz-content-sha256"], "UNSIGNED-PAYLOAD");
-        assert_eq!(headers["x-amz-security-token"], "session/token+example=");
-        assert_eq!(headers["accept-encoding"], "identity");
         assert_eq!(
-            headers["authorization"],
-            "AWS4-HMAC-SHA256 Credential=0123456789abcdef0123456789abcdef/20261125/auto/s3/aws4_request, \
-             SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, \
-             Signature=558542bf343c18496a727fe459bc0d4b0db24f1bfeae57a4987371d3508f795a"
+            header_value(&headers, "x-amz-date"),
+            Some("20261125T122456Z")
+        );
+        assert_eq!(
+            header_value(&headers, "x-amz-content-sha256"),
+            Some("UNSIGNED-PAYLOAD")
+        );
+        assert_eq!(
+            header_value(&headers, "x-amz-security-token"),
+            Some("session/token+example=")
+        );
+        assert_eq!(header_value(&headers, "accept-encoding"), Some("identity"));
+        assert_eq!(
+            header_value(&headers, "authorization"),
+            Some(
+                "AWS4-HMAC-SHA256 Credential=0123456789abcdef0123456789abcdef/20261125/auto/s3/aws4_request, \
+                 SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, \
+                 Signature=558542bf343c18496a727fe459bc0d4b0db24f1bfeae57a4987371d3508f795a"
+            )
         );
     }
 

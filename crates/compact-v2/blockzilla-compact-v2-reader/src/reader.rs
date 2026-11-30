@@ -118,21 +118,21 @@ pub struct RecycledBlockStats {
     pub decompressed_buffer_capacity: usize,
 }
 
-pub const MAX_ORDERED_PARALLEL_DECODE_WORKERS: usize = 64;
+pub const MAX_ORDERED_PARALLEL_DECODE_WORKERS: usize = 128;
 pub const MAX_ORDERED_PARALLEL_COMPRESSED_BUFFERS: usize = 16;
 pub const MAX_ORDERED_PARALLEL_BLOCKS_PER_BATCH: usize = 65_536;
 /// Hard bound for caller-owned transaction projections retained in one batch.
 pub const MAX_ORDERED_PARALLEL_TRANSACTIONS_PER_BATCH: u64 = 65_536;
 pub const MAX_ORDERED_PARALLEL_UNCOMPRESSED_BATCH_BYTES: usize = 1024 * 1024 * 1024;
-pub const MAX_ORDERED_PARALLEL_RETAINED_DECOMPRESSED_BYTES: usize = 1024 * 1024 * 1024;
+pub const MAX_ORDERED_PARALLEL_RETAINED_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024 * 1024;
 /// Largest [`NetworkInputConfig::workers`] value.
 ///
 /// An object store with a high time to first byte needs many range requests
 /// in flight. `max_buffer_bytes` still limits the compressed memory: the
 /// reader starts at most `max_buffer_bytes / largest_range` workers.
-pub const MAX_NETWORK_INPUT_WORKERS: usize = 64;
+pub const MAX_NETWORK_INPUT_WORKERS: usize = 256;
 /// Largest [`NetworkInputConfig::max_buffer_bytes`] value.
-pub const MAX_NETWORK_INPUT_BUFFER_BYTES: usize = 1024 * 1024 * 1024;
+pub const MAX_NETWORK_INPUT_BUFFER_BYTES: usize = 16 * 1024 * 1024 * 1024;
 
 static NEXT_READER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -4148,7 +4148,7 @@ fn hash_source_file<S: RangeSource>(
     Ok(hex_lower(&hasher.finalize()))
 }
 
-fn parse_and_validate_index(
+pub(crate) fn parse_and_validate_index(
     bytes: &[u8],
     blocks_size: u64,
     epoch: u64,
@@ -7595,8 +7595,8 @@ mod tests {
                 ..NetworkInputConfig::default()
             })
         };
-        assert_eq!(MAX_NETWORK_INPUT_WORKERS, 64);
-        for count in [1, 8, 16, 17, 63, MAX_NETWORK_INPUT_WORKERS] {
+        assert_eq!(MAX_NETWORK_INPUT_WORKERS, 256);
+        for count in [1, 8, 16, 17, 63, 64, 128, MAX_NETWORK_INPUT_WORKERS] {
             assert!(
                 validate_ordered_parallel_config(workers(count)).is_ok(),
                 "{count}"
@@ -7610,7 +7610,7 @@ mod tests {
                 max_buffer_bytes,
             })
         };
-        assert_eq!(MAX_NETWORK_INPUT_BUFFER_BYTES, 1024 * 1024 * 1024);
+        assert_eq!(MAX_NETWORK_INPUT_BUFFER_BYTES, 16 * 1024 * 1024 * 1024);
         assert!(validate_ordered_parallel_config(budget(MAX_NETWORK_INPUT_BUFFER_BYTES)).is_ok());
         for invalid in [
             workers(0),
@@ -7627,7 +7627,7 @@ mod tests {
 
     #[test]
     fn network_window_keeps_sixty_four_requests_in_flight_in_row_order() {
-        const WORKERS: usize = MAX_NETWORK_INPUT_WORKERS;
+        const WORKERS: usize = 64;
         // The fixture epoch has 100 slots. More blocks than workers make a
         // second wave of requests.
         const BLOCKS: usize = 96;

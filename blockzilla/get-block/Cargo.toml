@@ -42,7 +42,7 @@ worker = [
     "dep:wasm-bindgen",
     "dep:wasm-bindgen-futures",
     "dep:worker",
-    "dep:solana-signature",
+    "dep:ed25519-dalek",
     "dep:thiserror",
 ]
 
@@ -71,7 +71,7 @@ sha2 = { version = "0.11.0", default-features = false }
 wasm-bindgen = { version = "0.2.128", optional = true }
 wasm-bindgen-futures = { version = "0.4.78", optional = true }
 worker = { version = "0.8.5", features = ["http"], optional = true }
-solana-signature = { version = "3.4.1", features = ["verify"], optional = true }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"], optional = true }
 thiserror = { version = "2.0.20", optional = true }
 wincode = "=0.6.1"
 zstd = { version = "0.14.0", default-features = false, optional = true }

@@ -11,8 +11,8 @@ description = "Shared key, string-table and LEB128 framing primitives"
 
 [dependencies]
 anyhow = "1.0.104"
+five8 = "1.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
-solana-pubkey = "4.2.1"
 wincode = { version = "=0.6.1", features = ["derive"] }
 
 [lints]
