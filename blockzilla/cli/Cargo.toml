@@ -27,14 +27,14 @@ name = "blockzilla"
 path = "src/main.rs"
 
 [dependencies]
-blockzilla-model = { version = "0.2.0", path = "../../crates/blockzilla-model" }
-blockzilla-compact-v2-reader = { path = "../../crates/compact-v2/blockzilla-compact-v2-reader", features = ["http"], version = "0.2.0" }
-blockzilla-archive-v2 = { path = "../../crates/compact-v2/blockzilla-archive-v2", default-features = false, version = "0.2.0" }
-blockzilla-compact = { path = "../../crates/compact-v2/blockzilla-compact", default-features = false, version = "0.2.0" }
-blockzilla-live-format = { path = "../../crates/blockzilla-live-format", default-features = false, version = "0.2.0" }
-blockzilla-primitives = { path = "../../crates/blockzilla-primitives", default-features = false, version = "0.2.0" }
-blockzilla-program-logs = { path = "../../crates/parser/blockzilla-program-logs", default-features = false, version = "0.2.0" }
-blockzilla-registry = { path = "../../crates/compact-v2/blockzilla-registry", default-features = false, version = "0.2.0" }
+blockzilla-model = { version = "0.3.0", path = "../../crates/blockzilla-model" }
+blockzilla-compact-v2-reader = { path = "../../crates/compact-v2/blockzilla-compact-v2-reader", features = ["http"], version = "0.3.0" }
+blockzilla-archive-v2 = { path = "../../crates/compact-v2/blockzilla-archive-v2", default-features = false, version = "0.3.0" }
+blockzilla-compact = { path = "../../crates/compact-v2/blockzilla-compact", default-features = false, version = "0.3.0" }
+blockzilla-live-format = { path = "../../crates/blockzilla-live-format", default-features = false, version = "0.3.0" }
+blockzilla-primitives = { path = "../../crates/blockzilla-primitives", default-features = false, version = "0.3.0" }
+blockzilla-program-logs = { path = "../../crates/parser/blockzilla-program-logs", default-features = false, version = "0.3.0" }
+blockzilla-registry = { path = "../../crates/compact-v2/blockzilla-registry", default-features = false, version = "0.3.0" }
 anyhow = "1.0.104"
 # Allocation-free base58 and integer text for dump rows.
 five8 = "1.0.0"

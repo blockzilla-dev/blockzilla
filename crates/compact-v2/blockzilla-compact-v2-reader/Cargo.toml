@@ -18,18 +18,18 @@ http = ["dep:blockzilla-source-http", "dep:blockzilla-source-cache", "dep:url"]
 
 [dependencies]
 # The reader must decode known-program log variants, including in isolated builds.
-blockzilla-archive-v2 = { path = "../blockzilla-archive-v2", default-features = false, features = ["known-program-logs"], version = "0.2.0" }
-blockzilla-compact = { path = "../blockzilla-compact", default-features = false, features = ["known-program-logs"], version = "0.2.0" }
-blockzilla-primitives = { path = "../../blockzilla-primitives", default-features = false, version = "0.2.0" }
-blockzilla-program-logs = { path = "../../parser/blockzilla-program-logs", default-features = false, features = ["known-program-logs"], version = "0.2.0" }
-blockzilla-registry = { path = "../blockzilla-registry", default-features = false, version = "0.2.0" }
+blockzilla-archive-v2 = { path = "../blockzilla-archive-v2", default-features = false, features = ["known-program-logs"], version = "0.3.0" }
+blockzilla-compact = { path = "../blockzilla-compact", default-features = false, features = ["known-program-logs"], version = "0.3.0" }
+blockzilla-primitives = { path = "../../blockzilla-primitives", default-features = false, version = "0.3.0" }
+blockzilla-program-logs = { path = "../../parser/blockzilla-program-logs", default-features = false, features = ["known-program-logs"], version = "0.3.0" }
+blockzilla-registry = { path = "../blockzilla-registry", default-features = false, version = "0.3.0" }
 url = { version = "2.5.8", optional = true }
-blockzilla-source = { version = "0.2.0", path = "../../source/blockzilla-source" }
-blockzilla-source-local = { version = "0.2.0", path = "../../source/blockzilla-source-local" }
-blockzilla-source-http = { version = "0.2.0", path = "../../source/blockzilla-source-http", optional = true }
-blockzilla-source-cache = { version = "0.2.0", path = "../../source/blockzilla-source-cache", optional = true }
+blockzilla-source = { version = "0.3.0", path = "../../source/blockzilla-source" }
+blockzilla-source-local = { version = "0.3.0", path = "../../source/blockzilla-source-local" }
+blockzilla-source-http = { version = "0.3.0", path = "../../source/blockzilla-source-http", optional = true }
+blockzilla-source-cache = { version = "0.3.0", path = "../../source/blockzilla-source-cache", optional = true }
 anyhow = "1.0.104"
-blockzilla-model = { version = "0.2.0", path = "../../blockzilla-model" }
+blockzilla-model = { version = "0.3.0", path = "../../blockzilla-model" }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"] }
 rayon = "1.12.0"
 serde = { version = "1.0.229", features = ["derive"] }

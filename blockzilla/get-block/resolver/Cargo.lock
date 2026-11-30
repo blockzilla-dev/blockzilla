@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "blockzilla-archive-v2"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blockzilla-compact",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "blockzilla-compact"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blockzilla-log-parser",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "blockzilla-get-block"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "blockzilla-archive-v2",
@@ -265,11 +265,11 @@ dependencies = [
 
 [[package]]
 name = "blockzilla-log-parser"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "blockzilla-primitives"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "five8",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "blockzilla-program-logs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blockzilla-primitives",
  "data-encoding",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "blockzilla-registry"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blockzilla-primitives",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "blockzilla-solana-wire"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "minicbor",
  "serde",

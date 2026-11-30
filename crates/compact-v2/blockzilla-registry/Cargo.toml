@@ -10,7 +10,7 @@ autobins = false
 description = "Pubkey registry, MPHF key index and blockhash registry"
 
 [dependencies]
-blockzilla-primitives = { path = "../../blockzilla-primitives", version = "0.2.0" }
+blockzilla-primitives = { path = "../../blockzilla-primitives", version = "0.3.0" }
 anyhow = "1.0.104"
 memmap2 = "0.9.11"
 

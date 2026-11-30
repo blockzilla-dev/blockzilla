@@ -17,13 +17,13 @@ known-program-logs = [
 ]
 
 [dependencies]
-blockzilla-archive-v2 = { path = "../compact-v2/blockzilla-archive-v2", default-features = false, version = "0.2.0" }
-blockzilla-compact = { path = "../compact-v2/blockzilla-compact", default-features = false, version = "0.2.0" }
+blockzilla-archive-v2 = { path = "../compact-v2/blockzilla-archive-v2", default-features = false, version = "0.3.0" }
+blockzilla-compact = { path = "../compact-v2/blockzilla-compact", default-features = false, version = "0.3.0" }
 serde = { version = "1.0.229", features = ["derive"] }
 wincode = { version = "=0.6.1", features = ["derive"] }
 
 [dev-dependencies]
-blockzilla-primitives = { path = "../blockzilla-primitives", version = "0.2.0" }
+blockzilla-primitives = { path = "../blockzilla-primitives", version = "0.3.0" }
 
 [lints]
 workspace = true

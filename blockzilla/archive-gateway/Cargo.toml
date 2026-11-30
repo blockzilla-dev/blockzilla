@@ -10,14 +10,14 @@ description = "Read-only HTTP range gateway for immutable Blockzilla Archive V2 
 autobins = false
 
 [dependencies]
-blockzilla-archive-v2 = { path = "../../crates/compact-v2/blockzilla-archive-v2", default-features = false, version = "0.2.0" }
-blockzilla-compact = { path = "../../crates/compact-v2/blockzilla-compact", default-features = false, version = "0.2.0" }
-blockzilla-primitives = { path = "../../crates/blockzilla-primitives", default-features = false, version = "0.2.0" }
-blockzilla-registry = { path = "../../crates/compact-v2/blockzilla-registry", default-features = false, version = "0.2.0" }
+blockzilla-archive-v2 = { path = "../../crates/compact-v2/blockzilla-archive-v2", default-features = false, version = "0.3.0" }
+blockzilla-compact = { path = "../../crates/compact-v2/blockzilla-compact", default-features = false, version = "0.3.0" }
+blockzilla-primitives = { path = "../../crates/blockzilla-primitives", default-features = false, version = "0.3.0" }
+blockzilla-registry = { path = "../../crates/compact-v2/blockzilla-registry", default-features = false, version = "0.3.0" }
 anyhow = "1.0.104"
 async-stream = "0.3.6"
 axum = { version = "0.8.9", features = ["http1", "json", "tokio"] }
-blockzilla-read-sdk = { package = "blockzilla-read-sdk", path = "../../crates/reader/blockzilla-read-sdk", version = "0.2.0" }
+blockzilla-read-sdk = { package = "blockzilla-read-sdk", path = "../../crates/reader/blockzilla-read-sdk", version = "0.3.0" }
 bytes = "1.12.1"
 clap = { version = "4.6.6", features = ["derive", "env"] }
 hex = "0.4.3"

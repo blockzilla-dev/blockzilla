@@ -20,14 +20,14 @@ known-program-logs = [
 known-drift = ["blockzilla-program-logs/known-drift"]
 
 [dependencies]
-blockzilla-primitives = { path = "../../blockzilla-primitives", version = "0.2.0" }
-blockzilla-compact = { path = "../blockzilla-compact", default-features = false, version = "0.2.0" }
-blockzilla-program-logs = { path = "../../parser/blockzilla-program-logs", default-features = false, version = "0.2.0" }
+blockzilla-primitives = { path = "../../blockzilla-primitives", version = "0.3.0" }
+blockzilla-compact = { path = "../blockzilla-compact", default-features = false, version = "0.3.0" }
+blockzilla-program-logs = { path = "../../parser/blockzilla-program-logs", default-features = false, version = "0.3.0" }
 anyhow = "1.0.104"
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = { version = "0.11.0", default-features = false }
 wincode = { version = "=0.6.1", features = ["derive"] }
-blockzilla-solana-wire = { path = "../../blockzilla-solana-wire", version = "0.2.0", default-features = false }
+blockzilla-solana-wire = { path = "../../blockzilla-solana-wire", version = "0.3.0", default-features = false }
 
 [lints]
 workspace = true

@@ -15,17 +15,17 @@ known-program-logs = ["blockzilla-program-logs/known-program-logs"]
 protobuf = ["dep:prost", "blockzilla-solana-wire/protobuf"]
 
 [dependencies]
-blockzilla-primitives = { path = "../../blockzilla-primitives", version = "0.2.0" }
-blockzilla-registry = { path = "../blockzilla-registry", version = "0.2.0" }
-blockzilla-program-logs = { path = "../../parser/blockzilla-program-logs", default-features = false, version = "0.2.0" }
+blockzilla-primitives = { path = "../../blockzilla-primitives", version = "0.3.0" }
+blockzilla-registry = { path = "../blockzilla-registry", version = "0.3.0" }
+blockzilla-program-logs = { path = "../../parser/blockzilla-program-logs", default-features = false, version = "0.3.0" }
 anyhow = "1.0.104"
 data-encoding = "2.11.1"
 heapless = { version = "0.9.3", features = ["serde"] }
 prost = { version = "0.14.4", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 wincode = { version = "=0.6.1", features = ["derive"] }
-blockzilla-solana-wire = { path = "../../blockzilla-solana-wire", version = "0.2.0", default-features = false }
-blockzilla-log-parser = { path = "../../parser/blockzilla-log-parser", version = "0.2.0" }
+blockzilla-solana-wire = { path = "../../blockzilla-solana-wire", version = "0.3.0", default-features = false }
+blockzilla-log-parser = { path = "../../parser/blockzilla-log-parser", version = "0.3.0" }
 
 [lints]
 workspace = true
