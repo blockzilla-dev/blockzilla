@@ -16,6 +16,7 @@ struct WireScratch {
     lookup_keys: Vec<[u8; 32]>,
     reconstructed_ix: Vec<u8>,
     wire_message: Vec<u8>,
+    tx_wire: Vec<u8>,
 }
 
 pub(super) async fn stream_full_value_into(
@@ -47,15 +48,37 @@ pub(super) async fn stream_full_value_into(
         lookup_keys: Vec::with_capacity(8),
         reconstructed_ix: Vec::new(),
         wire_message: Vec::with_capacity(1232),
+        tx_wire: Vec::with_capacity(1536),
     };
+    let mut predecoded_iter = fetched
+        .block
+        .take_predecoded(fetched.message_schema, fetched.metadata_schema)
+        .map(IntoIterator::into_iter);
     for (index, row) in fetched.block.tx_rows.iter().enumerate() {
         if index != 0 {
             writer.raw(b",");
         }
         let signatures = transaction_signature_bytes(fetched, &row, signature_index)?;
-        let mut message = decode_message(&fetched.block, &row, fetched.message_schema)?;
-        vote_proof::resolve_message(&mut message, &mut resolver, signatures).await?;
-        let required = fill_message_wire_bytes(&message, &mut resolver, &mut scratch).await?;
+        let (message, pre_meta) = match predecoded_iter.as_mut().and_then(Iterator::next) {
+            Some((msg, meta)) => (msg, Some(meta)),
+            None => (
+                decode_message(&fetched.block, &row, fetched.message_schema)?,
+                None,
+            ),
+        };
+        let required = match vote_proof::resolve_message_wire(
+            &message,
+            &mut resolver,
+            signatures,
+            &mut scratch.static_keys,
+            &mut scratch.lookup_keys,
+            &mut scratch.wire_message,
+        )
+        .await?
+        {
+            Some(required) => required,
+            None => fill_message_wire_bytes(&message, &mut resolver, &mut scratch).await?,
+        };
         if usize::from(required) != usize::from(row.signature_count) {
             return Err(format!(
                 "transaction {} signature count differs from its message header",
@@ -69,9 +92,13 @@ pub(super) async fn stream_full_value_into(
             required,
             &scratch.wire_message,
             matches!(message, ArchiveV2HotMessagePayload::V1(_)),
+            &mut scratch.tx_wire,
         )?;
         writer.raw(b"\",\"base64\"],\"meta\":");
-        let metadata = decode_metadata(&fetched.block, &row, fetched.metadata_schema)?;
+        let metadata = match pre_meta {
+            Some(meta) => meta,
+            None => decode_metadata(&fetched.block, &row, fetched.metadata_schema)?,
+        };
         stream_metadata_value(writer, &mut resolver, metadata.as_ref(), config.rewards).await?;
         writer.raw(b",\"version\":");
         stream_message_version_value(writer, &message);
@@ -355,10 +382,40 @@ fn serialize_legacy_or_v0_into(
                 ));
             }
         }
+        let mut cb_buf = [0u8; 9];
         let data_slice: &[u8] = match &instruction.data {
             ArchiveV2HotInstructionData::Raw(bytes)
             | ArchiveV2HotInstructionData::UnknownSystem(bytes)
             | ArchiveV2HotInstructionData::UnknownVote(bytes) => bytes.as_slice(),
+            ArchiveV2HotInstructionData::ComputeBudget(cb) => {
+                use blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData as Cb;
+                match cb {
+                    Cb::Unused => {
+                        cb_buf[0] = 0;
+                        &cb_buf[..1]
+                    }
+                    Cb::RequestHeapFrame(bytes) => {
+                        cb_buf[0] = 1;
+                        cb_buf[1..5].copy_from_slice(&bytes.to_le_bytes());
+                        &cb_buf[..5]
+                    }
+                    Cb::SetComputeUnitLimit(units) => {
+                        cb_buf[0] = 2;
+                        cb_buf[1..5].copy_from_slice(&units.to_le_bytes());
+                        &cb_buf[..5]
+                    }
+                    Cb::SetComputeUnitPrice(price) => {
+                        cb_buf[0] = 3;
+                        cb_buf[1..9].copy_from_slice(&price.to_le_bytes());
+                        &cb_buf[..9]
+                    }
+                    Cb::SetLoadedAccountsDataSizeLimit(bytes) => {
+                        cb_buf[0] = 4;
+                        cb_buf[1..5].copy_from_slice(&bytes.to_le_bytes());
+                        &cb_buf[..5]
+                    }
+                }
+            }
             value => {
                 *ix_scratch = reconstruct_instruction_data(value, Some(&vote_hashes))
                     .map_err(|error| format!("reconstruct transaction instruction: {error}"))?;
@@ -423,6 +480,7 @@ fn write_transaction_base64(
     count: u8,
     message: &[u8],
     message_first: bool,
+    tx_wire: &mut Vec<u8>,
 ) -> std::result::Result<(), String> {
     if signatures.len() != usize::from(count) * SIGNATURE_BYTES as usize {
         return Err("Base64 transaction signature window has an invalid byte length".into());
@@ -443,23 +501,17 @@ fn write_transaction_base64(
     if total > MAX_TRANSACTION_WIRE_BYTES {
         return Err("Base64 transaction exceeds its 64 KiB wire limit".into());
     }
-    // V1 writes the message followed by fixed-length signatures, with no count
-    // prefix. Legacy/V0 write ShortU16(count), signatures, then the message.
-    // Feed one continuous Base64 stream without a transaction Vec or String.
-    let mut encoder = base64::write::EncoderWriter::new(writer, &BASE64);
-    let result = if message_first {
-        encoder
-            .write_all(message)
-            .and_then(|_| encoder.write_all(signatures))
+    tx_wire.clear();
+    tx_wire.reserve(total);
+    if message_first {
+        tx_wire.extend_from_slice(message);
+        tx_wire.extend_from_slice(signatures);
     } else {
-        encoder
-            .write_all(&prefix[..prefix_len])
-            .and_then(|_| encoder.write_all(signatures))
-            .and_then(|_| encoder.write_all(message))
-    };
-    result
-        .and_then(|_| encoder.finish().map(|_| ()))
-        .map_err(|error| format!("encode Base64 transaction: {error}"))
+        tx_wire.extend_from_slice(&prefix[..prefix_len]);
+        tx_wire.extend_from_slice(signatures);
+        tx_wire.extend_from_slice(message);
+    }
+    writer.base64_bytes(tx_wire)
 }
 
 #[cfg(test)]
@@ -720,8 +772,16 @@ mod tests {
         for count in [0u8, 1, 2, 127, 128, 255] {
             let signatures = vec![77; usize::from(count) * 64];
             let mut writer = JsonByteWriter::with_capacity(512);
-            write_transaction_base64(&mut writer, &signatures, count, &[1, 2, 3, 4, 5], false)
-                .unwrap();
+            let mut tx_wire = Vec::new();
+            write_transaction_base64(
+                &mut writer,
+                &signatures,
+                count,
+                &[1, 2, 3, 4, 5],
+                false,
+                &mut tx_wire,
+            )
+            .unwrap();
             let encoded = writer.into_inner();
             let decoded = BASE64.decode(encoded).unwrap();
             let prefix = if count < 128 {
@@ -737,7 +797,8 @@ mod tests {
                 &[0; 63],
                 1,
                 &[],
-                false
+                false,
+                &mut Vec::new(),
             )
             .is_err()
         );
@@ -747,7 +808,8 @@ mod tests {
                 &[],
                 0,
                 &vec![0; MAX_TRANSACTION_WIRE_BYTES],
-                false
+                false,
+                &mut Vec::new(),
             )
             .is_err()
         );

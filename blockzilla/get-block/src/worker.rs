@@ -216,6 +216,53 @@ impl JsonByteWriter {
         serde_json::to_writer(&mut *self, value).map_err(|err| err.to_string())
     }
 
+    fn fast_json_str(&mut self, value: &str) -> std::result::Result<(), String> {
+        let bytes = value.as_bytes();
+        if bytes
+            .iter()
+            .all(|&b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+        {
+            self.raw(b"\"");
+            self.raw(bytes);
+            self.raw(b"\"");
+            Ok(())
+        } else {
+            self.string(value)
+        }
+    }
+
+    fn base64_bytes(&mut self, input: &[u8]) -> std::result::Result<(), String> {
+        use base64::Engine as _;
+        let encoded_len = base64::encoded_len(input.len(), true)
+            .ok_or_else(|| "Base64 output length overflow".to_string())?;
+        match &mut self.output {
+            JsonByteOutput::Buffered(out) => {
+                let start = out.len();
+                out.resize(start + encoded_len, 0);
+                let written = BASE64
+                    .encode_slice(input, &mut out[start..])
+                    .map_err(|err| format!("encode Base64: {err}"))?;
+                out.truncate(start + written);
+            }
+            JsonByteOutput::Channel {
+                current,
+                len,
+                max_capacity,
+                ..
+            } => {
+                let start = current.len();
+                current.resize(start + encoded_len, 0);
+                let written = BASE64
+                    .encode_slice(input, &mut current[start..])
+                    .map_err(|err| format!("encode Base64: {err}"))?;
+                current.truncate(start + written);
+                *len = len.saturating_add(written);
+                *max_capacity = (*max_capacity).max(current.capacity());
+            }
+        }
+        Ok(())
+    }
+
     fn json<T: Serialize + ?Sized>(&mut self, value: &T) -> std::result::Result<(), String> {
         serde_json::to_writer(&mut *self, value).map_err(|err| err.to_string())
     }
@@ -3586,6 +3633,7 @@ pub(crate) struct HotBlockData {
     pub(crate) tx_rows: HotTxRows,
     pub(crate) message_bytes: bytes::Bytes,
     pub(crate) metadata_bytes: bytes::Bytes,
+    pub(crate) predecoded: RefCell<Option<(u8, u8, crate::slot_references::PredecodedTxList)>>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) consensus_block_id: Option<[u8; 32]>,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -3600,6 +3648,7 @@ impl From<ArchiveV2HotBlockBlob> for HotBlockData {
             tx_rows: HotTxRows::Owned(blob.tx_rows),
             message_bytes: bytes::Bytes::from(blob.message_bytes),
             metadata_bytes: bytes::Bytes::from(blob.metadata_bytes),
+            predecoded: RefCell::new(None),
             consensus_block_id: blob.consensus_block_id,
             block_markers: blob.block_markers,
         }
@@ -3642,6 +3691,7 @@ impl HotBlockData {
                 tx_rows: HotTxRows::Wire(tx_rows),
                 message_bytes,
                 metadata_bytes,
+                predecoded: RefCell::new(None),
                 consensus_block_id,
                 block_markers,
             });
@@ -3677,17 +3727,63 @@ impl HotBlockData {
         message_schema: u8,
         metadata_schema: u8,
     ) -> std::result::Result<crate::slot_references::SlotReferences, String> {
-        crate::slot_references::collect_from_parts(
-            &self.header,
-            self.tx_count,
-            self.tx_rows.len(),
-            self.tx_rows.iter(),
-            &self.message_bytes,
-            &self.metadata_bytes,
-            hot,
-            message_schema,
-            metadata_schema,
-        )
+        let should_retain = self
+            .message_bytes
+            .len()
+            .saturating_add(self.metadata_bytes.len())
+            <= 4 * 1024 * 1024;
+        if should_retain {
+            let mut txs = Vec::with_capacity(self.tx_rows.len());
+            let refs = crate::slot_references::collect_from_parts_retaining(
+                &self.header,
+                self.tx_count,
+                self.tx_rows.len(),
+                self.tx_rows.iter(),
+                &self.message_bytes,
+                &self.metadata_bytes,
+                hot,
+                message_schema,
+                metadata_schema,
+                Some(&mut txs),
+            )?;
+            *self.predecoded.borrow_mut() = Some((message_schema, metadata_schema, txs));
+            Ok(refs)
+        } else {
+            crate::slot_references::collect_from_parts(
+                &self.header,
+                self.tx_count,
+                self.tx_rows.len(),
+                self.tx_rows.iter(),
+                &self.message_bytes,
+                &self.metadata_bytes,
+                hot,
+                message_schema,
+                metadata_schema,
+            )
+        }
+    }
+
+    pub(crate) fn take_predecoded(
+        &self,
+        message_schema: MessageSchema,
+        metadata_schema: MetadataSchema,
+    ) -> Option<crate::slot_references::PredecodedTxList> {
+        let msg_id = match message_schema {
+            MessageSchema::Current => crate::slot_resolution::MESSAGE_CURRENT,
+            MessageSchema::May24 => crate::slot_resolution::MESSAGE_MAY24,
+        };
+        let meta_id = match metadata_schema {
+            MetadataSchema::Current => crate::slot_resolution::METADATA_CURRENT,
+            MetadataSchema::Legacy => crate::slot_resolution::METADATA_LEGACY,
+        };
+        let mut guard = self.predecoded.borrow_mut();
+        if guard.as_ref().is_some_and(|(m, md, txs)| {
+            *m == msg_id && *md == meta_id && txs.len() == self.tx_rows.len()
+        }) {
+            guard.take().map(|(_, _, txs)| txs)
+        } else {
+            None
+        }
     }
 }
 
@@ -4417,9 +4513,17 @@ async fn stream_resolved_pubkey_value(
     resolver: &mut Resolver<'_>,
     key: CompactPubkey,
 ) -> std::result::Result<(), String> {
-    let bytes = resolver.resolve_pubkey_bytes(key).await?;
-    w.base58_32(&bytes);
-    Ok(())
+    match key {
+        CompactPubkey::Id(id) => {
+            let quoted = resolver.resolve_pubkey_id_quoted(id)?;
+            w.raw(quoted);
+            Ok(())
+        }
+        CompactPubkey::Raw(bytes) => {
+            w.base58_32(&bytes);
+            Ok(())
+        }
+    }
 }
 
 async fn stream_resolved_recent_blockhash_value(
@@ -4904,13 +5008,8 @@ async fn stream_return_data_value(
     w.raw(b"{\"programId\":");
     stream_resolved_pubkey_value(w, resolver, return_data.program_id).await?;
     w.raw(b",\"data\":[\"");
-    {
-        let mut encoder = base64::write::EncoderWriter::new(&mut *w, &BASE64);
-        encoder
-            .write_all(&return_data.data)
-            .and_then(|_| encoder.finish().map(|_| ()))
-            .map_err(|err| format!("encode returnData base64: {err}"))?;
-    }
+    w.base64_bytes(&return_data.data)
+        .map_err(|err| format!("encode returnData base64: {err}"))?;
     w.raw(br#"","base64"]}"#);
     Ok(())
 }
@@ -4991,208 +5090,341 @@ async fn stream_log_messages_value(
         w.raw(b"null");
         return Ok(());
     };
-    if let Some(rendered) = render_logs_with_resolver(resolver, logs).await {
-        w.json(&rendered)?;
+    if logs.events.is_empty() {
+        w.raw(b"[]");
+        return Ok(());
+    }
+    if fill_logs_scratch_with_resolver(resolver, logs) {
+        w.raw(b"[");
+        for (index, &(start, end)) in resolver.log_spans.iter().enumerate() {
+            if index > 0 {
+                w.raw(b",");
+            }
+            w.fast_json_str(&resolver.log_buf[start as usize..end as usize])?;
+        }
+        w.raw(b"]");
     } else {
         w.raw(b"[]");
     }
     Ok(())
 }
 
-async fn render_logs_with_resolver(
-    resolver: &mut Resolver<'_>,
-    logs: &CompactLogStream,
-) -> Option<Vec<String>> {
-    let mut out = Vec::with_capacity(logs.events.len());
+fn fill_logs_scratch_with_resolver(resolver: &mut Resolver<'_>, logs: &CompactLogStream) -> bool {
+    use std::fmt::Write as _;
+
+    resolver.log_buf.clear();
+    resolver.log_spans.clear();
     let st = &logs.strings;
     let dt = &logs.data;
     let empty_store = KeyStore { keys: Vec::new() };
+    let mut bytes_written = 0usize;
+    let mut limit_warning = false;
+    let mut raw_b58 = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
 
     for event in &logs.events {
+        let start = resolver.log_buf.len();
         match event {
-            LogEvent::Invoke { program, depth } => out.push(format!(
-                "Program {} invoke [{}]",
-                resolver.resolve_pubkey(*program).await.ok()?,
-                depth
-            )),
-            LogEvent::BpfInvoke { program } => out.push(format!(
-                "Call BPF program {}",
-                resolver.resolve_pubkey(*program).await.ok()?
-            )),
+            LogEvent::Invoke { program, depth } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "Program {pk} invoke [{depth}]");
+            }
+            LogEvent::BpfInvoke { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "Call BPF program {pk}");
+            }
             LogEvent::Consumed {
                 program,
                 used,
                 limit,
-            } => out.push(format!(
-                "Program {} consumed {} of {} compute units",
-                resolver.resolve_pubkey(*program).await.ok()?,
-                used,
-                limit
-            )),
+            } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program {pk} consumed {used} of {limit} compute units"
+                );
+            }
             LogEvent::BpfConsumed { used, limit } => {
-                out.push(format!("BPF program consumed {used} of {limit} units"))
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "BPF program consumed {used} of {limit} units"
+                );
             }
-            LogEvent::Success { program } => out.push(format!(
-                "Program {} success",
-                resolver.resolve_pubkey(*program).await.ok()?
-            )),
-            LogEvent::BpfSuccess { program } => out.push(format!(
-                "BPF program {} success",
-                resolver.resolve_pubkey(*program).await.ok()?
-            )),
-            LogEvent::Failure { program, reason } => out.push(format!(
-                "Program {} failed: {}",
-                resolver.resolve_pubkey(*program).await.ok()?,
-                st.resolve(*reason)
-            )),
-            LogEvent::BpfFailure { program, reason } => out.push(format!(
-                "BPF program {} failed {}",
-                resolver.resolve_pubkey(*program).await.ok()?,
-                st.resolve(*reason)
-            )),
-            LogEvent::FailureCustomProgramError { program, code } => out.push(format!(
-                "Program {} failed: custom program error: 0x{:x}",
-                resolver.resolve_pubkey(*program).await.ok()?,
-                code
-            )),
-            LogEvent::BpfFailureCustomProgramError { program, code } => out.push(format!(
-                "BPF program {} failed custom program error: 0x{:x}",
-                resolver.resolve_pubkey(*program).await.ok()?,
-                code
-            )),
-            LogEvent::FailureInvalidAccountData { program } => out.push(format!(
-                "Program {} failed: invalid account data for instruction",
-                resolver.resolve_pubkey(*program).await.ok()?
-            )),
-            LogEvent::BpfFailureInvalidAccountData { program } => out.push(format!(
-                "BPF program {} failed invalid account data for instruction",
-                resolver.resolve_pubkey(*program).await.ok()?
-            )),
-            LogEvent::FailureInvalidProgramArgument { program } => out.push(format!(
-                "Program {} failed: invalid program argument",
-                resolver.resolve_pubkey(*program).await.ok()?
-            )),
-            LogEvent::BpfFailureInvalidProgramArgument { program } => out.push(format!(
-                "BPF program {} failed invalid program argument",
-                resolver.resolve_pubkey(*program).await.ok()?
-            )),
+            LogEvent::Success { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "Program {pk} success");
+            }
+            LogEvent::BpfSuccess { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "BPF program {pk} success");
+            }
+            LogEvent::Failure { program, reason } => {
+                let reason = st.resolve(*reason);
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "Program {pk} failed: {reason}");
+            }
+            LogEvent::BpfFailure { program, reason } => {
+                let reason = st.resolve(*reason);
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "BPF program {pk} failed {reason}");
+            }
+            LogEvent::FailureCustomProgramError { program, code } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program {pk} failed: custom program error: 0x{code:x}"
+                );
+            }
+            LogEvent::BpfFailureCustomProgramError { program, code } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "BPF program {pk} failed custom program error: 0x{code:x}"
+                );
+            }
+            LogEvent::FailureInvalidAccountData { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program {pk} failed: invalid account data for instruction"
+                );
+            }
+            LogEvent::BpfFailureInvalidAccountData { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "BPF program {pk} failed invalid account data for instruction"
+                );
+            }
+            LogEvent::FailureInvalidProgramArgument { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program {pk} failed: invalid program argument"
+                );
+            }
+            LogEvent::BpfFailureInvalidProgramArgument { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "BPF program {pk} failed invalid program argument"
+                );
+            }
             LogEvent::FailedToComplete { reason } => {
-                out.push(format!("Program failed to complete: {}", st.resolve(*reason)))
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program failed to complete: {}",
+                    st.resolve(*reason)
+                );
             }
-            LogEvent::LogTruncated => out.push("Log truncated".to_string()),
-            LogEvent::StakeMergingAccounts => out.push("Merging stake accounts".to_string()),
-            LogEvent::LoaderUpgradedProgram { program } => out.push(format!(
-                "Upgraded program {}",
-                resolver.resolve_pubkey(*program).await.ok()?
-            )),
-            LogEvent::LoaderFinalizedAccount { account } => out.push(format!(
-                "Finalized account {}",
-                resolver.resolve_pubkey(*account).await.ok()?
-            )),
+            LogEvent::LogTruncated => resolver.log_buf.push_str("Log truncated"),
+            LogEvent::StakeMergingAccounts => resolver.log_buf.push_str("Merging stake accounts"),
+            LogEvent::LoaderUpgradedProgram { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "Upgraded program {pk}");
+            }
+            LogEvent::LoaderFinalizedAccount { account } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*account, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "Finalized account {pk}");
+            }
             LogEvent::ProgramLog(log) => {
-                let payload = render_program_log_without_pubkey_store(log, &empty_store, st)?;
+                let Some(payload) = render_program_log_without_pubkey_store(log, &empty_store, st)
+                else {
+                    return false;
+                };
                 if payload.is_empty() {
-                    out.push("Program log:".to_string());
+                    resolver.log_buf.push_str("Program log:");
                 } else {
-                    out.push(format!("Program log: {payload}"));
+                    let _ = write!(&mut resolver.log_buf, "Program log: {payload}");
                 }
             }
             LogEvent::ProgramLogError { msg } => {
-                out.push(format!("Program log: Error: {}", st.resolve(*msg)))
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program log: Error: {}",
+                    st.resolve(*msg)
+                );
             }
             LogEvent::ProgramIdLog { program, log } => {
-                let program = resolver.resolve_pubkey(*program).await.ok()?;
-                let payload = render_program_log_without_pubkey_store(log, &empty_store, st)?;
+                let Some(payload) = render_program_log_without_pubkey_store(log, &empty_store, st)
+                else {
+                    return false;
+                };
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
                 if payload.is_empty() {
-                    out.push(format!("Program {program} log:"));
+                    let _ = write!(&mut resolver.log_buf, "Program {pk} log:");
                 } else {
-                    out.push(format!("Program {program} log: {payload}"));
+                    let _ = write!(&mut resolver.log_buf, "Program {pk} log: {payload}");
                 }
             }
             LogEvent::ProgramPlainLog(log) => {
-                out.push(render_program_log_without_pubkey_store(log, &empty_store, st)?)
+                let Some(payload) = render_program_log_without_pubkey_store(log, &empty_store, st)
+                else {
+                    return false;
+                };
+                resolver.log_buf.push_str(&payload);
             }
             LogEvent::ProgramAccountNotWritable => {
-                out.push("Program account not writeable".to_string())
+                resolver.log_buf.push_str("Program account not writeable")
             }
-            LogEvent::ProgramNotUpgradeable => out.push("Program not upgradeable".to_string()),
-            LogEvent::ProgramAndProgramDataAccountMismatch => {
-                out.push("Program and ProgramData account mismatch".to_string())
-            }
-            LogEvent::ProgramWasExtendedInThisBlockAlready => {
-                out.push("Program was extended in this block already".to_string())
-            }
+            LogEvent::ProgramNotUpgradeable => resolver.log_buf.push_str("Program not upgradeable"),
+            LogEvent::ProgramAndProgramDataAccountMismatch => resolver
+                .log_buf
+                .push_str("Program and ProgramData account mismatch"),
+            LogEvent::ProgramWasExtendedInThisBlockAlready => resolver
+                .log_buf
+                .push_str("Program was extended in this block already"),
             LogEvent::CustomProgramError { code } => {
-                out.push(format!("custom program error: 0x{:x}", code))
+                let _ = write!(&mut resolver.log_buf, "custom program error: 0x{code:x}");
             }
-            LogEvent::Return { program, data } => out.push(format!(
-                "Program return: {} {}",
-                resolver.resolve_pubkey(*program).await.ok()?,
-                dt.render(*data),
-            )),
-            LogEvent::Data { data } => out.push(format!("Program data: {}", dt.render(*data))),
+            LogEvent::Return { program, data } => {
+                let rendered_data = dt.render(*data);
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program return: {pk} {rendered_data}"
+                );
+            }
+            LogEvent::Data { data } => {
+                let _ = write!(&mut resolver.log_buf, "Program data: {}", dt.render(*data));
+            }
             LogEvent::Consumption { units } => {
-                out.push(format!("Program consumption: {} units remaining", units))
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program consumption: {units} units remaining"
+                );
             }
-            LogEvent::CbRequestUnits { units } => out.push(format!(
-                "Program ComputeBudget111111111111111111111111111111 request units {}",
-                units
-            )),
+            LogEvent::CbRequestUnits { units } => {
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program ComputeBudget111111111111111111111111111111 request units {units}"
+                );
+            }
             LogEvent::ProgramNotDeployed { program } => {
                 if let Some(program) = program {
-                    out.push(format!(
-                        "Program {} is not deployed",
-                        resolver.resolve_pubkey(*program).await.ok()?
-                    ));
+                    let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                        return false;
+                    };
+                    let _ = write!(&mut resolver.log_buf, "Program {pk} is not deployed");
                 } else {
-                    out.push("Program is not deployed".to_string());
+                    resolver.log_buf.push_str("Program is not deployed");
                 }
             }
             LogEvent::ProgramNotCached { program } => {
                 if let Some(program) = program {
-                    out.push(format!(
-                        "Program {} is not cached",
-                        resolver.resolve_pubkey(*program).await.ok()?
-                    ));
+                    let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                        return false;
+                    };
+                    let _ = write!(&mut resolver.log_buf, "Program {pk} is not cached");
                 } else {
-                    out.push("Program is not cached".to_string());
+                    resolver.log_buf.push_str("Program is not cached");
                 }
             }
             LogEvent::UnknownProgram { program } => {
-                out.push(format!("Unknown program {}", st.resolve(*program)))
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Unknown program {}",
+                    st.resolve(*program)
+                );
             }
-            LogEvent::UnknownAccount { account } => out.push(format!(
-                "Instruction references an unknown account {}",
-                st.resolve(*account)
-            )),
-            LogEvent::VerifyEd25519 => out.push("VerifyEd25519".to_string()),
-            LogEvent::VerifySecp256k1 => out.push("VerifySecp256k1".to_string()),
-            LogEvent::RuntimeWritablePrivilegeEscalated { account } => out.push(format!(
-                "{}'s writable privilege escalated",
-                resolver.resolve_pubkey(*account).await.ok()?
-            )),
-            LogEvent::RuntimeSignerPrivilegeEscalated { account } => out.push(format!(
-                "{}'s signer privilege escalated",
-                resolver.resolve_pubkey(*account).await.ok()?
-            )),
-            LogEvent::RuntimeAccountOwnerBalanceVerificationFailed { account } => out.push(format!(
-                "failed to verify account {} instruction spent from the balance of an account it does not own",
-                resolver.resolve_pubkey(*account).await.ok()?
-            )),
-            LogEvent::CloseContextState => out.push("CloseContextState".to_string()),
+            LogEvent::UnknownAccount { account } => {
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Instruction references an unknown account {}",
+                    st.resolve(*account)
+                );
+            }
+            LogEvent::VerifyEd25519 => resolver.log_buf.push_str("VerifyEd25519"),
+            LogEvent::VerifySecp256k1 => resolver.log_buf.push_str("VerifySecp256k1"),
+            LogEvent::RuntimeWritablePrivilegeEscalated { account } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*account, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "{pk}'s writable privilege escalated");
+            }
+            LogEvent::RuntimeSignerPrivilegeEscalated { account } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*account, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "{pk}'s signer privilege escalated");
+            }
+            LogEvent::RuntimeAccountOwnerBalanceVerificationFailed { account } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*account, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "failed to verify account {pk} instruction spent from the balance of an account it does not own"
+                );
+            }
+            LogEvent::CloseContextState => resolver.log_buf.push_str("CloseContextState"),
             LogEvent::Plain { text } | LogEvent::Unparsed { text } => {
-                out.push(st.resolve(*text).to_string())
+                resolver.log_buf.push_str(st.resolve(*text))
             }
-            LogEvent::ProgramIdMismatch => out.push("Program id mismatch".to_string()),
+            LogEvent::ProgramIdMismatch => resolver.log_buf.push_str("Program id mismatch"),
             LogEvent::System(system_log) => {
-                out.push(render_system_log_without_pubkey_store(system_log, st)?)
+                let Some(rendered) = render_system_log_without_pubkey_store(system_log, st) else {
+                    return false;
+                };
+                resolver.log_buf.push_str(&rendered);
             }
         }
+        let line_len = resolver.log_buf.len() - start;
+        let next_bytes_written = bytes_written.saturating_add(line_len);
+        if next_bytes_written >= LOG_MESSAGES_BYTES_LIMIT {
+            resolver.log_buf.truncate(start);
+            if !limit_warning {
+                limit_warning = true;
+                let trunc_start = resolver.log_buf.len() as u32;
+                resolver.log_buf.push_str("Log truncated");
+                resolver
+                    .log_spans
+                    .push((trunc_start, resolver.log_buf.len() as u32));
+            }
+        } else {
+            bytes_written = next_bytes_written;
+            resolver
+                .log_spans
+                .push((start as u32, resolver.log_buf.len() as u32));
+        }
     }
-
-    Some(apply_log_messages_byte_limit(out))
+    true
 }
 
+#[cfg(test)]
 fn apply_log_messages_byte_limit(messages: Vec<String>) -> Vec<String> {
     let mut out = Vec::with_capacity(messages.len());
     let mut bytes_written = 0usize;
@@ -5957,18 +6189,129 @@ fn message_version_value(message: &ArchiveV2HotMessagePayload) -> Value {
     }
 }
 
+const PUBKEY_QUOTED_STRIDE: usize = five8::BASE58_ENCODED_32_MAX_LEN + 3;
+
 struct Resolver<'a> {
     access: Option<&'a FullAccessData>,
+    pubkey_hash: Vec<(u32, u32)>,
+    pubkey_hash_mask: usize,
+    pubkey_quoted_b58: Vec<u8>,
+    log_buf: String,
+    log_spans: Vec<(u32, u32)>,
 }
 
 impl<'a> Resolver<'a> {
     fn new(_source: &'a WorkerSource, access: Option<&'a FullAccessData>) -> Self {
-        Self { access }
+        let mut pubkey_hash = Vec::new();
+        let mut pubkey_hash_mask = 0usize;
+        if let Some(full) = access
+            && full.pubkeys.len() > 16
+        {
+            let cap = (full.pubkeys.len() * 2).next_power_of_two();
+            pubkey_hash_mask = cap - 1;
+            pubkey_hash.resize(cap, (u32::MAX, 0));
+            for (slot, entry) in full.pubkeys.iter().enumerate() {
+                if entry.id == u32::MAX {
+                    continue;
+                }
+                let mut pos = (entry.id.wrapping_mul(0x9e37_79b1) as usize) & pubkey_hash_mask;
+                while pubkey_hash[pos].0 != u32::MAX {
+                    pos = (pos + 1) & pubkey_hash_mask;
+                }
+                pubkey_hash[pos] = (entry.id, slot as u32);
+            }
+        }
+        Self {
+            access,
+            pubkey_hash,
+            pubkey_hash_mask,
+            pubkey_quoted_b58: Vec::new(),
+            log_buf: String::with_capacity(512),
+            log_spans: Vec::with_capacity(16),
+        }
+    }
+
+    #[inline]
+    fn find_pubkey_slot(&self, id: u32) -> Option<usize> {
+        let pubkeys = &self.access?.pubkeys;
+        if !self.pubkey_hash.is_empty() && id != u32::MAX {
+            let mut pos = (id.wrapping_mul(0x9e37_79b1) as usize) & self.pubkey_hash_mask;
+            loop {
+                let (cand_id, slot) = self.pubkey_hash[pos];
+                if cand_id == id {
+                    return Some(slot as usize);
+                }
+                if cand_id == u32::MAX {
+                    return None;
+                }
+                pos = (pos + 1) & self.pubkey_hash_mask;
+            }
+        }
+        if let Ok(index) = pubkeys.binary_search_by_key(&id, |entry| entry.id) {
+            return Some(index);
+        }
+        pubkeys.iter().position(|entry| entry.id == id)
+    }
+
+    #[inline]
+    fn ensure_quoted_slot(&mut self, slot: usize) -> &[u8] {
+        let pubkeys = &self.access.expect("checked access").pubkeys;
+        if self.pubkey_quoted_b58.is_empty() {
+            self.pubkey_quoted_b58
+                .resize(pubkeys.len() * PUBKEY_QUOTED_STRIDE, 0);
+        }
+        let base = slot * PUBKEY_QUOTED_STRIDE;
+        let len = self.pubkey_quoted_b58[base] as usize;
+        if len != 0 {
+            return &self.pubkey_quoted_b58[base + 1..base + 1 + len];
+        }
+        let key_bytes = &pubkeys[slot].pubkey;
+        let cell = &mut self.pubkey_quoted_b58[base..base + PUBKEY_QUOTED_STRIDE];
+        cell[1] = b'"';
+        let out_arr: &mut [u8; five8::BASE58_ENCODED_32_MAX_LEN] = (&mut cell
+            [2..2 + five8::BASE58_ENCODED_32_MAX_LEN])
+            .try_into()
+            .expect("fixed b58 slice");
+        let b58_len = five8::encode_32(key_bytes, out_arr) as usize;
+        cell[2 + b58_len] = b'"';
+        let quoted_len = b58_len + 2;
+        cell[0] = quoted_len as u8;
+        &cell[1..1 + quoted_len]
+    }
+
+    #[inline]
+    fn resolve_pubkey_id_quoted(&mut self, id: u32) -> std::result::Result<&[u8], String> {
+        let Some(slot) = self.find_pubkey_slot(id) else {
+            return Err(format!(
+                "block access is missing pubkey id {id}; registry fallback is disabled"
+            ));
+        };
+        Ok(self.ensure_quoted_slot(slot))
+    }
+
+    #[inline]
+    fn resolve_pubkey_str<'b>(
+        &mut self,
+        key: CompactPubkey,
+        raw_buf: &'b mut [u8; five8::BASE58_ENCODED_32_MAX_LEN],
+    ) -> std::result::Result<&'b str, String> {
+        match key {
+            CompactPubkey::Id(id) => {
+                let quoted = self.resolve_pubkey_id_quoted(id)?;
+                let inner = &quoted[1..quoted.len() - 1];
+                raw_buf[..inner.len()].copy_from_slice(inner);
+                Ok(std::str::from_utf8(&raw_buf[..inner.len()]).expect("ASCII Base58"))
+            }
+            CompactPubkey::Raw(bytes) => {
+                let len = five8::encode_32(&bytes, raw_buf) as usize;
+                Ok(std::str::from_utf8(&raw_buf[..len]).expect("ASCII Base58"))
+            }
+        }
     }
 
     async fn resolve_pubkey(&mut self, key: CompactPubkey) -> std::result::Result<String, String> {
-        let bytes = self.resolve_pubkey_bytes(key).await?;
-        Ok(base58_32(&bytes))
+        let mut raw_buf = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+        Ok(self.resolve_pubkey_str(key, &mut raw_buf)?.to_string())
     }
 
     async fn resolve_pubkey_bytes(
@@ -5989,15 +6332,10 @@ impl<'a> Resolver<'a> {
         Ok(bytes)
     }
 
+    #[inline]
     fn access_pubkey(&self, id: u32) -> Option<[u8; 32]> {
-        let pubkeys = &self.access?.pubkeys;
-        if let Some(index) = pubkeys.binary_search_by_key(&id, |entry| entry.id).ok() {
-            return Some(pubkeys[index].pubkey);
-        }
-        pubkeys
-            .iter()
-            .find(|entry| entry.id == id)
-            .map(|entry| entry.pubkey)
+        let slot = self.find_pubkey_slot(id)?;
+        Some(self.access?.pubkeys[slot].pubkey)
     }
 
     async fn resolve_recent_blockhash_bytes(
@@ -7653,10 +7991,31 @@ pub mod bench_support {
         row: ArchiveV2HotBlockIndexRow,
         access: ArchiveV2BlockAccessBlob,
     ) -> std::result::Result<StreamRenderStats, String> {
+        render_base64_json_streamed_inner(hot_bytes, row, access, false).map(|(_, stats)| stats)
+    }
+
+    pub fn render_base64_json_streamed_after_collect(
+        hot_bytes: bytes::Bytes,
+        row: ArchiveV2HotBlockIndexRow,
+        access: ArchiveV2BlockAccessBlob,
+    ) -> std::result::Result<(f64, StreamRenderStats), String> {
+        render_base64_json_streamed_inner(hot_bytes, row, access, true)
+    }
+
+    fn render_base64_json_streamed_inner(
+        hot_bytes: bytes::Bytes,
+        row: ArchiveV2HotBlockIndexRow,
+        access: ArchiveV2BlockAccessBlob,
+        precollect: bool,
+    ) -> std::result::Result<(f64, StreamRenderStats), String> {
         let source = client::offline_source();
         let decoded_len = hot_bytes.len();
         let block = HotBlockData::decode_bytes(hot_bytes)?;
+        if precollect {
+            let _ = block.collect_references(&row, 0, 0)?;
+        }
         let full_access = FullAccessData::from(access);
+        let t_render = std::time::Instant::now();
         let fetched = FetchedHotBlock {
             epoch: row.slot / SLOTS_PER_EPOCH,
             index_row: ArchiveV2GetBlockIndexRow {
@@ -7710,14 +8069,18 @@ pub mod bench_support {
                 }
             }
         };
+        let render_ms = t_render.elapsed().as_secs_f64() * 1e3;
         let mut sha256 = [0u8; 32];
         sha256.copy_from_slice(&hasher.finalize());
-        Ok(StreamRenderStats {
-            total_bytes,
-            chunk_count,
-            peak_chunk_capacity,
-            sha256,
-        })
+        Ok((
+            render_ms,
+            StreamRenderStats {
+                total_bytes,
+                chunk_count,
+                peak_chunk_capacity,
+                sha256,
+            },
+        ))
     }
 }
 

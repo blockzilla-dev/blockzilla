@@ -2,8 +2,8 @@
 use crate::Resolved;
 use anyhow::{Context, Result, anyhow, ensure};
 use blockzilla_archive_v2::{
-    ARCHIVE_V2_HOT_INDEX_HEADER_LEN, ARCHIVE_V2_HOT_INDEX_ROW_LEN, ArchiveV2HotBlockIndexRow,
-    read_archive_v2_hot_block_index_file,
+    ARCHIVE_V2_HOT_INDEX_HEADER_LEN, ARCHIVE_V2_HOT_INDEX_MAGIC, ARCHIVE_V2_HOT_INDEX_ROW_LEN,
+    ARCHIVE_V2_HOT_INDEX_VERSION, ArchiveV2HotBlockIndexRow, read_archive_v2_hot_block_index_file,
 };
 use blockzilla_get_block::{
     foundation_protocol::{PendingLocatorV1, ResolveRequestV1},
@@ -13,6 +13,7 @@ use blockzilla_get_block::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     fs::{self, File, Metadata},
     io::{self, Read},
@@ -21,8 +22,22 @@ use std::{
 };
 
 pub(crate) const SLOTS: u64 = 432_000;
+const HOT_INDEX_STRIDE: usize = 256;
 const MAX_CATALOG_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EPOCHS: usize = 4096;
+
+thread_local! {
+    static RESOLVE_SCRATCH: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(64 * 1024));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupVerify {
+    /// Hash every local file and validate every hot-index row at startup.
+    Sha256,
+    /// Pin read-only file stamps/lengths and sparse hot-index anchors without
+    /// reading ~450 GB of historical registries into the OS page cache.
+    Metadata,
+}
 const BLOCKS: &str = "archive-v2-blocks.zstd";
 const SIGNATURES: &str = "signatures.bin";
 const INDEX: &str = "archive-v2-blocks.index";
@@ -97,6 +112,7 @@ impl PinnedFile {
         relative: &str,
         expected: &SourceObjectIdentity,
         sha: &str,
+        verify: StartupVerify,
     ) -> Result<Self> {
         let path = checked_path(root, relative)?;
         ensure!(valid_digest(sha), "invalid local object SHA256");
@@ -108,23 +124,26 @@ impl PinnedFile {
         );
         ensure!(meta.mode() & 0o222 == 0, "local index must be read-only");
         let stamp = Stamp::read(&meta);
-        let mut digest = Sha256::new();
-        let mut buffer = vec![0u8; 1024 * 1024];
-        let mut offset = 0u64;
-        while offset < expected.length {
-            let length = usize::try_from((expected.length - offset).min(buffer.len() as u64))?;
-            file.read_exact_at(&mut buffer[..length], offset)?;
-            digest.update(&buffer[..length]);
-            offset += length as u64;
+        if verify == StartupVerify::Sha256 {
+            let mut digest = Sha256::new();
+            let mut buffer = vec![0u8; 1024 * 1024];
+            let mut offset = 0u64;
+            while offset < expected.length {
+                let length =
+                    usize::try_from((expected.length - offset).min(buffer.len() as u64))?;
+                file.read_exact_at(&mut buffer[..length], offset)?;
+                digest.update(&buffer[..length]);
+                offset += length as u64;
+            }
+            ensure!(
+                hex::encode(digest.finalize()) == sha,
+                "local index SHA256 differs"
+            );
+            ensure!(
+                stamp == Stamp::read(&file.metadata()?),
+                "local index changed during startup verification"
+            );
         }
-        ensure!(
-            hex::encode(digest.finalize()) == sha,
-            "local index SHA256 differs"
-        );
-        ensure!(
-            stamp == Stamp::read(&file.metadata()?),
-            "local index changed during startup verification"
-        );
         Ok(Self { file, stamp })
     }
 
@@ -212,6 +231,117 @@ fn checked_path(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// Sparse stride index (~13.5 KiB/epoch instead of ~22.5 MiB/epoch full rows),
+/// allowing 1,100+ epochs to stay under 16 MiB RAM while resolving any slot in
+/// a single <=13.3 KiB `pread` on the pinned open `archive-v2-blocks.index` FD.
+struct HotIndex {
+    row_count: u32,
+    first_slot: u64,
+    last_slot: u64,
+    stride_slots: Box<[u64]>,
+}
+
+fn decode_hot_index_row(raw: &[u8; ARCHIVE_V2_HOT_INDEX_ROW_LEN]) -> ArchiveV2HotBlockIndexRow {
+    ArchiveV2HotBlockIndexRow {
+        block_id: u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+        slot: u64::from_le_bytes(raw[4..12].try_into().unwrap()),
+        compressed_offset: u64::from_le_bytes(raw[12..20].try_into().unwrap()),
+        compressed_len: u32::from_le_bytes(raw[20..24].try_into().unwrap()),
+        uncompressed_len: u32::from_le_bytes(raw[24..28].try_into().unwrap()),
+        tx_count: u32::from_le_bytes(raw[28..32].try_into().unwrap()),
+        first_tx_ordinal: u64::from_le_bytes(raw[32..40].try_into().unwrap()),
+        first_signature_ordinal: u64::from_le_bytes(raw[40..48].try_into().unwrap()),
+        signature_count: u32::from_le_bytes(raw[48..52].try_into().unwrap()),
+    }
+}
+
+impl HotIndex {
+    fn row_offset(ordinal: usize) -> Result<u64> {
+        (ordinal as u64)
+            .checked_mul(ARCHIVE_V2_HOT_INDEX_ROW_LEN as u64)
+            .and_then(|off| off.checked_add(ARCHIVE_V2_HOT_INDEX_HEADER_LEN as u64))
+            .context("hot index byte offset overflows")
+    }
+
+    fn read_row(&self, file: &File, ordinal: usize) -> Result<ArchiveV2HotBlockIndexRow> {
+        ensure!(
+            ordinal < self.row_count as usize,
+            "catalog ordinal missing"
+        );
+        let mut raw = [0u8; ARCHIVE_V2_HOT_INDEX_ROW_LEN];
+        file.read_exact_at(&mut raw, Self::row_offset(ordinal)?)?;
+        let row = decode_hot_index_row(&raw);
+        ensure!(row.block_id as usize == ordinal, "hot index ordinal differs");
+        Ok(row)
+    }
+
+    fn read_with_prev(
+        &self,
+        file: &File,
+        ordinal: usize,
+    ) -> Result<(Option<ArchiveV2HotBlockIndexRow>, ArchiveV2HotBlockIndexRow)> {
+        ensure!(
+            ordinal < self.row_count as usize,
+            "catalog ordinal missing"
+        );
+        if ordinal == 0 {
+            return Ok((None, self.read_row(file, 0)?));
+        }
+        let mut raw = [0u8; ARCHIVE_V2_HOT_INDEX_ROW_LEN * 2];
+        file.read_exact_at(&mut raw, Self::row_offset(ordinal - 1)?)?;
+        let prev = decode_hot_index_row(raw[..ARCHIVE_V2_HOT_INDEX_ROW_LEN].try_into().unwrap());
+        let curr = decode_hot_index_row(raw[ARCHIVE_V2_HOT_INDEX_ROW_LEN..].try_into().unwrap());
+        ensure!(
+            prev.block_id as usize == ordinal - 1
+                && curr.block_id as usize == ordinal
+                && prev.slot < curr.slot,
+            "hot index pair order differs"
+        );
+        Ok((Some(prev), curr))
+    }
+
+    fn find_by_slot(&self, file: &File, slot: u64) -> Result<Option<ArchiveV2HotBlockIndexRow>> {
+        if slot < self.first_slot || slot > self.last_slot {
+            return Ok(None);
+        }
+        let bucket = match self.stride_slots.binary_search(&slot) {
+            Ok(b) => b,
+            Err(0) => return Ok(None),
+            Err(b) => b - 1,
+        };
+        let start_ord = bucket * HOT_INDEX_STRIDE;
+        let end_ord = ((bucket + 1) * HOT_INDEX_STRIDE).min(self.row_count as usize);
+        let count = end_ord - start_ord;
+        let byte_len = count * ARCHIVE_V2_HOT_INDEX_ROW_LEN;
+        let mut window = [0u8; HOT_INDEX_STRIDE * ARCHIVE_V2_HOT_INDEX_ROW_LEN];
+        file.read_exact_at(&mut window[..byte_len], Self::row_offset(start_ord)?)?;
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = mid * ARCHIVE_V2_HOT_INDEX_ROW_LEN;
+            let mid_slot = u64::from_le_bytes(window[off + 4..off + 12].try_into().unwrap());
+            match mid_slot.cmp(&slot) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let raw: &[u8; ARCHIVE_V2_HOT_INDEX_ROW_LEN] = window
+                        [off..off + ARCHIVE_V2_HOT_INDEX_ROW_LEN]
+                        .try_into()
+                        .unwrap();
+                    let row = decode_hot_index_row(raw);
+                    ensure!(
+                        row.block_id as usize == start_ord + mid,
+                        "hot index ordinal differs"
+                    );
+                    return Ok(Some(row));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
 struct Epoch {
     epoch: u64,
     message_schema: u8,
@@ -219,7 +349,7 @@ struct Epoch {
     tail_schema: TailSchema,
     identities: Vec<NamedSourceObject>,
     files: BTreeMap<String, PinnedFile>,
-    rows: Vec<ArchiveV2HotBlockIndexRow>,
+    index: HotIndex,
     hash_prefix: u32,
     first_parent: Option<(u64, [u8; 32])>,
 }
@@ -231,6 +361,15 @@ impl Epoch {
             .find(|o| o.name == name)
             .map(|o| &o.identity)
             .with_context(|| format!("missing source identity {name}"))
+    }
+
+    fn index_file(&self) -> Result<&File> {
+        Ok(&self.files.get(INDEX).context("hot index is not local")?.file)
+    }
+
+    #[cfg(test)]
+    fn read_row(&self, ordinal: usize) -> Result<ArchiveV2HotBlockIndexRow> {
+        self.index.read_row(self.index_file()?, ordinal)
     }
 
     fn check_files(&self) -> Result<()> {
@@ -268,6 +407,14 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn load(mirror_root: &Path, catalog_path: &Path) -> Result<Self> {
+        Self::load_with_verification(mirror_root, catalog_path, StartupVerify::Sha256)
+    }
+
+    pub fn load_with_verification(
+        mirror_root: &Path,
+        catalog_path: &Path,
+        verify: StartupVerify,
+    ) -> Result<Self> {
         ensure!(
             fs::symlink_metadata(mirror_root)?.is_dir(),
             "mirror root must be a real directory"
@@ -298,13 +445,7 @@ impl Catalog {
             epochs: BTreeMap::new(),
         };
         for spec in manifest.epochs {
-            let epoch = load_epoch(&root, spec)?;
-            for row in &epoch.rows {
-                epoch
-                    .pending(&catalog.source_prefix, &catalog.generation, *row)?
-                    .validate_source_geometry(&catalog.source_prefix, &catalog.generation, row.slot)
-                    .map_err(|e| anyhow!(e))?;
-            }
+            let epoch = load_epoch(&root, spec, &catalog.source_prefix, &catalog.generation, verify)?;
             ensure!(
                 catalog.epochs.insert(epoch.epoch, epoch).is_none(),
                 "duplicate catalog epoch"
@@ -324,15 +465,15 @@ impl Catalog {
         self.epochs.contains_key(&epoch)
     }
 
-    /// All lookups here use startup-checked RAM rows. No file reads or locks.
+    /// Sparse stride lookup + single <=13.3 KiB `pread` on the open index FD.
     pub fn pending(&self, slot: u64) -> Result<Option<PendingLocatorV1>> {
         let Some(epoch) = self.epochs.get(&(slot / SLOTS)) else {
             return Ok(None);
         };
-        let Ok(at) = epoch.rows.binary_search_by_key(&slot, |row| row.slot) else {
+        let Some(row) = epoch.index.find_by_slot(epoch.index_file()?, slot)? else {
             return Ok(None);
         };
-        let pending = epoch.pending(&self.source_prefix, &self.generation, epoch.rows[at])?;
+        let pending = epoch.pending(&self.source_prefix, &self.generation, row)?;
         pending
             .validate(&self.source_prefix, &self.generation, slot)
             .map_err(|e| anyhow!(e))?;
@@ -384,7 +525,7 @@ impl Catalog {
             .get(&pending.epoch)
             .context("catalog epoch missing")?;
         let ordinal = usize::try_from(pending.hot.block_id)?;
-        let row = *epoch.rows.get(ordinal).context("catalog ordinal missing")?;
+        let (prev_row, row) = epoch.index.read_with_prev(epoch.index_file()?, ordinal)?;
         let refs = &request.references;
         let current_id = row
             .block_id
@@ -395,9 +536,9 @@ impl Catalog {
             refs.blockhash_id == current_id && refs.previous_blockhash_id == previous_id,
             "header hash IDs differ from the admitted block ordinal"
         );
-        if ordinal > 0 {
+        if let Some(prev) = prev_row {
             ensure!(
-                refs.parent_slot == epoch.rows[ordinal - 1].slot,
+                refs.parent_slot == prev.slot,
                 "parent slot differs from the prior archived block"
             );
         } else if let Some((parent_slot, _)) = epoch.first_parent {
@@ -409,23 +550,26 @@ impl Catalog {
         epoch.check_files()?;
         let mut pread_calls = 0u64;
         let mut pread_bytes = 0u64;
-        let mut scratch = Vec::with_capacity(64 * 1024);
-        let tables = slot_references::resolve_with_scratch(
-            refs,
-            &row,
-            &epoch.identities,
-            epoch.tail_schema,
-            &mut scratch,
-            |name, offset, length, buf| {
-                epoch
-                    .files
-                    .get(name)
-                    .ok_or_else(|| "requested table is not locally admitted".to_string())?
-                    .read_into(offset, length, buf, &mut pread_calls, &mut pread_bytes)
-                    .map_err(|e| e.to_string())
-            },
-        )
-        .map_err(|e| anyhow!(e))?;
+        let tables = RESOLVE_SCRATCH
+            .with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                slot_references::resolve_with_scratch(
+                    refs,
+                    &row,
+                    &epoch.identities,
+                    epoch.tail_schema,
+                    &mut scratch,
+                    |name, offset, length, buf| {
+                        epoch
+                            .files
+                            .get(name)
+                            .ok_or_else(|| "requested table is not locally admitted".to_string())?
+                            .read_into(offset, length, buf, &mut pread_calls, &mut pread_bytes)
+                            .map_err(|e| e.to_string())
+                    },
+                )
+            })
+            .map_err(|e| anyhow!(e))?;
         if ordinal == 0
             && let Some((_, expected)) = epoch.first_parent
         {
@@ -460,7 +604,176 @@ impl Catalog {
     }
 }
 
-fn load_epoch(root: &Path, spec: EpochManifest) -> Result<Epoch> {
+fn load_hot_index(
+    file: &File,
+    first_slot: u64,
+    last_slot: u64,
+    blocks_identity: &SourceObjectIdentity,
+    signatures_identity: &SourceObjectIdentity,
+    source_prefix: &str,
+    generation: &str,
+    epoch_num: u64,
+    message_schema: u8,
+    metadata_schema: u8,
+    verify: StartupVerify,
+) -> Result<HotIndex> {
+    if verify == StartupVerify::Sha256 {
+        let index = read_archive_v2_hot_block_index_file(file.try_clone()?, Path::new(INDEX))?;
+        ensure!(
+            index.flags == 0 && !index.rows.is_empty() && index.rows.len() <= SLOTS as usize,
+            "catalog requires bounded independent-zstd blocks"
+        );
+        ensure!(
+            index.blob_file_bytes == blocks_identity.length,
+            "hot index payload length differs"
+        );
+        let (mut offset, mut tx, mut signatures) = (0u64, 0u64, 0u64);
+        let mut prior_slot = None;
+        let mut stride_slots = Vec::with_capacity(index.rows.len().div_ceil(HOT_INDEX_STRIDE));
+        for (at, row) in index.rows.iter().enumerate() {
+            if at % HOT_INDEX_STRIDE == 0 {
+                stride_slots.push(row.slot);
+            }
+            ensure!(
+                row.block_id as usize == at
+                    && (first_slot..=last_slot).contains(&row.slot)
+                    && prior_slot.is_none_or(|value| value < row.slot),
+                "hot index ordinal/slot order differs"
+            );
+            ensure!(
+                row.compressed_offset == offset
+                    && row.first_tx_ordinal == tx
+                    && row.first_signature_ordinal == signatures,
+                "hot index offsets or ordinals are discontinuous"
+            );
+            let pending = PendingLocatorV1 {
+                version: 1,
+                source_prefix: source_prefix.into(),
+                generation: generation.into(),
+                epoch: epoch_num,
+                hot: (*row).into(),
+                message_schema,
+                metadata_schema,
+                blocks: blocks_identity.clone(),
+                signatures: signatures_identity.clone(),
+            };
+            pending
+                .validate_source_geometry(source_prefix, generation, row.slot)
+                .map_err(|e| anyhow!(e))?;
+            offset = offset
+                .checked_add(u64::from(row.compressed_len))
+                .context("hot range overflows")?;
+            tx = tx
+                .checked_add(u64::from(row.tx_count))
+                .context("transaction ordinal overflows")?;
+            signatures = signatures
+                .checked_add(u64::from(row.signature_count))
+                .context("signature ordinal overflows")?;
+            prior_slot = Some(row.slot);
+        }
+        ensure!(
+            offset == blocks_identity.length
+                && signatures.checked_mul(64) == Some(signatures_identity.length),
+            "hot or signature total differs from source identity"
+        );
+        return Ok(HotIndex {
+            row_count: u32::try_from(index.rows.len())?,
+            first_slot: index.rows[0].slot,
+            last_slot: index.rows.last().unwrap().slot,
+            stride_slots: stride_slots.into_boxed_slice(),
+        });
+    }
+
+    let actual_len = file.metadata()?.len();
+    let mut header = [0u8; ARCHIVE_V2_HOT_INDEX_HEADER_LEN];
+    file.read_exact_at(&mut header, 0)?;
+    ensure!(
+        &header[..8] == ARCHIVE_V2_HOT_INDEX_MAGIC
+            && u16::from_le_bytes(header[8..10].try_into().unwrap())
+                == ARCHIVE_V2_HOT_INDEX_VERSION
+            && header[10..12] == [0, 0],
+        "invalid Archive V2 hot-block index header"
+    );
+    let row_count = u64::from_le_bytes(header[12..20].try_into().unwrap());
+    let blob_file_bytes = u64::from_le_bytes(header[20..28].try_into().unwrap());
+    let flags = u32::from_le_bytes(header[32..36].try_into().unwrap());
+    ensure!(
+        flags == 0 && row_count > 0 && row_count <= SLOTS,
+        "catalog requires bounded independent-zstd blocks"
+    );
+    ensure!(
+        blob_file_bytes == blocks_identity.length,
+        "hot index payload length differs"
+    );
+    let expected_len = (ARCHIVE_V2_HOT_INDEX_HEADER_LEN as u64)
+        .checked_add(row_count * ARCHIVE_V2_HOT_INDEX_ROW_LEN as u64)
+        .context("hot index length overflows")?;
+    ensure!(actual_len == expected_len, "hot index size differs");
+
+    let row_count_usize = row_count as usize;
+    let stride_len = row_count_usize.div_ceil(HOT_INDEX_STRIDE);
+    let mut stride_slots = Vec::with_capacity(stride_len);
+    let mut raw = [0u8; ARCHIVE_V2_HOT_INDEX_ROW_LEN];
+    let mut prior_slot = None;
+    let mut idx_first_slot = 0u64;
+    for b in 0..stride_len {
+        let ord = b * HOT_INDEX_STRIDE;
+        file.read_exact_at(&mut raw, HotIndex::row_offset(ord)?)?;
+        let row = decode_hot_index_row(&raw);
+        ensure!(
+            row.block_id as usize == ord
+                && (first_slot..=last_slot).contains(&row.slot)
+                && prior_slot.is_none_or(|v| v < row.slot),
+            "hot index stride ordinal/slot order differs"
+        );
+        if b == 0 {
+            ensure!(
+                row.compressed_offset == 0
+                    && row.first_tx_ordinal == 0
+                    && row.first_signature_ordinal == 0,
+                "first hot index row offsets must start at zero"
+            );
+            idx_first_slot = row.slot;
+        }
+        prior_slot = Some(row.slot);
+        stride_slots.push(row.slot);
+    }
+    file.read_exact_at(&mut raw, HotIndex::row_offset(row_count_usize - 1)?)?;
+    let last_row = decode_hot_index_row(&raw);
+    ensure!(
+        last_row.block_id as usize == row_count_usize - 1
+            && (first_slot..=last_slot).contains(&last_row.slot)
+            && last_row.slot >= *stride_slots.last().unwrap(),
+        "last hot index row order differs"
+    );
+    let total_compressed = last_row
+        .compressed_offset
+        .checked_add(u64::from(last_row.compressed_len))
+        .context("hot range overflows")?;
+    let total_sigs = last_row
+        .first_signature_ordinal
+        .checked_add(u64::from(last_row.signature_count))
+        .and_then(|s| s.checked_mul(64))
+        .context("signature range overflows")?;
+    ensure!(
+        total_compressed == blocks_identity.length && total_sigs == signatures_identity.length,
+        "hot or signature total differs from source identity"
+    );
+    Ok(HotIndex {
+        row_count: row_count as u32,
+        first_slot: idx_first_slot,
+        last_slot: last_row.slot,
+        stride_slots: stride_slots.into_boxed_slice(),
+    })
+}
+
+fn load_epoch(
+    root: &Path,
+    spec: EpochManifest,
+    source_prefix: &str,
+    generation: &str,
+    verify: StartupVerify,
+) -> Result<Epoch> {
     ensure!(
         spec.message_schema <= 1 && spec.metadata_schema <= 1,
         "unsupported catalog schemas"
@@ -521,7 +834,7 @@ fn load_epoch(root: &Path, spec: EpochManifest) -> Result<Epoch> {
                 let sha = object.sha256.context("local table requires SHA256")?;
                 files.insert(
                     name,
-                    PinnedFile::open(root, &relative, &object.identity, &sha)?,
+                    PinnedFile::open(root, &relative, &object.identity, &sha, verify)?,
                 );
             }
             _ => return Err(anyhow!("unsupported local catalog object")),
@@ -539,47 +852,19 @@ fn load_epoch(root: &Path, spec: EpochManifest) -> Result<Epoch> {
         "hot index exceeds one epoch"
     );
     let index_file = files.get(INDEX).context("hot index is not local")?;
-    let index =
-        read_archive_v2_hot_block_index_file(index_file.file.try_clone()?, Path::new(INDEX))?;
-    ensure!(
-        index.flags == 0 && !index.rows.is_empty() && index.rows.len() <= SLOTS as usize,
-        "catalog requires bounded independent-zstd blocks"
-    );
-    ensure!(
-        index.blob_file_bytes == identities[BLOCKS].length,
-        "hot index payload length differs"
-    );
-    let (mut offset, mut tx, mut signatures) = (0u64, 0u64, 0u64);
-    let mut prior_slot = None;
-    for (at, row) in index.rows.iter().enumerate() {
-        ensure!(
-            row.block_id as usize == at
-                && (first_slot..=last_slot).contains(&row.slot)
-                && prior_slot.is_none_or(|value| value < row.slot),
-            "hot index ordinal/slot order differs"
-        );
-        ensure!(
-            row.compressed_offset == offset
-                && row.first_tx_ordinal == tx
-                && row.first_signature_ordinal == signatures,
-            "hot index offsets or ordinals are discontinuous"
-        );
-        offset = offset
-            .checked_add(u64::from(row.compressed_len))
-            .context("hot range overflows")?;
-        tx = tx
-            .checked_add(u64::from(row.tx_count))
-            .context("transaction ordinal overflows")?;
-        signatures = signatures
-            .checked_add(u64::from(row.signature_count))
-            .context("signature ordinal overflows")?;
-        prior_slot = Some(row.slot);
-    }
-    ensure!(
-        offset == identities[BLOCKS].length
-            && signatures.checked_mul(64) == Some(identities[SIGNATURES].length),
-        "hot or signature total differs from source identity"
-    );
+    let index = load_hot_index(
+        &index_file.file,
+        first_slot,
+        last_slot,
+        &identities[BLOCKS],
+        &identities[SIGNATURES],
+        source_prefix,
+        generation,
+        spec.epoch,
+        spec.message_schema,
+        spec.metadata_schema,
+        verify,
+    )?;
     ensure!(
         identities[KEYS].length.is_multiple_of(32)
             && identities[HASHES].length.is_multiple_of(32)
@@ -587,11 +872,12 @@ fn load_epoch(root: &Path, spec: EpochManifest) -> Result<Epoch> {
         "fixed-width table length differs"
     );
     let hashes = identities[HASHES].length / 32;
+    let row_count_u64 = u64::from(index.row_count);
     ensure!(
-        hashes == index.rows.len() as u64 || hashes == index.rows.len() as u64 + 1,
+        hashes == row_count_u64 || hashes == row_count_u64 + 1,
         "blockhash registry count differs from block index"
     );
-    let hash_prefix = u32::from(hashes == index.rows.len() as u64 + 1);
+    let hash_prefix = u32::from(hashes == row_count_u64 + 1);
     let mut first_parent = None;
     if let Some(tail) = files.get(TAIL) {
         let width = match spec.tail_schema {
@@ -629,7 +915,7 @@ fn load_epoch(root: &Path, spec: EpochManifest) -> Result<Epoch> {
             .map(|(name, identity)| NamedSourceObject { name, identity })
             .collect(),
         files,
-        rows: index.rows,
+        index,
         hash_prefix,
         first_parent,
     };
@@ -774,7 +1060,11 @@ mod tests {
             assert!(catalog.pending(SLOTS).is_err());
             let epoch = catalog.epochs.get(&1).unwrap();
             let oversized = epoch
-                .pending(catalog.source_prefix(), catalog.generation(), epoch.rows[0])
+                .pending(
+                    catalog.source_prefix(),
+                    catalog.generation(),
+                    epoch.read_row(0).unwrap(),
+                )
                 .unwrap();
             assert!(
                 oversized
@@ -845,5 +1135,61 @@ mod tests {
         assert!(catalog.resolve(&good).is_err());
         fs::remove_dir_all(temp.path().join("epoch-1")).unwrap();
         assert_eq!(catalog.pending(SLOTS).unwrap(), Some(good.source));
+    }
+
+    #[test]
+    fn metadata_startup_and_multi_stride_index_match_sha256_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("epoch-1");
+        fs::create_dir(&directory).unwrap();
+        let count = 600usize;
+        let mut rows = Vec::with_capacity(count);
+        for i in 0..count {
+            rows.push(ArchiveV2HotBlockIndexRow {
+                block_id: i as u32,
+                slot: SLOTS + (i as u64) * 3,
+                compressed_offset: (i as u64) * 4,
+                compressed_len: 4,
+                uncompressed_len: 40,
+                tx_count: 1,
+                first_tx_ordinal: i as u64,
+                first_signature_ordinal: i as u64,
+                signature_count: 1,
+            });
+        }
+        let blob_bytes = (count as u64) * 4;
+        write_archive_v2_hot_block_index(&directory.join(INDEX), blob_bytes, 1, 0, &rows).unwrap();
+        fs::write(directory.join(KEYS), [[1u8; 32], [2; 32]].concat()).unwrap();
+        fs::write(directory.join(HASHES), vec![9u8; (count + 1) * 32]).unwrap();
+        fs::write(directory.join(VOTES), [0u8; 130]).unwrap();
+        let mut objects = Vec::new();
+        for name in [INDEX, KEYS, HASHES, VOTES] {
+            let p = directory.join(name);
+            let bytes = fs::read(&p).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
+            objects.push(json!({"name":name,"identity":{"length":bytes.len(),"etag":format!("\"{name}\"")},
+                "relative_path":format!("epoch-1/{name}"),"sha256":hex::encode(Sha256::digest(&bytes))}));
+        }
+        objects.push(json!({"name":BLOCKS,"identity":{"length":blob_bytes,"etag":"\"blocks\""}}));
+        objects.push(json!({"name":SIGNATURES,"identity":{"length":(count * 64),"etag":"\"sigs\""}}));
+        let manifest_path = temp.path().join("catalog.json");
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "source_prefix": "compact-v2/test",
+                "generation": "test-v1",
+                "epochs": [{"epoch": 1, "message_schema": 0, "metadata_schema": 0, "tail_schema": "hash_only32", "objects": objects}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let full = Catalog::load(temp.path(), &manifest_path).unwrap();
+        let meta = Catalog::load_with_verification(temp.path(), &manifest_path, StartupVerify::Metadata).unwrap();
+        assert_eq!(meta.epochs[&1].index.stride_slots.len(), 3);
+        for probe in [SLOTS, SLOTS + 255 * 3, SLOTS + 256 * 3, SLOTS + 599 * 3, SLOTS + 1] {
+            assert_eq!(full.pending(probe).unwrap(), meta.pending(probe).unwrap());
+        }
     }
 }
