@@ -431,14 +431,7 @@ mod tests {
     fn source() -> WorkerSource {
         WorkerSource {
             archive_prefix: String::new(),
-            backend: ArchiveBackend::S3(S3Source {
-                endpoint: String::new(),
-                host: String::new(),
-                bucket: String::new(),
-                region: String::new(),
-                access_key: String::new(),
-                secret_key: String::new(),
-            }),
+            backend: ArchiveBackend::S3(S3Source::default()),
             profile: None,
             backend_read: BackendReadTracker::default(),
             storage_metrics: StorageMetrics::default(),

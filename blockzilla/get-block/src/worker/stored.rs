@@ -28,6 +28,10 @@ const MAX_REGISTRY_COALESCE_GAP_BYTES: usize = 32 * 1024;
 const MAX_REGISTRY_RANGE_BYTES: usize = 256 * 1024;
 const MAX_REGISTRY_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const REGISTRY_CONCURRENCY: usize = 24;
+const S3_MAX_REGISTRY_COALESCE_GAP_BYTES: usize = 512 * 1024;
+const S3_MAX_REGISTRY_RANGE_BYTES: usize = 2 * 1024 * 1024;
+const S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+const S3_REGISTRY_CONCURRENCY: usize = 12;
 const MAX_REFERENCES: usize = 65_536;
 const MAX_COMPRESSED_BLOCK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_UNCOMPRESSED_BLOCK_BYTES: usize = 32 * 1024 * 1024;
@@ -77,11 +81,15 @@ impl RegistryBudget {
     }
 
     fn try_reserve(&self, bytes: usize) -> bool {
+        self.try_reserve_up_to(bytes, MAX_REGISTRY_REQUEST_BYTES)
+    }
+
+    fn try_reserve_up_to(&self, bytes: usize, limit: usize) -> bool {
         let Some(total) = self
             .bytes
             .get()
             .checked_add(bytes)
-            .filter(|total| *total <= MAX_REGISTRY_REQUEST_BYTES)
+            .filter(|total| *total <= limit)
         else {
             return false;
         };
@@ -90,9 +98,13 @@ impl RegistryBudget {
     }
 
     async fn acquire(&self) -> RegistryPermit<'_> {
+        self.acquire_with_limit(REGISTRY_CONCURRENCY).await
+    }
+
+    async fn acquire_with_limit(&self, concurrency: usize) -> RegistryPermit<'_> {
         future::poll_fn(|context| {
             let active = self.active_reads.get();
-            if active < REGISTRY_CONCURRENCY {
+            if active < concurrency {
                 self.active_reads.set(active + 1);
                 return std::task::Poll::Ready(RegistryPermit(self));
             }
@@ -109,6 +121,59 @@ impl RegistryBudget {
     }
 }
 
+async fn prefetch_signatures(
+    source: &WorkerSource,
+    epoch: u64,
+    row: &ArchiveV2HotBlockIndexRow,
+    mode: AccessFetchMode,
+) -> std::result::Result<Vec<u8>, String> {
+    if matches!(mode, AccessFetchMode::None | AccessFetchMode::BlockhashOnly) {
+        return Ok(Vec::new());
+    }
+    let offset = row
+        .first_signature_ordinal
+        .checked_mul(SIGNATURE_BYTES)
+        .ok_or_else(|| "signature offset overflow".to_string())?;
+    source
+        .get_cached_range(
+            &epoch_file(&source.archive_prefix, epoch, ARCHIVE_V2_SIGNATURES_FILE),
+            offset,
+            row.signature_count as usize * SIGNATURE_BYTES as usize,
+        )
+        .await
+}
+
+async fn warm_registry_sizes(
+    source: &WorkerSource,
+    epoch: u64,
+    location: &LocatedRow,
+    mode: AccessFetchMode,
+) -> std::result::Result<(), String> {
+    if mode == AccessFetchMode::None || location.dense.is_some() {
+        return Ok(());
+    }
+    let blockhash_path = epoch_file(
+        &source.archive_prefix,
+        epoch,
+        ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE,
+    );
+    if mode == AccessFetchMode::Full && location.hot.tx_count > 0 {
+        let pubkey_path = epoch_file(
+            &source.archive_prefix,
+            epoch,
+            ARCHIVE_V2_PUBKEY_REGISTRY_FILE,
+        );
+        let _ = future::try_join(
+            source.object_size(&blockhash_path),
+            source.object_size(&pubkey_path),
+        )
+        .await?;
+    } else {
+        let _ = source.object_size(&blockhash_path).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn fetch_block(
     source: &WorkerSource,
     slot: u64,
@@ -120,11 +185,25 @@ pub(super) async fn fetch_block(
         return Ok(None);
     };
     let row = location.hot;
-    let schemas = select_schemas(source, epoch).await?;
-    let compressed = read_compressed(source, epoch, &row).await?;
+    let (schemas, compressed, prefetched_signatures, ()) = future::try_join4(
+        select_schemas(source, epoch),
+        read_compressed(source, epoch, &row),
+        prefetch_signatures(source, epoch, &row, access_mode),
+        warm_registry_sizes(source, epoch, &location, access_mode),
+    )
+    .await?;
     let (decoded_len, block) = decode_block(source, slot, &row, &compressed)?;
     drop(compressed);
-    let access = build_access(source, epoch, &location, &block, access_mode, schemas).await?;
+    let access = build_access(
+        source,
+        epoch,
+        &location,
+        &block,
+        access_mode,
+        schemas,
+        prefetched_signatures,
+    )
+    .await?;
     source.record_elapsed(
         "fetch_block_total",
         started,
@@ -159,12 +238,16 @@ pub(super) async fn fetch_bundle(
         return Ok(None);
     };
     let row = location.hot;
-    let compressed = read_compressed(source, epoch, &row).await?;
     let mut hot_block_encoding = BlockzillaGetBlockBlobEncoding::ZstdWincode;
-    let mut hot_block = compressed;
-    let access = if access_mode == BlockBinAccessMode::Include {
-        let schemas = select_schemas(source, epoch).await?;
-        let (_, block) = decode_block(source, slot, &row, &hot_block)?;
+    let (mut hot_block, access) = if access_mode == BlockBinAccessMode::Include {
+        let (schemas, compressed, prefetched_signatures, ()) = future::try_join4(
+            select_schemas(source, epoch),
+            read_compressed(source, epoch, &row),
+            prefetch_signatures(source, epoch, &row, AccessFetchMode::Full),
+            warm_registry_sizes(source, epoch, &location, AccessFetchMode::Full),
+        )
+        .await?;
+        let (_, block) = decode_block(source, slot, &row, &compressed)?;
         let Some(FetchedAccess::Full(access)) = build_access(
             source,
             epoch,
@@ -172,21 +255,25 @@ pub(super) async fn fetch_bundle(
             &block,
             AccessFetchMode::Full,
             schemas,
+            prefetched_signatures,
         )
         .await?
         else {
             return Err("stored binary response requires full access data".to_string());
         };
-        if schemas.0 != MessageSchema::Current || schemas.1 != MetadataSchema::Current {
-            hot_block = normalize_historical_hot_block(block.into_owned(), schemas)?;
-            hot_block_encoding = BlockzillaGetBlockBlobEncoding::Wincode;
-        } else {
-            drop(block);
-        }
-        Some(access)
+        let hot_block =
+            if schemas.0 != MessageSchema::Current || schemas.1 != MetadataSchema::Current {
+                hot_block_encoding = BlockzillaGetBlockBlobEncoding::Wincode;
+                normalize_historical_hot_block(block.into_owned(), schemas)?
+            } else {
+                drop(block);
+                compressed
+            };
+        (hot_block, Some(access))
     } else {
-        None
+        (read_compressed(source, epoch, &row).await?, None)
     };
+    let _ = &mut hot_block;
     encode_bundle_single_pass(slot, hot_block_encoding, &hot_block, access.as_ref())
         .map(Some)
         .map_err(|error| format!("encode stored block bundle for slot {slot}: {error}"))
@@ -353,22 +440,22 @@ async fn select_schemas(source: &WorkerSource, epoch: u64) -> std::result::Resul
     let current = epoch_file(&source.archive_prefix, epoch, CURRENT_MESSAGE_MARKER_FILE);
     let historical = epoch_file(&source.archive_prefix, epoch, MAY24_MESSAGE_MARKER_FILE);
     let metadata = epoch_file(&source.archive_prefix, epoch, LEGACY_METADATA_MARKER_FILE);
-    let (current_size, historical_size, metadata_size) = future::try_join3(
-        source.object_size(&current),
-        source.object_size(&historical),
-        source.object_size(&metadata),
+    let (current_marker, historical_marker, metadata_marker) = future::try_join3(
+        source.get_optional_marker(&current, CURRENT_MESSAGE_MARKER_BYTES.len()),
+        source.get_optional_marker(&historical, MAY24_MESSAGE_MARKER_BYTES.len()),
+        source.get_optional_marker(&metadata, LEGACY_METADATA_MARKER_BYTES.len()),
     )
     .await?;
-    if current_size.is_some() && historical_size.is_some() {
+    if current_marker.is_some() && historical_marker.is_some() {
         return Err(format!(
             "epoch {epoch} has conflicting message-schema markers"
         ));
     }
-    let message = if let Some(size) = historical_size {
-        check_marker(source, &historical, size, MAY24_MESSAGE_MARKER_BYTES).await?;
+    let message = if let Some((size, bytes)) = &historical_marker {
+        validate_marker_bytes(&historical, *size, bytes, MAY24_MESSAGE_MARKER_BYTES)?;
         MessageSchema::May24
-    } else if let Some(size) = current_size {
-        check_marker(source, &current, size, CURRENT_MESSAGE_MARKER_BYTES).await?;
+    } else if let Some((size, bytes)) = &current_marker {
+        validate_marker_bytes(&current, *size, bytes, CURRENT_MESSAGE_MARKER_BYTES)?;
         MessageSchema::Current
     } else if let Some(schema) = source.message_schema_overrides.get(&epoch) {
         *schema
@@ -379,7 +466,7 @@ async fn select_schemas(source: &WorkerSource, epoch: u64) -> std::result::Resul
     } else {
         MessageSchema::Current
     };
-    if (historical_size.is_some() || current_size.is_some())
+    if (historical_marker.is_some() || current_marker.is_some())
         && source
             .message_schema_overrides
             .get(&epoch)
@@ -387,8 +474,8 @@ async fn select_schemas(source: &WorkerSource, epoch: u64) -> std::result::Resul
     {
         return Err("message schema declaration conflicts with the archive marker".into());
     }
-    let metadata_schema = if let Some(size) = metadata_size {
-        check_marker(source, &metadata, size, LEGACY_METADATA_MARKER_BYTES).await?;
+    let metadata_schema = if let Some((size, bytes)) = &metadata_marker {
+        validate_marker_bytes(&metadata, *size, bytes, LEGACY_METADATA_MARKER_BYTES)?;
         if source.metadata_schema_override == Some(MetadataSchema::Current) {
             return Err("metadata schema declaration conflicts with the archive marker".into());
         }
@@ -412,16 +499,15 @@ async fn select_schemas(source: &WorkerSource, epoch: u64) -> std::result::Resul
     Ok((message, metadata_schema))
 }
 
-async fn check_marker(
-    source: &WorkerSource,
+fn validate_marker_bytes(
     path: &str,
     actual_size: u64,
+    bytes: &[u8],
     expected: &[u8],
 ) -> std::result::Result<(), String> {
     if actual_size != expected.len() as u64 {
         return Err(format!("invalid schema marker size: {path}"));
     }
-    let bytes = source.get_cached_range(path, 0, expected.len()).await?;
     if bytes != expected {
         return Err(format!("invalid schema marker bytes: {path}"));
     }
@@ -792,6 +878,7 @@ async fn build_access(
     block: &HotBlockData,
     mode: AccessFetchMode,
     schemas: Schemas,
+    signatures: Vec<u8>,
 ) -> std::result::Result<Option<FetchedAccess>, String> {
     if mode == AccessFetchMode::None {
         return Ok(None);
@@ -921,24 +1008,8 @@ async fn build_access(
         )
         .await
     };
-    let signatures_future = async {
-        if mode == AccessFetchMode::BlockhashOnly {
-            return Ok(Vec::new());
-        }
-        let offset = row
-            .first_signature_ordinal
-            .checked_mul(SIGNATURE_BYTES)
-            .ok_or_else(|| "signature offset overflow".to_string())?;
-        source
-            .get_cached_range(
-                &epoch_file(&source.archive_prefix, epoch, ARCHIVE_V2_SIGNATURES_FILE),
-                offset,
-                row.signature_count as usize * SIGNATURE_BYTES as usize,
-            )
-            .await
-    };
-    let ((mut hashes, tail), keys, votes, signatures) =
-        future::try_join4(hashes_future, keys_future, votes_future, signatures_future).await?;
+    let ((mut hashes, tail), keys, votes) =
+        future::try_join3(hashes_future, keys_future, votes_future).await?;
     if let Some((_, dense)) = &location.dense {
         hashes.insert(blockhash_id, dense.blockhash);
         if blockhash_id != previous_id {
@@ -1159,6 +1230,143 @@ fn coalesce_registry_pages_with_budget<const N: usize>(
     ranges
 }
 
+fn coalesce_registry_pages_smallest_gap_first<const N: usize>(
+    pages: Vec<RegistryPage>,
+    budget: &RegistryBudget,
+    max_gap_bytes: usize,
+    max_range_bytes: usize,
+    max_budget_bytes: usize,
+) -> Vec<RegistryRange> {
+    use core::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    struct Node {
+        first: u64,
+        count: u64,
+        pages: Vec<RegistryPage>,
+        prev: Option<usize>,
+        next: Option<usize>,
+        ver: u64,
+        alive: bool,
+    }
+
+    fn merge_candidate<const N: usize>(
+        left: &Node,
+        right: &Node,
+        max_gap_bytes: usize,
+        max_range_bytes: usize,
+    ) -> Option<(usize, u64)> {
+        let left_end = left.first.checked_add(left.count)?;
+        let right_end = right.first.checked_add(right.count)?;
+        if right.first < left_end {
+            return None;
+        }
+        let gap_records = right.first - left_end;
+        let gap_bytes = usize::try_from(gap_records)
+            .ok()
+            .and_then(|r| r.checked_mul(N))?;
+        let combined_records = right_end - left.first;
+        let combined_bytes = usize::try_from(combined_records)
+            .ok()
+            .and_then(|r| r.checked_mul(N))?;
+        if gap_bytes <= max_gap_bytes && combined_bytes <= max_range_bytes {
+            Some((gap_bytes, combined_records))
+        } else {
+            None
+        }
+    }
+
+    let n = pages.len();
+    if n <= 1 {
+        return pages
+            .into_iter()
+            .map(|page| RegistryRange {
+                first: page.first,
+                count: page.count,
+                pages: vec![page],
+            })
+            .collect();
+    }
+    let mut nodes: Vec<Node> = pages
+        .into_iter()
+        .enumerate()
+        .map(|(i, page)| Node {
+            first: page.first,
+            count: page.count,
+            pages: vec![page],
+            prev: i.checked_sub(1),
+            next: (i + 1 < n).then_some(i + 1),
+            ver: 0,
+            alive: true,
+        })
+        .collect();
+    let mut heap: BinaryHeap<Reverse<(usize, usize, u64, u64)>> = BinaryHeap::with_capacity(n);
+    for i in 0..n - 1 {
+        if let Some((gap_bytes, _)) =
+            merge_candidate::<N>(&nodes[i], &nodes[i + 1], max_gap_bytes, max_range_bytes)
+        {
+            heap.push(Reverse((gap_bytes, i, 0, 0)));
+        }
+    }
+    while let Some(Reverse((gap_bytes, left_idx, left_ver, right_ver))) = heap.pop() {
+        if !nodes[left_idx].alive || nodes[left_idx].ver != left_ver {
+            continue;
+        }
+        let Some(right_idx) = nodes[left_idx].next else {
+            continue;
+        };
+        if !nodes[right_idx].alive || nodes[right_idx].ver != right_ver {
+            continue;
+        }
+        let Some((actual_gap, combined_records)) = merge_candidate::<N>(
+            &nodes[left_idx],
+            &nodes[right_idx],
+            max_gap_bytes,
+            max_range_bytes,
+        ) else {
+            continue;
+        };
+        if actual_gap != gap_bytes {
+            continue;
+        }
+        if gap_bytes > 0 && !budget.try_reserve_up_to(gap_bytes, max_budget_bytes) {
+            // Candidates pop in non-decreasing gap_bytes order; no remaining gap can fit.
+            break;
+        }
+        let right_pages = core::mem::take(&mut nodes[right_idx].pages);
+        let right_next = nodes[right_idx].next;
+        nodes[right_idx].alive = false;
+        nodes[left_idx].count = combined_records;
+        nodes[left_idx].pages.extend(right_pages);
+        nodes[left_idx].next = right_next;
+        nodes[left_idx].ver += 1;
+        let new_ver = nodes[left_idx].ver;
+        if let Some(nn) = right_next {
+            nodes[nn].prev = Some(left_idx);
+            if let Some((g, _)) =
+                merge_candidate::<N>(&nodes[left_idx], &nodes[nn], max_gap_bytes, max_range_bytes)
+            {
+                heap.push(Reverse((g, left_idx, new_ver, nodes[nn].ver)));
+            }
+        }
+        if let Some(pp) = nodes[left_idx].prev
+            && let Some((g, _)) =
+                merge_candidate::<N>(&nodes[pp], &nodes[left_idx], max_gap_bytes, max_range_bytes)
+        {
+            heap.push(Reverse((g, pp, nodes[pp].ver, new_ver)));
+        }
+    }
+    nodes
+        .into_iter()
+        .filter(|node| node.alive)
+        .map(|node| RegistryRange {
+            first: node.first,
+            count: node.count,
+            pages: node.pages,
+        })
+        .collect()
+}
+
 #[cfg_attr(not(any(test, feature = "cli")), allow(dead_code))]
 pub(crate) fn bench_plan_registry_ranges<const N: usize>(
     ids: &[u64],
@@ -1183,6 +1391,38 @@ pub(crate) fn bench_plan_registry_ranges<const N: usize>(
         } else {
             0
         },
+    );
+    let total_range_bytes = ranges.iter().map(|r| r.count as usize * N).sum::<usize>();
+    Ok((
+        page_bytes,
+        page_count,
+        edge_cache_probes,
+        ranges.len(),
+        total_range_bytes,
+    ))
+}
+
+#[cfg_attr(not(any(test, feature = "cli")), allow(dead_code))]
+pub(crate) fn bench_plan_registry_ranges_s3<const N: usize>(
+    ids: &[u64],
+    records: u64,
+) -> std::result::Result<(usize, usize, usize, usize, usize), String> {
+    let budget = RegistryBudget::default();
+    let (pages, planned_bytes, page_bytes) =
+        plan_adaptive_registry_pages_with_geometry::<N>(ids, records)?;
+    budget.reserve(planned_bytes)?;
+    let page_count = pages.len();
+    let edge_cache_probes = if page_bytes >= MIN_EDGE_CACHE_PAGE_BYTES {
+        page_count
+    } else {
+        0
+    };
+    let ranges = coalesce_registry_pages_smallest_gap_first::<N>(
+        pages,
+        &budget,
+        S3_MAX_REGISTRY_COALESCE_GAP_BYTES,
+        S3_MAX_REGISTRY_RANGE_BYTES,
+        S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES,
     );
     let total_range_bytes = ranges.iter().map(|r| r.count as usize * N).sum::<usize>();
     Ok((
@@ -1290,10 +1530,25 @@ async fn read_records<const N: usize>(
             }
         }
     }
-    let ranges =
-        coalesce_registry_pages_with_budget::<N>(missing, budget, MAX_REGISTRY_COALESCE_GAP_BYTES);
+    let is_s3 = source.is_s3();
+    let ranges = if is_s3 {
+        coalesce_registry_pages_smallest_gap_first::<N>(
+            missing,
+            budget,
+            S3_MAX_REGISTRY_COALESCE_GAP_BYTES,
+            S3_MAX_REGISTRY_RANGE_BYTES,
+            S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES,
+        )
+    } else {
+        coalesce_registry_pages_with_budget::<N>(missing, budget, MAX_REGISTRY_COALESCE_GAP_BYTES)
+    };
+    let concurrency = if is_s3 {
+        S3_REGISTRY_CONCURRENCY
+    } else {
+        REGISTRY_CONCURRENCY
+    };
     let batches = stream::iter(ranges.into_iter().map(|range| async move {
-        let _permit = budget.acquire().await;
+        let _permit = budget.acquire_with_limit(concurrency).await;
         let bytes = source
             .get_range(path, range.first * N as u64, range.count as usize * N)
             .await?;
@@ -1316,7 +1571,7 @@ async fn read_records<const N: usize>(
         }
         Ok::<_, String>(records)
     }))
-    .buffer_unordered(REGISTRY_CONCURRENCY)
+    .buffer_unordered(concurrency)
     .try_collect::<Vec<_>>()
     .await?;
     for batch in batches {
@@ -2204,5 +2459,62 @@ mod tests {
             "ranges_after={ranges_after} page_count={page_count}"
         );
         assert!(bytes_after <= MAX_REGISTRY_REQUEST_BYTES);
+
+        // S3 smallest-gap-first coalescing spends remaining budget on the
+        // cheapest gaps first, cutting HTTP/1.1 GET count dramatically further.
+        let (_, _, s3_probes, s3_ranges, s3_bytes) =
+            bench_plan_registry_ranges_s3::<32>(&ids, records).unwrap();
+        assert_eq!(s3_probes, 0);
+        assert!(
+            s3_ranges < ranges_after,
+            "s3_ranges={s3_ranges} ranges_after={ranges_after}"
+        );
+        assert!(s3_bytes <= S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn smallest_gap_first_prefers_cheaper_later_gaps_under_tight_budget() {
+        // Pages: [0..10], [50..60] (gap 40 records = 1280B), [62..72] (gap 2 records = 64B),
+        // [75..85] (gap 3 records = 96B). Under a 500-byte extra budget, left-to-right
+        // cannot merge the 1280B gap first, while smallest-gap-first merges the 64B and
+        // 96B gaps into a single [50..85] range and preserves exact page order.
+        let pages = vec![
+            RegistryPage {
+                first: 0,
+                count: 10,
+                ids: vec![0],
+            },
+            RegistryPage {
+                first: 50,
+                count: 10,
+                ids: vec![50],
+            },
+            RegistryPage {
+                first: 62,
+                count: 10,
+                ids: vec![62],
+            },
+            RegistryPage {
+                first: 75,
+                count: 10,
+                ids: vec![75],
+            },
+        ];
+        let budget = RegistryBudget::default();
+        budget.reserve(40 * 32).unwrap();
+        let ranges = coalesce_registry_pages_smallest_gap_first::<32>(
+            pages,
+            &budget,
+            2048,
+            64 * 1024,
+            40 * 32 + 500,
+        );
+        assert_eq!(ranges.len(), 2);
+        assert_eq!((ranges[0].first, ranges[0].count), (0, 10));
+        assert_eq!((ranges[1].first, ranges[1].count), (50, 35));
+        assert_eq!(
+            ranges[1].pages.iter().map(|p| p.first).collect::<Vec<_>>(),
+            vec![50, 62, 75]
+        );
     }
 }

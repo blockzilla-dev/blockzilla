@@ -22,8 +22,8 @@ use blockzilla_get_block::{
     },
     slot_resolution::{LocatorV1, NamedSourceObject, SourceObjectIdentity, decode_checked, encode},
     worker::bench_support::{
-        decode_hot_block_zero_copy, plan_registry_ranges_32, render_base64_json_buffered,
-        render_base64_json_streamed,
+        decode_hot_block_zero_copy, plan_registry_ranges_32, plan_registry_ranges_32_s3,
+        render_base64_json_buffered, render_base64_json_streamed,
     },
 };
 use blockzilla_primitives::{CompactPubkey, wincode_leb128_config};
@@ -580,13 +580,35 @@ fn main() {
         before_plan.total_range_bytes as f64 / 1024.0,
     );
     println!(
-        "| 32 KiB gap-bridge + `<4 KiB` cache skip (after) | {} B | {} | **{}** | **{}** | {:.1} KiB | {:.1} µs |\n",
+        "| R2 32 KiB gap-bridge + `<4 KiB` cache skip (Round 1) | {} B | {} | **{}** | **{}** | {:.1} KiB | {:.1} µs |",
         after_plan.page_bytes,
         after_plan.page_count,
         after_plan.edge_cache_probes,
         after_plan.range_count,
         after_plan.total_range_bytes as f64 / 1024.0,
         median_us(plan_samples),
+    );
+    let s3_plan =
+        plan_registry_ranges_32_s3(&fixture.worker_scattered_pubkey_ids, records_total).unwrap();
+    let mut s3_plan_samples = Vec::with_capacity(200);
+    for _ in 0..200 {
+        let t0 = Instant::now();
+        let res = plan_registry_ranges_32_s3(
+            black_box(&fixture.worker_scattered_pubkey_ids),
+            records_total,
+        )
+        .unwrap();
+        black_box(res);
+        s3_plan_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+    println!(
+        "| S3 smallest-gap-first 512 KiB / 2 MiB (Round 2) | {} B | {} | **{}** | **{}** | {:.1} KiB | {:.1} µs |\n",
+        s3_plan.page_bytes,
+        s3_plan.page_count,
+        s3_plan.edge_cache_probes,
+        s3_plan.range_count,
+        s3_plan.total_range_bytes as f64 / 1024.0,
+        median_us(s3_plan_samples),
     );
 
     // 2. Hot-block decode: Owned vs Borrowed vs Worker HotBlockData::decode_bytes(Bytes).
