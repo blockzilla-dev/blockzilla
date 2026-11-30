@@ -436,6 +436,13 @@ impl NetworkObjectInventory {
     }
 }
 
+/// Generic visitor over the underlying [`ArchiveReader`] of a [`CompactV2Archive`].
+pub trait CompactV2ArchiveReaderVisitor {
+    type Output;
+
+    fn visit<S: RangeSource + Sync>(self, reader: &ArchiveReader<S>) -> Self::Output;
+}
+
 impl CompactV2Archive {
     /// Read the admitted hot header and bounded hash references for one row.
     /// This does not certify full-epoch coverage. Consumers can use parent
@@ -730,6 +737,14 @@ impl CompactV2Archive {
                 DEFAULT_COMPACT_V2_FULL_REGISTRY_BYTES,
             ),
         })
+    }
+
+    /// Visit the underlying admitted [`ArchiveReader`] regardless of local or HTTPS transport.
+    pub fn visit_reader<V: CompactV2ArchiveReaderVisitor>(&self, visitor: V) -> V::Output {
+        match &self.source {
+            CompactV2ArchiveSource::Network(source) => visitor.visit(source.reader()),
+            CompactV2ArchiveSource::Local(source) => visitor.visit(source.reader()),
+        }
     }
 
     /// Select a nonempty block-row range, capped by the available rows.

@@ -101,7 +101,7 @@ pub use message_schema::{
 pub use metadata_projection::{
     CompactV2ExecutionStatus, CompactV2MetadataProjectionError, CompactV2MetadataProjectionLimits,
     CompactV2MetadataProjectionResult, CompactV2MetadataProjector, MAX_COMPACT_V2_CPI_INSTRUCTIONS,
-    MAX_COMPACT_V2_METADATA_ACCOUNTS, MAX_COMPACT_V2_TOP_LEVEL_INSTRUCTIONS,
+    MAX_COMPACT_V2_METADATA_ACCOUNTS, MAX_COMPACT_V2_TOP_LEVEL_INSTRUCTIONS, MetadataCounts,
     ProjectedCompactV2InnerInstruction, ProjectedCompactV2InnerInstructionGroup,
     ProjectedCompactV2Metadata, ProjectedCompactV2TokenBalances,
 };
@@ -133,9 +133,10 @@ pub use signed_message::{
     MAX_VOTE_HASH_REGISTRY_BYTES, ResolvedAddressTableLookup, SelectedSignedMessage,
     SignedInstruction, SignedInstructionCandidates, SignedMessage, SignedMessageCandidates,
     SignedMessageError, SignedMessageVersion, SignedTransactionConfig, VOTE_HASH_RECORD_LEN,
-    VoteHashKind, VoteHashRegistry, VoteHashResolver, reconstruct_instruction_data,
-    reconstruct_instruction_data_candidates, select_signed_message_candidate,
-    select_signed_message_candidate_ed25519, serialize_signed_message, verify_ed25519_signatures,
+    VoteHashKind, VoteHashRegistry, VoteHashResolver, reconstruct_canonical_instruction_data_into,
+    reconstruct_instruction_data, reconstruct_instruction_data_candidates,
+    select_signed_message_candidate, select_signed_message_candidate_ed25519,
+    serialize_signed_message, serialize_signed_message_into, verify_ed25519_signatures,
 };
 pub use source::{
     LocalRangeSource, OverlayRangeSource, PinnedLocalObjectIdentity, PinnedLocalRangeSource,
@@ -145,6 +146,6 @@ pub use transaction_lookup::LocatedArchiveTransaction;
 
 #[cfg(feature = "http")]
 pub use archive::{
-    CompactV2Archive, CompactV2LocalDescriptor, CompactV2OpenOptions, CompactV2TransportKind,
-    CompactV2TransportReceipt,
+    CompactV2Archive, CompactV2ArchiveReaderVisitor, CompactV2LocalDescriptor,
+    CompactV2OpenOptions, CompactV2TransportKind, CompactV2TransportReceipt,
 };

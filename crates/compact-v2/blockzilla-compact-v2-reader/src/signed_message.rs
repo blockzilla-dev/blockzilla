@@ -308,14 +308,25 @@ pub enum SignedMessageError {
 pub fn serialize_signed_message(
     message: &SignedMessage<'_>,
 ) -> Result<Vec<u8>, SignedMessageError> {
+    let mut out = Vec::new();
+    serialize_signed_message_into(message, &mut out)?;
+    Ok(out)
+}
+
+/// Serialize the canonical Solana signed-message bytes into caller-reused storage.
+pub fn serialize_signed_message_into(
+    message: &SignedMessage<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), SignedMessageError> {
     validate_message_header(message)?;
     let account_count = message_account_count(message)?;
 
     if let SignedMessageVersion::V1 { config } = message.version {
-        return serialize_signed_v1_message(message, &config, account_count);
+        *out = serialize_signed_v1_message(message, &config, account_count)?;
+        return Ok(());
     }
 
-    let mut out = Vec::new();
+    out.clear();
     if matches!(message.version, SignedMessageVersion::V0 { .. }) {
         out.push(VERSIONED_MESSAGE_PREFIX | V0_MESSAGE_VERSION);
     }
@@ -325,7 +336,7 @@ pub fn serialize_signed_message(
         message.header.num_readonly_unsigned_accounts,
     ]);
     push_message_short_vec_len(
-        &mut out,
+        out,
         message.static_account_keys.len(),
         "static account keys",
     )?;
@@ -334,7 +345,7 @@ pub fn serialize_signed_message(
     }
     out.extend_from_slice(&message.recent_blockhash);
 
-    push_message_short_vec_len(&mut out, message.instructions.len(), "instructions")?;
+    push_message_short_vec_len(out, message.instructions.len(), "instructions")?;
     let is_v0 = matches!(message.version, SignedMessageVersion::V0 { .. });
     for (instruction_index, instruction) in message.instructions.iter().enumerate() {
         validate_instruction_indices(
@@ -345,9 +356,9 @@ pub fn serialize_signed_message(
             is_v0,
         )?;
         out.push(instruction.program_id_index);
-        push_message_short_vec_len(&mut out, instruction.accounts.len(), "instruction accounts")?;
+        push_message_short_vec_len(out, instruction.accounts.len(), "instruction accounts")?;
         out.extend_from_slice(instruction.accounts);
-        push_message_short_vec_len(&mut out, instruction.data.len(), "instruction data")?;
+        push_message_short_vec_len(out, instruction.data.len(), "instruction data")?;
         out.extend_from_slice(instruction.data);
     }
 
@@ -355,21 +366,17 @@ pub fn serialize_signed_message(
         address_table_lookups,
     } = message.version
     {
-        push_message_short_vec_len(
-            &mut out,
-            address_table_lookups.len(),
-            "address-table lookups",
-        )?;
+        push_message_short_vec_len(out, address_table_lookups.len(), "address-table lookups")?;
         for lookup in address_table_lookups {
             out.extend_from_slice(&lookup.account_key);
             push_message_short_vec_len(
-                &mut out,
+                out,
                 lookup.writable_indexes.len(),
                 "writable lookup indexes",
             )?;
             out.extend_from_slice(lookup.writable_indexes);
             push_message_short_vec_len(
-                &mut out,
+                out,
                 lookup.readonly_indexes.len(),
                 "readonly lookup indexes",
             )?;
@@ -377,7 +384,7 @@ pub fn serialize_signed_message(
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
 /// Verify every Ed25519 signature over the same serialized message.
@@ -1069,6 +1076,97 @@ fn vote_tower_sync_instruction_bytes(
         vote_hashes,
     )?);
     Ok(out)
+}
+
+/// Append canonical on-chain instruction bytes directly into `out` without
+/// per-instruction heap allocations. For `VoteTowerSync*`, emits the canonical
+/// `serde_tower_sync` wire form accepted by the Solana Vote program.
+pub fn reconstruct_canonical_instruction_data_into(
+    data: &ArchiveV2HotInstructionData,
+    vote_hashes: Option<&dyn VoteHashResolver>,
+    out: &mut Vec<u8>,
+) -> Result<(), SignedMessageError> {
+    let push_vote_update = |variant: u32,
+                            update: &ArchiveV2VoteStateUpdate,
+                            out: &mut Vec<u8>|
+     -> Result<(), SignedMessageError> {
+        push_u32_le(out, variant);
+        push_u64_le(out, update.root.unwrap_or(u64::MAX));
+        push_short_vec_len(out, update.lockout_offsets.len())?;
+        for lockout in &update.lockout_offsets {
+            push_var_u64(out, lockout.offset);
+            out.push(lockout.confirmation_count);
+        }
+        out.extend_from_slice(&resolve_vote_hash_ref(
+            update.hash,
+            VoteHashKind::Bank,
+            vote_hashes,
+        )?);
+        push_option_i64(out, update.timestamp);
+        Ok(())
+    };
+
+    match data {
+        ArchiveV2HotInstructionData::Raw(bytes)
+        | ArchiveV2HotInstructionData::UnknownSystem(bytes)
+        | ArchiveV2HotInstructionData::UnknownVote(bytes) => {
+            out.extend_from_slice(bytes);
+        }
+        ArchiveV2HotInstructionData::ComputeBudget(value) => match value {
+            ArchiveV2ComputeBudgetInstructionData::Unused => out.push(0),
+            ArchiveV2ComputeBudgetInstructionData::RequestHeapFrame(bytes) => {
+                out.push(1);
+                out.extend_from_slice(&bytes.to_le_bytes());
+            }
+            ArchiveV2ComputeBudgetInstructionData::SetComputeUnitLimit(units) => {
+                out.push(2);
+                out.extend_from_slice(&units.to_le_bytes());
+            }
+            ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(price) => {
+                out.push(3);
+                out.extend_from_slice(&price.to_le_bytes());
+            }
+            ArchiveV2ComputeBudgetInstructionData::SetLoadedAccountsDataSizeLimit(bytes) => {
+                out.push(4);
+                out.extend_from_slice(&bytes.to_le_bytes());
+            }
+        },
+        ArchiveV2HotInstructionData::System(value) => {
+            let bytes = system_instruction_bytes(value)?;
+            out.extend_from_slice(&bytes);
+        }
+        ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(update) => {
+            push_vote_update(12, update, out)?;
+        }
+        ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch {
+            update,
+            switch_proof_hash,
+        } => {
+            push_vote_update(13, update, out)?;
+            out.extend_from_slice(&resolve_aux_hash(*switch_proof_hash)?);
+        }
+        ArchiveV2HotInstructionData::VoteTowerSync(tower) => {
+            push_vote_update(14, &tower.update, out)?;
+            out.extend_from_slice(&resolve_vote_hash_ref(
+                tower.block_id_hash,
+                VoteHashKind::BlockId,
+                vote_hashes,
+            )?);
+        }
+        ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
+            tower,
+            switch_proof_hash,
+        } => {
+            push_vote_update(15, &tower.update, out)?;
+            out.extend_from_slice(&resolve_vote_hash_ref(
+                tower.block_id_hash,
+                VoteHashKind::BlockId,
+                vote_hashes,
+            )?);
+            out.extend_from_slice(&resolve_aux_hash(*switch_proof_hash)?);
+        }
+    }
+    Ok(())
 }
 
 fn historical_tower_sync_instruction_bytes(

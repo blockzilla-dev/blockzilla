@@ -36,6 +36,7 @@ blockzilla-primitives = { path = "../../crates/blockzilla-primitives", default-f
 blockzilla-program-logs = { path = "../../crates/parser/blockzilla-program-logs", default-features = false, version = "0.3.0" }
 blockzilla-registry = { path = "../../crates/compact-v2/blockzilla-registry", default-features = false, version = "0.3.0" }
 anyhow = "1.0.104"
+blake3 = "1.8.5"
 # Allocation-free base58 and integer text for dump rows.
 five8 = "1.0.0"
 itoa = "1.0.18"

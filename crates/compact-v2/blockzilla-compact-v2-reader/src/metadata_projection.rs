@@ -423,7 +423,7 @@ impl CompactV2MetadataProjector {
     /// Validate the complete record once, retaining token rows and the status
     /// facts needed to check transaction-row flags. Omitted failed balances
     /// are still parsed and validated, without retaining their rows.
-    pub(crate) fn project_token_balances_and_status_reusing(
+    pub fn project_token_balances_and_status_reusing(
         self,
         bytes: &[u8],
         limits: CompactV2MetadataProjectionLimits,
