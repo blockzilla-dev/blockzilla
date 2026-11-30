@@ -61,5 +61,9 @@ required-features = ["http"]
 name = "read_epoch"
 required-features = ["http"]
 
+[[example]]
+name = "epoch_firehose"
+required-features = ["http"]
+
 [lints]
 workspace = true

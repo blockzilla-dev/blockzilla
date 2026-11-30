@@ -17,6 +17,8 @@ pub mod descriptor;
 mod error;
 mod finalized_block;
 #[cfg(feature = "http")]
+pub mod firehose;
+#[cfg(feature = "http")]
 mod http;
 #[cfg(feature = "http")]
 mod http_cache;

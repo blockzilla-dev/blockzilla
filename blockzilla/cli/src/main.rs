@@ -34,7 +34,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Stream an archive epoch as ordered JSON block summaries.
+    /// Stream an archive epoch as ordered JSON block summaries or throughput summary.
     Stream(stream::StreamArgs),
     /// Export recorded token balances from an archive epoch.
     TokenDump(token_dump::TokenDumpArgs),
@@ -45,7 +45,7 @@ enum Commands {
     /// Show the admitted identity and range of an archive epoch.
     Inspect {
         #[command(flatten)]
-        source: stream::EpochSourceArgs,
+        source: stream::ArchiveSourceArgs,
     },
     /// Compare an SDK capture with finalized JSON-RPC blocks.
     CompareSdkRpc(compare_sdk_rpc::CompareSdkRpcArgs),
@@ -174,6 +174,79 @@ mod cli_tests {
         ])
         .unwrap();
         assert!(matches!(cli.command, Commands::TokenDump(_)));
+    }
+
+    #[test]
+    fn unified_stream_and_inspect_commands_validate_flags() {
+        let cli = Cli::try_parse_from([
+            "blockzilla",
+            "stream",
+            "--epoch",
+            "800",
+            "--output",
+            "summary",
+            "--decode",
+            "full",
+            "--threads",
+            "128",
+            "--net-workers",
+            "320",
+            "--first-block",
+            "10",
+            "--max-blocks",
+            "25",
+            "--plain",
+        ])
+        .unwrap();
+        let Commands::Stream(args) = cli.command else {
+            panic!("wrong command");
+        };
+        assert_eq!(args.source.epoch, 800);
+        assert_eq!(args.output, stream::StreamOutput::Summary);
+        assert_eq!(args.decode, Some(stream::StreamDecodeLevel::Full));
+        assert_eq!(args.scan.threads, Some(128));
+        assert_eq!(args.scan.net_workers, Some(320));
+        assert_eq!(args.scan.first_block, 10);
+        assert_eq!(args.scan.max_blocks.map(|n| n.get()), Some(25));
+        assert!(args.plain);
+
+        // Private S3-compatible bucket signing works with direct HTTPS streaming too.
+        let cli = Cli::try_parse_from([
+            "blockzilla",
+            "stream",
+            "--epoch",
+            "800",
+            "--archive-url",
+            "https://example.r2.cloudflarestorage.com/bucket/epoch-800",
+            "--s3-region",
+            "auto",
+            "--no-cache",
+        ])
+        .unwrap();
+        let Commands::Stream(args) = cli.command else {
+            panic!("wrong command");
+        };
+        assert_eq!(args.source.s3_region.as_deref(), Some("auto"));
+        assert!(args.no_cache);
+
+        // `inspect` accepts archive location flags and rejects unused scan flags.
+        assert!(Cli::try_parse_from(["blockzilla", "inspect", "--epoch", "800"]).is_ok());
+        for flag in [
+            "--threads",
+            "--net-workers",
+            "--max-blocks",
+            "--first-block",
+            "--read-concurrency",
+        ] {
+            assert!(
+                Cli::try_parse_from(["blockzilla", "inspect", "--epoch", "800", flag, "4"])
+                    .is_err(),
+                "inspect should reject {flag}"
+            );
+        }
+
+        // `firehose` was merged into `blockzilla stream`.
+        assert!(Cli::try_parse_from(["blockzilla", "firehose", "--epoch", "800"]).is_err());
     }
 
     #[test]
