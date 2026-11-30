@@ -1407,31 +1407,13 @@ pub(crate) fn bench_plan_registry_ranges_s3<const N: usize>(
     ids: &[u64],
     records: u64,
 ) -> std::result::Result<(usize, usize, usize, usize, usize), String> {
-    let budget = RegistryBudget::default();
-    let (pages, planned_bytes, page_bytes) =
-        plan_adaptive_registry_pages_with_geometry::<N>(ids, records)?;
-    budget.reserve(planned_bytes)?;
-    let page_count = pages.len();
-    let edge_cache_probes = if page_bytes >= MIN_EDGE_CACHE_PAGE_BYTES {
-        page_count
-    } else {
-        0
-    };
-    let ranges = coalesce_registry_pages_smallest_gap_first::<N>(
-        pages,
-        &budget,
-        S3_MAX_REGISTRY_COALESCE_GAP_BYTES,
-        S3_MAX_REGISTRY_RANGE_BYTES,
-        S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES,
-    );
-    let total_range_bytes = ranges.iter().map(|r| r.count as usize * N).sum::<usize>();
-    Ok((
-        page_bytes,
-        page_count,
-        edge_cache_probes,
-        ranges.len(),
-        total_range_bytes,
-    ))
+    let ranges = crate::range_resolver::plan_ranges::<N>(
+        ids,
+        records,
+        crate::range_resolver::RangePlanConfig::S3_HTTP_RANGE,
+    )?;
+    let total_range_bytes = crate::range_resolver::total_planned_bytes::<N>(&ranges)?;
+    Ok((N, ids.len(), 0, ranges.len(), total_range_bytes))
 }
 
 fn extract_records<const N: usize>(
@@ -1463,6 +1445,13 @@ async fn read_records<const N: usize>(
     if ids.len() > MAX_REFERENCES {
         return Err("too many registry records".to_string());
     }
+    let min_family_bytes = ids
+        .len()
+        .checked_mul(N)
+        .ok_or_else(|| "registry family byte count overflow".to_string())?;
+    if min_family_bytes > MAX_REGISTRY_FAMILY_BYTES {
+        return Err("required registry records exceed the 4 MiB family limit".to_string());
+    }
     let size = match known_size {
         Some(size) => size,
         None => source
@@ -1473,15 +1462,27 @@ async fn read_records<const N: usize>(
     if !size.is_multiple_of(N as u64) {
         return Err(format!("registry {path} has an invalid record width"));
     }
-    let (pages, planned_bytes, selected_page_bytes) =
-        plan_adaptive_registry_pages_with_geometry::<N>(ids, size / N as u64)?;
-    budget.reserve(planned_bytes)?;
-    let use_edge_cache = selected_page_bytes >= MIN_EDGE_CACHE_PAGE_BYTES;
-    let mut out = Vec::with_capacity(ids.len());
-    let mut missing = Vec::new();
-    if use_edge_cache {
-        // Cache keys always refer to one canonical page. A backend read may join
-        // nearby cache misses without changing the cache representation.
+    let total_records = size / N as u64;
+    let fast_r2 = source.is_r2_backed_path(path);
+    let concurrency = if fast_r2 {
+        REGISTRY_CONCURRENCY
+    } else {
+        S3_REGISTRY_CONCURRENCY
+    };
+
+    // Check whether canonical >= 4 KiB Edge Cache pages apply when Edge Cache is active.
+    let edge_plan = if source.cache.is_some() {
+        plan_adaptive_registry_pages_with_geometry::<N>(ids, total_records)
+            .ok()
+            .filter(|(_, _, page_bytes)| *page_bytes >= MIN_EDGE_CACHE_PAGE_BYTES)
+    } else {
+        None
+    };
+
+    if let Some((pages, planned_bytes, _)) = edge_plan {
+        budget.reserve(planned_bytes)?;
+        let mut out = Vec::with_capacity(ids.len());
+        let mut missing = Vec::new();
         let cached = stream::iter(pages.into_iter().map(|page| async move {
             let _permit = budget.acquire().await;
             let key = source.range_cache_key(path, page.first * N as u64, page.count as usize * N);
@@ -1507,69 +1508,123 @@ async fn read_records<const N: usize>(
             }
         }
         missing.sort_unstable_by_key(|page| page.first);
-    } else {
-        // Sub-4KiB adaptive pages skip Edge Cache subrequests (the full block
-        // response is cached at the route level), checking only isolate RAM.
-        for page in pages {
-            let expected = page.count as usize * N;
-            let mem_hit = source
-                .range_cache_key(path, page.first * N as u64, expected)
-                .and_then(|key| {
-                    ARCHIVE_BYTES.with(|cache| {
-                        cache
-                            .borrow_mut()
-                            .get_shared(&key)
-                            .filter(|b| b.len() == expected)
-                    })
-                });
-            if let Some(bytes) = mem_hit {
-                source.storage_metrics.memory_hit();
-                out.extend(extract_records::<N>(&bytes, page.first, &page.ids)?);
-            } else {
-                missing.push(page);
+        let ranges = if fast_r2 {
+            coalesce_registry_pages_with_budget::<N>(
+                missing,
+                budget,
+                MAX_REGISTRY_COALESCE_GAP_BYTES,
+            )
+        } else {
+            coalesce_registry_pages_smallest_gap_first::<N>(
+                missing,
+                budget,
+                S3_MAX_REGISTRY_COALESCE_GAP_BYTES,
+                S3_MAX_REGISTRY_RANGE_BYTES,
+                S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES,
+            )
+        };
+        let batches = stream::iter(ranges.into_iter().map(|range| async move {
+            let _permit = budget.acquire_with_limit(concurrency).await;
+            let bytes = source
+                .get_range(path, range.first * N as u64, range.count as usize * N)
+                .await?;
+            let mut records = Vec::new();
+            for page in range.pages {
+                let offset = (page.first - range.first) as usize * N;
+                let page_bytes = bytes
+                    .get(offset..offset + page.count as usize * N)
+                    .ok_or_else(|| "truncated coalesced registry range".to_string())?;
+                if let Some(key) =
+                    source.range_cache_key(path, page.first * N as u64, page.count as usize * N)
+                {
+                    source.cache_bytes(key, page_bytes);
+                }
+                records.extend(extract_records::<N>(page_bytes, page.first, &page.ids)?);
             }
+            Ok::<_, String>(records)
+        }))
+        .buffer_unordered(concurrency)
+        .try_collect::<Vec<_>>()
+        .await?;
+        for batch in batches {
+            out.extend(batch);
+        }
+        out.sort_unstable_by_key(|(id, _)| *id);
+        return Ok(out);
+    }
+
+    // Direct O(K) monotonic-deque DP range resolver over exact sorted IDs:
+    // avoids inflating isolated IDs to page grids and splits dense runs at
+    // their widest internal gap instead of leaving tiny orphan tail chunks.
+    let remaining_budget = if fast_r2 {
+        MAX_REGISTRY_REQUEST_BYTES.saturating_sub(budget.bytes.get())
+    } else {
+        S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES.saturating_sub(budget.bytes.get())
+    };
+    let mut plan_cfg = if fast_r2 {
+        crate::range_resolver::RangePlanConfig::R2_RANGE
+    } else {
+        crate::range_resolver::RangePlanConfig::S3_HTTP_RANGE
+    };
+    plan_cfg.max_total_bytes = plan_cfg.max_total_bytes.min(remaining_budget);
+    let planned = crate::range_resolver::plan_ranges::<N>(ids, total_records, plan_cfg)?;
+    let total_bytes = crate::range_resolver::total_planned_bytes::<N>(&planned)?;
+    let budget_limit = if fast_r2 {
+        MAX_REGISTRY_REQUEST_BYTES
+    } else {
+        S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES
+    };
+    if !budget.try_reserve_up_to(total_bytes, budget_limit) {
+        return Err("block registry reads exceed the request byte limit".to_string());
+    }
+
+    let mut out = Vec::with_capacity(ids.len());
+    let mut to_fetch = Vec::with_capacity(planned.len());
+    for range in planned {
+        let byte_offset = range
+            .byte_offset::<N>()
+            .ok_or_else(|| "registry range offset overflow".to_string())?;
+        let byte_len = range
+            .byte_len::<N>()
+            .ok_or_else(|| "registry range length overflow".to_string())?;
+        let mem_hit = (byte_len <= 64 * 1024)
+            .then(|| source.range_cache_key(path, byte_offset, byte_len))
+            .flatten()
+            .and_then(|key| {
+                ARCHIVE_BYTES.with(|cache| {
+                    cache
+                        .borrow_mut()
+                        .get_shared(&key)
+                        .filter(|b| b.len() == byte_len)
+                })
+            });
+        if let Some(bytes) = mem_hit {
+            source.storage_metrics.memory_hit();
+            out.extend(extract_records::<N>(
+                &bytes,
+                range.first_record,
+                &ids[range.id_range],
+            )?);
+        } else {
+            to_fetch.push(range);
         }
     }
-    let is_s3 = source.is_s3();
-    let ranges = if is_s3 {
-        coalesce_registry_pages_smallest_gap_first::<N>(
-            missing,
-            budget,
-            S3_MAX_REGISTRY_COALESCE_GAP_BYTES,
-            S3_MAX_REGISTRY_RANGE_BYTES,
-            S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES,
-        )
-    } else {
-        coalesce_registry_pages_with_budget::<N>(missing, budget, MAX_REGISTRY_COALESCE_GAP_BYTES)
-    };
-    let concurrency = if is_s3 {
-        S3_REGISTRY_CONCURRENCY
-    } else {
-        REGISTRY_CONCURRENCY
-    };
-    let batches = stream::iter(ranges.into_iter().map(|range| async move {
+
+    let batches = stream::iter(to_fetch.into_iter().map(|range| async move {
         let _permit = budget.acquire_with_limit(concurrency).await;
-        let bytes = source
-            .get_range(path, range.first * N as u64, range.count as usize * N)
-            .await?;
-        let mut records = Vec::new();
-        for page in range.pages {
-            let offset = (page.first - range.first) as usize * N;
-            let page_bytes = bytes
-                .get(offset..offset + page.count as usize * N)
-                .ok_or_else(|| "truncated coalesced registry range".to_string())?;
-            if let Some(key) =
-                source.range_cache_key(path, page.first * N as u64, page.count as usize * N)
-            {
-                if use_edge_cache {
-                    source.cache_bytes(key, page_bytes);
-                } else if page_bytes.len() <= 64 * 1024 {
-                    ARCHIVE_BYTES.with(|cache| cache.borrow_mut().insert(key, page_bytes.to_vec()));
-                }
-            }
-            records.extend(extract_records::<N>(page_bytes, page.first, &page.ids)?);
+        let byte_offset = range
+            .byte_offset::<N>()
+            .ok_or_else(|| "registry range offset overflow".to_string())?;
+        let byte_len = range
+            .byte_len::<N>()
+            .ok_or_else(|| "registry range length overflow".to_string())?;
+        let bytes = source.get_range(path, byte_offset, byte_len).await?;
+        if byte_len <= 64 * 1024
+            && let Some(key) = source.range_cache_key(path, byte_offset, byte_len)
+        {
+            ARCHIVE_BYTES.with(|cache| cache.borrow_mut().insert(key, bytes.clone()));
         }
-        Ok::<_, String>(records)
+        extract_records::<N>(&bytes, range.first_record, &ids[range.id_range])
     }))
     .buffer_unordered(concurrency)
     .try_collect::<Vec<_>>()

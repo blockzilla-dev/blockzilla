@@ -447,6 +447,7 @@ mod tests {
             slot_bundle: None,
             foundation_lookup: None,
             foundation_prepared: Rc::new(RefCell::new(None)),
+            index_mirror: None,
         }
     }
 

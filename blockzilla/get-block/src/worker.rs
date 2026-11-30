@@ -3246,7 +3246,7 @@ struct GetBlockConfig {
     rewards: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AccessFetchMode {
     None,
@@ -6133,6 +6133,88 @@ struct WorkerSource {
     foundation_lookup: Option<foundation_first::Config>,
     // Request-local transport state. This cell is never stored in a global cache.
     foundation_prepared: Rc<RefCell<Option<foundation_first::Outcome>>>,
+    index_mirror: Option<IndexMirror>,
+}
+
+#[derive(Clone)]
+struct IndexMirror {
+    bucket: Bucket,
+    binding: String,
+    prefix: String,
+    // Request-local epoch/path state so missing epochs skip repeat R2 probes
+    // within one request while newly published epochs become visible immediately.
+    epoch_present: Rc<RefCell<BTreeMap<u64, bool>>>,
+    present_paths: Rc<RefCell<std::collections::BTreeSet<String>>>,
+    absent_paths: Rc<RefCell<std::collections::BTreeSet<String>>>,
+}
+
+impl IndexMirror {
+    fn from_env(
+        env: &worker::Env,
+        archive_prefix: &str,
+    ) -> std::result::Result<Option<Self>, String> {
+        let Some(binding) = optional_var(env, "BZ_INDEX_MIRROR_BUCKET_BINDING") else {
+            return Ok(None);
+        };
+        let prefix = optional_var(env, "BZ_INDEX_MIRROR_PREFIX")
+            .unwrap_or_else(|| archive_prefix.to_string())
+            .trim_matches('/')
+            .to_string();
+        if prefix.len() > 512
+            || prefix
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .any(|s| s == "." || s == "..")
+        {
+            return Err("BZ_INDEX_MIRROR_PREFIX is invalid".into());
+        }
+        let bucket = env
+            .bucket(&binding)
+            .map_err(|err| format!("missing R2 index mirror binding {binding}: {err}"))?;
+        Ok(Some(Self {
+            bucket,
+            binding,
+            prefix,
+            epoch_present: Rc::new(RefCell::new(BTreeMap::new())),
+            present_paths: Rc::new(RefCell::new(std::collections::BTreeSet::new())),
+            absent_paths: Rc::new(RefCell::new(std::collections::BTreeSet::new())),
+        }))
+    }
+
+    fn resolve_target(&self, archive_prefix: &str, path: &str) -> Option<(u64, String, bool)> {
+        let trimmed = path.trim_start_matches('/');
+        let rel = if archive_prefix.is_empty() {
+            trimmed
+        } else {
+            trimmed.strip_prefix(archive_prefix)?.strip_prefix('/')?
+        };
+        let (epoch_dir, file) = rel.split_once('/')?;
+        if file.contains('/') {
+            return None;
+        }
+        let epoch = epoch_dir.strip_prefix("epoch-")?.parse::<u64>().ok()?;
+        // Option B keeps large block/signature payloads on the primary archive backend
+        // and mirrors only the small deduplicated index, registry, and marker files.
+        if file == ARCHIVE_V2_BLOCKS_FILE
+            || file == blockzilla_archive_v2::ARCHIVE_V2_SIGNATURES_FILE
+            || file == ARCHIVE_V2_BLOCK_ACCESS_FILE
+        {
+            return None;
+        }
+        if self.epoch_present.borrow().get(&epoch) == Some(&false)
+            || self.absent_paths.borrow().contains(path)
+        {
+            return None;
+        }
+        let is_anchor = file == blockzilla_archive_v2::ARCHIVE_V2_BLOCK_INDEX_FILE
+            || file == crate::slot_index::SLOT_INDEX_FILE;
+        let mirror_key = if self.prefix.is_empty() {
+            format!("epoch-{epoch}/{file}")
+        } else {
+            format!("{}/epoch-{epoch}/{file}", self.prefix)
+        };
+        Some((epoch, mirror_key, is_anchor))
+    }
 }
 
 #[derive(Clone)]
@@ -6213,6 +6295,13 @@ impl WorkerSource {
         };
         let native_reader = native_reader::Config::from_env(env, &archive_prefix)?;
         let foundation_lookup = foundation_first::Config::from_env(env, &archive_prefix)?;
+        let index_mirror = IndexMirror::from_env(env, &archive_prefix)?.filter(|mirror| {
+            !matches!(
+                &backend,
+                ArchiveBackend::R2 { binding, .. }
+                    if binding == &mirror.binding && mirror.prefix == archive_prefix
+            )
+        });
         Ok(Self {
             archive_prefix,
             backend,
@@ -6235,11 +6324,18 @@ impl WorkerSource {
             slot_bundle: bundle_object::Config::from_env(env)?,
             foundation_lookup,
             foundation_prepared: Rc::new(RefCell::new(None)),
+            index_mirror,
         })
     }
 
-    fn is_s3(&self) -> bool {
-        matches!(self.backend, ArchiveBackend::S3(_))
+    fn is_r2_backed_path(&self, path: &str) -> bool {
+        match &self.backend {
+            ArchiveBackend::R2 { .. } => true,
+            ArchiveBackend::S3(_) => self
+                .index_mirror
+                .as_ref()
+                .is_some_and(|mirror| mirror.present_paths.borrow().contains(path)),
+        }
     }
 
     fn billable_backend_reads(&self) -> u8 {
@@ -6452,6 +6548,35 @@ impl WorkerSource {
         }
         let started = now_ms();
         let file = path.rsplit('/').next().unwrap_or(path);
+        if let Some(mirror) = &self.index_mirror
+            && let Some((_, mirror_key, _)) = mirror.resolve_target(&self.archive_prefix, path)
+        {
+            self.backend_read.mark();
+            self.storage_metrics.attempt_head(StorageBackend::R2);
+            let object = mirror
+                .bucket
+                .head(&mirror_key)
+                .await
+                .map_err(|err| format!("R2 index mirror HEAD {mirror_key}: {err}"))?;
+            self.storage_metrics
+                .complete_head(StorageBackend::R2, object.is_some());
+            let status = if object.is_some() { 200 } else { 404 };
+            self.record_elapsed("r2_mirror_head", started, 0, file, Some(status));
+            if let Some(object) = object {
+                let size = object.size();
+                mirror.present_paths.borrow_mut().insert(path.to_string());
+                if let Some(key) = &key {
+                    self.cache_bytes(key.clone(), &size.to_le_bytes());
+                }
+                self.object_sizes
+                    .borrow_mut()
+                    .insert(path.to_string(), size);
+                return Ok(Some(size));
+            }
+            mirror.absent_paths.borrow_mut().insert(path.to_string());
+            // Fall through to the primary archive backend when this file is absent in the mirror.
+        }
+        let started = now_ms();
         self.backend_read.mark();
         let size = match &self.backend {
             ArchiveBackend::R2 { bucket, .. } => {
@@ -6515,6 +6640,56 @@ impl WorkerSource {
     ) -> std::result::Result<Option<(u64, Vec<u8>)>, String> {
         if max_len == 0 || max_len > 4096 {
             return Err("invalid schema marker read bound".to_string());
+        }
+        if let Some(mirror) = &self.index_mirror
+            && let Some((epoch, mirror_key, _)) = mirror.resolve_target(&self.archive_prefix, path)
+        {
+            let started = now_ms();
+            let detail = range_fetch_detail(path, 0, max_len);
+            self.backend_read.mark();
+            self.storage_metrics.attempt_get(StorageBackend::R2);
+            let object = mirror
+                .bucket
+                .get(&mirror_key)
+                .range(R2Range::OffsetWithLength {
+                    offset: 0,
+                    length: max_len as u64,
+                })
+                .execute()
+                .await
+                .map_err(|err| format!("R2 index mirror GET {mirror_key} {detail}: {err}"))?;
+            if let Some(object) = object {
+                mirror.present_paths.borrow_mut().insert(path.to_string());
+                let total = object.size();
+                self.remember_object_size(path, total);
+                let bytes = match object.body() {
+                    Some(body) => body.bytes().await.map_err(|err| {
+                        format!(
+                            "read R2 index mirror GET {mirror_key} via {}: {err}",
+                            mirror.binding
+                        )
+                    })?,
+                    None => Vec::new(),
+                };
+                self.storage_metrics
+                    .complete_get(StorageBackend::R2, bytes.len(), true);
+                self.record_elapsed(
+                    "r2_index_mirror",
+                    started,
+                    bytes.len() as u64,
+                    detail,
+                    Some(206),
+                );
+                return Ok(Some((total, bytes)));
+            }
+            self.storage_metrics
+                .complete_get(StorageBackend::R2, 0, false);
+            self.record_elapsed("r2_index_mirror", started, 0, detail, Some(404));
+            mirror.absent_paths.borrow_mut().insert(path.to_string());
+            if epoch > 2 {
+                return Ok(None);
+            }
+            // Epochs 0..2 require an explicit message-schema marker; fall back to S3 if absent in R2.
         }
         let started = now_ms();
         let detail = range_fetch_detail(path, 0, max_len);
@@ -6646,12 +6821,96 @@ impl WorkerSource {
         offset: u64,
         len: usize,
     ) -> std::result::Result<Vec<u8>, String> {
+        if let Some(mirror) = &self.index_mirror
+            && let Some((epoch, mirror_key, is_anchor)) =
+                mirror.resolve_target(&self.archive_prefix, path)
+        {
+            if let Some(bytes) = self
+                .try_get_r2_mirror_range(mirror, epoch, &mirror_key, is_anchor, path, offset, len)
+                .await?
+            {
+                return Ok(bytes);
+            }
+        }
         match &self.backend {
             ArchiveBackend::R2 { bucket, binding } => {
                 self.get_r2_range(bucket, binding, path, offset, len).await
             }
             ArchiveBackend::S3(source) => self.get_s3_range(source, path, offset, len).await,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_get_r2_mirror_range(
+        &self,
+        mirror: &IndexMirror,
+        epoch: u64,
+        mirror_key: &str,
+        is_anchor: bool,
+        path: &str,
+        offset: u64,
+        len: usize,
+    ) -> std::result::Result<Option<Vec<u8>>, String> {
+        ensure_js_safe_range(offset, len)?;
+        let started = now_ms();
+        let detail = range_fetch_detail(path, offset, len);
+        self.backend_read.mark();
+        self.storage_metrics.attempt_get(StorageBackend::R2);
+        let object = mirror
+            .bucket
+            .get(mirror_key)
+            .range(R2Range::OffsetWithLength {
+                offset,
+                length: len as u64,
+            })
+            .execute()
+            .await
+            .map_err(|err| {
+                format!(
+                    "R2 index mirror GET {mirror_key} via {} {detail}: {err}",
+                    mirror.binding
+                )
+            })?;
+        let Some(object) = object else {
+            self.storage_metrics
+                .complete_get(StorageBackend::R2, 0, false);
+            self.record_elapsed("r2_index_mirror", started, 0, detail, Some(404));
+            mirror.absent_paths.borrow_mut().insert(path.to_string());
+            if is_anchor {
+                mirror.epoch_present.borrow_mut().insert(epoch, false);
+            }
+            return Ok(None);
+        };
+        if is_anchor {
+            mirror.epoch_present.borrow_mut().insert(epoch, true);
+        }
+        mirror.present_paths.borrow_mut().insert(path.to_string());
+        self.remember_object_size(path, object.size());
+        let Some(body) = object.body() else {
+            self.storage_metrics
+                .complete_get(StorageBackend::R2, 0, false);
+            self.record_elapsed("r2_index_mirror", started, 0, detail, None);
+            return Err(format!(
+                "R2 index mirror GET {mirror_key} via {} returned metadata without a body",
+                mirror.binding
+            ));
+        };
+        let bytes = body.bytes().await.map_err(|err| {
+            format!(
+                "read R2 index mirror GET {mirror_key} via {}: {err}",
+                mirror.binding
+            )
+        })?;
+        self.storage_metrics
+            .complete_get(StorageBackend::R2, bytes.len(), bytes.len() == len);
+        self.record_elapsed(
+            "r2_index_mirror",
+            started,
+            bytes.len() as u64,
+            detail,
+            Some(206),
+        );
+        Ok(Some(bytes))
     }
 
     async fn get_r2_range(

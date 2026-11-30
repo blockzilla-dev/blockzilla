@@ -17,6 +17,7 @@ use blockzilla_compact::{
     OwnedCompactRecentBlockhash,
 };
 use blockzilla_get_block::{
+    range_resolver::{RangePlanConfig, plan_ranges},
     slot_references::{
         TailSchema, collect, collect_borrowed, resolve_with_scratch, validate_resolution,
     },
@@ -588,6 +589,33 @@ fn main() {
         after_plan.total_range_bytes as f64 / 1024.0,
         median_us(plan_samples),
     );
+    let mut r2_dp_ids = fixture.worker_scattered_pubkey_ids.clone();
+    r2_dp_ids.sort_unstable();
+    r2_dp_ids.dedup();
+    let r2_dp_plan =
+        plan_ranges::<32>(&r2_dp_ids, records_total, RangePlanConfig::R2_RANGE).unwrap();
+    let r2_dp_bytes: u64 = r2_dp_plan
+        .iter()
+        .map(|r| r.byte_len::<32>().unwrap() as u64)
+        .sum();
+    let mut r2_dp_samples = Vec::with_capacity(200);
+    for _ in 0..200 {
+        let mut ids = fixture.worker_scattered_pubkey_ids.clone();
+        let t0 = Instant::now();
+        ids.sort_unstable();
+        ids.dedup();
+        let res =
+            plan_ranges::<32>(black_box(&ids), records_total, RangePlanConfig::R2_RANGE).unwrap();
+        black_box(res);
+        r2_dp_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+    println!(
+        "| R2 exact O(K) DP `range_resolver` (Option B: 64 KiB / 1 MiB) | 32 B | {} | **0** | **{}** | {:.1} KiB | {:.1} µs |",
+        r2_dp_ids.len(),
+        r2_dp_plan.len(),
+        r2_dp_bytes as f64 / 1024.0,
+        median_us(r2_dp_samples),
+    );
     let s3_plan =
         plan_registry_ranges_32_s3(&fixture.worker_scattered_pubkey_ids, records_total).unwrap();
     let mut s3_plan_samples = Vec::with_capacity(200);
@@ -602,8 +630,7 @@ fn main() {
         s3_plan_samples.push(t0.elapsed().as_secs_f64() * 1e6);
     }
     println!(
-        "| S3 smallest-gap-first 512 KiB / 2 MiB (Round 2) | {} B | {} | **{}** | **{}** | {:.1} KiB | {:.1} µs |\n",
-        s3_plan.page_bytes,
+        "| S3 exact O(K) DP `range_resolver` (fallback: 512 KiB / 2 MiB) | 32 B | {} | **{}** | **{}** | {:.1} KiB | {:.1} µs |\n",
         s3_plan.page_count,
         s3_plan.edge_cache_probes,
         s3_plan.range_count,
