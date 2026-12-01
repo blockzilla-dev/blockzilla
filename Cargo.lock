@@ -213,6 +213,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake3"
+version = "1.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64c0e36294adc8db531500e3f2b8ec75c4af9177271e9c6d33f93609d56e57cd"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -226,6 +239,7 @@ name = "blockzilla"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "blockzilla-archive-v2",
  "blockzilla-compact",
  "blockzilla-compact-v2-reader",
@@ -361,8 +375,9 @@ dependencies = [
 name = "blockzilla-dump-examples"
 version = "0.3.0"
 dependencies = [
- "anyhow",
- "blockzilla",
+ "blockzilla-compact-v2-reader",
+ "five8",
+ "serde_json",
 ]
 
 [[package]]
@@ -701,6 +716,15 @@ name = "const-oid"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "core-foundation"

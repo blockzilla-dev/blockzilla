@@ -1742,4 +1742,28 @@ impl HttpJsonClient {
         let bytes = response.read_bounded_to_vec(max_response_bytes)?;
         Ok((status, bytes))
     }
+
+    /// Send an HTTP/1.1 request to `request_target` over the pooled origin
+    /// transport with optional `Authorization` and extra headers, returning
+    /// `(status_code, response_body)` capped at `max_response_bytes`.
+    pub fn send_bounded(
+        &self,
+        method: &str,
+        request_target: &str,
+        authorization: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        max_response_bytes: usize,
+    ) -> SourceResult<(u16, Vec<u8>)> {
+        let mut response = self.transport.send_request(
+            method,
+            request_target,
+            authorization,
+            extra_headers,
+            body,
+        )?;
+        let status = response.head.status;
+        let bytes = response.read_bounded_to_vec(max_response_bytes)?;
+        Ok((status, bytes))
+    }
 }

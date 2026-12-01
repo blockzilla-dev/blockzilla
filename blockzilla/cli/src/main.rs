@@ -11,6 +11,7 @@ mod compare_sdk_rpc;
 mod first_seen_finalization;
 mod progress;
 mod stream;
+mod superbank;
 mod token_dump;
 use progress::{ProgressTracker, file_nonempty};
 
@@ -42,6 +43,9 @@ enum Commands {
     WalletDump(blockzilla::archive_dump::Args),
     /// Export recorded outer and inner calls of one program.
     ProgramDump(blockzilla::archive_dump::Args),
+    /// Ingest or benchmark Superbank ClickHouse `RowBinary` tables from an archive epoch.
+    #[command(visible_alias = "superbank-dump")]
+    SuperbankIngest(superbank::SuperbankArgs),
     /// Show the admitted identity and range of an archive epoch.
     Inspect {
         #[command(flatten)]
@@ -73,6 +77,7 @@ fn main() -> Result<()> {
         Commands::ProgramDump(args) => {
             blockzilla::archive_dump::execute(blockzilla::archive_dump::Kind::Program, args)
         }
+        Commands::SuperbankIngest(args) => superbank::run(args),
         Commands::Inspect { source } => {
             let archive = stream::open(&source)?;
             println!("{}", serde_json::to_string_pretty(archive.identity())?);
