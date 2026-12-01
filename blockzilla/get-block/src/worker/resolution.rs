@@ -1681,8 +1681,9 @@ async fn handle_authenticated_index(
     let mut source = match WorkerSource::from_env(&env, profile.clone()) {
         Ok(source) => source,
         Err(err) => {
+            console_error!("resolution worker configuration error: {err}");
             return finish_metered_response(
-                json_error(500, "config_error", &err)?,
+                json_error(500, "config_error", "Service configuration error")?,
                 &key,
                 &metrics,
                 MeteredRequest::new(
@@ -1717,7 +1718,13 @@ async fn handle_authenticated_index(
     } else {
         match index_response(&source, slot).await {
             Ok(response) => (response, "ok"),
-            Err(err) => (json_error(502, "resolution_error", &err)?, "backend_error"),
+            Err(err) => {
+                console_error!("resolution index route failed for slot {slot}: {err}");
+                (
+                    json_error(502, "resolution_error", "Upstream block resolution failed")?,
+                    "backend_error",
+                )
+            }
         }
     };
     let cached = if outcome == "ok" {
