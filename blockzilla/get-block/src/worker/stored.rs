@@ -525,9 +525,19 @@ async fn find_index_row(
     let path = epoch_file(&source.archive_prefix, epoch, ARCHIVE_V2_BLOCK_INDEX_FILE);
     let header_bytes = source
         .get_cached_range(&path, 0, ARCHIVE_V2_HOT_INDEX_HEADER_LEN)
-        .await?;
+        .await
+        .map_err(|err| {
+            if is_missing_primary_object_error(&err, &path) {
+                archive_epoch_not_found_error(epoch, &err)
+            } else {
+                err
+            }
+        })?;
     let Some(size) = source.object_size(&path).await? else {
-        return Err(format!("archive epoch {epoch} is unavailable"));
+        return Err(archive_epoch_not_found_error(
+            epoch,
+            &format!("archive epoch {epoch} is unavailable"),
+        ));
     };
     let header = parse_index_header(&header_bytes, size)?;
     let candidates = crate::slot_lookup::ordinal_window(
@@ -582,7 +592,14 @@ async fn find_dense_row(
     let path = epoch_file(&source.archive_prefix, epoch, slot_index::SLOT_INDEX_FILE);
     let bytes = source
         .get_cached_range(&path, 0, slot_index::SLOT_INDEX_HEADER_LEN)
-        .await?;
+        .await
+        .map_err(|err| {
+            if is_missing_primary_object_error(&err, &path) {
+                archive_epoch_not_found_error(epoch, &err)
+            } else {
+                err
+            }
+        })?;
     let header = slot_index::parse_header(&bytes)?;
     if source.object_size(&path).await? != Some(header.file_len()?) {
         return Err("slot-index object length differs from its header geometry".to_string());
