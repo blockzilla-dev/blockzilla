@@ -1,0 +1,94 @@
+# `blockzilla-finalized-ledger`
+
+`blockzilla-finalized-ledger` drains finalized blocks from a running Agave
+validator into immutable finalized chunks, publishes those chunks for current-epoch
+`getBlock`, purges old Blockstore slots safely behind a tail, and compacts complete
+epochs into Compact V2 without a full-epoch raw RocksDB ledger on NVMe.
+
+It has no `solana-ledger` or `rocksdb` dependency.
+
+## Commands
+
+### 1. `drain-chunks`
+
+Polls Agave's live native bridge Unix socket (`GetLedgerStatus`), waits until
+`max_root >= chunk_end + 8` (Alpenglow skip/notarization footer distance), seals
+each `epoch-N/chunk-<start>-<end>/` directory atomically, and optionally:
+
+1. Uploads all 5 chunk files (`chunk.bundles.bin`, `chunk.index.bin`,
+   `chunk.extras.zst`, `chunk.counts.zst`, and `chunk.manifest.json` last) to
+   Cloudflare R2 with size, SHA-256 metadata, and ETag verification.
+2. Registers the verified chunk in the shared SQLite catalog (`chunk_catalog.sqlite`)
+   queried read-only by `get-block/resolver`.
+3. Evicts local bulk payloads (`chunk.bundles.bin`, `chunk.extras.zst`,
+   `chunk.counts.zst`) after R2 upload and catalog commit, keeping `chunk.index.bin`
+   and `chunk.manifest.json`.
+4. Sends `blockstorePurge` over `<ledger>/admin.rpc` behind `--purge-safety-tail`
+   (minimum 300 slots, default 512 slots). Pair the validator with
+   `--rocksdb-periodic-compaction-seconds 1800` so `TransactionStatus` SST files
+   reclaim space promptly after each purge.
+
+```sh
+blockzilla-finalized-ledger drain-chunks \
+  --native-socket /run/agave/native-bridge.sock \
+  --source-json /etc/blockzilla/source.json \
+  --output-dir /var/lib/blockzilla/finalized-chunks \
+  --chunk-slots 4096 \
+  --upload-r2 \
+  --catalog-db /var/lib/blockzilla/chunk_catalog.sqlite \
+  --catalog-generation mainnet-chunks-v1 \
+  --evict-local-payloads \
+  --purge-ledger /var/lib/agave/ledger \
+  --purge-safety-tail 512 \
+  --gap-fallback-policy wait-for-car
+```
+
+### Restart Gap Recovery, Fallbacks, and Telegram Alerts
+
+When the validator restarts from a newer snapshot (`status.lowest_slot` jumps ahead
+of the last sealed slot), `drain-chunks` starts live draining immediately at
+`status.lowest_slot` and runs restart-gap recovery in a parallel background task:
+
+1. Calls Agave's `admin.rpc` `startHistoricalRecovery(gap_start, gap_end)` and
+   polls `historicalRecoveryStatus` (requires `--historical-recovery-ledger` on
+   `agave-validator` and `--admin-ledger` or `--purge-ledger` on `drain-chunks`).
+2. If Agave recovers the full gap chain and `--replay-command` is set, runs the
+   replay command with `BLOCKZILLA_GAP_START_SLOT`, `BLOCKZILLA_GAP_END_SLOT`,
+   `BLOCKZILLA_RECOVERY_LEDGER_DIR`, `BLOCKZILLA_PRESERVED_SNAPSHOT_SLOT`,
+   `BLOCKZILLA_OUTPUT_DIR`, and `BLOCKZILLA_CHUNK_SLOTS`, then verifies and
+   publishes the canonical chunks.
+3. If local rebuild does not complete for any reason, `drain-chunks` treats the
+   gap as a failure:
+   - Logs an `ERROR` line.
+   - Writes an atomic failure receipt to
+     `<output-dir>/epoch-<N>/gap-<start>-<end>.failed.json`.
+   - Sends a Telegram alert when `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are
+     set (bot token redacted on error logs; Telegram errors never stop draining).
+   - Runs the configured `--gap-fallback-policy`:
+     - `wait-for-car` (default): leaves the gap unsealed so `compact-epoch` fails
+       closed until canonical CAR fills it.
+     - `rpc-get-block` (with `--fallback-rpc-url <URL>`): backfills temporary
+       `getBlock` chunks from RPC `getBlock` tagged
+       `degraded_source = "rpc_only_no_alpenglow"`. Because RPC `getBlock` lacks
+       PoH, shredding, Alpenglow `consensus_block_id`, and `block_markers`,
+       `compact-epoch` refuses degraded RPC-only chunks until CAR replaces them.
+
+### 2. `compact-epoch`
+
+Compacts a complete epoch from local finalized chunks (`--source-dir`) or by
+streaming directly over HTTPS from Cloudflare R2 (`--from-r2`, constant memory,
+zero raw-ledger disk staging) into the 13 Compact V2 epoch files and optional
+`GETBLOCK-EPOCH-COVERAGE.json`.
+
+```sh
+blockzilla-finalized-ledger compact-epoch \
+  --epoch 900 \
+  --from-r2 \
+  --output-dir /var/lib/blockzilla/epochs/epoch-900 \
+  --zstd-level 3 \
+  --successor-json /var/lib/blockzilla/epoch-900-successor.json
+```
+
+Environment variables for R2 mode match `hivezilla-ledger-archive`:
+`R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT` (or `R2_S3_ENDPOINT`),
+`R2_BUCKET`, `R2_PREFIX`, and `R2_REGION` (`auto`).

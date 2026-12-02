@@ -1,0 +1,39 @@
+[package]
+name = "blockzilla-finalized-ledger"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+description = "Finalized ledger chunk drainer, R2 uploader, safe Blockstore purge driver, and streaming Compact V2 epoch compactor"
+
+[workspace]
+
+[[bin]]
+name = "blockzilla-finalized-ledger"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+base64 = "0.22.1"
+blockzilla-account-bridge-protocol = { path = "../../crates/blockzilla-account-bridge-protocol" }
+blockzilla-account-client = { path = "../../crates/blockzilla-account-client" }
+blockzilla-finalized-chunks = { path = "../../crates/blockzilla-finalized-chunks" }
+blockzilla-solana-wire = { path = "../../crates/blockzilla-solana-wire", default-features = false, features = ["protobuf"] }
+bs58 = "0.5.1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.6.6", features = ["derive", "env"] }
+hex = "0.4.3"
+prost = "0.14.4"
+reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "rustls"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.11.0"
+tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+url = "2.5.8"
+wincode = { version = "=0.6.1", features = ["derive"] }
+zstd = "0.14.0"
+
+[dev-dependencies]
+blockzilla-compact-v2-reader = { path = "../../crates/compact-v2/blockzilla-compact-v2-reader" }
+tempfile = "3.27.0"
