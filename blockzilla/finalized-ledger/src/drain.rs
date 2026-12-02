@@ -7,7 +7,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -24,13 +25,17 @@ use blockzilla_finalized_chunks::{
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 
 use crate::admin_rpc;
+use crate::notify::{self, TelegramConfig};
 use crate::r2::{R2Client, R2Settings};
 use crate::recovery::{GapRecoveryConfig, GapRecoveryOutcome, recover_restart_gap};
 
 pub const MIN_PURGE_SAFETY_TAIL: u64 = 300;
 pub const DEFAULT_PURGE_SAFETY_TAIL: u64 = 512;
+pub const DEFAULT_STALL_ALERT_SECS: u64 = 600;
+pub const DEFAULT_STALL_REPEAT_SECS: u64 = 1_800;
 
 #[derive(Clone, Debug)]
 pub struct CatalogOptions {
@@ -50,6 +55,10 @@ pub struct PurgeOptions {
 pub struct DrainConfig {
     pub native_socket: PathBuf,
     pub source: SourceIdentity,
+    /// Optional path to Agave's `.source.json` so continuous mode can reload a
+    /// refreshed `instance_id` after an in-place validator restart (while
+    /// strictly enforcing matching `genesis_hash` and `node_identity`).
+    pub source_json_path: Option<PathBuf>,
     pub client_timeout: Duration,
     pub output_dir: PathBuf,
     pub chunk_slots: u64,
@@ -62,6 +71,12 @@ pub struct DrainConfig {
     pub evict_local_payloads: bool,
     pub purge: Option<PurgeOptions>,
     pub gap_recovery: GapRecoveryConfig,
+    /// Alert Telegram if catchup / draining makes no progress for this long.
+    pub stall_alert_after: Option<Duration>,
+    /// Repeat interval for ongoing stall alerts.
+    pub stall_repeat_interval: Duration,
+    /// Optional cooperative shutdown flag (in addition to Ctrl-C).
+    pub shutdown: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -74,6 +89,8 @@ pub struct DrainSummary {
     pub highest_purged_slot: Option<u64>,
     pub gap_recovery_triggered: bool,
     pub gap_failure_receipts: Vec<PathBuf>,
+    pub stall_alerts_sent: u64,
+    pub stall_recoveries_sent: u64,
 }
 
 impl DrainConfig {
@@ -126,20 +143,114 @@ impl DrainConfig {
     }
 }
 
+struct StallTracker {
+    alert_after: Option<Duration>,
+    repeat_interval: Duration,
+    last_progress_at: Instant,
+    last_seen_max_root: Option<u64>,
+    stalled_since: Option<Instant>,
+    last_alert_at: Option<Instant>,
+    stall_alerts_sent: u64,
+    stall_recoveries_sent: u64,
+}
+
+impl StallTracker {
+    fn new(alert_after: Option<Duration>, repeat_interval: Duration) -> Self {
+        Self {
+            alert_after: alert_after.filter(|d| !d.is_zero()),
+            repeat_interval: repeat_interval.max(Duration::from_secs(1)),
+            last_progress_at: Instant::now(),
+            last_seen_max_root: None,
+            stalled_since: None,
+            last_alert_at: None,
+            stall_alerts_sent: 0,
+            stall_recoveries_sent: 0,
+        }
+    }
+
+    async fn record_progress(&mut self, max_root: u64, next_slot: Option<u64>, tg: &TelegramConfig) {
+        self.last_seen_max_root = Some(self.last_seen_max_root.map_or(max_root, |p| p.max(max_root)));
+        self.last_progress_at = Instant::now();
+        if let Some(since) = self.stalled_since.take() {
+            self.last_alert_at = None;
+            let downtime_secs = since.elapsed().as_secs();
+            eprintln!(
+                "catchup/drain RECOVERED after {downtime_secs}s (max_root={max_root}, next_slot={next_slot:?})"
+            );
+            if notify::send_alert(
+                tg,
+                format!(
+                    "✅ Blockzilla catchup/drain RECOVERED after {downtime_secs}s (max_root={max_root}, next_slot={next_slot:?})"
+                ),
+            )
+            .await
+            {
+                self.stall_recoveries_sent += 1;
+            }
+        }
+    }
+
+    async fn check_stall(&mut self, reason: &str, next_slot: Option<u64>, tg: &TelegramConfig) {
+        let Some(threshold) = self.alert_after else {
+            return;
+        };
+        let elapsed = self.last_progress_at.elapsed();
+        if elapsed < threshold {
+            return;
+        }
+        let should_send = self
+            .last_alert_at
+            .is_none_or(|prev| prev.elapsed() >= self.repeat_interval);
+        if !should_send {
+            return;
+        }
+        let now = Instant::now();
+        self.stalled_since.get_or_insert(now);
+        self.last_alert_at = Some(now);
+        let secs = elapsed.as_secs();
+        eprintln!(
+            "ERROR: catchup/drain STALLED for {secs}s: {reason} (next_slot={next_slot:?}, last_max_root={:?})",
+            self.last_seen_max_root
+        );
+        if notify::send_alert(
+            tg,
+            format!(
+                "🚨 Blockzilla catchup/drain STALLED for {secs}s: {reason} (next_slot={next_slot:?}, last_max_root={:?})",
+                self.last_seen_max_root
+            ),
+        )
+        .await
+        {
+            self.stall_alerts_sent += 1;
+        }
+    }
+}
+
 pub async fn run_drain(config: DrainConfig) -> Result<DrainSummary> {
+    let telegram = config.gap_recovery.telegram.clone();
+    match run_drain_inner(config).await {
+        Ok(summary) => Ok(summary),
+        Err(err) => {
+            eprintln!("ERROR: blockzilla-finalized-ledger drain-chunks FATAL error: {err:#}");
+            let _ = notify::send_alert(
+                &telegram,
+                format!("🚨 Blockzilla drain-chunks FATAL error: {err:#}"),
+            )
+            .await;
+            Err(err)
+        }
+    }
+}
+
+async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
     config.validate()?;
     fs::create_dir_all(&config.output_dir)
         .with_context(|| format!("create finalized output dir {}", config.output_dir.display()))?;
 
-    let client = AccountClient::new(
-        &config.native_socket,
-        config.source.clone(),
-        ClientOptions {
-            timeout: config.client_timeout,
-            ..ClientOptions::default()
-        },
-    )
-    .context("create native bridge client")?;
+    let pinned_genesis_hash = config.source.genesis_hash.clone();
+    let pinned_node_identity = config.source.node_identity.clone();
+    let mut current_source = config.source.clone();
+    let mut client = build_account_client(&config, &current_source)?;
 
     let r2_settings = config.r2.clone();
     if let Some(settings) = &r2_settings {
@@ -167,47 +278,95 @@ pub async fn run_drain(config: DrainConfig) -> Result<DrainSummary> {
         .transpose()
         .context("open chunk catalog")?;
 
-    let initial_status = client
-        .get_ledger_status()
-        .await
-        .context("query initial Agave ledger status")?;
-    let expected_slot =
-        determine_next_slot(&config, catalog_writer.as_ref(), initial_status.lowest_slot).await?;
-
+    let mut next_slot = determine_saved_next_slot(&config, catalog_writer.as_ref()).await?;
     let mut summary = DrainSummary::default();
-    let (mut next_slot, recovery_task) = if expected_slot < initial_status.lowest_slot {
-        let gap_start = expected_slot;
-        let gap_end = initial_status.lowest_slot - 1;
-        let mut recovery_cfg = config.gap_recovery.clone();
-        if recovery_cfg.admin_ledger_dir.is_none() {
-            recovery_cfg.admin_ledger_dir = config.purge.as_ref().map(|p| p.ledger_dir.clone());
-        }
-        let handle = tokio::spawn(recover_restart_gap(
-            gap_start,
-            gap_end,
-            config.output_dir.clone(),
-            config.chunk_slots,
-            config.zstd_level,
-            r2_settings.clone(),
-            catalog_writer.clone(),
-            config.evict_local_payloads,
-            recovery_cfg,
-        ));
-        summary.gap_recovery_triggered = true;
-        // Start live draining immediately at the fresh snapshot tip!
-        (initial_status.lowest_slot, Some(handle))
-    } else {
-        (expected_slot, None)
-    };
-
+    let mut recovery_tasks: Vec<JoinHandle<GapRecoveryOutcome>> = Vec::new();
+    let mut stall_tracker =
+        StallTracker::new(config.stall_alert_after, config.stall_repeat_interval);
     let mut last_purged: Option<u64> = None;
 
     loop {
-        let status = client
-            .get_ledger_status()
-            .await
-            .context("query Agave ledger status")?;
-        let end_slot = chunk_window_end(next_slot, config.chunk_slots)?;
+        reap_finished_recovery_tasks(&mut recovery_tasks, &mut summary).await;
+        if shutdown_requested(&config) {
+            break;
+        }
+
+        let status = match query_status_with_reload(
+            &config,
+            &pinned_genesis_hash,
+            &pinned_node_identity,
+            &mut current_source,
+            &mut client,
+        )
+        .await
+        {
+            Ok(status) => status,
+            Err(err) => {
+                if config.once {
+                    return Err(err).context("query Agave ledger status");
+                }
+                let reason = format!("validator native bridge error: {err:#}");
+                stall_tracker
+                    .check_stall(&reason, next_slot, &config.gap_recovery.telegram)
+                    .await;
+                if wait_poll_or_shutdown(&config).await {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let slot_cursor = match next_slot {
+            Some(slot) => slot,
+            None => {
+                next_slot = Some(status.lowest_slot);
+                status.lowest_slot
+            }
+        };
+
+        if stall_tracker
+            .last_seen_max_root
+            .is_none_or(|prev| status.max_root > prev)
+        {
+            stall_tracker
+                .record_progress(
+                    status.max_root,
+                    Some(slot_cursor),
+                    &config.gap_recovery.telegram,
+                )
+                .await;
+        }
+
+        // Detect restart/prune gaps BOTH on startup AND mid-run if Agave restarts
+        // from a newer snapshot while `drain-chunks` is already running!
+        let current_slot = if slot_cursor < status.lowest_slot {
+            let gap_start = slot_cursor;
+            let gap_end = status.lowest_slot - 1;
+            let mut recovery_cfg = config.gap_recovery.clone();
+            if recovery_cfg.admin_ledger_dir.is_none() {
+                recovery_cfg.admin_ledger_dir =
+                    config.purge.as_ref().map(|p| p.ledger_dir.clone());
+            }
+            let handle = tokio::spawn(recover_restart_gap(
+                gap_start,
+                gap_end,
+                config.output_dir.clone(),
+                config.chunk_slots,
+                config.zstd_level,
+                r2_settings.clone(),
+                catalog_writer.clone(),
+                config.evict_local_payloads,
+                recovery_cfg,
+            ));
+            recovery_tasks.push(handle);
+            summary.gap_recovery_triggered = true;
+            next_slot = Some(status.lowest_slot);
+            status.lowest_slot
+        } else {
+            slot_cursor
+        };
+
+        let end_slot = chunk_window_end(current_slot, config.chunk_slots)?;
         let required_root = end_slot
             .checked_add(REWARD_SLOT_DISTANCE)
             .context("required root overflows u64")?;
@@ -216,21 +375,53 @@ pub async fn run_drain(config: DrainConfig) -> Result<DrainSummary> {
             if config.once {
                 break;
             }
-            tokio::select! {
-                _ = tokio::time::sleep(config.poll_interval) => continue,
-                _ = tokio::signal::ctrl_c() => break,
+            let reason = format!(
+                "max_root ({}) has not advanced past required_root ({required_root})",
+                status.max_root
+            );
+            stall_tracker
+                .check_stall(&reason, Some(current_slot), &config.gap_recovery.telegram)
+                .await;
+            if wait_poll_or_shutdown(&config).await {
+                break;
             }
+            continue;
         }
 
-        let sealed = seal_chunk_from_bridge(
+        let sealed = match seal_chunk_from_bridge(
             &client,
             &config.output_dir,
-            next_slot,
+            current_slot,
             end_slot,
             config.zstd_level,
         )
         .await
-        .with_context(|| format!("seal finalized chunk {next_slot}..={end_slot}"))?;
+        {
+            Ok(sealed) => sealed,
+            Err(err) => {
+                // In continuous mode, check whether Agave restarted mid-chunk (new
+                // instance_id or jumped lowest_slot) before treating the error as fatal.
+                if !config.once
+                    && let Ok(rechecked) = query_status_with_reload(
+                        &config,
+                        &pinned_genesis_hash,
+                        &pinned_node_identity,
+                        &mut current_source,
+                        &mut client,
+                    )
+                    .await
+                    && rechecked.lowest_slot > current_slot
+                {
+                    eprintln!(
+                        "WARN: validator jumped to lowest_slot={} mid-chunk ({current_slot}..={end_slot}): {err:#}; handing off to parallel gap recovery",
+                        rechecked.lowest_slot
+                    );
+                    continue;
+                }
+                return Err(err)
+                    .with_context(|| format!("seal finalized chunk {current_slot}..={end_slot}"));
+            }
+        };
 
         let (storage_mode, bundles_location, bundles_etag) = if let Some(settings) = &r2_settings {
             let settings_clone = settings.clone();
@@ -270,7 +461,7 @@ pub async fn run_drain(config: DrainConfig) -> Result<DrainSummary> {
                     &bundles_location,
                     bundles_etag.as_deref(),
                 )
-                .with_context(|| format!("register chunk {next_slot}..={end_slot} in catalog"))?;
+                .with_context(|| format!("register chunk {current_slot}..={end_slot} in catalog"))?;
         }
 
         if config.evict_local_payloads {
@@ -299,7 +490,7 @@ pub async fn run_drain(config: DrainConfig) -> Result<DrainSummary> {
         eprintln!(
             "sealed epoch-{} chunk {}..={} (blocks={}, skips={}, forks={}, mode={:?}, purged={:?})",
             sealed.manifest.epoch,
-            next_slot,
+            current_slot,
             end_slot,
             sealed.manifest.block_count,
             sealed.manifest.skip_count,
@@ -308,29 +499,125 @@ pub async fn run_drain(config: DrainConfig) -> Result<DrainSummary> {
             last_purged
         );
 
-        next_slot = end_slot.checked_add(1).context("next_slot overflow")?;
+        let advanced_slot = end_slot.checked_add(1).context("next_slot overflow")?;
+        next_slot = Some(advanced_slot);
+        stall_tracker
+            .record_progress(
+                status.max_root,
+                next_slot,
+                &config.gap_recovery.telegram,
+            )
+            .await;
     }
 
-    if let Some(handle) = recovery_task {
-        match handle.await {
-            Ok(GapRecoveryOutcome::FailedWithFallback { receipt_path, .. }) => {
-                summary.gap_failure_receipts.push(receipt_path);
-            }
-            Ok(GapRecoveryOutcome::LocallyRebuilt { .. }) => {}
-            Err(join_err) => {
-                eprintln!("ERROR: parallel gap recovery task panicked: {join_err}");
-            }
-        }
+    for handle in recovery_tasks {
+        record_recovery_outcome(handle.await, &mut summary);
     }
+    summary.stall_alerts_sent = stall_tracker.stall_alerts_sent;
+    summary.stall_recoveries_sent = stall_tracker.stall_recoveries_sent;
 
     Ok(summary)
 }
 
-async fn determine_next_slot(
+fn build_account_client(config: &DrainConfig, source: &SourceIdentity) -> Result<AccountClient> {
+    AccountClient::new(
+        &config.native_socket,
+        source.clone(),
+        ClientOptions {
+            timeout: config.client_timeout,
+            ..ClientOptions::default()
+        },
+    )
+    .context("create native bridge client")
+}
+
+async fn query_status_with_reload(
+    config: &DrainConfig,
+    pinned_genesis_hash: &str,
+    pinned_node_identity: &str,
+    current_source: &mut SourceIdentity,
+    client: &mut AccountClient,
+) -> Result<blockzilla_account_bridge_protocol::LedgerStatus> {
+    match client.get_ledger_status().await {
+        Ok(status) => Ok(status),
+        Err(first_err) => {
+            if let Some(source_path) = &config.source_json_path
+                && let Ok(raw) = fs::read(source_path)
+                && let Ok(reloaded) = serde_json::from_slice::<SourceIdentity>(&raw)
+                && reloaded != *current_source
+            {
+                ensure!(
+                    reloaded.genesis_hash == pinned_genesis_hash
+                        && reloaded.node_identity == pinned_node_identity,
+                    "refusing to follow source.json identity change (genesis/node_identity mismatch)"
+                );
+                eprintln!(
+                    "bridge source reloaded after validator restart: instance_id {} -> {}",
+                    current_source.instance_id, reloaded.instance_id
+                );
+                *client = build_account_client(config, &reloaded)?;
+                *current_source = reloaded;
+                return client
+                    .get_ledger_status()
+                    .await
+                    .map_err(|err| anyhow::anyhow!("{err}"));
+            }
+            Err(anyhow::anyhow!("{first_err}"))
+        }
+    }
+}
+
+fn shutdown_requested(config: &DrainConfig) -> bool {
+    config
+        .shutdown
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+async fn wait_poll_or_shutdown(config: &DrainConfig) -> bool {
+    if shutdown_requested(config) {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(config.poll_interval) => shutdown_requested(config),
+        _ = tokio::signal::ctrl_c() => true,
+    }
+}
+
+async fn reap_finished_recovery_tasks(
+    tasks: &mut Vec<JoinHandle<GapRecoveryOutcome>>,
+    summary: &mut DrainSummary,
+) {
+    let mut i = 0;
+    while i < tasks.len() {
+        if tasks[i].is_finished() {
+            let handle = tasks.swap_remove(i);
+            record_recovery_outcome(handle.await, summary);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn record_recovery_outcome(
+    result: std::result::Result<GapRecoveryOutcome, tokio::task::JoinError>,
+    summary: &mut DrainSummary,
+) {
+    match result {
+        Ok(GapRecoveryOutcome::FailedWithFallback { receipt_path, .. }) => {
+            summary.gap_failure_receipts.push(receipt_path);
+        }
+        Ok(GapRecoveryOutcome::LocallyRebuilt { .. }) => {}
+        Err(join_err) => {
+            eprintln!("ERROR: parallel gap recovery task panicked: {join_err}");
+        }
+    }
+}
+
+async fn determine_saved_next_slot(
     config: &DrainConfig,
     catalog: Option<&Arc<Mutex<ChunkCatalogWriter>>>,
-    fallback_lowest_slot: u64,
-) -> Result<u64> {
+) -> Result<Option<u64>> {
     let mut highest: Option<u64> = None;
     if let Some(cat_arc) = catalog {
         let cat = cat_arc.lock().await;
@@ -342,12 +629,9 @@ async fn determine_next_slot(
         highest = Some(highest.map_or(disk_slot, |h| h.max(disk_slot)));
     }
     if let Some(h) = highest {
-        return h.checked_add(1).context("resume slot overflow");
+        return Ok(Some(h.checked_add(1).context("resume slot overflow")?));
     }
-    if let Some(explicit) = config.start_slot {
-        return Ok(explicit);
-    }
-    Ok(fallback_lowest_slot)
+    Ok(config.start_slot)
 }
 
 fn highest_local_chunk_end(root: &Path) -> Result<Option<u64>> {

@@ -20,9 +20,10 @@ use blockzilla_finalized_chunks::{
     compact_epoch_from_chunks,
 };
 use blockzilla_finalized_ledger::drain::{
-    CatalogOptions, DEFAULT_PURGE_SAFETY_TAIL, DrainConfig, PurgeOptions, run_drain,
+    CatalogOptions, DEFAULT_PURGE_SAFETY_TAIL, DEFAULT_STALL_ALERT_SECS, DEFAULT_STALL_REPEAT_SECS,
+    DrainConfig, PurgeOptions, run_drain,
 };
-use blockzilla_finalized_ledger::notify::TelegramConfig;
+use blockzilla_finalized_ledger::notify::{self, TelegramConfig};
 use blockzilla_finalized_ledger::r2::{R2ChunkSource, R2Client, R2Settings};
 use blockzilla_finalized_ledger::recovery::{
     DEFAULT_FALLBACK_RPC_TIMEOUT, DEFAULT_GAP_RECOVERY_POLL_INTERVAL, DEFAULT_GAP_RECOVERY_TIMEOUT,
@@ -128,6 +129,12 @@ enum Command {
         /// Optional shell command invoked after Agave recovers gap shreds to replay from preserved snapshots and seal canonical chunks.
         #[arg(long)]
         replay_command: Option<String>,
+        /// Send a Telegram catchup/drain STALLED alert if no progress occurs for this many seconds (`0` disables).
+        #[arg(long, default_value_t = DEFAULT_STALL_ALERT_SECS)]
+        stall_alert_secs: u64,
+        /// Repeat interval in seconds for persistent stall alerts.
+        #[arg(long, default_value_t = DEFAULT_STALL_REPEAT_SECS)]
+        stall_repeat_secs: u64,
     },
     /// Compact an epoch (or slot range) into the 13 Compact V2 archive files from sealed chunks.
     CompactEpoch {
@@ -188,6 +195,8 @@ fn main() -> Result<()> {
             fallback_rpc_timeout_ms,
             gap_recovery_timeout_secs,
             replay_command,
+            stall_alert_secs,
+            stall_repeat_secs,
         } => {
             let source_raw = fs::read(&source_json)
                 .with_context(|| format!("read source identity {}", source_json.display()))?;
@@ -241,6 +250,7 @@ fn main() -> Result<()> {
             let summary = runtime.block_on(run_drain(DrainConfig {
                 native_socket,
                 source,
+                source_json_path: Some(source_json),
                 client_timeout: Duration::from_millis(bridge_timeout_ms),
                 output_dir,
                 chunk_slots,
@@ -253,10 +263,14 @@ fn main() -> Result<()> {
                 evict_local_payloads,
                 purge,
                 gap_recovery,
+                stall_alert_after: (stall_alert_secs > 0)
+                    .then(|| Duration::from_secs(stall_alert_secs)),
+                stall_repeat_interval: Duration::from_secs(stall_repeat_secs.max(1)),
+                shutdown: None,
             }))?;
 
             eprintln!(
-                "drain complete: chunks={}, blocks={}, skips={}, forks={}, highest_sealed={:?}, highest_purged={:?}, gap_recovery_triggered={}, gap_failure_receipts={}",
+                "drain complete: chunks={}, blocks={}, skips={}, forks={}, highest_sealed={:?}, highest_purged={:?}, gap_recovery_triggered={}, gap_failure_receipts={}, stall_alerts={}, stall_recoveries={}",
                 summary.chunks_sealed,
                 summary.blocks_sealed,
                 summary.skips_sealed,
@@ -265,6 +279,8 @@ fn main() -> Result<()> {
                 summary.highest_purged_slot,
                 summary.gap_recovery_triggered,
                 summary.gap_failure_receipts.len(),
+                summary.stall_alerts_sent,
+                summary.stall_recoveries_sent,
             );
             Ok(())
         }
@@ -300,7 +316,7 @@ fn main() -> Result<()> {
                 _ => bail!("--start-slot and --end-slot must be provided together"),
             };
 
-            let report = if let Some(dir) = source_dir {
+            let compact_result = if let Some(dir) = source_dir {
                 let source = LocalChunkSource::new(dir);
                 match range {
                     Some((s, e)) => compact::compact_range_from_chunks(
@@ -311,14 +327,14 @@ fn main() -> Result<()> {
                         &output_dir,
                         zstd_level,
                         successor,
-                    )?,
+                    ),
                     None => compact_epoch_from_chunks(
                         &source,
                         epoch,
                         &output_dir,
                         zstd_level,
                         successor,
-                    )?,
+                    ),
                 }
             } else {
                 let settings = R2Settings::from_env(r2_prefix)?;
@@ -333,14 +349,25 @@ fn main() -> Result<()> {
                         &output_dir,
                         zstd_level,
                         successor,
-                    )?,
+                    ),
                     None => compact_epoch_from_chunks(
                         &source,
                         epoch,
                         &output_dir,
                         zstd_level,
                         successor,
-                    )?,
+                    ),
+                }
+            };
+            let report = match compact_result {
+                Ok(report) => report,
+                Err(err) => {
+                    let tg = TelegramConfig::from_env();
+                    let _ = notify::send_alert_sync(
+                        &tg,
+                        &format!("🚨 Blockzilla compact-epoch {epoch} FAILED: {err:#}"),
+                    );
+                    return Err(err);
                 }
             };
 

@@ -73,6 +73,25 @@ of the last sealed slot), `drain-chunks` starts live draining immediately at
        PoH, shredding, Alpenglow `consensus_block_id`, and `block_markers`,
        `compact-epoch` refuses degraded RPC-only chunks until CAR replaces them.
 
+### Catchup Stall Watchdog, Mid-Run Restarts, and Fatal Alerts
+
+In continuous mode (`drain-chunks` without `--once`):
+
+- **Mid-run validator restarts**: if `agave-validator` restarts while
+  `drain-chunks` is running, `drain-chunks` reloads `--source-json` when the
+  `instance_id` changes (strictly requiring identical `genesis_hash` and
+  `node_identity`), detects `next_slot < status.lowest_slot` in-loop, immediately
+  resumes live sealing at `status.lowest_slot`, and launches parallel gap
+  recovery + failure receipts + Telegram alerts for the skipped range.
+- **Catchup / drain stall watchdog**: if `--native-socket` stays unreachable or
+  `max_root` stops advancing for `--stall-alert-secs` (default `600` seconds;
+  `0` disables), `drain-chunks` sends a `🚨 Blockzilla catchup/drain STALLED`
+  Telegram alert (repeating every `--stall-repeat-secs`, default `1800`s) and
+  sends `✅ Blockzilla catchup/drain RECOVERED` once progress resumes.
+- **Fatal error alerts**: fatal `drain-chunks` errors (such as R2 upload or
+  `blockstorePurge` failures) and `compact-epoch` failures send a `🚨` Telegram
+  alert before exiting non-zero.
+
 ### 2. `compact-epoch`
 
 Compacts a complete epoch from local finalized chunks (`--source-dir`) or by

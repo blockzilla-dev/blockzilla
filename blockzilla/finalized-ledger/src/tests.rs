@@ -556,6 +556,7 @@ async fn end_to_end_drain_r2_catalog_evict_purge_and_streaming_compact() {
     let summary = run_drain(DrainConfig {
         native_socket: bridge_sock.clone(),
         source: source_identity(),
+        source_json_path: None,
         client_timeout: Duration::from_secs(5),
         output_dir: output_dir.clone(),
         chunk_slots: 4,
@@ -576,6 +577,9 @@ async fn end_to_end_drain_r2_catalog_evict_purge_and_streaming_compact() {
             rpc_timeout: Duration::from_secs(5),
         }),
         gap_recovery: GapRecoveryConfig::default(),
+        stall_alert_after: None,
+        stall_repeat_interval: Duration::from_secs(60),
+        shutdown: None,
     })
     .await
     .expect("run_drain end-to-end");
@@ -1005,6 +1009,7 @@ async fn restart_gap_drains_live_immediately_and_wait_for_car_writes_receipt_and
     let summary = run_drain(DrainConfig {
         native_socket: bridge_sock.clone(),
         source: source_identity(),
+        source_json_path: None,
         client_timeout: Duration::from_secs(5),
         output_dir: output_dir.clone(),
         chunk_slots: 4,
@@ -1031,6 +1036,9 @@ async fn restart_gap_drains_live_immediately_and_wait_for_car_writes_receipt_and
                 api_base_url: tg_server.url.clone(),
             },
         },
+        stall_alert_after: None,
+        stall_repeat_interval: Duration::from_secs(60),
+        shutdown: None,
     })
     .await
     .expect("run_drain with restart gap");
@@ -1244,6 +1252,7 @@ async fn restart_gap_rpc_fallback_seals_degraded_chunk_blocks_compaction_and_ale
     let summary = run_drain(DrainConfig {
         native_socket: bridge_sock.clone(),
         source: source_identity(),
+        source_json_path: None,
         client_timeout: Duration::from_secs(5),
         output_dir: output_dir.clone(),
         chunk_slots: 4,
@@ -1275,6 +1284,9 @@ async fn restart_gap_rpc_fallback_seals_degraded_chunk_blocks_compaction_and_ale
                 api_base_url: tg_server.url.clone(),
             },
         },
+        stall_alert_after: None,
+        stall_repeat_interval: Duration::from_secs(60),
+        shutdown: None,
     })
     .await
     .expect("run_drain with RPC fallback");
@@ -1369,4 +1381,445 @@ async fn restart_gap_rpc_fallback_seals_degraded_chunk_blocks_compaction_and_ale
 
     bridge_stop.store(true, Ordering::Relaxed);
     bridge_handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn catchup_stall_alerts_telegram_and_sends_recovery_when_max_root_advances() {
+    let root = tempfile::Builder::new()
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let bridge_sock = root.path().join("bridge.sock");
+    let output_dir = root.path().join("finalized-chunks");
+
+    let s0 = SLOTS_PER_EPOCH;
+    let bh_parent = [0x40; 32];
+    let bh0 = [0x41; 32];
+    let bh3 = [0x43; 32];
+    let envelopes = HashMap::from([
+        (s0, make_envelope(s0, s0 - 1, bh0, bh_parent, [0x10; 64], bh_parent)),
+        (s0 + 3, make_envelope(s0 + 3, s0, bh3, bh0, [0x13; 64], bh0)),
+    ]);
+
+    let shared_max_root = Arc::new(std::sync::atomic::AtomicU64::new(s0 + 2)); // below required_root (s0 + 11)
+    let max_root_server = shared_max_root.clone();
+    let bridge_stop = Arc::new(AtomicBool::new(false));
+    let bridge_stop_clone = bridge_stop.clone();
+    let listener = UnixListener::bind(&bridge_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let bridge_handle = thread::spawn(move || {
+        while !bridge_stop_clone.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let req = read_request(&mut stream).unwrap();
+                    let cur_max_root = max_root_server.load(Ordering::Relaxed);
+                    let data = match &req.operation {
+                        Operation::GetLedgerStatus => ResponseData::GetLedgerStatus {
+                            status: LedgerStatus {
+                                lowest_slot: s0,
+                                lowest_cleanup_slot: s0,
+                                max_root: cur_max_root,
+                                highest_slot: Some(cur_max_root + 2),
+                            },
+                        },
+                        Operation::GetSlotStates { start_slot, end_slot } => {
+                            let states = (*start_slot..=*end_slot)
+                                .map(|slot| {
+                                    if envelopes.contains_key(&slot) {
+                                        SlotStateCode::RootedFull
+                                    } else {
+                                        SlotStateCode::Absent
+                                    }
+                                })
+                                .collect();
+                            ResponseData::GetSlotStates {
+                                states: SlotStates {
+                                    start_slot: *start_slot,
+                                    end_slot: *end_slot,
+                                    states,
+                                },
+                            }
+                        }
+                        Operation::GetAncestorBlockhashes { .. } => {
+                            ResponseData::GetAncestorBlockhashes {
+                                ancestors: vec![SlotBlockhash {
+                                    slot: s0 - 1,
+                                    blockhash: encode_base58(&bh_parent, &mut []),
+                                }],
+                            }
+                        }
+                        Operation::InspectSlot {
+                            slot,
+                            include_markers,
+                        } => ResponseData::InspectSlot {
+                            inspection: SlotInspection {
+                                slot: *slot,
+                                state: if *include_markers {
+                                    SlotStateCode::RootedFull
+                                } else {
+                                    SlotStateCode::Absent
+                                },
+                                parent_slot: (*include_markers).then(|| *slot - 1),
+                                blockhash: (*include_markers).then(|| hash_b58(0x55)),
+                                chain_relation: (!*include_markers).then_some(
+                                    SlotChainRelation::JumpsOver { next_root: s0 + 3 },
+                                ),
+                                markers_base64: None,
+                            },
+                        },
+                        Operation::GetArchiveBlock { slot, .. } => ResponseData::GetArchiveBlock {
+                            block: envelopes.get(slot).cloned().expect("envelope"),
+                        },
+                        other => panic!("unexpected op {other:?}"),
+                    };
+                    let resp = Response::ok(&req, source_identity(), data);
+                    write_response(&mut stream, &resp).unwrap();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let tg_server = MockHttpJsonServer::start(|_path, _body| (200, "{\"ok\":true}".into()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_ctrl = shutdown.clone();
+    let tg_reqs_watch = tg_server.requests.clone();
+    let max_root_ctrl = shared_max_root.clone();
+
+    // Watch Telegram alerts: once STALLED fires, advance max_root so drainer seals and sends RECOVERED!
+    let controller = tokio::spawn(async move {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let count = tg_reqs_watch.lock().unwrap().len();
+            if count == 1 {
+                max_root_ctrl.store(s0 + 12, Ordering::Relaxed);
+            } else if count >= 2 {
+                // Wait briefly for chunk seal to finish, then stop cleanly.
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                shutdown_ctrl.store(true, Ordering::Relaxed);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        shutdown_ctrl.store(true, Ordering::Relaxed);
+    });
+
+    let summary = run_drain(DrainConfig {
+        native_socket: bridge_sock.clone(),
+        source: source_identity(),
+        source_json_path: None,
+        client_timeout: Duration::from_secs(5),
+        output_dir: output_dir.clone(),
+        chunk_slots: 4,
+        zstd_level: 1,
+        start_slot: Some(s0),
+        once: false,
+        poll_interval: Duration::from_millis(20),
+        r2: None,
+        catalog: None,
+        evict_local_payloads: false,
+        purge: None,
+        gap_recovery: GapRecoveryConfig {
+            telegram: TelegramConfig {
+                bot_token: "123:STALL".into(),
+                chat_id: "-1001".into(),
+                api_base_url: tg_server.url.clone(),
+            },
+            ..GapRecoveryConfig::default()
+        },
+        stall_alert_after: Some(Duration::from_millis(80)),
+        stall_repeat_interval: Duration::from_secs(30),
+        shutdown: Some(shutdown.clone()),
+    })
+    .await
+    .expect("run_drain stall recovery");
+    controller.await.unwrap();
+
+    assert_eq!(summary.chunks_sealed, 1);
+    assert_eq!(summary.stall_alerts_sent, 1);
+    assert_eq!(summary.stall_recoveries_sent, 1);
+
+    let tg_reqs = tg_server.requests.lock().unwrap();
+    assert!(tg_reqs.len() >= 2);
+    assert!(tg_reqs[0].1.contains("STALLED"), "req0: {}", tg_reqs[0].1);
+    assert!(tg_reqs[1].1.contains("RECOVERED"), "req1: {}", tg_reqs[1].1);
+
+    bridge_stop.store(true, Ordering::Relaxed);
+    bridge_handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn mid_run_validator_restart_reloads_source_and_triggers_parallel_gap_recovery() {
+    let root = tempfile::Builder::new()
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let bridge_sock = root.path().join("bridge.sock");
+    let source_json_path = root.path().join("accounts.source.json");
+    let output_dir = root.path().join("finalized-chunks");
+
+    let s0 = SLOTS_PER_EPOCH;
+    let bh_parent = [0x40; 32];
+    let bh0 = [0x41; 32];
+    let bh3 = [0x43; 32];
+    let bh7 = [0x47; 32];
+    let bh8 = [0x48; 32];
+    let bh11 = [0x4b; 32];
+
+    let initial_source = source_identity();
+    std::fs::write(
+        &source_json_path,
+        serde_json::to_vec(&initial_source).unwrap(),
+    )
+    .unwrap();
+
+    let restarted_source = SourceIdentity {
+        instance_id: "validator-instance-02-after-restart".into(),
+        ..initial_source.clone()
+    };
+
+    let envelopes = HashMap::from([
+        (s0, make_envelope(s0, s0 - 1, bh0, bh_parent, [0x20; 64], bh_parent)),
+        (s0 + 3, make_envelope(s0 + 3, s0, bh3, bh0, [0x23; 64], bh0)),
+        (s0 + 8, make_envelope(s0 + 8, s0 + 7, bh8, bh7, [0x28; 64], bh7)),
+        (s0 + 11, make_envelope(s0 + 11, s0 + 8, bh11, bh8, [0x2b; 64], bh8)),
+    ]);
+
+    // Shared validator state: switches to restarted instance + lowest_slot = s0 + 8 mid-run!
+    let restarted_flag = Arc::new(AtomicBool::new(false));
+    let restarted_srv = restarted_flag.clone();
+    let initial_src_srv = initial_source.clone();
+    let restarted_src_srv = restarted_source.clone();
+    let bridge_stop = Arc::new(AtomicBool::new(false));
+    let bridge_stop_clone = bridge_stop.clone();
+    let listener = UnixListener::bind(&bridge_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let bridge_handle = thread::spawn(move || {
+        while !bridge_stop_clone.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let req = read_request(&mut stream).unwrap();
+                    let is_restarted = restarted_srv.load(Ordering::Relaxed);
+                    let active_source = if is_restarted {
+                        restarted_src_srv.clone()
+                    } else {
+                        initial_src_srv.clone()
+                    };
+                    let data = match &req.operation {
+                        Operation::GetLedgerStatus => ResponseData::GetLedgerStatus {
+                            status: if is_restarted {
+                                LedgerStatus {
+                                    lowest_slot: s0 + 8, // jumped over [s0 + 4 ..= s0 + 7]!
+                                    lowest_cleanup_slot: s0 + 8,
+                                    max_root: s0 + 20,
+                                    highest_slot: Some(s0 + 22),
+                                }
+                            } else {
+                                LedgerStatus {
+                                    lowest_slot: s0,
+                                    lowest_cleanup_slot: s0,
+                                    max_root: s0 + 11, // allows sealing chunk [s0 ..= s0 + 3] only
+                                    highest_slot: Some(s0 + 12),
+                                }
+                            },
+                        },
+                        Operation::GetSlotStates { start_slot, end_slot } => {
+                            let states = (*start_slot..=*end_slot)
+                                .map(|slot| {
+                                    if envelopes.contains_key(&slot) {
+                                        SlotStateCode::RootedFull
+                                    } else {
+                                        SlotStateCode::Absent
+                                    }
+                                })
+                                .collect();
+                            ResponseData::GetSlotStates {
+                                states: SlotStates {
+                                    start_slot: *start_slot,
+                                    end_slot: *end_slot,
+                                    states,
+                                },
+                            }
+                        }
+                        Operation::GetAncestorBlockhashes { .. } => {
+                            ResponseData::GetAncestorBlockhashes {
+                                ancestors: vec![SlotBlockhash {
+                                    slot: s0 - 1,
+                                    blockhash: encode_base58(&bh_parent, &mut []),
+                                }],
+                            }
+                        }
+                        Operation::InspectSlot {
+                            slot,
+                            include_markers,
+                        } => {
+                            let next_root = if *slot < s0 + 3 { s0 + 3 } else { s0 + 11 };
+                            ResponseData::InspectSlot {
+                                inspection: SlotInspection {
+                                    slot: *slot,
+                                    state: if *include_markers {
+                                        SlotStateCode::RootedFull
+                                    } else {
+                                        SlotStateCode::Absent
+                                    },
+                                    parent_slot: (*include_markers).then(|| *slot - 1),
+                                    blockhash: (*include_markers).then(|| hash_b58(0x55)),
+                                    chain_relation: (!*include_markers)
+                                        .then_some(SlotChainRelation::JumpsOver { next_root }),
+                                    markers_base64: None,
+                                },
+                            }
+                        }
+                        Operation::GetArchiveBlock { slot, .. } => ResponseData::GetArchiveBlock {
+                            block: envelopes.get(slot).cloned().expect("envelope"),
+                        },
+                        other => panic!("unexpected op {other:?}"),
+                    };
+                    let resp = Response::ok(&req, active_source, data);
+                    write_response(&mut stream, &resp).unwrap();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let tg_server = MockHttpJsonServer::start(|_path, _body| (200, "{\"ok\":true}".into()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_ctrl = shutdown.clone();
+    let restarted_ctrl = restarted_flag.clone();
+    let out_watch = output_dir.clone();
+    let src_path_ctrl = source_json_path.clone();
+    let restarted_src_ctrl = restarted_source.clone();
+
+    let controller = tokio::spawn(async move {
+        let c1 = out_watch
+            .join("epoch-1")
+            .join(chunk_dir_name(s0, s0 + 3))
+            .join(CHUNK_MANIFEST_FILE);
+        let c3 = out_watch
+            .join("epoch-1")
+            .join(chunk_dir_name(s0 + 8, s0 + 11))
+            .join(CHUNK_MANIFEST_FILE);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut flipped = false;
+        while std::time::Instant::now() < deadline {
+            if !flipped && c1.is_file() {
+                // Simulate live validator restart: update accounts.source.json + flip server!
+                std::fs::write(
+                    &src_path_ctrl,
+                    serde_json::to_vec(&restarted_src_ctrl).unwrap(),
+                )
+                .unwrap();
+                restarted_ctrl.store(true, Ordering::Relaxed);
+                flipped = true;
+            }
+            if flipped && c3.is_file() {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                shutdown_ctrl.store(true, Ordering::Relaxed);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        shutdown_ctrl.store(true, Ordering::Relaxed);
+    });
+
+    let summary = run_drain(DrainConfig {
+        native_socket: bridge_sock.clone(),
+        source: initial_source,
+        source_json_path: Some(source_json_path),
+        client_timeout: Duration::from_secs(5),
+        output_dir: output_dir.clone(),
+        chunk_slots: 4,
+        zstd_level: 1,
+        start_slot: Some(s0),
+        once: false,
+        poll_interval: Duration::from_millis(20),
+        r2: None,
+        catalog: None,
+        evict_local_payloads: false,
+        purge: None,
+        gap_recovery: GapRecoveryConfig {
+            admin_ledger_dir: None,
+            fallback_policy: GapFallbackPolicy::WaitForCar,
+            telegram: TelegramConfig {
+                bot_token: "123:RESTART".into(),
+                chat_id: "-1002".into(),
+                api_base_url: tg_server.url.clone(),
+            },
+            ..GapRecoveryConfig::default()
+        },
+        stall_alert_after: None,
+        stall_repeat_interval: Duration::from_secs(60),
+        shutdown: Some(shutdown.clone()),
+    })
+    .await
+    .expect("run_drain survived mid-run restart");
+    controller.await.unwrap();
+
+    // Sealed BOTH pre-restart [s0..=s0+3] AND post-restart [s0+8..=s0+11], and logged gap [s0+4..=s0+7]!
+    assert_eq!(summary.chunks_sealed, 2);
+    assert_eq!(summary.highest_sealed_slot, Some(s0 + 11));
+    assert!(summary.gap_recovery_triggered);
+    assert_eq!(summary.gap_failure_receipts.len(), 1);
+    let receipt: GapFailureReceipt =
+        serde_json::from_slice(&std::fs::read(&summary.gap_failure_receipts[0]).unwrap()).unwrap();
+    assert_eq!(receipt.gap_start_slot, s0 + 4);
+    assert_eq!(receipt.gap_end_slot, s0 + 7);
+    assert!(receipt.telegram_notified);
+
+    let tg_reqs = tg_server.requests.lock().unwrap();
+    assert_eq!(tg_reqs.len(), 1);
+    assert!(tg_reqs[0].1.contains("FAILED"));
+    assert!(tg_reqs[0].1.contains(&format!("{}..={}", s0 + 4, s0 + 7)));
+
+    bridge_stop.store(true, Ordering::Relaxed);
+    bridge_handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn fatal_drain_error_sends_telegram_alert_before_exiting() {
+    let root = tempfile::tempdir().unwrap();
+    let tg_server = MockHttpJsonServer::start(|_path, _body| (200, "{\"ok\":true}".into()));
+
+    let err = run_drain(DrainConfig {
+        native_socket: root.path().join("does-not-exist.sock"),
+        source: source_identity(),
+        source_json_path: None,
+        client_timeout: Duration::from_secs(2),
+        output_dir: root.path().join("out"),
+        chunk_slots: 4,
+        zstd_level: 1,
+        start_slot: Some(SLOTS_PER_EPOCH),
+        once: true,
+        poll_interval: Duration::from_millis(20),
+        r2: None,
+        catalog: None,
+        evict_local_payloads: false,
+        purge: None,
+        gap_recovery: GapRecoveryConfig {
+            telegram: TelegramConfig {
+                bot_token: "123:FATAL".into(),
+                chat_id: "-1003".into(),
+                api_base_url: tg_server.url.clone(),
+            },
+            ..GapRecoveryConfig::default()
+        },
+        stall_alert_after: None,
+        stall_repeat_interval: Duration::from_secs(60),
+        shutdown: None,
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("query Agave ledger status"));
+
+    let tg_reqs = tg_server.requests.lock().unwrap();
+    assert_eq!(tg_reqs.len(), 1);
+    assert!(tg_reqs[0].1.contains("FATAL"), "req: {}", tg_reqs[0].1);
 }

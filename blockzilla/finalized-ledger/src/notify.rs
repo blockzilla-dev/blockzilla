@@ -80,6 +80,26 @@ pub async fn send_alert(config: &TelegramConfig, text: String) -> bool {
     }
 }
 
+/// Send a Telegram alert synchronously (for non-async CLI paths like `compact-epoch`).
+///
+/// Returns `true` if Telegram accepted the message, `false` if skipped or failed.
+pub fn send_alert_sync(config: &TelegramConfig, text: &str) -> bool {
+    if !config.is_ready() {
+        eprintln!("telegram: skipped, TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is empty");
+        return false;
+    }
+    match send_alert_blocking(config, text) {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!(
+                "telegram: {}",
+                redact_token(&format!("{err:#}"), &config.bot_token)
+            );
+            false
+        }
+    }
+}
+
 fn send_alert_blocking(config: &TelegramConfig, text: &str) -> Result<()> {
     let token = config.bot_token.trim();
     let chat_id = config.chat_id.trim();
