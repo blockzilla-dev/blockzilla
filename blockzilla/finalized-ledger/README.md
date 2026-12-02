@@ -73,6 +73,39 @@ of the last sealed slot), `drain-chunks` starts live draining immediately at
        PoH, shredding, Alpenglow `consensus_block_id`, and `block_markers`,
        `compact-epoch` refuses degraded RPC-only chunks until CAR replaces them.
 
+### Disk-Space, Performance, Crash-Consistency, and Outage Hardening
+
+- **Deterministic epoch chunk grid**: chunk windows snap to canonical epoch-relative
+  boundaries (`epoch_start + k * chunk_slots`). After a mid-chunk restart, only
+  the first partial chunk is shorter, and every subsequent chunk aligns across
+  all producers and CAR backfill shards.
+- **Low-disk-space guard (`--min-free-disk-gib`, default `100`, `0` disables)**:
+  uses POSIX `statvfs` before sealing each chunk and before `compact-epoch` /
+  `publish-epoch`. In continuous `drain-chunks`, falling below the floor pauses
+  sealing, sends a rate-limited `🚨 Blockzilla LOW DISK SPACE` Telegram alert,
+  and resumes with `✅` when space recovers — preventing `ENOSPC` crashes on
+  hosts shared with `agave-validator`.
+- **Startup crash recovery**: sweeps leftover `.chunk-tmp-*` and
+  `.graduate-epoch-*` temp directories from SIGKILL/OOM crashes, and finishes
+  publishing (idempotent R2 upload + SQLite catalog commit + optional payload
+  eviction) any locally sealed chunk not yet registered in `chunk_catalog.sqlite`
+  before advancing `next_slot`.
+- **Bounded R2 memory & multipart hygiene**: uploads use 32 MiB zero-copy `Bytes`
+  parts and issue best-effort `AbortMultipartUpload` on failure. In continuous
+  mode, transient R2 upload failures retry with exponential backoff up to 30s
+  while the stall watchdog alerts Telegram if the outage persists.
+- **SQLite persistent WAL**: `chunk_catalog.sqlite` sets `PRAGMA journal_mode=WAL`,
+  `PRAGMA busy_timeout=5000`, `PRAGMA wal_autocheckpoint=1000`, and
+  `SQLITE_FCNTL_PERSIST_WAL` so `-wal` and `-shm` stay on disk across clean
+  writer restarts for read-only resolvers.
+- **Co-located I/O pacing**: optional `--slot-pace-ms <MS>` adds a per-block
+  delay during bridge reads to keep NVMe/CPU gentle during backlog catchup.
+- **Multi-day / multi-week outage bounds**: `--max-local-recovery-slots`
+  (default `432000`, 1 epoch) and `--max-rpc-fallback-slots` (default `16384`)
+  fast-fail huge outages directly to `wait_for_car`, writing one durable
+  `gap-<start>-<end>.failed.json` receipt into every missed `epoch-N/`
+  directory while sending one concise Telegram summary alert.
+
 ### Catchup Stall Watchdog, Mid-Run Restarts, and Fatal Alerts
 
 In continuous mode (`drain-chunks` without `--once`):
@@ -83,14 +116,14 @@ In continuous mode (`drain-chunks` without `--once`):
   `node_identity`), detects `next_slot < status.lowest_slot` in-loop, immediately
   resumes live sealing at `status.lowest_slot`, and launches parallel gap
   recovery + failure receipts + Telegram alerts for the skipped range.
-- **Catchup / drain stall watchdog**: if `--native-socket` stays unreachable or
-  `max_root` stops advancing for `--stall-alert-secs` (default `600` seconds;
-  `0` disables), `drain-chunks` sends a `🚨 Blockzilla catchup/drain STALLED`
-  Telegram alert (repeating every `--stall-repeat-secs`, default `1800`s) and
-  sends `✅ Blockzilla catchup/drain RECOVERED` once progress resumes.
-- **Fatal error alerts**: fatal `drain-chunks` errors (such as R2 upload or
-  `blockstorePurge` failures) and `compact-epoch` failures send a `🚨` Telegram
-  alert before exiting non-zero.
+- **Catchup / drain stall watchdog**: if `--native-socket` stays unreachable,
+  R2 uploads stay failing, or `max_root` stops advancing for `--stall-alert-secs`
+  (default `600` seconds; `0` disables), `drain-chunks` sends a
+  `🚨 Blockzilla catchup/drain STALLED` Telegram alert (repeating every
+  `--stall-repeat-secs`, default `1800`s) and sends
+  `✅ Blockzilla catchup/drain RECOVERED` once progress resumes.
+- **Fatal error alerts**: fatal `drain-chunks`, `compact-epoch`, and
+  `publish-epoch` errors send a `🚨` Telegram alert before exiting non-zero.
 
 ### 2. `compact-epoch`
 
@@ -107,6 +140,20 @@ blockzilla-finalized-ledger compact-epoch \
   --zstd-level 3 \
   --successor-json /var/lib/blockzilla/epoch-900-successor.json
 ```
+
+### 3. `publish-epoch` (and opt-in `--auto-graduate-epochs`)
+
+End-to-end epoch graduation pipeline:
+1. Checks `--min-free-disk-gib` on `--staging-dir`.
+2. Extracts the successor anchor automatically from chunk 0 of `epoch + 1` (or reads `--successor-json`).
+3. Compacts the epoch into a temporary `.graduate-epoch-N-*` staging directory (auto-removed on both success and failure).
+4. Uploads all 13 Compact V2 files + `GETBLOCK-EPOCH-READY.json` to `--publish-r2-prefix` with HEAD length, SHA-256, and ETag verification, then immediately frees the staging directory.
+5. Runs optional `--handoff-command` and verifies optional `--verify-catalog-json` contains `epoch`.
+6. Only after upload + handoff + admission verification succeed: removes `epoch` from `--catalog-db` (with WAL truncate), deletes R2 chunk objects under `<chunk_prefix>/epoch-N/` if `--cleanup-r2-chunks` is set, and removes local `epoch-N/` if `--cleanup-local-chunks-dir` is set.
+
+Passing `--auto-graduate-epochs --graduate-r2-prefix <PREFIX>` to `drain-chunks`
+triggers this pipeline automatically in the background whenever the first
+produced block of `epoch + 1` seals (disabled by default).
 
 Environment variables for R2 mode match `hivezilla-ledger-archive`:
 `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT` (or `R2_S3_ENDPOINT`),

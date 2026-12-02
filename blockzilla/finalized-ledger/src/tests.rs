@@ -288,6 +288,12 @@ fn handle_http_conn(
                 "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             )?;
         }
+        "DELETE" => {
+            objects.lock().unwrap().remove(&key);
+            stream.write_all(
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )?;
+        }
         "HEAD" => {
             let guard = objects.lock().unwrap();
             if let Some(obj) = guard.get(&key) {
@@ -579,6 +585,9 @@ async fn end_to_end_drain_r2_catalog_evict_purge_and_streaming_compact() {
         gap_recovery: GapRecoveryConfig::default(),
         stall_alert_after: None,
         stall_repeat_interval: Duration::from_secs(60),
+        min_free_disk_gib: 0,
+        slot_pace: Duration::ZERO,
+        auto_graduate: None,
         shutdown: None,
     })
     .await
@@ -1030,6 +1039,8 @@ async fn restart_gap_drains_live_immediately_and_wait_for_car_writes_receipt_and
             fallback_policy: GapFallbackPolicy::WaitForCar,
             fallback_rpc_url: None,
             fallback_rpc_timeout: Duration::from_secs(5),
+            max_local_recovery_slots: crate::recovery::DEFAULT_MAX_LOCAL_RECOVERY_SLOTS,
+            max_rpc_fallback_slots: crate::recovery::DEFAULT_MAX_RPC_FALLBACK_SLOTS,
             telegram: TelegramConfig {
                 bot_token: secret_token.into(),
                 chat_id: "-100999".into(),
@@ -1038,6 +1049,9 @@ async fn restart_gap_drains_live_immediately_and_wait_for_car_writes_receipt_and
         },
         stall_alert_after: None,
         stall_repeat_interval: Duration::from_secs(60),
+        min_free_disk_gib: 0,
+        slot_pace: Duration::ZERO,
+        auto_graduate: None,
         shutdown: None,
     })
     .await
@@ -1278,6 +1292,8 @@ async fn restart_gap_rpc_fallback_seals_degraded_chunk_blocks_compaction_and_ale
             fallback_policy: GapFallbackPolicy::RpcGetBlock,
             fallback_rpc_url: Some(rpc_server.url.clone()),
             fallback_rpc_timeout: Duration::from_secs(5),
+            max_local_recovery_slots: crate::recovery::DEFAULT_MAX_LOCAL_RECOVERY_SLOTS,
+            max_rpc_fallback_slots: crate::recovery::DEFAULT_MAX_RPC_FALLBACK_SLOTS,
             telegram: TelegramConfig {
                 bot_token: "123:TESTTOKEN".into(),
                 chat_id: "-100123".into(),
@@ -1286,6 +1302,9 @@ async fn restart_gap_rpc_fallback_seals_degraded_chunk_blocks_compaction_and_ale
         },
         stall_alert_after: None,
         stall_repeat_interval: Duration::from_secs(60),
+        min_free_disk_gib: 0,
+        slot_pace: Duration::ZERO,
+        auto_graduate: None,
         shutdown: None,
     })
     .await
@@ -1532,6 +1551,9 @@ async fn catchup_stall_alerts_telegram_and_sends_recovery_when_max_root_advances
         },
         stall_alert_after: Some(Duration::from_millis(80)),
         stall_repeat_interval: Duration::from_secs(30),
+        min_free_disk_gib: 0,
+        slot_pace: Duration::ZERO,
+        auto_graduate: None,
         shutdown: Some(shutdown.clone()),
     })
     .await
@@ -1757,6 +1779,9 @@ async fn mid_run_validator_restart_reloads_source_and_triggers_parallel_gap_reco
         },
         stall_alert_after: None,
         stall_repeat_interval: Duration::from_secs(60),
+        min_free_disk_gib: 0,
+        slot_pace: Duration::ZERO,
+        auto_graduate: None,
         shutdown: Some(shutdown.clone()),
     })
     .await
@@ -1813,6 +1838,9 @@ async fn fatal_drain_error_sends_telegram_alert_before_exiting() {
         },
         stall_alert_after: None,
         stall_repeat_interval: Duration::from_secs(60),
+        min_free_disk_gib: 0,
+        slot_pace: Duration::ZERO,
+        auto_graduate: None,
         shutdown: None,
     })
     .await
@@ -1822,4 +1850,293 @@ async fn fatal_drain_error_sends_telegram_alert_before_exiting() {
     let tg_reqs = tg_server.requests.lock().unwrap();
     assert_eq!(tg_reqs.len(), 1);
     assert!(tg_reqs[0].1.contains("FATAL"), "req: {}", tg_reqs[0].1);
+}
+
+#[tokio::test]
+async fn multi_epoch_outage_writes_per_epoch_receipts_and_caps_rpc_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    let output_dir = root.path().join("chunks");
+    let tg_server = MockHttpJsonServer::start(|_path, _body| (200, "{\"ok\":true}".into()));
+    let rpc_called = Arc::new(AtomicBool::new(false));
+    let rpc_called_srv = rpc_called.clone();
+    let rpc_server = MockHttpJsonServer::start(move |_path, _body| {
+        rpc_called_srv.store(true, Ordering::Relaxed);
+        (500, "must not be called above cap".into())
+    });
+
+    // Multi-epoch outage spanning epoch 1 tail, all of epoch 2, and epoch 3 head (~432,020 slots).
+    let gap_start = SLOTS_PER_EPOCH * 2 - 10;
+    let gap_end = SLOTS_PER_EPOCH * 3 + 9;
+
+    let outcome = crate::recovery::recover_restart_gap(
+        gap_start,
+        gap_end,
+        output_dir.clone(),
+        4_096,
+        1,
+        None,
+        None,
+        false,
+        GapRecoveryConfig {
+            admin_ledger_dir: None,
+            fallback_policy: GapFallbackPolicy::RpcGetBlock,
+            fallback_rpc_url: Some(rpc_server.url.clone()),
+            max_local_recovery_slots: 100_000,
+            max_rpc_fallback_slots: 16_384,
+            telegram: TelegramConfig {
+                bot_token: "123:MULTI".into(),
+                chat_id: "-10099".into(),
+                api_base_url: tg_server.url.clone(),
+            },
+            ..GapRecoveryConfig::default()
+        },
+    )
+    .await;
+
+    assert!(
+        !rpc_called.load(Ordering::Relaxed),
+        "RPC fallback must not be called when gap exceeds max_rpc_fallback_slots"
+    );
+
+    let receipt_paths = match outcome {
+        crate::recovery::GapRecoveryOutcome::FailedWithFallback { receipt_paths, .. } => {
+            receipt_paths
+        }
+        other => panic!("expected FailedWithFallback, got {other:?}"),
+    };
+    assert_eq!(
+        receipt_paths.len(),
+        3,
+        "must emit one failure receipt in each affected epoch directory (epochs 1, 2, 3)"
+    );
+
+    let mut seen_epochs = Vec::new();
+    for path in &receipt_paths {
+        assert!(path.is_file(), "receipt missing at {}", path.display());
+        let receipt: GapFailureReceipt =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        seen_epochs.push(receipt.epoch);
+        assert_eq!(receipt.fallback_status, GapFallbackStatus::WaitingForCar);
+        assert!(receipt.reason.contains("max_local_recovery_slots"));
+        assert!(receipt.reason.contains("max_rpc_fallback_slots"));
+        assert!(receipt.telegram_notified);
+    }
+    assert_eq!(seen_epochs, vec![1, 2, 3]);
+
+    // Exactly ONE concise Telegram summary alert (not 3 spam alerts).
+    let tg_reqs = tg_server.requests.lock().unwrap();
+    assert_eq!(tg_reqs.len(), 1);
+    assert!(tg_reqs[0].1.contains("epochs 1..=3"));
+}
+
+#[tokio::test]
+async fn startup_crash_recovery_sweeps_stale_temps_and_publishes_unregistered_local_chunk() {
+    let root = tempfile::Builder::new()
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let bridge_sock = root.path().join("bridge.sock");
+    let output_dir = root.path().join("finalized-chunks");
+    let catalog_path = root.path().join("chunk_catalog.sqlite");
+    let s0 = SLOTS_PER_EPOCH;
+
+    // 1. Simulate a locally sealed chunk [s0..=s0+3] where the process crashed
+    // BEFORE uploading to R2 or registering in `chunk_catalog.sqlite`, PLUS a
+    // stale `.chunk-tmp-crashed` directory left by SIGKILL.
+    let stale_tmp = output_dir.join("epoch-1").join(".chunk-tmp-crashed");
+    std::fs::create_dir_all(&stale_tmp).unwrap();
+    std::fs::write(stale_tmp.join("partial.bin"), b"junk").unwrap();
+
+    let payload = ArchiveBlockPayloadV1 {
+        slot: s0,
+        parent_slot: s0 - 1,
+        blockhash: [0x71; 32],
+        previous_blockhash: [0x70; 32],
+        block_time: Some(1_700_000_000),
+        block_height: Some(10),
+        consensus_block_id: [0x72; 32],
+        markers: vec![],
+        rewards_proto: vec![],
+        entries: vec![ArchiveEntry {
+            num_hashes: 1,
+            hash: [0x71; 32],
+            tx_count: 0,
+            signature_count: 0,
+        }],
+        shredding: vec![ArchiveShredGroup {
+            entry_end_idx: 1,
+            shred_end_idx: 1,
+        }],
+        transactions: vec![],
+    };
+    let encoded = blockzilla_finalized_chunks::encode_archive_payload(&payload, 1).unwrap();
+    let mut builder =
+        blockzilla_finalized_chunks::ChunkBuilder::create_default(&output_dir, s0, s0 + 3).unwrap();
+    builder.add_block(&encoded).unwrap();
+    builder.add_skip(s0 + 1).unwrap();
+    builder.add_skip(s0 + 2).unwrap();
+    builder.add_skip(s0 + 3).unwrap();
+    let sealed = builder.finish().unwrap();
+
+    // 2. Live bridge sits at max_root = s0 + 5 (so no new chunk seals after s0+3).
+    let (bridge_stop, bridge_handle) =
+        spawn_mock_live_bridge_at_tip(&bridge_sock, s0, HashMap::new(), s0 + 5);
+    let r2_server = MockR2Server::start("blockzilla-crash-test");
+    let r2_settings = r2_server.settings("finalized-chunks/mainnet");
+
+    let summary = run_drain(DrainConfig {
+        native_socket: bridge_sock.clone(),
+        source: source_identity(),
+        source_json_path: None,
+        client_timeout: Duration::from_secs(5),
+        output_dir: output_dir.clone(),
+        chunk_slots: 4,
+        zstd_level: 1,
+        start_slot: Some(s0),
+        once: true,
+        poll_interval: Duration::from_millis(20),
+        r2: Some(r2_settings),
+        catalog: Some(CatalogOptions {
+            path: catalog_path.clone(),
+            generation: "gen-crash-1".into(),
+            prefix: "finalized-chunks/mainnet".into(),
+        }),
+        evict_local_payloads: true,
+        purge: None,
+        gap_recovery: GapRecoveryConfig::default(),
+        stall_alert_after: None,
+        stall_repeat_interval: Duration::from_secs(60),
+        min_free_disk_gib: 0,
+        slot_pace: Duration::ZERO,
+        auto_graduate: None,
+        shutdown: None,
+    })
+    .await
+    .expect("run_drain crash repair");
+
+    assert_eq!(summary.stale_temps_swept, 1);
+    assert!(!stale_tmp.exists(), "stale .chunk-tmp dir must be removed");
+    assert_eq!(summary.unpublished_chunks_repaired, 1);
+    assert_eq!(r2_server.objects.lock().unwrap().len(), 5);
+    assert!(
+        !sealed.dir.join(blockzilla_finalized_chunks::CHUNK_BUNDLES_FILE).exists(),
+        "bulk payload must be evicted after crash-repair R2 upload + catalog commit"
+    );
+
+    let lookup = ChunkCatalogReader::lookup(
+        &catalog_path.canonicalize().unwrap(),
+        "gen-crash-1",
+        "finalized-chunks/mainnet",
+        s0,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        lookup,
+        ChunkCatalogLookup::ProducedBlock {
+            storage_mode: ChunkStorageMode::R2,
+            ..
+        }
+    ));
+
+    bridge_stop.store(true, Ordering::Relaxed);
+    bridge_handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn low_disk_space_guard_refuses_sealing_and_alerts_telegram() {
+    let root = tempfile::Builder::new()
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let bridge_sock = root.path().join("bridge.sock");
+    let output_dir = root.path().join("finalized-chunks");
+    let s0 = SLOTS_PER_EPOCH;
+
+    let (bridge_stop, bridge_handle) =
+        spawn_mock_live_bridge_at_tip(&bridge_sock, s0, HashMap::new(), s0 + 20);
+    let tg_server = MockHttpJsonServer::start(|_path, _body| (200, "{\"ok\":true}".into()));
+
+    // Require an impossibly large free-space floor (10 billion GiB) to trigger the guard!
+    let err = run_drain(DrainConfig {
+        native_socket: bridge_sock.clone(),
+        source: source_identity(),
+        source_json_path: None,
+        client_timeout: Duration::from_secs(5),
+        output_dir: output_dir.clone(),
+        chunk_slots: 4,
+        zstd_level: 1,
+        start_slot: Some(s0),
+        once: true,
+        poll_interval: Duration::from_millis(20),
+        r2: None,
+        catalog: None,
+        evict_local_payloads: false,
+        purge: None,
+        gap_recovery: GapRecoveryConfig {
+            telegram: TelegramConfig {
+                bot_token: "123:DISK".into(),
+                chat_id: "-10077".into(),
+                api_base_url: tg_server.url.clone(),
+            },
+            ..GapRecoveryConfig::default()
+        },
+        stall_alert_after: None,
+        stall_repeat_interval: Duration::from_secs(60),
+        min_free_disk_gib: 10_000_000_000,
+        slot_pace: Duration::ZERO,
+        auto_graduate: None,
+        shutdown: None,
+    })
+    .await
+    .unwrap_err();
+
+    assert!(err.to_string().contains("LOW DISK SPACE"), "err: {err:#}");
+    let tg_reqs = tg_server.requests.lock().unwrap();
+    assert_eq!(tg_reqs.len(), 1);
+    assert!(tg_reqs[0].1.contains("LOW DISK SPACE"));
+
+    bridge_stop.store(true, Ordering::Relaxed);
+    bridge_handle.join().unwrap();
+}
+
+#[test]
+fn r2_put_bytes_delete_prefix_and_catalog_admission_verification() {
+    let r2_server = MockR2Server::start("blockzilla-grad-test");
+    let settings = r2_server.settings("finalized-chunks/mainnet");
+    let client = crate::r2::R2Client::new(settings).unwrap();
+
+    let key1 = "finalized-chunks/mainnet/epoch-5/chunk-a/chunk.manifest.json";
+    let key2 = "finalized-chunks/mainnet/epoch-5/chunk-b/chunk.manifest.json";
+    let other_epoch_key = "finalized-chunks/mainnet/epoch-6/chunk-a/chunk.manifest.json";
+    client
+        .put_bytes_verified(key1, bytes::Bytes::from_static(b"{\"a\":1}"), "application/json")
+        .unwrap();
+    client
+        .put_bytes_verified(key2, bytes::Bytes::from_static(b"{\"b\":2}"), "application/json")
+        .unwrap();
+    client
+        .put_bytes_verified(
+            other_epoch_key,
+            bytes::Bytes::from_static(b"{\"c\":3}"),
+            "application/json",
+        )
+        .unwrap();
+
+    let deleted = client
+        .delete_prefix("finalized-chunks/mainnet/epoch-5/")
+        .unwrap();
+    assert_eq!(deleted, 2);
+    assert!(client.head_object(key1).unwrap().is_none());
+    assert!(client.head_object(key2).unwrap().is_none());
+    assert!(client.head_object(other_epoch_key).unwrap().is_some());
+
+    // Verify catalog.json admission check accepts admitted epoch and rejects missing epoch.
+    let dir = tempfile::tempdir().unwrap();
+    let catalog_json = dir.path().join("catalog.json");
+    std::fs::write(
+        &catalog_json,
+        r#"{"version":1,"source_prefix":"compact-v2/test","generation":"g1","epochs":[{"epoch":1095},{"epoch":1096}]}"#,
+    )
+    .unwrap();
+    crate::graduate::verify_epoch_in_catalog_json(&catalog_json, 1096).unwrap();
+    assert!(crate::graduate::verify_epoch_in_catalog_json(&catalog_json, 1097).is_err());
 }

@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use blockzilla_finalized_chunks::{
     CHUNK_BUNDLES_FILE, CHUNK_INDEX_FILE, CHUNK_MANIFEST_FILE, ChunkCatalogWriter, ChunkManifestV1,
-    ChunkStorageMode, DEGRADED_SOURCE_RPC_ONLY, SealedChunk, chunk_dir_name, epoch_for_slot,
+    ChunkStorageMode, DEGRADED_SOURCE_RPC_ONLY, SLOTS_PER_EPOCH, SealedChunk, chunk_dir_name,
+    epoch_for_slot, epoch_slot_range,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,12 @@ use crate::rpc_fallback;
 pub const DEFAULT_GAP_RECOVERY_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub const DEFAULT_GAP_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_FALLBACK_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default cap on peer shred recovery span (1 epoch = 432,000 slots).
+/// Multi-day/multi-week outages above this cap fail fast to CAR backfill.
+pub const DEFAULT_MAX_LOCAL_RECOVERY_SLOTS: u64 = SLOTS_PER_EPOCH;
+/// Default cap on degraded RPC `getBlock` fallback span (16,384 slots ≈ ~1.8h).
+/// Prevents issuing millions of sequential RPC calls during multi-day outages.
+pub const DEFAULT_MAX_RPC_FALLBACK_SLOTS: u64 = 16_384;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,6 +70,10 @@ pub struct GapRecoveryConfig {
     pub fallback_policy: GapFallbackPolicy,
     pub fallback_rpc_url: Option<String>,
     pub fallback_rpc_timeout: Duration,
+    /// Maximum slot span attempted via Agave shred recovery (`0` disables cap).
+    pub max_local_recovery_slots: u64,
+    /// Maximum slot span attempted via degraded RPC fallback (`0` disables cap).
+    pub max_rpc_fallback_slots: u64,
     pub telegram: TelegramConfig,
 }
 
@@ -77,6 +88,8 @@ impl Default for GapRecoveryConfig {
             fallback_policy: GapFallbackPolicy::WaitForCar,
             fallback_rpc_url: None,
             fallback_rpc_timeout: DEFAULT_FALLBACK_RPC_TIMEOUT,
+            max_local_recovery_slots: DEFAULT_MAX_LOCAL_RECOVERY_SLOTS,
+            max_rpc_fallback_slots: DEFAULT_MAX_RPC_FALLBACK_SLOTS,
             telegram: TelegramConfig::from_env(),
         }
     }
@@ -121,8 +134,31 @@ pub enum GapRecoveryOutcome {
     },
     FailedWithFallback {
         receipt_path: PathBuf,
+        receipt_paths: Vec<PathBuf>,
         receipt: GapFailureReceipt,
     },
+}
+
+/// Split an inclusive slot gap `[gap_start..=gap_end]` into per-epoch slices
+/// `(epoch, ep_start, ep_end)` so multi-day or multi-week outages write a
+/// durable failure receipt into every affected `epoch-N/` directory.
+pub fn split_gap_by_epoch(gap_start: u64, gap_end: u64) -> Vec<(u64, u64, u64)> {
+    if gap_start > gap_end {
+        return Vec::new();
+    }
+    let mut slices = Vec::new();
+    let mut cursor = gap_start;
+    while cursor <= gap_end {
+        let epoch = epoch_for_slot(cursor);
+        let (_, epoch_end) = epoch_slot_range(epoch).unwrap_or((cursor, gap_end));
+        let slice_end = gap_end.min(epoch_end);
+        slices.push((epoch, cursor, slice_end));
+        if slice_end == u64::MAX {
+            break;
+        }
+        cursor = slice_end + 1;
+    }
+    slices
 }
 
 pub fn gap_receipt_path(output_dir: &Path, gap_start: u64, gap_end: u64) -> PathBuf {
@@ -158,95 +194,142 @@ pub async fn recover_restart_gap(
     evict_local_payloads: bool,
     config: GapRecoveryConfig,
 ) -> GapRecoveryOutcome {
-    let epoch = epoch_for_slot(gap_start);
+    let epoch_slices = split_gap_by_epoch(gap_start, gap_end);
+    let first_epoch = epoch_for_slot(gap_start);
+    let last_epoch = epoch_for_slot(gap_end);
+    let epoch_label = if first_epoch == last_epoch {
+        format!("epoch {first_epoch}")
+    } else {
+        format!("epochs {first_epoch}..={last_epoch} ({} epochs)", epoch_slices.len())
+    };
     let gap_slots = gap_end.saturating_sub(gap_start).saturating_add(1);
     let detected_at_utc = Utc::now().to_rfc3339();
 
     eprintln!(
-        "gap-recovery: detected restart gap epoch-{epoch} slots {gap_start}..={gap_end} ({gap_slots} slots); live draining continues immediately while parallel recovery runs"
+        "gap-recovery: detected restart gap {epoch_label} slots {gap_start}..={gap_end} ({gap_slots} slots); live draining continues immediately while parallel recovery runs"
     );
 
-    // Step 1: Attempt local historical shred recovery via Agave admin.rpc + optional replay command.
-    let (failure_reason, last_status) = match try_local_recovery(
-        gap_start,
-        gap_end,
-        &output_dir,
-        chunk_slots,
-        &r2_settings,
-        &catalog_writer,
-        evict_local_payloads,
-        &config,
-    )
-    .await
+    // Step 1: Attempt local historical shred recovery via Agave admin.rpc + optional replay command
+    // unless the gap exceeds `max_local_recovery_slots` (e.g. multi-day/week outage).
+    let (failure_reason, last_status) = if config.max_local_recovery_slots > 0
+        && gap_slots > config.max_local_recovery_slots
     {
-        Ok((chunks_published, recovery_status)) => {
-            eprintln!(
-                "gap-recovery: SUCCEEDED locally for epoch-{epoch} slots {gap_start}..={gap_end} (published {chunks_published} canonical chunks)"
-            );
-            let _ = notify::send_alert(
-                &config.telegram,
-                format!(
-                    "✅ Blockzilla gap recovery succeeded locally: epoch {epoch} slots {gap_start}..={gap_end} ({chunks_published} canonical chunks)"
-                ),
-            )
-            .await;
-            return GapRecoveryOutcome::LocallyRebuilt {
-                chunks_published,
-                recovery_status,
-            };
+        (
+            format!(
+                "gap spans {gap_slots} slots across {epoch_label}, exceeding max_local_recovery_slots ({}); skipping peer shred recovery (CAR backfill required)",
+                config.max_local_recovery_slots
+            ),
+            None,
+        )
+    } else {
+        match try_local_recovery(
+            gap_start,
+            gap_end,
+            &output_dir,
+            chunk_slots,
+            &r2_settings,
+            &catalog_writer,
+            evict_local_payloads,
+            &config,
+        )
+        .await
+        {
+            Ok((chunks_published, recovery_status)) => {
+                eprintln!(
+                    "gap-recovery: SUCCEEDED locally for {epoch_label} slots {gap_start}..={gap_end} (published {chunks_published} canonical chunks)"
+                );
+                let _ = notify::send_alert(
+                    &config.telegram,
+                    format!(
+                        "✅ Blockzilla gap recovery succeeded locally: {epoch_label} slots {gap_start}..={gap_end} ({chunks_published} canonical chunks)"
+                    ),
+                )
+                .await;
+                return GapRecoveryOutcome::LocallyRebuilt {
+                    chunks_published,
+                    recovery_status,
+                };
+            }
+            Err((reason, status)) => (reason, status),
         }
-        Err((reason, status)) => (reason, status),
     };
 
-    // Step 2: FAILURE PATH — log error, write durable receipt, and notify Telegram!
+    // Step 2: FAILURE PATH — log error, write durable per-epoch receipts across
+    // EVERY missed epoch, and send ONE concise summary alert to Telegram!
     eprintln!(
-        "ERROR: gap-recovery FAILED for epoch-{epoch} slots {gap_start}..={gap_end} ({gap_slots} slots): {failure_reason}; fallback={:?}",
+        "ERROR: gap-recovery FAILED for {epoch_label} slots {gap_start}..={gap_end} ({gap_slots} slots): {failure_reason}; fallback={:?}",
         config.fallback_policy
     );
 
-    let receipt_path = gap_receipt_path(&output_dir, gap_start, gap_end);
-    let mut receipt = GapFailureReceipt {
-        version: 1,
-        epoch,
-        gap_start_slot: gap_start,
-        gap_end_slot: gap_end,
-        gap_slots,
-        reason: failure_reason.clone(),
-        historical_recovery_status: last_status,
-        fallback_policy: config.fallback_policy,
-        fallback_status: GapFallbackStatus::WaitingForCar,
-        rpc_chunks_sealed: Vec::new(),
-        telegram_notified: false,
-        detected_at_utc: detected_at_utc.clone(),
-        updated_at_utc: detected_at_utc,
+    let rpc_capped = config.fallback_policy == GapFallbackPolicy::RpcGetBlock
+        && config.max_rpc_fallback_slots > 0
+        && gap_slots > config.max_rpc_fallback_slots;
+
+    let effective_reason = if rpc_capped {
+        format!(
+            "{failure_reason}; skipping RPC fallback because gap ({gap_slots} slots) exceeds max_rpc_fallback_slots ({}) — CAR backfill required",
+            config.max_rpc_fallback_slots
+        )
+    } else {
+        failure_reason.clone()
     };
 
-    if let Err(err) = write_receipt_atomic(&receipt_path, &receipt) {
-        eprintln!(
-            "ERROR: failed to write gap failure receipt {}: {err:#}",
-            receipt_path.display()
-        );
+    let mut per_epoch_receipts: Vec<(PathBuf, GapFailureReceipt)> = epoch_slices
+        .iter()
+        .map(|&(ep, ep_start, ep_end)| {
+            let path = gap_receipt_path(&output_dir, ep_start, ep_end);
+            let ep_slots = ep_end.saturating_sub(ep_start).saturating_add(1);
+            let receipt = GapFailureReceipt {
+                version: 1,
+                epoch: ep,
+                gap_start_slot: ep_start,
+                gap_end_slot: ep_end,
+                gap_slots: ep_slots,
+                reason: effective_reason.clone(),
+                historical_recovery_status: last_status.clone(),
+                fallback_policy: config.fallback_policy,
+                fallback_status: GapFallbackStatus::WaitingForCar,
+                rpc_chunks_sealed: Vec::new(),
+                telegram_notified: false,
+                detected_at_utc: detected_at_utc.clone(),
+                updated_at_utc: detected_at_utc.clone(),
+            };
+            (path, receipt)
+        })
+        .collect();
+
+    for (path, receipt) in &per_epoch_receipts {
+        if let Err(err) = write_receipt_atomic(path, receipt) {
+            eprintln!(
+                "ERROR: failed to write gap failure receipt {}: {err:#}",
+                path.display()
+            );
+        }
     }
 
     let fallback_label = match config.fallback_policy {
         GapFallbackPolicy::WaitForCar => "wait_for_car (CAR required before epoch compaction)",
+        GapFallbackPolicy::RpcGetBlock if rpc_capped => {
+            "rpc_get_block SKIPPED (exceeds --max-rpc-fallback-slots cap); waiting for CAR"
+        }
         GapFallbackPolicy::RpcGetBlock => {
             "rpc_get_block (attempting degraded RPC backfill; CAR still required before epoch compaction)"
         }
     };
     let alert_text = format!(
-        "🚨 Blockzilla gap recovery FAILED: epoch {epoch} slots {gap_start}..={gap_end} ({gap_slots} slots) — {failure_reason} | fallback: {fallback_label}"
+        "🚨 Blockzilla gap recovery FAILED: {epoch_label} slots {gap_start}..={gap_end} ({gap_slots} slots) — {effective_reason} | fallback: {fallback_label}"
     );
-    receipt.telegram_notified = notify::send_alert(&config.telegram, alert_text).await;
-    receipt.updated_at_utc = Utc::now().to_rfc3339();
-    let _ = write_receipt_atomic(&receipt_path, &receipt);
+    let notified = notify::send_alert(&config.telegram, alert_text).await;
+    let updated = Utc::now().to_rfc3339();
+    for (path, receipt) in &mut per_epoch_receipts {
+        receipt.telegram_notified = notified;
+        receipt.updated_at_utc = updated.clone();
+        let _ = write_receipt_atomic(path, receipt);
+    }
 
-    // Step 3: Execute configured fallback policy.
-    if config.fallback_policy == GapFallbackPolicy::RpcGetBlock {
-        let rpc_url = config
-            .fallback_rpc_url
-            .clone()
-            .unwrap_or_default();
+    // Step 3: Execute configured RPC fallback policy if within slot cap.
+    if config.fallback_policy == GapFallbackPolicy::RpcGetBlock && !rpc_capped {
+        let rpc_url = config.fallback_rpc_url.clone().unwrap_or_default();
         let out_clone = output_dir.clone();
         let rpc_timeout = config.fallback_rpc_timeout;
         let backfill_res = tokio::task::spawn_blocking(move || {
@@ -267,12 +350,16 @@ pub async fn recover_restart_gap(
         match backfill_res {
             Ok(sealed_chunks) => {
                 let mut publish_err = None;
-                let mut sealed_names = Vec::with_capacity(sealed_chunks.len());
+                let mut sealed_by_epoch: std::collections::BTreeMap<u64, Vec<String>> =
+                    std::collections::BTreeMap::new();
                 for sealed in &sealed_chunks {
-                    sealed_names.push(chunk_dir_name(
-                        sealed.manifest.start_slot,
-                        sealed.manifest.end_slot,
-                    ));
+                    sealed_by_epoch
+                        .entry(sealed.manifest.epoch)
+                        .or_default()
+                        .push(chunk_dir_name(
+                            sealed.manifest.start_slot,
+                            sealed.manifest.end_slot,
+                        ));
                     if let Err(err) = publish_chunk(
                         sealed,
                         r2_settings.as_ref(),
@@ -286,61 +373,91 @@ pub async fn recover_restart_gap(
                     }
                 }
                 if let Some(err) = publish_err {
-                    receipt.fallback_status = GapFallbackStatus::RpcFallbackFailed;
-                    receipt.reason = format!(
-                        "{}; RPC fallback publish failed: {err:#}",
-                        receipt.reason
-                    );
+                    let err_msg = format!("RPC fallback publish failed: {err:#}");
+                    for (_, receipt) in &mut per_epoch_receipts {
+                        receipt.fallback_status = GapFallbackStatus::RpcFallbackFailed;
+                        receipt.reason = format!("{}; {err_msg}", receipt.reason);
+                    }
                     eprintln!(
                         "ERROR: gap-recovery RPC fallback publish failed for {gap_start}..={gap_end}: {err:#}"
                     );
                     let _ = notify::send_alert(
                         &config.telegram,
                         format!(
-                            "🚨 Blockzilla RPC fallback FAILED for epoch {epoch} slots {gap_start}..={gap_end}: {err:#} — waiting for CAR"
+                            "🚨 Blockzilla RPC fallback FAILED for {epoch_label} slots {gap_start}..={gap_end}: {err:#} — waiting for CAR"
                         ),
                     )
                     .await;
                 } else {
-                    receipt.fallback_status =
-                        GapFallbackStatus::RpcBackfilledDegradedWaitingForCar;
-                    receipt.rpc_chunks_sealed = sealed_names;
+                    let total_chunks = sealed_chunks.len();
+                    for (_, receipt) in &mut per_epoch_receipts {
+                        receipt.fallback_status =
+                            GapFallbackStatus::RpcBackfilledDegradedWaitingForCar;
+                        receipt.rpc_chunks_sealed = sealed_by_epoch
+                            .remove(&receipt.epoch)
+                            .unwrap_or_default();
+                    }
                     eprintln!(
-                        "WARN: gap-recovery sealed {} degraded RPC chunks ({DEGRADED_SOURCE_RPC_ONLY}) for {gap_start}..={gap_end}; getBlock can serve them temporarily, but epoch compaction will refuse until CAR replaces them",
-                        receipt.rpc_chunks_sealed.len()
+                        "WARN: gap-recovery sealed {total_chunks} degraded RPC chunks ({DEGRADED_SOURCE_RPC_ONLY}) for {gap_start}..={gap_end}; getBlock can serve them temporarily, but epoch compaction will refuse until CAR replaces them"
                     );
                     let _ = notify::send_alert(
                         &config.telegram,
                         format!(
-                            "⚠️ Blockzilla RPC degraded backfill complete for epoch {epoch} slots {gap_start}..={gap_end} ({} chunks, source={DEGRADED_SOURCE_RPC_ONLY}); CAR still required before epoch compaction",
-                            receipt.rpc_chunks_sealed.len()
+                            "⚠️ Blockzilla RPC degraded backfill complete for {epoch_label} slots {gap_start}..={gap_end} ({total_chunks} chunks, source={DEGRADED_SOURCE_RPC_ONLY}); CAR still required before epoch compaction"
                         ),
                     )
                     .await;
                 }
             }
             Err(err) => {
-                receipt.fallback_status = GapFallbackStatus::RpcFallbackFailed;
-                receipt.reason = format!("{}; RPC fallback failed: {err:#}", receipt.reason);
+                for (_, receipt) in &mut per_epoch_receipts {
+                    receipt.fallback_status = GapFallbackStatus::RpcFallbackFailed;
+                    receipt.reason = format!("{}; RPC fallback failed: {err:#}", receipt.reason);
+                }
                 eprintln!(
                     "ERROR: gap-recovery RPC fallback failed for {gap_start}..={gap_end}: {err:#}"
                 );
                 let _ = notify::send_alert(
                     &config.telegram,
                     format!(
-                        "🚨 Blockzilla RPC fallback FAILED for epoch {epoch} slots {gap_start}..={gap_end}: {err:#} — waiting for CAR"
+                        "🚨 Blockzilla RPC fallback FAILED for {epoch_label} slots {gap_start}..={gap_end}: {err:#} — waiting for CAR"
                     ),
                 )
                 .await;
             }
         }
-        receipt.updated_at_utc = Utc::now().to_rfc3339();
-        let _ = write_receipt_atomic(&receipt_path, &receipt);
+        let updated = Utc::now().to_rfc3339();
+        for (path, receipt) in &mut per_epoch_receipts {
+            receipt.updated_at_utc = updated.clone();
+            let _ = write_receipt_atomic(path, receipt);
+        }
     }
 
+    let receipt_paths: Vec<PathBuf> = per_epoch_receipts.iter().map(|(p, _)| p.clone()).collect();
+    let (primary_path, primary_receipt) = per_epoch_receipts.into_iter().next().unwrap_or_else(|| {
+        let path = gap_receipt_path(&output_dir, gap_start, gap_end);
+        let receipt = GapFailureReceipt {
+            version: 1,
+            epoch: first_epoch,
+            gap_start_slot: gap_start,
+            gap_end_slot: gap_end,
+            gap_slots,
+            reason: effective_reason,
+            historical_recovery_status: last_status,
+            fallback_policy: config.fallback_policy,
+            fallback_status: GapFallbackStatus::WaitingForCar,
+            rpc_chunks_sealed: Vec::new(),
+            telegram_notified: notified,
+            detected_at_utc: detected_at_utc.clone(),
+            updated_at_utc: detected_at_utc,
+        };
+        (path, receipt)
+    });
+
     GapRecoveryOutcome::FailedWithFallback {
-        receipt_path,
-        receipt,
+        receipt_path: primary_path,
+        receipt_paths,
+        receipt: primary_receipt,
     }
 }
 

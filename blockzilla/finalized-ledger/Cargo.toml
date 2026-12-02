@@ -21,9 +21,11 @@ blockzilla-account-client = { path = "../../crates/blockzilla-account-client" }
 blockzilla-finalized-chunks = { path = "../../crates/blockzilla-finalized-chunks" }
 blockzilla-solana-wire = { path = "../../crates/blockzilla-solana-wire", default-features = false, features = ["protobuf"] }
 bs58 = "0.5.1"
+bytes = "1.12.2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6.6", features = ["derive", "env"] }
 hex = "0.4.3"
+libc = "0.2.191"
 prost = "0.14.4"
 reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }

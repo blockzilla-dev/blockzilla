@@ -17,6 +17,7 @@ use blockzilla_finalized_chunks::{
     CHUNK_BUNDLES_FILE, CHUNK_COUNTS_FILE, CHUNK_EXTRAS_FILE, CHUNK_INDEX_FILE,
     CHUNK_MANIFEST_FILE, ChunkManifestV1, ChunkSource, chunk_dir_name,
 };
+use bytes::Bytes;
 use chrono::Utc;
 use reqwest::Method;
 use reqwest::blocking::{Body, Client, Response};
@@ -32,7 +33,8 @@ pub const R2_PREFIX_ENV: &str = "R2_PREFIX";
 pub const R2_REGION_ENV: &str = "R2_REGION";
 
 const DEFAULT_REGION: &str = "auto";
-const PART_SIZE: u64 = 128 * 1024 * 1024;
+/// 32 MiB multipart part size keeps peak upload RAM modest on co-located hosts.
+const PART_SIZE: u64 = 32 * 1024 * 1024;
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 const PAYLOAD_SHA256: &str = "x-amz-content-sha256";
 const OBJECT_SHA256: &str = "x-amz-meta-blockzilla-sha256";
@@ -177,8 +179,10 @@ impl R2Client {
         }
 
         if expected_len <= PART_SIZE {
-            let bytes = std::fs::read(path)
-                .with_context(|| format!("read local file {}", path.display()))?;
+            let bytes = Bytes::from(
+                std::fs::read(path)
+                    .with_context(|| format!("read local file {}", path.display()))?,
+            );
             let actual_sha = hex::encode(Sha256::digest(&bytes));
             ensure!(
                 actual_sha == expected_sha256,
@@ -198,7 +202,7 @@ impl R2Client {
                 key,
                 &BTreeMap::new(),
                 &headers,
-                &bytes,
+                bytes,
                 1024 * 1024,
             )?;
             ensure!(
@@ -230,6 +234,104 @@ impl R2Client {
         })
     }
 
+    /// Upload an in-memory verified object (e.g. `GETBLOCK-EPOCH-READY.json`)
+    /// idempotently and confirm length, SHA-256 metadata, and ETag via HEAD.
+    pub fn put_bytes_verified(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        content_type: &str,
+    ) -> Result<UploadedObject> {
+        let expected_len = bytes.len() as u64;
+        let expected_sha256 = hex::encode(Sha256::digest(&bytes));
+        if let Some((remote_len, remote_etag, remote_sha)) = self.head_object(key)? {
+            ensure!(
+                remote_len == expected_len,
+                "remote object {key} has length {remote_len}, expected {expected_len}"
+            );
+            if let Some(sha) = remote_sha {
+                ensure!(
+                    sha == expected_sha256,
+                    "remote object {key} SHA-256 metadata {sha} differs from {expected_sha256}"
+                );
+            }
+            return Ok(UploadedObject {
+                key: key.to_owned(),
+                etag: remote_etag,
+                length: remote_len,
+            });
+        }
+        let headers = BTreeMap::from([
+            ("content-type".to_owned(), content_type.to_owned()),
+            (PAYLOAD_SHA256.to_owned(), expected_sha256.clone()),
+            (OBJECT_SHA256.to_owned(), expected_sha256.clone()),
+        ]);
+        let resp = self.request_buffered(
+            Method::PUT,
+            key,
+            &BTreeMap::new(),
+            &headers,
+            bytes,
+            1024 * 1024,
+        )?;
+        ensure!(
+            resp.status == 200,
+            "PUT {key} returned HTTP {}",
+            resp.status
+        );
+        let (remote_len, remote_etag, remote_sha) = self
+            .head_object(key)?
+            .with_context(|| format!("uploaded object {key} missing on HEAD"))?;
+        ensure!(
+            remote_len == expected_len,
+            "uploaded object {key} HEAD length {remote_len} != {expected_len}"
+        );
+        if let Some(sha) = remote_sha {
+            ensure!(
+                sha == expected_sha256,
+                "uploaded object {key} HEAD SHA-256 {sha} != {expected_sha256}"
+            );
+        }
+        Ok(UploadedObject {
+            key: key.to_owned(),
+            etag: remote_etag,
+            length: remote_len,
+        })
+    }
+
+    /// Idempotently delete a single R2 object (`204`, `200`, or `404` all succeed).
+    pub fn delete_object(&self, key: &str) -> Result<()> {
+        let resp = self.request_buffered(
+            Method::DELETE,
+            key,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Bytes::new(),
+            64 * 1024,
+        )?;
+        ensure!(
+            matches!(resp.status, 200 | 204 | 404),
+            "DELETE {key} returned HTTP {}",
+            resp.status
+        );
+        Ok(())
+    }
+
+    /// Delete every R2 object under `key_prefix`. Returns the count of deleted keys.
+    pub fn delete_prefix(&self, key_prefix: &str) -> Result<usize> {
+        ensure!(
+            !key_prefix.trim().is_empty() && key_prefix.ends_with('/'),
+            "refusing to delete R2 prefix '{key_prefix}' without trailing slash"
+        );
+        let keys = self.list_keys(key_prefix)?;
+        let mut deleted = 0usize;
+        for key in &keys {
+            self.delete_object(key)?;
+            deleted += 1;
+        }
+        Ok(deleted)
+    }
+
     fn upload_multipart(
         &self,
         path: &Path,
@@ -247,7 +349,7 @@ impl R2Client {
             key,
             &init_params,
             &init_headers,
-            &[],
+            Bytes::new(),
             1024 * 1024,
         )?;
         ensure!(
@@ -263,72 +365,95 @@ impl R2Client {
             .context("multipart response missing UploadId")?
             .to_owned();
 
-        let file = File::open(path)?;
-        let mut parts: Vec<(u32, String)> = Vec::new();
-        let mut offset = 0u64;
-        let mut part_number = 1u32;
-        while offset < total_len {
-            let size = PART_SIZE.min(total_len - offset) as usize;
-            let mut buf = vec![0u8; size];
-            file.read_exact_at(&mut buf, offset)?;
-            let params = BTreeMap::from([
-                ("partNumber".to_owned(), part_number.to_string()),
-                ("uploadId".to_owned(), upload_id.clone()),
-            ]);
-            let headers = BTreeMap::from([
+        let upload_result = (|| -> Result<()> {
+            let file = File::open(path)?;
+            let mut parts: Vec<(u32, String)> = Vec::new();
+            let mut offset = 0u64;
+            let mut part_number = 1u32;
+            while offset < total_len {
+                let size = PART_SIZE.min(total_len - offset) as usize;
+                let mut buf = vec![0u8; size];
+                file.read_exact_at(&mut buf, offset)?;
+                let body = Bytes::from(buf);
+                let params = BTreeMap::from([
+                    ("partNumber".to_owned(), part_number.to_string()),
+                    ("uploadId".to_owned(), upload_id.clone()),
+                ]);
+                let headers = BTreeMap::from([
+                    (
+                        "content-type".to_owned(),
+                        "application/octet-stream".to_owned(),
+                    ),
+                    (PAYLOAD_SHA256.to_owned(), hex::encode(Sha256::digest(&body))),
+                ]);
+                let resp = self.request_buffered(
+                    Method::PUT,
+                    key,
+                    &params,
+                    &headers,
+                    body,
+                    1024 * 1024,
+                )?;
+                ensure!(
+                    resp.status == 200,
+                    "upload part {part_number} of {key} returned HTTP {}",
+                    resp.status
+                );
+                let etag = quote_etag(header_value(&resp.headers, "etag", "upload part")?);
+                parts.push((part_number, etag));
+                offset += size as u64;
+                part_number += 1;
+            }
+
+            let mut xml = String::from("<CompleteMultipartUpload>");
+            for (number, etag) in &parts {
+                xml.push_str(&format!(
+                    "<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>"
+                ));
+            }
+            xml.push_str("</CompleteMultipartUpload>");
+            let complete_body = Bytes::from(xml.into_bytes());
+            let complete_params = BTreeMap::from([("uploadId".to_owned(), upload_id.clone())]);
+            let complete_headers = BTreeMap::from([
+                ("content-type".to_owned(), "application/xml".to_owned()),
                 (
-                    "content-type".to_owned(),
-                    "application/octet-stream".to_owned(),
+                    PAYLOAD_SHA256.to_owned(),
+                    hex::encode(Sha256::digest(&complete_body)),
                 ),
-                (PAYLOAD_SHA256.to_owned(), hex::encode(Sha256::digest(&buf))),
             ]);
             let resp = self.request_buffered(
-                Method::PUT,
+                Method::POST,
                 key,
-                &params,
-                &headers,
-                &buf,
+                &complete_params,
+                &complete_headers,
+                complete_body,
                 1024 * 1024,
             )?;
             ensure!(
                 resp.status == 200,
-                "upload part {part_number} of {key} returned HTTP {}",
+                "complete multipart {key} returned HTTP {}",
                 resp.status
             );
-            let etag = quote_etag(header_value(&resp.headers, "etag", "upload part")?);
-            parts.push((part_number, etag));
-            offset += size as u64;
-            part_number += 1;
-        }
+            Ok(())
+        })();
 
-        let mut xml = String::from("<CompleteMultipartUpload>");
-        for (number, etag) in &parts {
-            xml.push_str(&format!(
-                "<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>"
-            ));
+        if upload_result.is_err() {
+            // Best-effort AbortMultipartUpload so R2 does not retain orphaned parts.
+            let _ = self.abort_multipart(key, &upload_id);
         }
-        xml.push_str("</CompleteMultipartUpload>");
-        let complete_params = BTreeMap::from([("uploadId".to_owned(), upload_id)]);
-        let complete_headers = BTreeMap::from([
-            ("content-type".to_owned(), "application/xml".to_owned()),
-            (
-                PAYLOAD_SHA256.to_owned(),
-                hex::encode(Sha256::digest(xml.as_bytes())),
-            ),
-        ]);
-        let resp = self.request_buffered(
-            Method::POST,
+        upload_result
+    }
+
+    fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
+        let params = BTreeMap::from([("uploadId".to_owned(), upload_id.to_owned())]);
+        let _ = self.request_buffered(
+            Method::DELETE,
             key,
-            &complete_params,
-            &complete_headers,
-            xml.as_bytes(),
-            1024 * 1024,
+            &params,
+            &BTreeMap::new(),
+            Bytes::new(),
+            64 * 1024,
         )?;
-        ensure!(
-            resp.status == 200,
-            "complete multipart {key} returned HTTP {}",
-            resp.status
-        );
         Ok(())
     }
 
@@ -338,7 +463,7 @@ impl R2Client {
             key,
             &BTreeMap::new(),
             &BTreeMap::new(),
-            &[],
+            Bytes::new(),
             64 * 1024,
         )?;
         if resp.status == 404 {
@@ -374,7 +499,7 @@ impl R2Client {
                 "",
                 &params,
                 &BTreeMap::new(),
-                &[],
+                Bytes::new(),
                 MAX_SMALL_RESPONSE_BYTES,
             )?;
             ensure!(
@@ -410,7 +535,7 @@ impl R2Client {
             key,
             &BTreeMap::new(),
             &BTreeMap::new(),
-            &[],
+            Bytes::new(),
             max_bytes,
         )?;
         ensure!(
@@ -422,7 +547,13 @@ impl R2Client {
     }
 
     pub fn open_stream(&self, key: &str) -> Result<Box<dyn Read + Send>> {
-        let resp = self.send_with_retry(Method::GET, key, &BTreeMap::new(), &BTreeMap::new(), &[])?;
+        let resp = self.send_with_retry(
+            Method::GET,
+            key,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Bytes::new(),
+        )?;
         let status = resp.status().as_u16();
         ensure!(status == 200, "GET stream {key} returned HTTP {status}");
         Ok(Box::new(resp))
@@ -434,7 +565,7 @@ impl R2Client {
         key: &str,
         params: &BTreeMap<String, String>,
         headers: &BTreeMap<String, String>,
-        body: &[u8],
+        body: Bytes,
         max_response_bytes: usize,
     ) -> Result<HttpResult> {
         let resp = self.send_with_retry(method.clone(), key, params, headers, body)?;
@@ -461,11 +592,11 @@ impl R2Client {
         key: &str,
         params: &BTreeMap<String, String>,
         headers: &BTreeMap<String, String>,
-        body: &[u8],
+        body: Bytes,
     ) -> Result<Response> {
         let mut last_err = None;
         for attempt in 1..=ATTEMPTS {
-            match self.send_once(method.clone(), key, params, headers, body) {
+            match self.send_once(method.clone(), key, params, headers, body.clone()) {
                 Ok(resp) => return Ok(resp),
                 Err(err) => {
                     last_err = Some(err);
@@ -484,7 +615,7 @@ impl R2Client {
         key: &str,
         params: &BTreeMap<String, String>,
         headers: &BTreeMap<String, String>,
-        body: &[u8],
+        body: Bytes,
     ) -> Result<Response> {
         let now = Utc::now();
         let date = now.format("%Y%m%d").to_string();
@@ -542,7 +673,7 @@ impl R2Client {
         }
         let mut req = self.client.request(method.clone(), &url);
         if !body.is_empty() {
-            req = req.body(Body::from(body.to_vec()));
+            req = req.body(Body::from(body));
         }
         for (name, value) in &signed {
             req = req.header(

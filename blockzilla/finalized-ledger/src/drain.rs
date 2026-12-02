@@ -4,6 +4,7 @@
 //! payloads, and optionally triggers Agave's `admin.rpc` `blockstorePurge`
 //! strictly behind a safety tail.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,15 +20,18 @@ use blockzilla_account_bridge_protocol::{
 use blockzilla_account_client::{AccountClient, ClientOptions, SourceIdentity};
 use blockzilla_finalized_chunks::{
     CHUNK_BUNDLES_FILE, CHUNK_COUNTS_FILE, CHUNK_EXTRAS_FILE, CHUNK_INDEX_FILE,
-    CHUNK_MANIFEST_FILE, ChunkBuilder, ChunkCatalogBinding, ChunkCatalogWriter, ChunkManifestV1,
-    ChunkStorageMode, REWARD_SLOT_DISTANCE, SealedChunk, TailBlockhash, check, chunk_window_end,
-    encode_archive_payload, epoch_for_slot, epoch_slot_range,
+    CHUNK_MANIFEST_FILE, ChunkBuilder, ChunkCatalogBinding, ChunkCatalogWriter, ChunkIndexV1,
+    ChunkManifestV1, ChunkSlotKind, ChunkStorageMode, EpochHandoffSuccessor, REWARD_SLOT_DISTANCE,
+    SealedChunk, TailBlockhash, check, chunk_window_end, encode_archive_payload, epoch_for_slot,
+    epoch_slot_range,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::admin_rpc;
+use crate::disk;
+use crate::graduate::{self, GraduateEpochConfig, GraduationReport};
 use crate::notify::{self, TelegramConfig};
 use crate::r2::{R2Client, R2Settings};
 use crate::recovery::{GapRecoveryConfig, GapRecoveryOutcome, recover_restart_gap};
@@ -49,6 +53,17 @@ pub struct PurgeOptions {
     pub ledger_dir: PathBuf,
     pub safety_tail: u64,
     pub rpc_timeout: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub struct AutoGraduateOptions {
+    pub publish_r2: R2Settings,
+    pub staging_dir: PathBuf,
+    pub zstd_level: i32,
+    pub handoff_command: Option<String>,
+    pub verify_catalog_json: Option<PathBuf>,
+    pub cleanup_r2_chunks: bool,
+    pub cleanup_local_chunks: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +90,16 @@ pub struct DrainConfig {
     pub stall_alert_after: Option<Duration>,
     /// Repeat interval for ongoing stall alerts.
     pub stall_repeat_interval: Duration,
+    /// Minimum free disk space (GiB) required on `output_dir` before sealing
+    /// each chunk (`0` disables the check).
+    pub min_free_disk_gib: u64,
+    /// Optional per-block pacing delay during bridge reads to limit NVMe/CPU
+    /// contention with co-located services during backlog catchup.
+    pub slot_pace: Duration,
+    /// Optional opt-in automatic epoch graduation triggered when chunk 0 of
+    /// `epoch + 1` seals a produced block. Disabled by default so canary nodes
+    /// never publish to production Compact V2 prefixes unless explicitly armed.
+    pub auto_graduate: Option<AutoGraduateOptions>,
     /// Optional cooperative shutdown flag (in addition to Ctrl-C).
     pub shutdown: Option<Arc<AtomicBool>>,
 }
@@ -91,6 +116,10 @@ pub struct DrainSummary {
     pub gap_failure_receipts: Vec<PathBuf>,
     pub stall_alerts_sent: u64,
     pub stall_recoveries_sent: u64,
+    pub stale_temps_swept: usize,
+    pub unpublished_chunks_repaired: u64,
+    pub low_disk_alerts_sent: u64,
+    pub epochs_graduated: Vec<u64>,
 }
 
 impl DrainConfig {
@@ -247,6 +276,16 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
     fs::create_dir_all(&config.output_dir)
         .with_context(|| format!("create finalized output dir {}", config.output_dir.display()))?;
 
+    let mut summary = DrainSummary::default();
+    summary.stale_temps_swept = disk::sweep_stale_chunk_temps(&config.output_dir)?;
+    if summary.stale_temps_swept > 0 {
+        eprintln!(
+            "startup cleanup: removed {} stale temp directories under {}",
+            summary.stale_temps_swept,
+            config.output_dir.display()
+        );
+    }
+
     let pinned_genesis_hash = config.source.genesis_hash.clone();
     let pinned_node_identity = config.source.node_identity.clone();
     let mut current_source = config.source.clone();
@@ -278,15 +317,30 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
         .transpose()
         .context("open chunk catalog")?;
 
+    // Crash-consistency repair: finish publishing (R2 upload + catalog register
+    // + optional eviction) any locally sealed chunk written before a crash that
+    // had not yet committed to `chunk_catalog.sqlite`, BEFORE advancing next_slot!
+    summary.unpublished_chunks_repaired = repair_unpublished_local_chunks(
+        &config.output_dir,
+        r2_settings.as_ref(),
+        catalog_writer.as_ref(),
+        config.evict_local_payloads,
+    )
+    .await?;
+
     let mut next_slot = determine_saved_next_slot(&config, catalog_writer.as_ref()).await?;
-    let mut summary = DrainSummary::default();
     let mut recovery_tasks: Vec<JoinHandle<GapRecoveryOutcome>> = Vec::new();
+    let mut graduate_tasks: Vec<JoinHandle<Result<GraduationReport>>> = Vec::new();
+    let mut triggered_graduations: BTreeSet<u64> = BTreeSet::new();
     let mut stall_tracker =
         StallTracker::new(config.stall_alert_after, config.stall_repeat_interval);
+    let mut low_disk_active = false;
+    let mut last_low_disk_alert_at: Option<Instant> = None;
     let mut last_purged: Option<u64> = None;
 
     loop {
         reap_finished_recovery_tasks(&mut recovery_tasks, &mut summary).await;
+        reap_finished_graduate_tasks(&mut graduate_tasks, &mut summary).await;
         if shutdown_requested(&config) {
             break;
         }
@@ -388,12 +442,55 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
             continue;
         }
 
+        // Disk-space guard BEFORE writing any chunk so we never trigger ENOSPC
+        // on hosts shared with agave-validator and FireWatch.
+        if config.min_free_disk_gib > 0 {
+            let space = disk::check_free_space(&config.output_dir, config.min_free_disk_gib)?;
+            if !space.is_sufficient() {
+                let msg = format!(
+                    "🚨 Blockzilla LOW DISK SPACE on {}: {:.1} GiB free < {:.1} GiB floor — pausing chunk sealing (next_slot={current_slot})",
+                    config.output_dir.display(),
+                    space.available_gib(),
+                    space.required_gib(),
+                );
+                if config.once {
+                    bail!("{msg}");
+                }
+                let should_alert = last_low_disk_alert_at
+                    .is_none_or(|prev| prev.elapsed() >= config.stall_repeat_interval);
+                if should_alert {
+                    eprintln!("ERROR: {msg}");
+                    if notify::send_alert(&config.gap_recovery.telegram, msg).await {
+                        summary.low_disk_alerts_sent += 1;
+                    }
+                    last_low_disk_alert_at = Some(Instant::now());
+                }
+                low_disk_active = true;
+                if wait_poll_or_shutdown(&config).await {
+                    break;
+                }
+                continue;
+            } else if low_disk_active {
+                low_disk_active = false;
+                last_low_disk_alert_at = None;
+                let msg = format!(
+                    "✅ Blockzilla disk space RECOVERED on {}: {:.1} GiB free >= {:.1} GiB floor — resuming chunk sealing",
+                    config.output_dir.display(),
+                    space.available_gib(),
+                    space.required_gib(),
+                );
+                eprintln!("{msg}");
+                let _ = notify::send_alert(&config.gap_recovery.telegram, msg).await;
+            }
+        }
+
         let sealed = match seal_chunk_from_bridge(
             &client,
             &config.output_dir,
             current_slot,
             end_slot,
             config.zstd_level,
+            config.slot_pace,
         )
         .await
         {
@@ -424,15 +521,41 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
         };
 
         let (storage_mode, bundles_location, bundles_etag) = if let Some(settings) = &r2_settings {
-            let settings_clone = settings.clone();
-            let sealed_dir = sealed.dir.clone();
-            let manifest = sealed.manifest.clone();
-            let uploaded = tokio::task::spawn_blocking(move || {
-                let r2 = R2Client::new(settings_clone)?;
-                upload_sealed_chunk(&r2, &sealed_dir, &manifest)
-            })
-            .await
-            .context("join R2 chunk upload task")??;
+            let mut backoff = config.poll_interval.max(Duration::from_millis(250));
+            let uploaded = loop {
+                let settings_clone = settings.clone();
+                let sealed_dir = sealed.dir.clone();
+                let manifest = sealed.manifest.clone();
+                let upload_res = tokio::task::spawn_blocking(move || {
+                    let r2 = R2Client::new(settings_clone)?;
+                    upload_sealed_chunk(&r2, &sealed_dir, &manifest)
+                })
+                .await
+                .context("join R2 chunk upload task")?;
+                match upload_res {
+                    Ok(obj) => break obj,
+                    Err(err) => {
+                        if config.once {
+                            return Err(err).with_context(|| {
+                                format!("upload sealed chunk {current_slot}..={end_slot} to R2")
+                            });
+                        }
+                        let reason = format!(
+                            "transient R2 upload error for {current_slot}..={end_slot}: {err:#}"
+                        );
+                        eprintln!("WARN: {reason}; retrying in {:?}", backoff);
+                        stall_tracker
+                            .check_stall(&reason, Some(current_slot), &config.gap_recovery.telegram)
+                            .await;
+                        if sleep_or_shutdown(&config, backoff).await {
+                            return Err(err).with_context(|| {
+                                format!("interrupted while retrying R2 upload for {current_slot}..={end_slot}")
+                            });
+                        }
+                        backoff = (backoff.saturating_mul(2)).min(Duration::from_secs(30));
+                    }
+                }
+            };
             (ChunkStorageMode::R2, uploaded.key, Some(uploaded.etag))
         } else {
             let local_bundles = sealed
@@ -501,6 +624,68 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
 
         let advanced_slot = end_slot.checked_add(1).context("next_slot overflow")?;
         next_slot = Some(advanced_slot);
+
+        // When the first produced block of a new epoch seals, persist
+        // `epoch-<prev>/successor.json` automatically and—if explicitly armed
+        // via `--auto-graduate-epochs`—spawn background Compact V2 graduation
+        // for `prev_epoch` without stalling live chunk draining.
+        if sealed.manifest.epoch > 0 && sealed.manifest.block_count > 0 {
+            let prev_epoch = sealed.manifest.epoch - 1;
+            let successor_path = config
+                .output_dir
+                .join(format!("epoch-{prev_epoch}"))
+                .join("successor.json");
+            if !successor_path.exists()
+                && let Ok(Some(successor)) =
+                    extract_first_produced_successor(&sealed.index_bytes, prev_epoch)
+            {
+                if let Err(err) = write_successor_atomic(&successor_path, &successor) {
+                    eprintln!(
+                        "WARN: failed to persist {}: {err:#}",
+                        successor_path.display()
+                    );
+                } else {
+                    eprintln!(
+                        "saved epoch-{prev_epoch} successor anchor (slot={}) -> {}",
+                        successor.slot,
+                        successor_path.display()
+                    );
+                }
+                if let Some(grad_opts) = &config.auto_graduate
+                    && triggered_graduations.insert(prev_epoch)
+                {
+                    let grad_cfg = GraduateEpochConfig {
+                        epoch: prev_epoch,
+                        source_dir: if r2_settings.is_some() {
+                            None
+                        } else {
+                            Some(config.output_dir.clone())
+                        },
+                        chunk_r2: r2_settings.clone(),
+                        publish_r2: grad_opts.publish_r2.clone(),
+                        staging_dir: grad_opts.staging_dir.clone(),
+                        zstd_level: grad_opts.zstd_level,
+                        successor: Some(successor),
+                        handoff_command: grad_opts.handoff_command.clone(),
+                        verify_catalog_json: grad_opts.verify_catalog_json.clone(),
+                        catalog: config.catalog.clone(),
+                        cleanup_r2_chunks: grad_opts.cleanup_r2_chunks,
+                        cleanup_local_chunks_dir: grad_opts
+                            .cleanup_local_chunks
+                            .then(|| config.output_dir.clone()),
+                        min_free_disk_gib: config.min_free_disk_gib,
+                        telegram: config.gap_recovery.telegram.clone(),
+                    };
+                    eprintln!(
+                        "auto-graduate: spawning background Compact V2 graduation for epoch {prev_epoch}"
+                    );
+                    graduate_tasks.push(tokio::task::spawn_blocking(move || {
+                        graduate::graduate_epoch(&grad_cfg)
+                    }));
+                }
+            }
+        }
+
         stall_tracker
             .record_progress(
                 status.max_root,
@@ -512,6 +697,9 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
 
     for handle in recovery_tasks {
         record_recovery_outcome(handle.await, &mut summary);
+    }
+    for handle in graduate_tasks {
+        record_graduate_outcome(handle.await, &mut summary);
     }
     summary.stall_alerts_sent = stall_tracker.stall_alerts_sent;
     summary.stall_recoveries_sent = stall_tracker.stall_recoveries_sent;
@@ -575,12 +763,46 @@ fn shutdown_requested(config: &DrainConfig) -> bool {
 }
 
 async fn wait_poll_or_shutdown(config: &DrainConfig) -> bool {
+    sleep_or_shutdown(config, config.poll_interval).await
+}
+
+async fn sleep_or_shutdown(config: &DrainConfig, duration: Duration) -> bool {
     if shutdown_requested(config) {
         return true;
     }
     tokio::select! {
-        _ = tokio::time::sleep(config.poll_interval) => shutdown_requested(config),
+        _ = tokio::time::sleep(duration) => shutdown_requested(config),
         _ = tokio::signal::ctrl_c() => true,
+    }
+}
+
+async fn reap_finished_graduate_tasks(
+    tasks: &mut Vec<JoinHandle<Result<GraduationReport>>>,
+    summary: &mut DrainSummary,
+) {
+    let mut i = 0;
+    while i < tasks.len() {
+        if tasks[i].is_finished() {
+            let handle = tasks.swap_remove(i);
+            record_graduate_outcome(handle.await, summary);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn record_graduate_outcome(
+    result: std::result::Result<Result<GraduationReport>, tokio::task::JoinError>,
+    summary: &mut DrainSummary,
+) {
+    match result {
+        Ok(Ok(report)) => summary.epochs_graduated.push(report.epoch),
+        Ok(Err(err)) => {
+            eprintln!("ERROR: background auto-graduation failed: {err:#}");
+        }
+        Err(join_err) => {
+            eprintln!("ERROR: background auto-graduation task panicked: {join_err}");
+        }
     }
 }
 
@@ -604,14 +826,155 @@ fn record_recovery_outcome(
     summary: &mut DrainSummary,
 ) {
     match result {
-        Ok(GapRecoveryOutcome::FailedWithFallback { receipt_path, .. }) => {
-            summary.gap_failure_receipts.push(receipt_path);
+        Ok(GapRecoveryOutcome::FailedWithFallback { receipt_paths, .. }) => {
+            summary.gap_failure_receipts.extend(receipt_paths);
         }
         Ok(GapRecoveryOutcome::LocallyRebuilt { .. }) => {}
         Err(join_err) => {
             eprintln!("ERROR: parallel gap recovery task panicked: {join_err}");
         }
     }
+}
+
+/// Finish publishing (R2 upload + catalog commit + optional local payload
+/// eviction) any locally sealed chunk that is not yet registered in
+/// `chunk_catalog.sqlite` (for example after a crash mid-upload).
+async fn repair_unpublished_local_chunks(
+    output_dir: &Path,
+    r2_settings: Option<&R2Settings>,
+    catalog_writer: Option<&Arc<Mutex<ChunkCatalogWriter>>>,
+    evict_local_payloads: bool,
+) -> Result<u64> {
+    let Some(writer_arc) = catalog_writer else {
+        return Ok(0);
+    };
+    if !output_dir.is_dir() {
+        return Ok(0);
+    }
+
+    let mut local_chunks: Vec<(ChunkManifestV1, PathBuf)> = Vec::new();
+    for epoch_entry in fs::read_dir(output_dir)? {
+        let epoch_path = epoch_entry?.path();
+        if !epoch_path.is_dir() {
+            continue;
+        }
+        for chunk_entry in fs::read_dir(&epoch_path)? {
+            let chunk_path = chunk_entry?.path();
+            if !chunk_path.is_dir() {
+                continue;
+            }
+            let manifest_path = chunk_path.join(CHUNK_MANIFEST_FILE);
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let raw = fs::read(&manifest_path)
+                .with_context(|| format!("read {}", manifest_path.display()))?;
+            let manifest: ChunkManifestV1 = serde_json::from_slice(&raw)
+                .with_context(|| format!("parse {}", manifest_path.display()))?;
+            manifest.validate()?;
+            local_chunks.push((manifest, chunk_path));
+        }
+    }
+    local_chunks.sort_by_key(|(m, _)| m.start_slot);
+
+    let mut repaired = 0u64;
+    for (manifest, chunk_dir) in local_chunks {
+        let already_in_catalog = {
+            let writer = writer_arc.lock().await;
+            writer.contains_chunk(manifest.start_slot, manifest.end_slot)?
+        };
+        if already_in_catalog {
+            continue;
+        }
+        let index_path = chunk_dir.join(CHUNK_INDEX_FILE);
+        let bundles_path = chunk_dir.join(CHUNK_BUNDLES_FILE);
+        if !index_path.is_file() || !bundles_path.is_file() {
+            bail!(
+                "unpublished local chunk {}..={} in {} is missing {} or {}; manual inspection required",
+                manifest.start_slot,
+                manifest.end_slot,
+                chunk_dir.display(),
+                CHUNK_INDEX_FILE,
+                CHUNK_BUNDLES_FILE
+            );
+        }
+        eprintln!(
+            "crash-recovery: finishing publish for locally sealed chunk {}..={}",
+            manifest.start_slot, manifest.end_slot
+        );
+        let index_bytes = fs::read(&index_path)?;
+        let (storage_mode, bundles_location, bundles_etag) = if let Some(settings) = r2_settings {
+            let settings_clone = settings.clone();
+            let dir_clone = chunk_dir.clone();
+            let manifest_clone = manifest.clone();
+            let uploaded = tokio::task::spawn_blocking(move || {
+                let r2 = R2Client::new(settings_clone)?;
+                upload_sealed_chunk(&r2, &dir_clone, &manifest_clone)
+            })
+            .await
+            .context("join startup R2 repair upload task")??;
+            (ChunkStorageMode::R2, uploaded.key, Some(uploaded.etag))
+        } else {
+            let canonical = bundles_path.canonicalize()?;
+            (
+                ChunkStorageMode::Local,
+                canonical
+                    .to_str()
+                    .context("local bundles path not UTF-8")?
+                    .to_owned(),
+                None,
+            )
+        };
+        {
+            let mut writer = writer_arc.lock().await;
+            writer.register_chunk(
+                &manifest,
+                &index_bytes,
+                storage_mode,
+                &bundles_location,
+                bundles_etag.as_deref(),
+            )?;
+        }
+        if evict_local_payloads {
+            evict_bulk_payloads(&chunk_dir)?;
+        }
+        repaired += 1;
+    }
+    Ok(repaired)
+}
+
+fn extract_first_produced_successor(
+    index_bytes: &[u8],
+    prev_epoch: u64,
+) -> Result<Option<EpochHandoffSuccessor>> {
+    let (_, prev_epoch_end) = epoch_slot_range(prev_epoch)?;
+    let index = ChunkIndexV1::decode(index_bytes)?;
+    for (offset, row) in index.entries.iter().enumerate() {
+        if row.kind == ChunkSlotKind::ProducedBlock {
+            let slot = index.start_slot + offset as u64;
+            if slot > prev_epoch_end && row.parent_slot <= prev_epoch_end {
+                return Ok(Some(EpochHandoffSuccessor {
+                    slot,
+                    parent_slot: row.parent_slot,
+                    blockhash: bs58::encode(row.blockhash).into_string(),
+                    previous_blockhash: bs58::encode(row.previous_blockhash).into_string(),
+                }));
+            }
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
+fn write_successor_atomic(path: &Path, successor: &EpochHandoffSuccessor) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(successor)?;
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 async fn determine_saved_next_slot(
@@ -665,6 +1028,7 @@ async fn seal_chunk_from_bridge(
     start_slot: u64,
     end_slot: u64,
     zstd_level: i32,
+    slot_pace: Duration,
 ) -> Result<SealedChunk> {
     let slot_states = client
         .get_slot_states(start_slot, end_slot)
@@ -707,6 +1071,9 @@ async fn seal_chunk_from_bridge(
         let slot = start_slot + offset as u64;
         match state {
             SlotStateCode::RootedFull => {
+                if !slot_pace.is_zero() {
+                    tokio::time::sleep(slot_pace).await;
+                }
                 let envelope = client
                     .get_archive_block(slot, None)
                     .await
