@@ -4653,8 +4653,13 @@ mod tests {
 
     #[test]
     fn hot_v1_message_and_nonce_blockhash_promotion_round_trip() {
-        use blockzilla_compact::{CompactMessageHeader, CompactTransactionConfig, OwnedCompactRecentBlockhash};
-        use crate::{ArchiveV2HotInstruction, ArchiveV2HotInstructionData, ArchiveV2HotMessagePayload, ArchiveV2HotV1Message};
+        use crate::{
+            ArchiveV2HotInstruction, ArchiveV2HotInstructionData, ArchiveV2HotMessagePayload,
+            ArchiveV2HotV1Message,
+        };
+        use blockzilla_compact::{
+            CompactMessageHeader, CompactTransactionConfig, OwnedCompactRecentBlockhash,
+        };
 
         struct PromoteVisitor {
             target_nonce: [u8; 32],
@@ -4726,7 +4731,10 @@ mod tests {
             wincode::config::deserialize(&output, wincode_leb128_config()).unwrap();
         match decoded {
             ArchiveV2HotMessagePayload::V1(v1) => {
-                assert_eq!(v1.account_keys, vec![CompactPubkey::Id(101), CompactPubkey::Id(102)]);
+                assert_eq!(
+                    v1.account_keys,
+                    vec![CompactPubkey::Id(101), CompactPubkey::Id(102)]
+                );
                 assert!(matches!(
                     v1.recent_blockhash,
                     OwnedCompactRecentBlockhash::Id(-7)

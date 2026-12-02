@@ -1736,7 +1736,9 @@ mod tests {
         let bh_str = std::str::from_utf8(&bh_buf[..bh_len]).unwrap().to_owned();
         let mut prev_buf = [0u8; 44];
         let prev_len = five8::encode_32(&[0x11; 32], &mut prev_buf) as usize;
-        let prev_str = std::str::from_utf8(&prev_buf[..prev_len]).unwrap().to_owned();
+        let prev_str = std::str::from_utf8(&prev_buf[..prev_len])
+            .unwrap()
+            .to_owned();
 
         let valid = ChunkBundleLocatorV1 {
             version: 1,
