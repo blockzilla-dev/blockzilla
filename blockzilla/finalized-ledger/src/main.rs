@@ -26,8 +26,8 @@ use blockzilla_finalized_chunks::{
 };
 use blockzilla_finalized_ledger::disk::{self, DEFAULT_MIN_FREE_DISK_GIB};
 use blockzilla_finalized_ledger::drain::{
-    AutoGraduateOptions, CatalogOptions, DEFAULT_PURGE_SAFETY_TAIL, DEFAULT_STALL_ALERT_SECS,
-    DEFAULT_STALL_REPEAT_SECS, DrainConfig, PurgeOptions, run_drain,
+    AutoGraduateOptions, CatalogOptions, DEFAULT_GRADUATE_RETRY_SECS, DEFAULT_PURGE_SAFETY_TAIL,
+    DEFAULT_STALL_ALERT_SECS, DEFAULT_STALL_REPEAT_SECS, DrainConfig, PurgeOptions, run_drain,
 };
 use blockzilla_finalized_ledger::graduate::{GraduateEpochConfig, graduate_epoch};
 use blockzilla_finalized_ledger::notify::{self, TelegramConfig};
@@ -347,6 +347,7 @@ fn main() -> Result<()> {
                     verify_catalog_json: graduate_verify_catalog_json,
                     cleanup_r2_chunks: graduate_cleanup_r2_chunks,
                     cleanup_local_chunks: graduate_cleanup_local_chunks,
+                    retry_interval: Duration::from_secs(DEFAULT_GRADUATE_RETRY_SECS),
                 })
             } else {
                 None

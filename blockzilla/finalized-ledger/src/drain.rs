@@ -4,7 +4,7 @@
 //! payloads, and optionally triggers Agave's `admin.rpc` `blockstorePurge`
 //! strictly behind a safety tail.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,6 +40,20 @@ pub const MIN_PURGE_SAFETY_TAIL: u64 = 300;
 pub const DEFAULT_PURGE_SAFETY_TAIL: u64 = 512;
 pub const DEFAULT_STALL_ALERT_SECS: u64 = 600;
 pub const DEFAULT_STALL_REPEAT_SECS: u64 = 1_800;
+pub const DEFAULT_GRADUATE_RETRY_SECS: u64 = 60;
+pub const SUCCESSOR_FILE: &str = "successor.json";
+pub const GRADUATED_MARKER_FILE: &str = "graduated.json";
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct GraduatedEpochMarker {
+    epoch: u64,
+    ready_key: String,
+    blocks: u64,
+    uploaded_files: usize,
+    catalog_verified: bool,
+    catalog_rows_removed: usize,
+    r2_chunk_objects_deleted: usize,
+}
 
 #[derive(Clone, Debug)]
 pub struct CatalogOptions {
@@ -64,6 +78,8 @@ pub struct AutoGraduateOptions {
     pub verify_catalog_json: Option<PathBuf>,
     pub cleanup_r2_chunks: bool,
     pub cleanup_local_chunks: bool,
+    /// Minimum backoff before retrying a failed background graduation attempt.
+    pub retry_interval: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -330,8 +346,9 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
 
     let mut next_slot = determine_saved_next_slot(&config, catalog_writer.as_ref()).await?;
     let mut recovery_tasks: Vec<JoinHandle<GapRecoveryOutcome>> = Vec::new();
-    let mut graduate_tasks: Vec<JoinHandle<Result<GraduationReport>>> = Vec::new();
-    let mut triggered_graduations: BTreeSet<u64> = BTreeSet::new();
+    let mut graduate_tasks: Vec<(u64, JoinHandle<Result<GraduationReport>>)> = Vec::new();
+    let mut in_flight_graduations: BTreeSet<u64> = BTreeSet::new();
+    let mut graduate_retry_after: BTreeMap<u64, Instant> = BTreeMap::new();
     let mut stall_tracker =
         StallTracker::new(config.stall_alert_after, config.stall_repeat_interval);
     let mut low_disk_active = false;
@@ -340,7 +357,21 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
 
     loop {
         reap_finished_recovery_tasks(&mut recovery_tasks, &mut summary).await;
-        reap_finished_graduate_tasks(&mut graduate_tasks, &mut summary).await;
+        reap_finished_graduate_tasks(
+            &mut graduate_tasks,
+            &mut in_flight_graduations,
+            &mut graduate_retry_after,
+            &config,
+            &mut summary,
+        )
+        .await;
+        schedule_pending_graduations(
+            &config,
+            r2_settings.as_ref(),
+            &mut in_flight_graduations,
+            &graduate_retry_after,
+            &mut graduate_tasks,
+        );
         if shutdown_requested(&config) {
             break;
         }
@@ -373,8 +404,16 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
         let slot_cursor = match next_slot {
             Some(slot) => slot,
             None => {
-                next_slot = Some(status.lowest_slot);
-                status.lowest_slot
+                let snapped =
+                    initial_canonical_start_slot(status.lowest_slot, config.chunk_slots)?;
+                if snapped != status.lowest_slot {
+                    eprintln!(
+                        "fresh drain init: snapping lowest_slot={} up to next canonical chunk boundary {snapped} (avoids missing snapshot parent_blockhash)",
+                        status.lowest_slot
+                    );
+                }
+                next_slot = Some(snapped);
+                snapped
             }
         };
 
@@ -394,8 +433,10 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
         // Detect restart/prune gaps BOTH on startup AND mid-run if Agave restarts
         // from a newer snapshot while `drain-chunks` is already running!
         let current_slot = if slot_cursor < status.lowest_slot {
+            let resume_slot =
+                initial_canonical_start_slot(status.lowest_slot, config.chunk_slots)?;
             let gap_start = slot_cursor;
-            let gap_end = status.lowest_slot - 1;
+            let gap_end = resume_slot - 1;
             let mut recovery_cfg = config.gap_recovery.clone();
             if recovery_cfg.admin_ledger_dir.is_none() {
                 recovery_cfg.admin_ledger_dir =
@@ -414,8 +455,8 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
             ));
             recovery_tasks.push(handle);
             summary.gap_recovery_triggered = true;
-            next_slot = Some(status.lowest_slot);
-            status.lowest_slot
+            next_slot = Some(resume_slot);
+            resume_slot
         } else {
             slot_cursor
         };
@@ -626,15 +667,16 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
         next_slot = Some(advanced_slot);
 
         // When the first produced block of a new epoch seals, persist
-        // `epoch-<prev>/successor.json` automatically and—if explicitly armed
-        // via `--auto-graduate-epochs`—spawn background Compact V2 graduation
-        // for `prev_epoch` without stalling live chunk draining.
+        // `epoch-<prev>/successor.json` automatically and then trigger
+        // `schedule_pending_graduations` (decoupled from `!successor_path.exists()`
+        // so failed or restarted graduations retry cleanly until `graduated.json`
+        // is written or the local epoch directory is cleaned up).
         if sealed.manifest.epoch > 0 && sealed.manifest.block_count > 0 {
             let prev_epoch = sealed.manifest.epoch - 1;
             let successor_path = config
                 .output_dir
                 .join(format!("epoch-{prev_epoch}"))
-                .join("successor.json");
+                .join(SUCCESSOR_FILE);
             if !successor_path.exists()
                 && let Ok(Some(successor)) =
                     extract_first_produced_successor(&sealed.index_bytes, prev_epoch)
@@ -651,39 +693,14 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
                         successor_path.display()
                     );
                 }
-                if let Some(grad_opts) = &config.auto_graduate
-                    && triggered_graduations.insert(prev_epoch)
-                {
-                    let grad_cfg = GraduateEpochConfig {
-                        epoch: prev_epoch,
-                        source_dir: if r2_settings.is_some() {
-                            None
-                        } else {
-                            Some(config.output_dir.clone())
-                        },
-                        chunk_r2: r2_settings.clone(),
-                        publish_r2: grad_opts.publish_r2.clone(),
-                        staging_dir: grad_opts.staging_dir.clone(),
-                        zstd_level: grad_opts.zstd_level,
-                        successor: Some(successor),
-                        handoff_command: grad_opts.handoff_command.clone(),
-                        verify_catalog_json: grad_opts.verify_catalog_json.clone(),
-                        catalog: config.catalog.clone(),
-                        cleanup_r2_chunks: grad_opts.cleanup_r2_chunks,
-                        cleanup_local_chunks_dir: grad_opts
-                            .cleanup_local_chunks
-                            .then(|| config.output_dir.clone()),
-                        min_free_disk_gib: config.min_free_disk_gib,
-                        telegram: config.gap_recovery.telegram.clone(),
-                    };
-                    eprintln!(
-                        "auto-graduate: spawning background Compact V2 graduation for epoch {prev_epoch}"
-                    );
-                    graduate_tasks.push(tokio::task::spawn_blocking(move || {
-                        graduate::graduate_epoch(&grad_cfg)
-                    }));
-                }
             }
+            schedule_pending_graduations(
+                &config,
+                r2_settings.as_ref(),
+                &mut in_flight_graduations,
+                &graduate_retry_after,
+                &mut graduate_tasks,
+            );
         }
 
         stall_tracker
@@ -698,13 +715,168 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
     for handle in recovery_tasks {
         record_recovery_outcome(handle.await, &mut summary);
     }
-    for handle in graduate_tasks {
-        record_graduate_outcome(handle.await, &mut summary);
+    for (epoch, handle) in graduate_tasks {
+        record_graduate_outcome(
+            epoch,
+            handle.await,
+            &mut in_flight_graduations,
+            &mut graduate_retry_after,
+            &config,
+            &mut summary,
+        );
     }
     summary.stall_alerts_sent = stall_tracker.stall_alerts_sent;
     summary.stall_recoveries_sent = stall_tracker.stall_recoveries_sent;
 
     Ok(summary)
+}
+
+/// Snap an unaligned snapshot-boundary `lowest_slot` UP to the next canonical
+/// epoch-aligned chunk start so fresh initialization (or post-restart resume)
+/// never attempts to read the snapshot boundary block whose `parent_blockhash`
+/// lies outside Agave's RocksDB Blockstore.
+pub(crate) fn initial_canonical_start_slot(lowest_slot: u64, chunk_slots: u64) -> Result<u64> {
+    let epoch = epoch_for_slot(lowest_slot);
+    let (epoch_start, _) = epoch_slot_range(epoch)?;
+    if (lowest_slot - epoch_start) % chunk_slots == 0 {
+        return Ok(lowest_slot);
+    }
+    let window_end = chunk_window_end(lowest_slot, chunk_slots)?;
+    window_end
+        .checked_add(1)
+        .context("initial canonical start slot overflow")
+}
+
+/// Discover closed epochs under `output_dir` that have a persisted
+/// `successor.json` anchor and have NOT yet written a `graduated.json` marker.
+fn pending_graduation_epochs(output_dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    if !output_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut pending = Vec::new();
+    for entry in fs::read_dir(output_dir)? {
+        let path = entry?.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(epoch_str) = name.strip_prefix("epoch-") else {
+            continue;
+        };
+        let Ok(epoch) = epoch_str.parse::<u64>() else {
+            continue;
+        };
+        let successor_path = path.join(SUCCESSOR_FILE);
+        let graduated_path = path.join(GRADUATED_MARKER_FILE);
+        if successor_path.is_file() && !graduated_path.is_file() {
+            pending.push((epoch, successor_path));
+        }
+    }
+    pending.sort_by_key(|(epoch, _)| *epoch);
+    Ok(pending)
+}
+
+fn schedule_pending_graduations(
+    config: &DrainConfig,
+    r2_settings: Option<&R2Settings>,
+    in_flight: &mut BTreeSet<u64>,
+    retry_after: &BTreeMap<u64, Instant>,
+    graduate_tasks: &mut Vec<(u64, JoinHandle<Result<GraduationReport>>)>,
+) {
+    let Some(grad_opts) = &config.auto_graduate else {
+        return;
+    };
+    let pending = match pending_graduation_epochs(&config.output_dir) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("WARN: failed to scan pending epoch graduations: {err:#}");
+            return;
+        }
+    };
+    let now = Instant::now();
+    for (epoch, successor_path) in pending {
+        if in_flight.contains(&epoch) {
+            continue;
+        }
+        if retry_after.get(&epoch).is_some_and(|when| now < *when) {
+            continue;
+        }
+        let raw = match fs::read(&successor_path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!(
+                    "WARN: failed to read {} for epoch {epoch}: {err:#}",
+                    successor_path.display()
+                );
+                continue;
+            }
+        };
+        let successor: EpochHandoffSuccessor = match serde_json::from_slice(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                eprintln!(
+                    "WARN: failed to parse {} for epoch {epoch}: {err:#}",
+                    successor_path.display()
+                );
+                continue;
+            }
+        };
+        let grad_cfg = GraduateEpochConfig {
+            epoch,
+            source_dir: if r2_settings.is_some() {
+                None
+            } else {
+                Some(config.output_dir.clone())
+            },
+            chunk_r2: r2_settings.cloned(),
+            publish_r2: grad_opts.publish_r2.clone(),
+            staging_dir: grad_opts.staging_dir.clone(),
+            zstd_level: grad_opts.zstd_level,
+            successor: Some(successor),
+            handoff_command: grad_opts.handoff_command.clone(),
+            verify_catalog_json: grad_opts.verify_catalog_json.clone(),
+            catalog: config.catalog.clone(),
+            cleanup_r2_chunks: grad_opts.cleanup_r2_chunks,
+            cleanup_local_chunks_dir: grad_opts
+                .cleanup_local_chunks
+                .then(|| config.output_dir.clone()),
+            min_free_disk_gib: config.min_free_disk_gib,
+            telegram: config.gap_recovery.telegram.clone(),
+        };
+        in_flight.insert(epoch);
+        eprintln!(
+            "auto-graduate: spawning background Compact V2 graduation for epoch {epoch}"
+        );
+        graduate_tasks.push((
+            epoch,
+            tokio::task::spawn_blocking(move || graduate::graduate_epoch(&grad_cfg)),
+        ));
+    }
+}
+
+fn write_graduated_marker_atomic(output_dir: &Path, report: &GraduationReport) -> Result<()> {
+    let epoch_dir = output_dir.join(format!("epoch-{}", report.epoch));
+    if !epoch_dir.is_dir() {
+        // Already cleaned up by `--graduate-cleanup-local-chunks`; nothing to mark.
+        return Ok(());
+    }
+    let marker = GraduatedEpochMarker {
+        epoch: report.epoch,
+        ready_key: report.ready_key.clone(),
+        blocks: report.compaction.blocks,
+        uploaded_files: report.uploaded_files,
+        catalog_verified: report.catalog_verified,
+        catalog_rows_removed: report.catalog_rows_removed,
+        r2_chunk_objects_deleted: report.r2_chunk_objects_deleted,
+    };
+    let path = epoch_dir.join(GRADUATED_MARKER_FILE);
+    let tmp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(&marker)?;
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
 }
 
 fn build_account_client(config: &DrainConfig, source: &SourceIdentity) -> Result<AccountClient> {
@@ -777,14 +949,24 @@ async fn sleep_or_shutdown(config: &DrainConfig, duration: Duration) -> bool {
 }
 
 async fn reap_finished_graduate_tasks(
-    tasks: &mut Vec<JoinHandle<Result<GraduationReport>>>,
+    tasks: &mut Vec<(u64, JoinHandle<Result<GraduationReport>>)>,
+    in_flight: &mut BTreeSet<u64>,
+    retry_after: &mut BTreeMap<u64, Instant>,
+    config: &DrainConfig,
     summary: &mut DrainSummary,
 ) {
     let mut i = 0;
     while i < tasks.len() {
-        if tasks[i].is_finished() {
-            let handle = tasks.swap_remove(i);
-            record_graduate_outcome(handle.await, summary);
+        if tasks[i].1.is_finished() {
+            let (epoch, handle) = tasks.swap_remove(i);
+            record_graduate_outcome(
+                epoch,
+                handle.await,
+                in_flight,
+                retry_after,
+                config,
+                summary,
+            );
         } else {
             i += 1;
         }
@@ -792,16 +974,43 @@ async fn reap_finished_graduate_tasks(
 }
 
 fn record_graduate_outcome(
+    epoch: u64,
     result: std::result::Result<Result<GraduationReport>, tokio::task::JoinError>,
+    in_flight: &mut BTreeSet<u64>,
+    retry_after: &mut BTreeMap<u64, Instant>,
+    config: &DrainConfig,
     summary: &mut DrainSummary,
 ) {
+    in_flight.remove(&epoch);
+    let backoff = config
+        .auto_graduate
+        .as_ref()
+        .map(|g| g.retry_interval)
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_GRADUATE_RETRY_SECS));
     match result {
-        Ok(Ok(report)) => summary.epochs_graduated.push(report.epoch),
+        Ok(Ok(report)) => {
+            retry_after.remove(&epoch);
+            if let Err(err) = write_graduated_marker_atomic(&config.output_dir, &report) {
+                eprintln!(
+                    "WARN: failed to persist graduated.json for epoch {}: {err:#}",
+                    report.epoch
+                );
+            }
+            summary.epochs_graduated.push(report.epoch);
+        }
         Ok(Err(err)) => {
-            eprintln!("ERROR: background auto-graduation failed: {err:#}");
+            retry_after.insert(epoch, Instant::now() + backoff);
+            eprintln!(
+                "ERROR: background auto-graduation failed for epoch {epoch} (will retry in {:?}): {err:#}",
+                backoff
+            );
         }
         Err(join_err) => {
-            eprintln!("ERROR: background auto-graduation task panicked: {join_err}");
+            retry_after.insert(epoch, Instant::now() + backoff);
+            eprintln!(
+                "ERROR: background auto-graduation task panicked for epoch {epoch} (will retry in {:?}): {join_err}",
+                backoff
+            );
         }
     }
 }

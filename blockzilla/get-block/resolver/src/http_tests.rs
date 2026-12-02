@@ -1473,3 +1473,55 @@ async fn finalized_slot_http_serves_r2_chunk_locator_local_chunk_bundle_and_prov
         assert_eq!(bytes(response).await, bundle_bytes);
     }
 }
+
+#[tokio::test]
+async fn admitted_archive_precedes_recent_native_ring_in_finalized_endpoint() {
+    // Regression test: when a closed epoch is admitted in `catalog.json` while
+    // its last slot (here slot 100) is STILL retained in the 4,096-bank native
+    // ring (`recent`), `/v1/finalized/:slot` MUST return the admitted ARCHIVE
+    // locator (`not_cached` with `source` + `x-bz-recent-blockhash`) instead of
+    // `recent`, so `archive_index_handoff.py`'s probe(z) deterministically hits
+    // ARCHIVE.
+    struct AdmittedSlot100Catalog;
+    impl ResolutionCatalog for AdmittedSlot100Catalog {
+        fn source_prefix(&self) -> &str {
+            PREFIX
+        }
+        fn generation(&self) -> &str {
+            GEN
+        }
+        fn pending(&self, slot: u64) -> Result<Option<PendingLocatorV1>> {
+            Ok((slot == 100).then(pending))
+        }
+        fn has_epoch(&self, epoch: u64) -> bool {
+            epoch == 0
+        }
+        fn archived_blockhash(&self, slot: u64) -> Result<Option<[u8; 32]>> {
+            Ok((slot == 100).then_some([100; 32]))
+        }
+        fn resolve(&self, _: &ResolveRequestV1) -> Result<Resolved> {
+            anyhow::bail!("unexpected resolve call")
+        }
+    }
+
+    let f = crate::recent::tests::fixture();
+    // Confirm slot 100 IS present in the healthy native ring.
+    assert!(f.client.read_finalized_by_slot(100).unwrap().is_some());
+    let app = router_with_recent(
+        Arc::new(AdmittedSlot100Catalog),
+        TOKEN,
+        0,
+        2,
+        Some(Arc::new(f.client)),
+    )
+    .unwrap();
+    let response = app.oneshot(get_request("/v1/finalized/100")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.headers()["x-bz-foundation-result"], "not_cached");
+    assert_eq!(
+        response.headers()["x-bz-recent-blockhash"],
+        crate::recent::encode_hash(&[100; 32])
+    );
+    let value: serde_json::Value = serde_json::from_slice(&bytes(response).await).unwrap();
+    assert_eq!(value["source"], serde_json::to_value(pending()).unwrap());
+}

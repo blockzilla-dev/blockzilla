@@ -63,6 +63,17 @@ pub(super) async fn block(
         let _permit = permit;
         let clock = Clock::start()?;
         let result = (|| -> Result<_> {
+            // Check verified, admitted historical archive epochs FIRST: once a
+            // closed epoch is admitted in `catalog.json`, serving it from
+            // ARCHIVE is canonical, immutable-cacheable, and guarantees
+            // `archive_index_handoff.py`'s probe(z) never hits NATIVE_RECENT
+            // while the last slot of the closed epoch is still in the native ring.
+            let pending = catalog.pending(slot)?;
+            if pending.is_some() {
+                let hash = catalog.archived_blockhash(slot)?;
+                ensure!(hash.is_some(), "archive_hash_unavailable");
+                return Ok((None, None, Some((pending, hash)), None, None));
+            }
             let (found, native_unavailable) = match recent.read_finalized_by_slot(slot) {
                 Ok(found) => (found, false),
                 Err(error) if error.is::<recent::FinalizedFeedUnavailable>() => (None, true),
@@ -73,31 +84,14 @@ pub(super) async fn block(
             } else {
                 None
             };
-            let archive = if found.is_none() && native_archive.is_none() {
-                let pending = catalog.pending(slot)?;
-                let hash = if pending.is_some() {
-                    catalog.archived_blockhash(slot)?
-                } else {
-                    None
-                };
-                ensure!(
-                    pending.is_none() || hash.is_some(),
-                    "archive_hash_unavailable"
-                );
-                Some((pending, hash))
-            } else {
-                None
-            };
-            let chunk = if archive.as_ref().is_some_and(|(source, _)| source.is_none()) {
+            let chunk = if found.is_none() && native_archive.is_none() {
                 recent
                     .chunk_archive(slot)
                     .map_err(|_| anyhow::anyhow!("chunk_archive_unavailable"))?
             } else {
                 None
             };
-            let ledger = if archive.as_ref().is_some_and(|(source, _)| source.is_none())
-                && chunk.is_none()
-            {
+            let ledger = if found.is_none() && native_archive.is_none() && chunk.is_none() {
                 recent.ledger_compact(slot).map_err(|error| {
                     if error.to_string() == "ledger_not_rooted" {
                         error
@@ -109,15 +103,25 @@ pub(super) async fn block(
                 None
             };
             if native_unavailable
+                && found.is_none()
+                && native_archive.is_none()
                 && chunk.is_none()
                 && ledger.is_none()
-                && matches!(archive, Some((None, None)))
             {
                 // The checked feed reported failed health, and the independently
                 // available local readers supplied no block. The archive is
                 // still a possible source. Errors above never enter this path.
                 return Err(ArchiveLookupRequired.into());
             }
+            let archive = if found.is_none()
+                && native_archive.is_none()
+                && chunk.is_none()
+                && ledger.is_none()
+            {
+                Some((None, None))
+            } else {
+                None
+            };
             Ok((found, native_archive, archive, chunk, ledger))
         })();
         Ok((result, clock.finish()?))

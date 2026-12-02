@@ -2140,3 +2140,325 @@ fn r2_put_bytes_delete_prefix_and_catalog_admission_verification() {
     crate::graduate::verify_epoch_in_catalog_json(&catalog_json, 1096).unwrap();
     assert!(crate::graduate::verify_epoch_in_catalog_json(&catalog_json, 1097).is_err());
 }
+
+#[test]
+fn initial_canonical_start_slot_snaps_mid_chunk_snapshot_boundary_up() {
+    use crate::drain::initial_canonical_start_slot;
+    // Genesis and exact canonical boundaries stay unchanged.
+    assert_eq!(initial_canonical_start_slot(0, 4096).unwrap(), 0);
+    assert_eq!(
+        initial_canonical_start_slot(476_496_000, 4096).unwrap(),
+        476_496_000
+    );
+    assert_eq!(
+        initial_canonical_start_slot(476_631_168, 4096).unwrap(),
+        476_631_168
+    );
+    // Live bz-2 snapshot boundary: lowest_slot=476_627_910 (1 slot past snapshot
+    // 476_627_909 where parent_blockhash is absent) snaps up to canonical 476_631_168.
+    assert_eq!(
+        initial_canonical_start_slot(476_627_910, 4096).unwrap(),
+        476_631_168
+    );
+    // Last slot of epoch 1103 snaps cleanly to exact epoch 1104 start.
+    assert_eq!(
+        initial_canonical_start_slot(476_927_999, 4096).unwrap(),
+        476_928_000
+    );
+}
+
+#[tokio::test]
+async fn auto_graduate_retries_after_handoff_failure_and_persists_graduated_marker() {
+    use crate::drain::{AutoGraduateOptions, GRADUATED_MARKER_FILE, SUCCESSOR_FILE};
+    use blockzilla_finalized_chunks::{
+        ChunkCatalogBinding, ChunkCatalogWriter, EpochHandoffSuccessor, TailBlockhash,
+    };
+
+    let root = tempfile::Builder::new()
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let bridge_sock = root.path().join("bridge.sock");
+    let output_dir = root.path().join("finalized-chunks");
+    let catalog_path = root.path().join("chunk_catalog.sqlite");
+    let archive_catalog_json = root.path().join("catalog.json");
+    let attempts_file = root.path().join("handoff-attempts.txt");
+
+    // Seed a complete epoch-1 chunk [SLOTS_PER_EPOCH..=2*SLOTS_PER_EPOCH-1]
+    // with produced blocks at the start and end of epoch 1 plus an ALREADY-EXISTING
+    // `epoch-1/successor.json` (simulating a drain-chunks restart or prior failed
+    // graduation where `successor.json` already exists on disk).
+    let epoch = 1u64;
+    let first_slot = SLOTS_PER_EPOCH;
+    let last_slot = 2 * SLOTS_PER_EPOCH - 1;
+    let first_block = ArchiveBlockPayloadV1 {
+        slot: first_slot,
+        parent_slot: first_slot - 1,
+        blockhash: [0x11; 32],
+        previous_blockhash: [0x10; 32],
+        block_time: Some(1_700_000_000),
+        block_height: Some(10),
+        consensus_block_id: [0x12; 32],
+        markers: vec![],
+        rewards_proto: vec![],
+        entries: vec![ArchiveEntry {
+            num_hashes: 1,
+            hash: [0x11; 32],
+            tx_count: 0,
+            signature_count: 0,
+        }],
+        shredding: vec![ArchiveShredGroup {
+            entry_end_idx: 1,
+            shred_end_idx: 1,
+        }],
+        transactions: vec![],
+    };
+    let last_block = ArchiveBlockPayloadV1 {
+        slot: last_slot,
+        parent_slot: first_slot,
+        blockhash: [0x22; 32],
+        previous_blockhash: [0x11; 32],
+        block_time: Some(1_700_000_100),
+        block_height: Some(11),
+        consensus_block_id: [0x23; 32],
+        markers: vec![],
+        rewards_proto: vec![],
+        entries: vec![ArchiveEntry {
+            num_hashes: 1,
+            hash: [0x22; 32],
+            tx_count: 0,
+            signature_count: 0,
+        }],
+        shredding: vec![ArchiveShredGroup {
+            entry_end_idx: 1,
+            shred_end_idx: 1,
+        }],
+        transactions: vec![],
+    };
+    let enc_first = blockzilla_finalized_chunks::encode_archive_payload(&first_block, 1).unwrap();
+    let enc_last = blockzilla_finalized_chunks::encode_archive_payload(&last_block, 1).unwrap();
+
+    // Seed all canonical 4096-slot chunks of epoch 1 and register them in SQLite
+    // catalog so we can verify cleanup happens ONLY after retry succeeds.
+    {
+        let mut writer = ChunkCatalogWriter::open_or_create(
+            &catalog_path,
+            ChunkCatalogBinding {
+                version: 1,
+                generation: "gen-grad-retry".into(),
+                prefix: "finalized-chunks/test".into(),
+            },
+        )
+        .unwrap();
+        let mut cursor = first_slot;
+        while cursor <= last_slot {
+            let chunk_end = blockzilla_finalized_chunks::chunk_window_end(cursor, 4096).unwrap();
+            let mut builder = blockzilla_finalized_chunks::ChunkBuilder::create_default(
+                &output_dir,
+                cursor,
+                chunk_end,
+            )
+            .unwrap();
+            if cursor == first_slot {
+                builder.set_previous_tail(vec![TailBlockhash {
+                    slot: first_slot - 1,
+                    blockhash: bs58::encode([0x10; 32]).into_string(),
+                }]);
+            }
+            for s in cursor..=chunk_end {
+                if s == first_slot {
+                    builder.add_block(&enc_first).unwrap();
+                } else if s == last_slot {
+                    builder.add_block(&enc_last).unwrap();
+                } else {
+                    builder.add_skip(s).unwrap();
+                }
+            }
+            let sealed = builder.finish().unwrap();
+            let bundles_path = sealed
+                .dir
+                .join(blockzilla_finalized_chunks::CHUNK_BUNDLES_FILE)
+                .canonicalize()
+                .unwrap();
+            writer
+                .register_chunk(
+                    &sealed.manifest,
+                    &sealed.index_bytes,
+                    ChunkStorageMode::Local,
+                    bundles_path.to_str().unwrap(),
+                    None,
+                )
+                .unwrap();
+            cursor = chunk_end + 1;
+        }
+    }
+
+    // Write `epoch-1/successor.json` BEFORE starting `run_drain`.
+    let epoch2_start = 2 * SLOTS_PER_EPOCH;
+    let successor = EpochHandoffSuccessor {
+        slot: epoch2_start,
+        parent_slot: last_slot,
+        blockhash: bs58::encode([0x33; 32]).into_string(),
+        previous_blockhash: bs58::encode([0x22; 32]).into_string(),
+    };
+    let successor_path = output_dir
+        .join(format!("epoch-{epoch}"))
+        .join(SUCCESSOR_FILE);
+    std::fs::write(&successor_path, serde_json::to_vec_pretty(&successor).unwrap()).unwrap();
+
+    // Handoff command that FAILS on attempt #1 (simulating transient NATIVE_RECENT
+    // or timer race) and SUCCEEDS on attempt #2, writing epoch 1 into catalog.json.
+    std::fs::write(
+        &archive_catalog_json,
+        r#"{"version":1,"source_prefix":"compact-v2/test","generation":"g1","epochs":[]}"#,
+    )
+    .unwrap();
+    let handoff_cmd = format!(
+        "n=$(cat '{attempts}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{attempts}'; \
+         if [ \"$n\" -lt 2 ]; then echo 'transient handoff error' >&2; exit 1; fi; \
+         printf '{{\"version\":1,\"source_prefix\":\"compact-v2/test\",\"generation\":\"g1\",\"epochs\":[{{\"epoch\":1}}]}}' > '{cat}'",
+        attempts = attempts_file.display(),
+        cat = archive_catalog_json.display(),
+    );
+
+    let r2_server = MockR2Server::start("blockzilla-grad-retry-test");
+    let publish_r2 = r2_server.settings("compact-v2/test");
+
+    // Live bridge sits at epoch-2 start with max_root < next chunk so no new
+    // chunks seal; continuous loop stays alive just long enough for attempt #1
+    // (fail) + retry backoff + attempt #2 (succeed).
+    let (bridge_stop, bridge_handle) = spawn_mock_live_bridge_at_tip(
+        &bridge_sock,
+        epoch2_start,
+        HashMap::new(),
+        epoch2_start + 1,
+    );
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_watcher = shutdown.clone();
+    let graduated_marker = output_dir
+        .join(format!("epoch-{epoch}"))
+        .join(GRADUATED_MARKER_FILE);
+    let marker_watch = graduated_marker.clone();
+    let stopper = tokio::spawn(async move {
+        for _ in 0..200 {
+            if marker_watch.is_file() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        shutdown_watcher.store(true, Ordering::Relaxed);
+    });
+
+    let summary = run_drain(DrainConfig {
+        native_socket: bridge_sock.clone(),
+        source: source_identity(),
+        source_json_path: None,
+        client_timeout: Duration::from_secs(5),
+        output_dir: output_dir.clone(),
+        chunk_slots: 4,
+        zstd_level: 1,
+        start_slot: None,
+        once: false,
+        poll_interval: Duration::from_millis(25),
+        r2: None,
+        catalog: Some(CatalogOptions {
+            path: catalog_path.clone(),
+            generation: "gen-grad-retry".into(),
+            prefix: "finalized-chunks/test".into(),
+        }),
+        evict_local_payloads: false,
+        purge: None,
+        gap_recovery: GapRecoveryConfig::default(),
+        stall_alert_after: None,
+        stall_repeat_interval: Duration::from_secs(60),
+        min_free_disk_gib: 0,
+        slot_pace: Duration::ZERO,
+        auto_graduate: Some(AutoGraduateOptions {
+            publish_r2: publish_r2.clone(),
+            staging_dir: root.path().join("staging"),
+            zstd_level: 1,
+            handoff_command: Some(handoff_cmd.clone()),
+            verify_catalog_json: Some(archive_catalog_json.clone()),
+            cleanup_r2_chunks: false,
+            cleanup_local_chunks: false,
+            retry_interval: Duration::from_millis(25),
+        }),
+        shutdown: Some(shutdown),
+    })
+    .await
+    .expect("run_drain auto-graduate retry");
+    stopper.await.unwrap();
+
+    assert_eq!(summary.epochs_graduated, vec![epoch]);
+    assert!(
+        graduated_marker.is_file(),
+        "graduated.json marker must be written after successful retry"
+    );
+    let attempts_after_first: u32 = std::fs::read_to_string(&attempts_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(attempts_after_first, 2);
+
+    // Chunk catalog row for epoch 1 must now be pruned.
+    let lookup_after = ChunkCatalogReader::lookup(
+        &catalog_path.canonicalize().unwrap(),
+        "gen-grad-retry",
+        "finalized-chunks/test",
+        first_slot,
+    )
+    .unwrap();
+    assert!(lookup_after.is_none());
+
+    // Restarting `run_drain` again with `graduated.json` present MUST NOT
+    // re-trigger graduation (idempotent).
+    let second_summary = run_drain(DrainConfig {
+        native_socket: bridge_sock.clone(),
+        source: source_identity(),
+        source_json_path: None,
+        client_timeout: Duration::from_secs(5),
+        output_dir: output_dir.clone(),
+        chunk_slots: 4,
+        zstd_level: 1,
+        start_slot: None,
+        once: true,
+        poll_interval: Duration::from_millis(25),
+        r2: None,
+        catalog: Some(CatalogOptions {
+            path: catalog_path.clone(),
+            generation: "gen-grad-retry".into(),
+            prefix: "finalized-chunks/test".into(),
+        }),
+        evict_local_payloads: false,
+        purge: None,
+        gap_recovery: GapRecoveryConfig::default(),
+        stall_alert_after: None,
+        stall_repeat_interval: Duration::from_secs(60),
+        min_free_disk_gib: 0,
+        slot_pace: Duration::ZERO,
+        auto_graduate: Some(AutoGraduateOptions {
+            publish_r2,
+            staging_dir: root.path().join("staging"),
+            zstd_level: 1,
+            handoff_command: Some(handoff_cmd),
+            verify_catalog_json: Some(archive_catalog_json),
+            cleanup_r2_chunks: false,
+            cleanup_local_chunks: false,
+            retry_interval: Duration::from_millis(25),
+        }),
+        shutdown: None,
+    })
+    .await
+    .expect("second run_drain idempotency");
+    assert!(second_summary.epochs_graduated.is_empty());
+    let attempts_after_second: u32 = std::fs::read_to_string(&attempts_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(attempts_after_second, 2);
+
+    bridge_stop.store(true, Ordering::Relaxed);
+    bridge_handle.join().unwrap();
+}
