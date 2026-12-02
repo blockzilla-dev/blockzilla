@@ -1373,6 +1373,10 @@ async fn handle_authenticated_direct_block(
                     foundation_status = "NATIVE_ARCHIVE";
                     source.foundation_prepared.borrow_mut().replace(result);
                 }
+                Ok(result @ foundation_first::Outcome::ChunkBundle { .. }) => {
+                    foundation_status = "CHUNK_BUNDLE";
+                    source.foundation_prepared.borrow_mut().replace(result);
+                }
                 Ok(result @ foundation_first::Outcome::LedgerCompact { .. }) => {
                     foundation_status = "LEDGER_COMPACT";
                     source.foundation_prepared.borrow_mut().replace(result);
@@ -1507,6 +1511,7 @@ async fn handle_authenticated_direct_block(
                 Ok(
                     foundation_first::Outcome::Native { .. }
                     | foundation_first::Outcome::NativeArchive { .. }
+                    | foundation_first::Outcome::ChunkBundle { .. }
                     | foundation_first::Outcome::NativeUnavailable { .. }
                     | foundation_first::Outcome::LedgerCompact { .. },
                 ) => {
@@ -3478,6 +3483,27 @@ async fn fetch_direct_json_block(
                 let bytes =
                     foundation_first::read_complete_verified(response, length, digest).await?;
                 bundle_object::decode_ledger_bundle(source, slot, &bytes, &metadata)?
+            }
+            foundation_first::Outcome::ChunkBundle { locator } => {
+                let length = usize::try_from(locator.object.length)
+                    .map_err(|_| "chunk bundle exceeds runtime bounds")?;
+                let expected_digest = foundation_first::decode_digest(&locator.metadata.sha256)?;
+                let identity = crate::slot_resolution::SourceObjectIdentity {
+                    etag: locator.object.etag.clone(),
+                    length: locator.object.object_length,
+                };
+                let response = resolution::pinned_origin_response(
+                    source,
+                    &locator.object.key,
+                    locator.object.offset,
+                    length,
+                    &identity,
+                )
+                .await?;
+                let bytes =
+                    foundation_first::read_complete_verified(response, length, expected_digest)
+                        .await?;
+                bundle_object::decode_ledger_bundle(source, slot, &bytes, &locator.metadata)?
             }
             foundation_first::Outcome::Native {
                 response,

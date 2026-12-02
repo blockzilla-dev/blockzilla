@@ -4,6 +4,17 @@
 //! A requested Bank is exact: neither the server nor the client may substitute
 //! a newer Bank. Account values contain no inferred historical write metadata.
 
+pub mod archive;
+pub use archive::{
+    ARCHIVE_PAYLOAD_MAGIC, ARCHIVE_PAYLOAD_VERSION, ArchiveBlockEnvelope, ArchiveBlockPayloadV1,
+    ArchiveEntry, ArchiveShredGroup, ArchiveTransaction, LedgerStatus, MAX_ANCESTOR_BLOCKHASHES,
+    MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_MARKER_BYTES, MAX_ARCHIVE_MARKERS,
+    MAX_ARCHIVE_PAYLOAD_COMPRESSED_BYTES, MAX_ARCHIVE_PAYLOAD_UNCOMPRESSED_BYTES,
+    MAX_ARCHIVE_REWARDS_PROTO_BYTES, MAX_ARCHIVE_SHREDDING, MAX_ARCHIVE_TX_STATUS_PROTO_BYTES,
+    MAX_SLOT_STATES_RANGE, SlotBlockhash, SlotChainRelation, SlotInspection, SlotStateCode,
+    SlotStates,
+};
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -198,11 +209,34 @@ pub enum Operation {
         #[serde(deserialize_with = "required_option")]
         expected_blockhash: Option<String>,
     },
+    /// Query current ledger retention and root watermarks.
+    GetLedgerStatus,
+    /// Query compact slot states over an inclusive window (at most 4096 slots).
+    GetSlotStates {
+        start_slot: u64,
+        end_slot: u64,
+    },
+    /// Inspect one slot's finalized state, optional carrier markers, and parent-chain relation.
+    InspectSlot {
+        slot: u64,
+        include_markers: bool,
+    },
+    /// Walk up to 300 rooted ancestors before `before_slot` (oldest first).
+    GetAncestorBlockhashes {
+        before_slot: u64,
+        max_count: u32,
+    },
+    /// Read one complete rooted block in compact zstd binary archive format.
+    GetArchiveBlock {
+        slot: u64,
+        #[serde(deserialize_with = "required_option")]
+        expected_blockhash: Option<String>,
+    },
 }
 impl Operation {
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Describe => Ok(()),
+            Self::Describe | Self::GetLedgerStatus => Ok(()),
             Self::GetAccount { bank, pubkey } => {
                 bank.validate()?;
                 if !key(pubkey) {
@@ -222,9 +256,32 @@ impl Operation {
             }
             Self::GetBlock {
                 expected_blockhash, ..
+            }
+            | Self::GetArchiveBlock {
+                expected_blockhash, ..
             } => {
                 if expected_blockhash.as_deref().is_some_and(|hash| !key(hash)) {
                     return Err(Error::Invalid("expected blockhash"));
+                }
+                Ok(())
+            }
+            Self::GetSlotStates {
+                start_slot,
+                end_slot,
+            } => {
+                let count = end_slot
+                    .checked_sub(*start_slot)
+                    .and_then(|d| d.checked_add(1))
+                    .ok_or(Error::Invalid("slot state range"))?;
+                if count > MAX_SLOT_STATES_RANGE {
+                    return Err(Error::Invalid("slot state range"));
+                }
+                Ok(())
+            }
+            Self::InspectSlot { .. } => Ok(()),
+            Self::GetAncestorBlockhashes { max_count, .. } => {
+                if *max_count == 0 || *max_count > MAX_ANCESTOR_BLOCKHASHES {
+                    return Err(Error::Invalid("ancestor blockhash count"));
                 }
                 Ok(())
             }
@@ -513,6 +570,21 @@ pub enum ResponseData {
     GetBlock {
         block: LedgerBlock,
     },
+    GetLedgerStatus {
+        status: LedgerStatus,
+    },
+    GetSlotStates {
+        states: SlotStates,
+    },
+    InspectSlot {
+        inspection: SlotInspection,
+    },
+    GetAncestorBlockhashes {
+        ancestors: Vec<SlotBlockhash>,
+    },
+    GetArchiveBlock {
+        block: ArchiveBlockEnvelope,
+    },
 }
 impl ResponseData {
     fn validate(&self) -> Result<()> {
@@ -541,6 +613,22 @@ impl ResponseData {
                 Ok(())
             }
             Self::GetBlock { block } => block.validate(),
+            Self::GetLedgerStatus { status } => status.validate(),
+            Self::GetSlotStates { states } => states.validate(),
+            Self::InspectSlot { inspection } => inspection.validate(),
+            Self::GetAncestorBlockhashes { ancestors } => {
+                if ancestors.len() > MAX_ANCESTOR_BLOCKHASHES as usize {
+                    return Err(Error::Invalid("ancestor blockhash count"));
+                }
+                for (index, item) in ancestors.iter().enumerate() {
+                    item.validate()?;
+                    if index > 0 && item.slot <= ancestors[index - 1].slot {
+                        return Err(Error::Invalid("ancestor blockhash order"));
+                    }
+                }
+                Ok(())
+            }
+            Self::GetArchiveBlock { block } => block.validate(),
         }
     }
 }
@@ -650,6 +738,63 @@ impl Response {
                     expected_blockhash,
                 },
                 ResponseData::GetBlock { block },
+            ) => {
+                if *slot != block.slot
+                    || expected_blockhash
+                        .as_ref()
+                        .is_some_and(|hash| hash != &block.blockhash)
+                {
+                    return Err(Error::BlockMismatch);
+                }
+                Ok(())
+            }
+            (Operation::GetLedgerStatus, ResponseData::GetLedgerStatus { .. }) => Ok(()),
+            (
+                Operation::GetSlotStates {
+                    start_slot,
+                    end_slot,
+                },
+                ResponseData::GetSlotStates { states },
+            ) => {
+                if states.start_slot != *start_slot || states.end_slot != *end_slot {
+                    return Err(Error::BlockMismatch);
+                }
+                Ok(())
+            }
+            (
+                Operation::InspectSlot {
+                    slot,
+                    include_markers,
+                },
+                ResponseData::InspectSlot { inspection },
+            ) => {
+                if inspection.slot != *slot
+                    || (!*include_markers && inspection.markers_base64.is_some())
+                {
+                    return Err(Error::BlockMismatch);
+                }
+                Ok(())
+            }
+            (
+                Operation::GetAncestorBlockhashes {
+                    before_slot,
+                    max_count,
+                },
+                ResponseData::GetAncestorBlockhashes { ancestors },
+            ) => {
+                if ancestors.len() > *max_count as usize
+                    || ancestors.iter().any(|item| item.slot >= *before_slot)
+                {
+                    return Err(Error::BlockMismatch);
+                }
+                Ok(())
+            }
+            (
+                Operation::GetArchiveBlock {
+                    slot,
+                    expected_blockhash,
+                },
+                ResponseData::GetArchiveBlock { block },
             ) => {
                 if *slot != block.slot
                     || expected_blockhash

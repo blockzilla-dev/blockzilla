@@ -455,6 +455,7 @@ async fn finalized_slot_http_returns_verified_native_locator_after_local_retirem
         source: f.frame.source.clone(),
         producer_generation: "a".repeat(64),
         native_archive_catalog: Some(directory.path().join("archive.sqlite")),
+        chunk_archive: None,
         ledger_compact: None,
     })
     .unwrap();
@@ -515,6 +516,7 @@ fn ledger_app(
         source: f.frame.source.clone(),
         producer_generation: "a".repeat(64),
         native_archive_catalog: None,
+        chunk_archive: None,
         ledger_compact: Some(config.clone()),
     })
     .unwrap();
@@ -1336,4 +1338,138 @@ fn a_nonzero_result_cache_budget_is_rejected() {
         calls: AtomicUsize::new(0),
     });
     assert!(router(catalog, TOKEN, 1, 1).is_err());
+}
+
+#[tokio::test]
+async fn finalized_slot_http_serves_r2_chunk_locator_local_chunk_bundle_and_proven_skips() {
+    use blockzilla_finalized_chunks::ChunkStorageMode;
+
+    // 1. R2 mode: returns 404 not_cached JSON carrying verified chunk_bundle locator,
+    // and returns instant 404 unavailable for proven skip / abandoned fork.
+    {
+        let dir = crate::chunk_archive::tests::fixture_dir();
+        let (catalog_path, slot, bundle_bytes) = crate::chunk_archive::tests::seed_catalog(
+            dir.path(),
+            ChunkStorageMode::R2,
+            "chunk-gen-http-r2",
+            "finalized-chunks/mainnet",
+        );
+        let f = crate::recent::tests::fixture();
+        f.db.execute("DELETE FROM banks", []).unwrap();
+        f.db.execute("DELETE FROM feed_events", []).unwrap();
+        let recent = RecentClient::new(crate::recent::RecentConfig {
+            bank_source_root: f.root.path().canonicalize().unwrap(),
+            payload_root: f.root.path().join("processed").canonicalize().unwrap(),
+            source: f.frame.source.clone(),
+            producer_generation: "a".repeat(64),
+            native_archive_catalog: None,
+            chunk_archive: Some(crate::chunk_archive::Config {
+                catalog: catalog_path,
+                generation: "chunk-gen-http-r2".into(),
+                prefix: "finalized-chunks/mainnet".into(),
+                minimum_slot: 0,
+            }),
+            ledger_compact: None,
+        })
+        .unwrap();
+        let app = router_with_recent(
+            Arc::new(MockCatalog {
+                calls: AtomicUsize::new(0),
+            }),
+            TOKEN,
+            0,
+            2,
+            Some(Arc::new(recent)),
+        )
+        .unwrap();
+
+        // Produced block -> R2 range locator JSON
+        let response = app
+            .clone()
+            .oneshot(get_request(&format!("/v1/finalized/{slot}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()["x-bz-foundation-result"], "not_cached");
+        let body = bytes(response).await;
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["slot"], slot);
+        assert_eq!(json["chunk_bundle"]["generation"], "chunk-gen-http-r2");
+        assert_eq!(json["chunk_bundle"]["object"]["offset"], 0);
+        assert_eq!(
+            json["chunk_bundle"]["object"]["length"],
+            bundle_bytes.len() as u64
+        );
+        assert_eq!(json["chunk_bundle"]["object"]["etag"], "\"chunk-etag-v1\"");
+
+        // ProvenSkip -> instant 404 unavailable
+        let skip_response = app
+            .clone()
+            .oneshot(get_request(&format!("/v1/finalized/{}", slot + 1)))
+            .await
+            .unwrap();
+        assert_eq!(skip_response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            skip_response.headers()["x-bz-foundation-result"],
+            "unavailable"
+        );
+        let skip_json: serde_json::Value =
+            serde_json::from_slice(&bytes(skip_response).await).unwrap();
+        assert_eq!(skip_json["reason"], "unavailable");
+    }
+
+    // 2. Local mode: preads verified bundle bytes and returns 200 OK ledger_compact directly.
+    {
+        let dir = crate::chunk_archive::tests::fixture_dir();
+        let (catalog_path, slot, bundle_bytes) = crate::chunk_archive::tests::seed_catalog(
+            dir.path(),
+            ChunkStorageMode::Local,
+            "chunk-gen-http-local",
+            "finalized-chunks/mainnet",
+        );
+        let f = crate::recent::tests::fixture();
+        f.db.execute("DELETE FROM banks", []).unwrap();
+        f.db.execute("DELETE FROM feed_events", []).unwrap();
+        let recent = RecentClient::new(crate::recent::RecentConfig {
+            bank_source_root: f.root.path().canonicalize().unwrap(),
+            payload_root: f.root.path().join("processed").canonicalize().unwrap(),
+            source: f.frame.source.clone(),
+            producer_generation: "a".repeat(64),
+            native_archive_catalog: None,
+            chunk_archive: Some(crate::chunk_archive::Config {
+                catalog: catalog_path,
+                generation: "chunk-gen-http-local".into(),
+                prefix: "finalized-chunks/mainnet".into(),
+                minimum_slot: 0,
+            }),
+            ledger_compact: None,
+        })
+        .unwrap();
+        let app = router_with_recent(
+            Arc::new(MockCatalog {
+                calls: AtomicUsize::new(0),
+            }),
+            TOKEN,
+            0,
+            2,
+            Some(Arc::new(recent)),
+        )
+        .unwrap();
+
+        let response = app
+            .oneshot(get_request(&format!("/v1/finalized/{slot}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["x-bz-foundation-result"],
+            "ledger_compact"
+        );
+        assert_eq!(
+            response.headers()["x-bz-ledger-generation"],
+            "chunk-gen-http-local"
+        );
+        assert_eq!(bytes(response).await, bundle_bytes);
+    }
 }

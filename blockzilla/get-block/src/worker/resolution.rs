@@ -1183,7 +1183,7 @@ fn record_origin_completion(
     });
 }
 
-async fn pinned_origin_response(
+pub(super) async fn pinned_origin_response(
     source: &WorkerSource,
     path: &str,
     offset: u64,

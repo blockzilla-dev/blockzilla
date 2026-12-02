@@ -92,6 +92,7 @@ pub(crate) fn fixture() -> Fixture {
         source: frame.source.clone(),
         producer_generation: generation,
         native_archive_catalog: None,
+        chunk_archive: None,
         ledger_compact: None,
     })
     .unwrap();

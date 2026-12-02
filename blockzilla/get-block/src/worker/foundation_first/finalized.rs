@@ -138,6 +138,63 @@ impl NativeArchiveV1 {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChunkBundleObjectV1 {
+    pub(crate) key: String,
+    pub(crate) etag: String,
+    pub(crate) object_length: u64,
+    pub(crate) object_sha256: String,
+    pub(crate) offset: u64,
+    pub(crate) length: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChunkBundleLocatorV1 {
+    pub(crate) version: u16,
+    pub(crate) generation: String,
+    pub(crate) object: ChunkBundleObjectV1,
+    pub(crate) metadata: LedgerCompactMetadata,
+}
+
+impl ChunkBundleLocatorV1 {
+    pub(crate) fn validate(&self, config: &Config, slot: u64) -> std::result::Result<(), String> {
+        let prefix = config
+            .chunk_prefix
+            .as_ref()
+            .ok_or("chunk archive is disabled")?;
+        let prefix_slash = format!("{prefix}/");
+        let etag = self.object.etag.as_bytes();
+        let valid_etag = (3..=258).contains(&etag.len())
+            && etag[0] == b'"'
+            && etag[etag.len() - 1] == b'"'
+            && etag[1..etag.len() - 1]
+                .iter()
+                .all(|b| b.is_ascii_graphic() && *b != b'"' && *b != b'\\');
+        if self.version != 1
+            || config.chunk_generation.as_deref() != Some(self.generation.as_str())
+            || !self.object.key.starts_with(&prefix_slash)
+            || self.object.key.contains("..")
+            || !self.object.key.bytes().all(|b| b.is_ascii_graphic())
+            || !valid_etag
+            || self.object.length == 0
+            || self.object.length > MAX_BUNDLE_BYTES as u64
+            || self
+                .object
+                .offset
+                .checked_add(self.object.length)
+                .is_none_or(|end| end > self.object.object_length)
+            || self.metadata.length != self.object.length
+        {
+            return Err("chunk bundle locator differs from its configured source".into());
+        }
+        decode_digest(&self.object.object_sha256)?;
+        self.metadata.validate(slot)?;
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Miss {
@@ -148,9 +205,11 @@ struct Miss {
     source: Option<PendingLocatorV1>,
     #[serde(default)]
     native_archive: Option<NativeArchiveV1>,
+    #[serde(default)]
+    chunk_bundle: Option<ChunkBundleLocatorV1>,
 }
 
-fn decode_digest(value: &str) -> std::result::Result<[u8; 32], String> {
+pub(crate) fn decode_digest(value: &str) -> std::result::Result<[u8; 32], String> {
     if value.len() != 64
         || !value
             .bytes()
@@ -267,6 +326,37 @@ impl Config {
         {
             return Err("invalid ledger compact generation".into());
         }
+        let chunk_generation = optional_var(env, "BZ_FOUNDATION_CHUNK_GENERATION");
+        let chunk_prefix = optional_var(env, "BZ_FOUNDATION_CHUNK_PREFIX");
+        match (chunk_generation, chunk_prefix) {
+            (None, None) => {}
+            (Some(generation), Some(prefix)) => {
+                if generation.is_empty()
+                    || generation.len() > 128
+                    || !generation
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                {
+                    return Err("invalid finalized chunk generation".into());
+                }
+                if prefix.is_empty()
+                    || prefix.len() > 512
+                    || prefix
+                        .split('/')
+                        .any(|part| part.is_empty() || part == "." || part == "..")
+                {
+                    return Err("invalid finalized chunk prefix".into());
+                }
+                self.chunk_generation = Some(generation);
+                self.chunk_prefix = Some(prefix);
+            }
+            _ => {
+                return Err(
+                    "BZ_FOUNDATION_CHUNK_GENERATION and BZ_FOUNDATION_CHUNK_PREFIX are required together"
+                        .into(),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -365,9 +455,12 @@ impl Config {
         let sha = decode_digest(&header("X-BZ-Foundation-SHA256")?)?;
         let result = header("X-BZ-Foundation-Result")?;
         if status == 200 && result == "ledger_compact" && header("Content-Type")? == BUNDLE_TYPE {
+            let delivered_generation = header("X-BZ-Ledger-Generation")?;
+            let generation_matches = self.ledger_generation.as_deref()
+                == Some(delivered_generation.as_str())
+                || self.chunk_generation.as_deref() == Some(delivered_generation.as_str());
             if !(1..=MAX_BUNDLE_BYTES).contains(&length)
-                || self.ledger_generation.as_deref()
-                    != Some(header("X-BZ-Ledger-Generation")?.as_str())
+                || !generation_matches
                 || self.native_producer_generation.as_deref()
                     != Some(header("X-BZ-Finalized-Producer-Generation")?.as_str())
             {
@@ -451,16 +544,23 @@ impl Config {
         if status == 404 && result == "not_cached" {
             let miss: Miss =
                 serde_json::from_slice(&bytes).map_err(|_| "invalid finalized miss body")?;
+            let present_routes = usize::from(miss.source.is_some())
+                + usize::from(miss.native_archive.is_some())
+                + usize::from(miss.chunk_bundle.is_some());
             if miss.version != 1
                 || miss.slot != slot
                 || miss.reason != "not_cached"
-                || miss.source.is_some() && miss.native_archive.is_some()
+                || present_routes > 1
             {
                 return Err("finalized miss identity differs".into());
             }
             if let Some(record) = miss.native_archive {
                 record.validate(self, slot)?;
                 return Ok(Outcome::NativeArchive { record });
+            }
+            if let Some(locator) = miss.chunk_bundle {
+                locator.validate(self, slot)?;
+                return Ok(Outcome::ChunkBundle { locator });
             }
             // The legacy validator rejects unknown fields. Keep its wire
             // contract unchanged when this endpoint has no native record.
@@ -489,6 +589,8 @@ impl Config {
                         | "recent_capacity_unavailable"
                         | "recent_metadata_unavailable"
                         | "native_archive_metadata_unavailable"
+                        | "chunk_archive_unavailable"
+                        | "chunk_archive_metadata_unavailable"
                         | "archive_metadata_unavailable"
                         | "ledger_compact_unavailable"
                         | ARCHIVE_LOOKUP_REQUIRED

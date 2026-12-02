@@ -88,7 +88,16 @@ pub(super) async fn block(
             } else {
                 None
             };
-            let ledger = if archive.as_ref().is_some_and(|(source, _)| source.is_none()) {
+            let chunk = if archive.as_ref().is_some_and(|(source, _)| source.is_none()) {
+                recent
+                    .chunk_archive(slot)
+                    .map_err(|_| anyhow::anyhow!("chunk_archive_unavailable"))?
+            } else {
+                None
+            };
+            let ledger = if archive.as_ref().is_some_and(|(source, _)| source.is_none())
+                && chunk.is_none()
+            {
                 recent.ledger_compact(slot).map_err(|error| {
                     if error.to_string() == "ledger_not_rooted" {
                         error
@@ -99,13 +108,17 @@ pub(super) async fn block(
             } else {
                 None
             };
-            if native_unavailable && ledger.is_none() && matches!(archive, Some((None, None))) {
+            if native_unavailable
+                && chunk.is_none()
+                && ledger.is_none()
+                && matches!(archive, Some((None, None)))
+            {
                 // The checked feed reported failed health, and the independently
                 // available local readers supplied no block. The archive is
                 // still a possible source. Errors above never enter this path.
                 return Err(ArchiveLookupRequired.into());
             }
-            Ok((found, native_archive, archive, ledger))
+            Ok((found, native_archive, archive, chunk, ledger))
         })();
         Ok((result, clock.finish()?))
     })
@@ -125,7 +138,7 @@ pub(super) async fn block(
         _ => (Err(anyhow::anyhow!("finalized task failed")), None),
     };
     let mut reply = match result {
-        Ok((Some(found), None, _, None)) => {
+        Ok((Some(found), None, _, None, None)) => {
             let metadata = serde_json::to_vec(&found.metadata).expect("finalized metadata JSON");
             if metadata.len() > 4096 || found.root.wire.len() > 4096 {
                 state.counters.recent_errors.fetch_add(1, Ordering::Relaxed);
@@ -165,7 +178,7 @@ pub(super) async fn block(
             }
             reply
         }
-        Ok((None, Some(native_archive), None, None)) => {
+        Ok((None, Some(native_archive), None, None, None)) => {
             state.counters.recent_misses.fetch_add(1, Ordering::Relaxed);
             let raw=Bytes::from(serde_json::to_vec(&json!({"version":1,"slot":slot,"reason":"not_cached","source":null,"native_archive":native_archive})).expect("native archive miss JSON"));
             if raw.len() > 16384 {
@@ -191,7 +204,51 @@ pub(super) async fn block(
                 .insert("x-bz-foundation-cache", "BYPASS".parse().unwrap());
             reply
         }
-        Ok((None, None, _, Some(ledger))) => {
+        Ok((None, None, _, Some(crate::chunk_archive::ChunkOutcome::R2Bundle(chunk_bundle)), None)) => {
+            state.counters.recent_misses.fetch_add(1, Ordering::Relaxed);
+            let raw = Bytes::from(
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "slot": slot,
+                    "reason": "not_cached",
+                    "source": null,
+                    "chunk_bundle": chunk_bundle
+                }))
+                .expect("chunk bundle locator JSON"),
+            );
+            if raw.len() > 16384 {
+                return unavailable(
+                    &state,
+                    slot,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "chunk_archive_metadata_unavailable",
+                    None,
+                );
+            }
+            let sha = hex::encode(Sha256::digest(&raw));
+            let mut reply = response(
+                &state,
+                StatusCode::NOT_FOUND,
+                "not_cached",
+                "application/json",
+                raw,
+                &sha,
+            );
+            reply
+                .headers_mut()
+                .insert("x-bz-foundation-cache", "BYPASS".parse().unwrap());
+            reply
+        }
+        Ok((None, None, _, Some(crate::chunk_archive::ChunkOutcome::Skipped), None)) => {
+            state.counters.recent_misses.fetch_add(1, Ordering::Relaxed);
+            let mut reply = unavailable(&state, slot, StatusCode::NOT_FOUND, "unavailable", None);
+            reply
+                .headers_mut()
+                .insert("x-bz-foundation-cache", "BYPASS".parse().unwrap());
+            reply
+        }
+        Ok((None, None, _, Some(crate::chunk_archive::ChunkOutcome::LocalBundle(ledger)), None))
+        | Ok((None, None, _, None, Some(ledger))) => {
             state.counters.recent_hits.fetch_add(1, Ordering::Relaxed);
             let mut reply = response(
                 &state,
@@ -216,7 +273,7 @@ pub(super) async fn block(
             }
             reply
         }
-        Ok((None, None, Some((source, hash)), None)) => {
+        Ok((None, None, Some((source, hash)), None, None)) => {
             state.counters.recent_misses.fetch_add(1, Ordering::Relaxed);
             if source.is_none() {
                 state.enqueue_archive_miss(slot);
@@ -273,6 +330,16 @@ pub(super) async fn block(
                 slot,
                 StatusCode::SERVICE_UNAVAILABLE,
                 ARCHIVE_LOOKUP_REQUIRED,
+                None,
+            )
+        }
+        Err(error) if error.to_string() == "chunk_archive_unavailable" => {
+            state.counters.recent_errors.fetch_add(1, Ordering::Relaxed);
+            unavailable(
+                &state,
+                slot,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "chunk_archive_unavailable",
                 None,
             )
         }
