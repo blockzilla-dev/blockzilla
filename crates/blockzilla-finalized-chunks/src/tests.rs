@@ -1265,3 +1265,174 @@ fn compaction_refuses_rpc_only_degraded_chunks_until_replaced_by_car() {
         "unexpected error: {msg}"
     );
 }
+
+#[test]
+fn chunk_window_end_snaps_mid_epoch_restarts_back_to_canonical_grid() {
+    let epoch_start = SLOTS_PER_EPOCH * 10;
+    let epoch_end = epoch_start + SLOTS_PER_EPOCH - 1;
+    let chunk_slots = 4_096;
+
+    // Aligned start stays on the exact canonical grid.
+    assert_eq!(
+        crate::chunk_window_end(epoch_start, chunk_slots).unwrap(),
+        epoch_start + 4_095
+    );
+    assert_eq!(
+        crate::chunk_window_end(epoch_start + 4_096, chunk_slots).unwrap(),
+        epoch_start + 8_191
+    );
+
+    // Mid-chunk restart at offset 500 produces one partial window ending at 4095,
+    // and the very next chunk snaps cleanly onto the exact canonical grid [4096..=8191].
+    let partial_end = crate::chunk_window_end(epoch_start + 500, chunk_slots).unwrap();
+    assert_eq!(partial_end, epoch_start + 4_095);
+    assert_eq!(
+        crate::chunk_window_end(partial_end + 1, chunk_slots).unwrap(),
+        epoch_start + 8_191
+    );
+
+    // Final window of epoch clamps cleanly to epoch_end.
+    assert_eq!(
+        crate::chunk_window_end(epoch_end - 10, chunk_slots).unwrap(),
+        epoch_end
+    );
+    assert_eq!(
+        crate::chunk_window_end(epoch_end, chunk_slots).unwrap(),
+        epoch_end
+    );
+}
+
+#[test]
+fn catalog_persists_wal_after_clean_writer_close_for_readonly_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let chunks_root = dir.path().join("chunks");
+    let catalog_path = dir.path().join("chunk_catalog.sqlite");
+    let s0 = SLOTS_PER_EPOCH;
+
+    let b0 = encode_archive_payload(
+        &ArchiveBlockPayloadV1 {
+            slot: s0,
+            parent_slot: s0 - 1,
+            blockhash: [0x21; 32],
+            previous_blockhash: [0x20; 32],
+            block_time: Some(1_700_000_000),
+            block_height: Some(1),
+            consensus_block_id: [0x22; 32],
+            markers: vec![],
+            rewards_proto: Rewards::default().encode_to_vec(),
+            entries: vec![ArchiveEntry {
+                num_hashes: 1,
+                hash: [0x21; 32],
+                tx_count: 0,
+                signature_count: 0,
+            }],
+            shredding: vec![ArchiveShredGroup {
+                entry_end_idx: 1,
+                shred_end_idx: 1,
+            }],
+            transactions: vec![],
+        },
+        1,
+    )
+    .unwrap();
+
+    let mut builder = ChunkBuilder::create_default(&chunks_root, s0, s0 + 1).unwrap();
+    builder.add_block(&b0).unwrap();
+    builder.add_skip(s0 + 1).unwrap();
+    let sealed = builder.finish().unwrap();
+
+    let binding = ChunkCatalogBinding {
+        version: 1,
+        generation: "persist-wal-gen".into(),
+        prefix: "finalized-chunks/test".into(),
+    };
+    {
+        let mut writer = ChunkCatalogWriter::open_or_create(&catalog_path, binding.clone()).unwrap();
+        let r2_key = format!(
+            "{}/epoch-1/{}/{}",
+            binding.prefix,
+            crate::chunk_dir_name(s0, s0 + 1),
+            crate::CHUNK_BUNDLES_FILE
+        );
+        writer
+            .register_chunk(
+                &sealed.manifest,
+                &sealed.index_bytes,
+                ChunkStorageMode::R2,
+                &r2_key,
+                Some("\"etag-wal-1\""),
+            )
+            .unwrap();
+        assert!(writer.contains_chunk(s0, s0 + 1).unwrap());
+        assert_eq!(writer.epoch_chunks(1).unwrap().len(), 1);
+        writer.checkpoint_truncate().unwrap();
+        // Drop writer cleanly!
+    }
+
+    // With SQLITE_FCNTL_PERSIST_WAL enabled, `-wal` and `-shm` stay on disk after clean close.
+    let wal_path = dir.path().join("chunk_catalog.sqlite-wal");
+    let shm_path = dir.path().join("chunk_catalog.sqlite-shm");
+    assert!(wal_path.exists(), "-wal must persist across clean writer close");
+    assert!(shm_path.exists(), "-shm must persist across clean writer close");
+
+    let canonical = catalog_path.canonicalize().unwrap();
+    let lookup = ChunkCatalogReader::lookup(&canonical, &binding.generation, &binding.prefix, s0)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(lookup, ChunkCatalogLookup::ProducedBlock { .. }));
+}
+
+#[test]
+fn extract_epoch_successor_reads_first_produced_block_of_next_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let chunks_root = dir.path().join("chunks");
+    let epoch = 1u64;
+    let next_start = SLOTS_PER_EPOCH * 2;
+    let last_in_prev = next_start - 3;
+
+    let bh_prev = [0x44; 32];
+    let bh_next = [0x55; 32];
+    let succ_block = encode_archive_payload(
+        &ArchiveBlockPayloadV1 {
+            slot: next_start + 1,
+            parent_slot: last_in_prev,
+            blockhash: bh_next,
+            previous_blockhash: bh_prev,
+            block_time: Some(1_700_000_100),
+            block_height: Some(500),
+            consensus_block_id: [0x66; 32],
+            markers: vec![],
+            rewards_proto: Rewards::default().encode_to_vec(),
+            entries: vec![ArchiveEntry {
+                num_hashes: 1,
+                hash: bh_next,
+                tx_count: 0,
+                signature_count: 0,
+            }],
+            shredding: vec![ArchiveShredGroup {
+                entry_end_idx: 1,
+                shred_end_idx: 1,
+            }],
+            transactions: vec![],
+        },
+        1,
+    )
+    .unwrap();
+
+    // First slot of epoch 2 is skipped; second slot is the first produced block.
+    let mut builder = ChunkBuilder::create_default(&chunks_root, next_start, next_start + 2).unwrap();
+    builder.add_skip(next_start).unwrap();
+    builder.add_block(&succ_block).unwrap();
+    builder.add_skip(next_start + 2).unwrap();
+    builder.finish().unwrap();
+
+    let source = LocalChunkSource::new(&chunks_root);
+    let successor = crate::extract_epoch_successor(&source, epoch).unwrap();
+    assert_eq!(successor.slot, next_start + 1);
+    assert_eq!(successor.parent_slot, last_in_prev);
+    assert_eq!(successor.blockhash, bs58::encode(bh_next).into_string());
+    assert_eq!(
+        successor.previous_blockhash,
+        bs58::encode(bh_prev).into_string()
+    );
+}

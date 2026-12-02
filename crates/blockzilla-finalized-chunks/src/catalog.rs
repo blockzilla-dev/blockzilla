@@ -89,6 +89,18 @@ pub enum ChunkCatalogLookup {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogChunkRecord {
+    pub epoch: u64,
+    pub start_slot: u64,
+    pub end_slot: u64,
+    pub storage_mode: ChunkStorageMode,
+    pub bundles_location: String,
+    pub bundles_etag: Option<String>,
+    pub bundles_length: u64,
+    pub bundles_sha256: String,
+}
+
 pub struct ChunkCatalogWriter {
     db: Connection,
     binding: ChunkCatalogBinding,
@@ -106,6 +118,8 @@ impl ChunkCatalogWriter {
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
+             PRAGMA busy_timeout=5000;
+             PRAGMA wal_autocheckpoint=1000;
              PRAGMA trusted_schema=OFF;
              CREATE TABLE IF NOT EXISTS meta (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -125,6 +139,10 @@ impl ChunkCatalogWriter {
              CREATE INDEX IF NOT EXISTS idx_chunks_epoch ON chunks(epoch, start_slot);
              CREATE INDEX IF NOT EXISTS idx_chunks_end_slot ON chunks(end_slot);",
         )?;
+        // Persist `-wal` and `-shm` across clean writer closes so read-only
+        // resolvers (e.g. under `ProtectSystem=strict`) never hit
+        // SQLITE_CANTOPEN when the writer restarts.
+        enable_persist_wal(&db)?;
 
         let existing: Option<String> = {
             let mut stmt = db.prepare("SELECT record FROM meta WHERE id = 1")?;
@@ -241,12 +259,69 @@ impl ChunkCatalogWriter {
         Ok(rows.next()?.and_then(|row| row.get::<_, Option<u64>>(0).ok()).flatten())
     }
 
+    pub fn contains_chunk(&self, start_slot: u64, end_slot: u64) -> Result<bool> {
+        let mut stmt = self.db.prepare(
+            "SELECT 1 FROM chunks WHERE start_slot = ?1 AND end_slot = ?2 LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![start_slot, end_slot])?;
+        Ok(rows.next()?.is_some())
+    }
+
+    pub fn epoch_chunks(&self, epoch: u64) -> Result<Vec<CatalogChunkRecord>> {
+        let mut stmt = self.db.prepare(
+            "SELECT epoch, start_slot, end_slot, storage_mode, bundles_location,
+                    bundles_etag, bundles_length, bundles_sha256
+             FROM chunks
+             WHERE epoch = ?1
+             ORDER BY start_slot ASC",
+        )?;
+        let mut rows = stmt.query([epoch])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(CatalogChunkRecord {
+                epoch: row.get(0)?,
+                start_slot: row.get(1)?,
+                end_slot: row.get(2)?,
+                storage_mode: ChunkStorageMode::parse(&row.get::<_, String>(3)?)?,
+                bundles_location: row.get(4)?,
+                bundles_etag: row.get(5)?,
+                bundles_length: row.get(6)?,
+                bundles_sha256: row.get(7)?,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn remove_epoch(&mut self, epoch: u64) -> Result<usize> {
         let deleted = self
             .db
             .execute("DELETE FROM chunks WHERE epoch = ?1", [epoch])?;
         Ok(deleted)
     }
+
+    /// Truncate WAL file contents without unlinking `-wal`/`-shm` (safe with
+    /// `SQLITE_FCNTL_PERSIST_WAL`).
+    pub fn checkpoint_truncate(&self) -> Result<()> {
+        let _ = self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
+    }
+}
+
+fn enable_persist_wal(db: &Connection) -> Result<()> {
+    let mut persist: std::ffi::c_int = 1;
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            db.handle(),
+            c"main".as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_PERSIST_WAL,
+            (&mut persist as *mut std::ffi::c_int).cast(),
+        )
+    };
+    ensure!(
+        rc == rusqlite::ffi::SQLITE_OK,
+        "failed to set SQLITE_FCNTL_PERSIST_WAL (sqlite rc={rc})"
+    );
+    Ok(())
 }
 
 pub struct ChunkCatalogReader;
@@ -270,7 +345,12 @@ impl ChunkCatalogReader {
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;")?;
+        db.execute_batch(
+            "PRAGMA query_only=ON;
+             PRAGMA busy_timeout=2000;
+             PRAGMA trusted_schema=OFF;
+             BEGIN;",
+        )?;
         let binding_raw: String = {
             let mut stmt = db.prepare("SELECT length(CAST(record AS BLOB)), record FROM meta WHERE id = 1")?;
             let mut rows = stmt.query([])?;

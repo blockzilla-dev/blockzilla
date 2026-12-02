@@ -67,18 +67,29 @@ pub fn epoch_slot_range(epoch: u64) -> Result<(u64, u64)> {
     Ok((start_slot, end_slot))
 }
 
-/// Compute the inclusive end slot of a chunk starting at `start_slot`, never
-/// crossing the epoch boundary.
+/// Compute the inclusive end slot of the canonical epoch-relative chunk window
+/// containing `start_slot`, never crossing the epoch boundary.
+///
+/// Starts aligned to `epoch_start + k * chunk_slots` produce full `chunk_slots`
+/// windows. If a node restarts mid-chunk (e.g. `epoch_start + 500`), only the
+/// partial remainder `[500..=chunk_slots-1]` is shorter, and every subsequent
+/// chunk snaps back onto the exact deterministic epoch grid across all nodes
+/// and CAR backfill shards.
 pub fn chunk_window_end(start_slot: u64, chunk_slots: u64) -> Result<u64> {
     ensure!(
         (1..=MAX_CHUNK_SLOTS).contains(&chunk_slots),
         "chunk_slots {chunk_slots} is outside 1..={MAX_CHUNK_SLOTS}"
     );
-    let (_, epoch_end) = epoch_slot_range(epoch_for_slot(start_slot))?;
-    let raw_end = start_slot
-        .checked_add(chunk_slots - 1)
+    let (epoch_start, epoch_end) = epoch_slot_range(epoch_for_slot(start_slot))?;
+    let offset = start_slot - epoch_start;
+    let next_grid_idx = (offset / chunk_slots)
+        .checked_add(1)
+        .context("chunk grid index overflows")?;
+    let next_grid_start = next_grid_idx
+        .checked_mul(chunk_slots)
+        .and_then(|span| epoch_start.checked_add(span))
         .context("chunk end overflows")?;
-    Ok(raw_end.min(epoch_end))
+    Ok(next_grid_start.saturating_sub(1).min(epoch_end))
 }
 
 pub fn chunk_dir_name(start_slot: u64, end_slot: u64) -> String {

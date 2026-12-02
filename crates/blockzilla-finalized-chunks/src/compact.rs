@@ -48,6 +48,7 @@ const VOTE_HASH_ROW_LEN: usize = 65;
 const RECENT_BLOCKHASH_SLOT_WINDOW: u64 = 150;
 const ROLLING_BLOCKHASH_CAPACITY: usize = 300;
 pub const LOCAL_COVERAGE_FILE: &str = "GETBLOCK-EPOCH-COVERAGE.json";
+pub const READY_FILE: &str = "GETBLOCK-EPOCH-READY.json";
 const COVERAGE_KIND: &str = "rooted-ledger-scan-v1";
 
 /// Source abstraction supporting both local finalized-chunk directories and
@@ -1182,33 +1183,166 @@ fn write_metadata_receipt(
     result
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalCoverage {
+    pub version: u8,
+    pub epoch: u64,
+    pub coverage: CoverageSummary,
+    pub samples: Vec<EpochHandoffSuccessor>,
+    pub successor: EpochHandoffSuccessor,
+    pub objects: BTreeMap<String, LocalObjectDigest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageSummary {
+    pub kind: String,
+    pub epoch_first_slot: u64,
+    pub epoch_last_slot: u64,
+    pub block_count: u64,
+    pub first_block_slot: u64,
+    pub last_block_slot: u64,
+    pub slots_sha256: String,
+    pub skipped_slot_count: u64,
+    pub abandoned_fork_count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalObjectDigest {
+    pub length: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteObjectDigest {
+    pub length: u64,
+    pub etag: String,
+    pub sha256: String,
+}
+
 #[derive(Serialize)]
-struct LocalCoverage<'a> {
+struct EpochReadyReceipt<'a> {
     version: u8,
     epoch: u64,
-    coverage: CoverageSummary,
-    samples: Vec<EpochHandoffSuccessor>,
-    successor: EpochHandoffSuccessor,
-    objects: BTreeMap<&'a str, LocalObjectDigest>,
+    bucket: &'a str,
+    source_prefix: &'a str,
+    coverage: &'a CoverageSummary,
+    samples: &'a [EpochHandoffSuccessor],
+    successor: &'a EpochHandoffSuccessor,
+    message_schema: u8,
+    metadata_schema: u8,
+    tail_schema: &'static str,
+    objects: &'a BTreeMap<String, RemoteObjectDigest>,
 }
 
-#[derive(Serialize)]
-struct CoverageSummary {
-    kind: &'static str,
-    epoch_first_slot: u64,
-    epoch_last_slot: u64,
-    block_count: u64,
-    first_block_slot: u64,
-    last_block_slot: u64,
-    slots_sha256: String,
-    skipped_slot_count: u64,
-    abandoned_fork_count: u64,
+impl LocalCoverage {
+    pub fn read(directory: &Path, expected_epoch: u64) -> Result<Self> {
+        let path = directory.join(LOCAL_COVERAGE_FILE);
+        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let parsed: Self = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse {}", path.display()))?;
+        ensure!(
+            parsed.version == 1
+                && parsed.epoch == expected_epoch
+                && parsed.coverage.kind == COVERAGE_KIND
+                && parsed.objects.len() == EPOCH_ARCHIVE_FILES.len()
+                && EPOCH_ARCHIVE_FILES
+                    .iter()
+                    .all(|name| parsed.objects.contains_key(*name)),
+            "invalid GETBLOCK-EPOCH-COVERAGE.json for epoch {expected_epoch}"
+        );
+        Ok(parsed)
+    }
+
+    /// Build the exact `GETBLOCK-EPOCH-READY.json` payload matching
+    /// `blockzilla/ledger-archive/src/publication.rs` for `archive_index_handoff`.
+    pub fn ready_bytes(
+        &self,
+        bucket: &str,
+        source_prefix: &str,
+        remote_objects: &BTreeMap<String, RemoteObjectDigest>,
+    ) -> Result<Vec<u8>> {
+        ensure!(
+            remote_objects.len() == self.objects.len()
+                && self.objects.iter().all(|(name, local)| {
+                    remote_objects.get(name).is_some_and(|remote| {
+                        remote.length == local.length
+                            && remote.sha256 == local.sha256
+                            && valid_quoted_etag(&remote.etag)
+                    })
+                }),
+            "remote Compact V2 objects differ from checked local coverage"
+        );
+        let ready = EpochReadyReceipt {
+            version: self.version,
+            epoch: self.epoch,
+            bucket,
+            source_prefix,
+            coverage: &self.coverage,
+            samples: &self.samples,
+            successor: &self.successor,
+            message_schema: 0,
+            metadata_schema: 0,
+            tail_schema: "hash_and_slot40",
+            objects: remote_objects,
+        };
+        let mut bytes = serde_json::to_vec(&ready)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
 }
 
-#[derive(Serialize)]
-struct LocalObjectDigest {
-    length: u64,
-    sha256: String,
+/// Extract the first produced block in `epoch + 1` directly from a sealed
+/// chunk index (`ChunkIndexV1`) to serve as `GETBLOCK-EPOCH-COVERAGE.json`'s
+/// successor anchor for `epoch`.
+pub fn extract_epoch_successor<S: ChunkSource>(
+    source: &S,
+    epoch: u64,
+) -> Result<EpochHandoffSuccessor> {
+    let next_epoch = epoch.checked_add(1).context("next epoch overflow")?;
+    let (_, epoch_end) = epoch_slot_range(epoch)?;
+    let next_chunks = source.list_chunks(next_epoch)?;
+    let first_non_empty = next_chunks
+        .iter()
+        .find(|m| m.block_count > 0)
+        .with_context(|| format!("epoch {next_epoch} has no sealed chunk with a produced block"))?;
+    let index_bytes = source.load_index(first_non_empty)?;
+    verify_bytes(
+        &index_bytes,
+        first_non_empty.objects.index.length,
+        &first_non_empty.objects.index.sha256,
+        CHUNK_INDEX_FILE,
+    )?;
+    let index = ChunkIndexV1::decode(&index_bytes)?;
+    for (offset, row) in index.entries.iter().enumerate() {
+        if row.kind == ChunkSlotKind::ProducedBlock {
+            let slot = index.start_slot + offset as u64;
+            ensure!(
+                slot > epoch_end && row.parent_slot <= epoch_end,
+                "first produced block {slot} in epoch {next_epoch} has parent_slot {} outside epoch {epoch}",
+                row.parent_slot
+            );
+            return Ok(EpochHandoffSuccessor {
+                slot,
+                parent_slot: row.parent_slot,
+                blockhash: bs58::encode(row.blockhash).into_string(),
+                previous_blockhash: bs58::encode(row.previous_blockhash).into_string(),
+            });
+        }
+    }
+    bail!("chunk {}..={} reported blocks but index had no ProducedBlock", first_non_empty.start_slot, first_non_empty.end_slot)
+}
+
+fn valid_quoted_etag(etag: &str) -> bool {
+    let Some(opaque) = etag.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return false;
+    };
+    !opaque.is_empty()
+        && opaque.len() <= 128
+        && opaque.bytes().all(|b| b.is_ascii_graphic() && b != b'"')
 }
 
 fn write_local_coverage(
@@ -1246,7 +1380,7 @@ fn write_local_coverage(
             length += n as u64;
         }
         objects.insert(
-            name,
+            name.to_owned(),
             LocalObjectDigest {
                 length,
                 sha256: hex::encode(hasher.finalize()),
@@ -1257,7 +1391,7 @@ fn write_local_coverage(
         version: 1,
         epoch,
         coverage: CoverageSummary {
-            kind: COVERAGE_KIND,
+            kind: COVERAGE_KIND.to_owned(),
             epoch_first_slot,
             epoch_last_slot,
             block_count: block_slots.len() as u64,

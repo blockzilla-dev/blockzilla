@@ -14,14 +14,18 @@ mod tests;
 
 pub use builder::{ChunkBuilder, SealedChunk};
 #[cfg(feature = "catalog")]
-pub use catalog::{ChunkCatalogBinding, ChunkCatalogLookup, ChunkCatalogReader, ChunkCatalogWriter, ChunkStorageMode};
+pub use catalog::{
+    CatalogChunkRecord, ChunkCatalogBinding, ChunkCatalogLookup, ChunkCatalogReader,
+    ChunkCatalogWriter, ChunkStorageMode,
+};
 pub use check::{
     REWARD_SLOT_DISTANCE, RewardNames, classify_abandoned_fork, classify_hole,
     hole_uses_parent_chain, reward_names,
 };
 pub use compact::{
-    ChunkSource, CompactionReport, EpochHandoffSuccessor, LocalChunkSource,
-    compact_epoch_from_chunks, compact_range_from_chunks,
+    ChunkSource, CompactionReport, CoverageSummary, EpochHandoffSuccessor, LOCAL_COVERAGE_FILE,
+    LocalChunkSource, LocalCoverage, LocalObjectDigest, READY_FILE, RemoteObjectDigest,
+    compact_epoch_from_chunks, compact_range_from_chunks, extract_epoch_successor,
 };
 pub use format::{
     CHUNK_BUNDLES_FILE, CHUNK_COUNTS_FILE, CHUNK_EXTRAS_FILE, CHUNK_INDEX_FILE, CHUNK_INDEX_MAGIC,

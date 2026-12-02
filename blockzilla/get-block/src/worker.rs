@@ -1360,18 +1360,31 @@ async fn handle_authenticated_direct_block(
             "RECENT_ONLY"
         };
         // Older slots use the archive even when the recent feed is unavailable.
+        let finalized_binary_eligible = request.format == BlockResponseFormat::Wincode
+            && mode == RouteBlockMode::Full
+            && !client_binary
+            && access_mode == BlockBinAccessMode::Include;
         if config.should_lookup_finalized(request.slot)
-            && request.format == BlockResponseFormat::Json
+            && (request.format == BlockResponseFormat::Json || finalized_binary_eligible)
             && client_locator.is_none()
         {
             match config.lookup_finalized(&source, request.slot).await {
                 Ok(result @ foundation_first::Outcome::Native { .. }) => {
-                    foundation_status = "NATIVE_RECENT";
-                    source.foundation_prepared.borrow_mut().replace(result);
+                    if request.format == BlockResponseFormat::Json {
+                        foundation_status = "NATIVE_RECENT";
+                        source.foundation_prepared.borrow_mut().replace(result);
+                    } else {
+                        drop(result);
+                        foundation_status = "NATIVE_JSON_ONLY";
+                    }
                 }
                 Ok(result @ foundation_first::Outcome::NativeArchive { .. }) => {
-                    foundation_status = "NATIVE_ARCHIVE";
-                    source.foundation_prepared.borrow_mut().replace(result);
+                    if request.format == BlockResponseFormat::Json {
+                        foundation_status = "NATIVE_ARCHIVE";
+                        source.foundation_prepared.borrow_mut().replace(result);
+                    } else {
+                        foundation_status = "NATIVE_JSON_ONLY";
+                    }
                 }
                 Ok(result @ foundation_first::Outcome::ChunkBundle { .. }) => {
                     foundation_status = "CHUNK_BUNDLE";
@@ -1443,7 +1456,28 @@ async fn handle_authenticated_direct_block(
                         foundation_first::Unavailable::SourceChanged => (409, "source_changed"),
                         foundation_first::Unavailable::HashMismatch => (409, "hash_mismatch"),
                     };
-                    let mut response = json_error_profiled(status, code, code, profile.as_ref())?;
+                    let mut response = if reason == foundation_first::Unavailable::Unavailable
+                        && request.format == BlockResponseFormat::Json
+                    {
+                        json_rpc_response_profiled(
+                            error_response(
+                                Value::from(1),
+                                -32004,
+                                format!("Block not available for slot {}", request.slot),
+                            ),
+                            profile.as_ref(),
+                        )?
+                        .with_status(404)
+                    } else if reason == foundation_first::Unavailable::Unavailable {
+                        json_error_profiled(
+                            404,
+                            "block_unavailable",
+                            "Block is not available for the requested slot",
+                            profile.as_ref(),
+                        )?
+                    } else {
+                        json_error_profiled(status, code, code, profile.as_ref())?
+                    };
                     response
                         .headers_mut()
                         .set("X-Blockzilla-Foundation-Result", code)?;
@@ -1576,7 +1610,28 @@ async fn handle_authenticated_direct_block(
                         foundation_first::Unavailable::SourceChanged => (409, "source_changed"),
                         foundation_first::Unavailable::HashMismatch => (409, "hash_mismatch"),
                     };
-                    let mut response = json_error_profiled(status, code, code, profile.as_ref())?;
+                    let mut response = if reason == foundation_first::Unavailable::Unavailable
+                        && request.format == BlockResponseFormat::Json
+                    {
+                        json_rpc_response_profiled(
+                            error_response(
+                                Value::from(1),
+                                -32004,
+                                format!("Block not available for slot {}", request.slot),
+                            ),
+                            profile.as_ref(),
+                        )?
+                        .with_status(404)
+                    } else if reason == foundation_first::Unavailable::Unavailable {
+                        json_error_profiled(
+                            404,
+                            "block_unavailable",
+                            "Block is not available for the requested slot",
+                            profile.as_ref(),
+                        )?
+                    } else {
+                        json_error_profiled(status, code, code, profile.as_ref())?
+                    };
                     response
                         .headers_mut()
                         .set("X-Blockzilla-Foundation-Result", code)?;
@@ -3582,7 +3637,103 @@ async fn foundation_binary_response(
         foundation_first::Outcome::Resolution { checked, .. } => {
             resolution::binary_response_checked(source, slot, checked, ctx, metrics, key).await
         }
+        foundation_first::Outcome::ChunkBundle { locator } => {
+            let length = usize::try_from(locator.object.length)
+                .map_err(|_| "chunk bundle exceeds runtime bounds")?;
+            let expected_digest = foundation_first::decode_digest(&locator.metadata.sha256)?;
+            let identity = crate::slot_resolution::SourceObjectIdentity {
+                etag: locator.object.etag.clone(),
+                length: locator.object.object_length,
+            };
+            let origin = resolution::pinned_origin_response(
+                source,
+                &locator.object.key,
+                locator.object.offset,
+                length,
+                &identity,
+            )
+            .await?;
+            let (_, body) = origin.into_parts();
+            let parts = stream_parts::response_and_completion_from_parts(
+                Vec::new(),
+                body,
+                length as u64,
+                Vec::new(),
+                worker::ResponseBody::Empty,
+                0,
+                Vec::new(),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut response = parts.response;
+            response
+                .headers_mut()
+                .set("Content-Type", foundation_first::BUNDLE_TYPE)
+                .map_err(|e| e.to_string())?;
+            response
+                .headers_mut()
+                .set("Cache-Control", BLOCK_CACHE_CONTROL)
+                .map_err(|e| e.to_string())?;
+            response
+                .headers_mut()
+                .set("ETag", &format!("\"{}\"", hex_lower(&expected_digest)))
+                .map_err(|e| e.to_string())?;
+            response
+                .headers_mut()
+                .set("X-Blockzilla-Body", "native-stream")
+                .map_err(|e| e.to_string())?;
+            response
+                .headers_mut()
+                .set("X-Blockzilla-Storage-Bytes-Mode", "streamed-completion")
+                .map_err(|e| e.to_string())?;
+            response
+                .headers_mut()
+                .set("X-Blockzilla-Origin-Expected-Bytes", &length.to_string())
+                .map_err(|e| e.to_string())?;
+            response
+                .headers_mut()
+                .set("X-Blockzilla-Foundation-Expected-Bytes", "0")
+                .map_err(|e| e.to_string())?;
+            add_profile_headers(response.headers(), source.profile.as_ref())
+                .map_err(|e| e.to_string())?;
+            let dataset = metrics.clone();
+            let key_id = key.key_id.clone();
+            let customer_id = key.customer_id.clone();
+            ctx.wait_until(async move {
+                let Ok(value) = wasm_bindgen_futures::JsFuture::from(parts.completion).await else {
+                    console_error!("Chunk bundle stream failed or was cancelled");
+                    return;
+                };
+                let Some(dataset) = dataset else {
+                    return;
+                };
+                let bytes = js_sys::Reflect::get(&value, &JsValue::from_str("hotBytes"))
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let mut doubles = [0.0; 20];
+                doubles[7] = bytes;
+                doubles[13] = 1.0;
+                let _ = AnalyticsEngineDataPointBuilder::new()
+                    .indexes([key_id.as_str()])
+                    .blobs([
+                        customer_id.as_str(),
+                        "getBlock",
+                        "source_range_complete",
+                        "continuation",
+                        "http_binary",
+                    ])
+                    .doubles(doubles)
+                    .write_to(&dataset);
+            });
+            Ok(response)
+        }
         foundation_first::Outcome::Complete {
+            response,
+            length,
+            digest,
+            ..
+        }
+        | foundation_first::Outcome::LedgerCompact {
             response,
             length,
             digest,
