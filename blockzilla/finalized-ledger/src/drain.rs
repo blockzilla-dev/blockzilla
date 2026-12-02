@@ -852,6 +852,13 @@ fn schedule_pending_graduations(
                 continue;
             }
         };
+        // Only prune `chunk_catalog.sqlite` when graduation is backed by a
+        // verified production admission check (`--graduate-verify-catalog-json`)
+        // or explicit chunk cleanup flags. Canary-prefix graduations must leave
+        // the live chunk catalog intact so `getBlock` keeps serving the epoch.
+        let should_prune_catalog = grad_opts.verify_catalog_json.is_some()
+            || grad_opts.cleanup_r2_chunks
+            || grad_opts.cleanup_local_chunks;
         let grad_cfg = GraduateEpochConfig {
             epoch,
             source_dir: if r2_settings.is_some() {
@@ -866,7 +873,9 @@ fn schedule_pending_graduations(
             successor: Some(successor),
             handoff_command: grad_opts.handoff_command.clone(),
             verify_catalog_json: grad_opts.verify_catalog_json.clone(),
-            catalog: config.catalog.clone(),
+            catalog: should_prune_catalog
+                .then(|| config.catalog.clone())
+                .flatten(),
             cleanup_r2_chunks: grad_opts.cleanup_r2_chunks,
             cleanup_local_chunks_dir: grad_opts
                 .cleanup_local_chunks

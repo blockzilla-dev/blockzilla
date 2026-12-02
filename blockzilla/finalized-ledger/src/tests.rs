@@ -2643,3 +2643,214 @@ async fn drain_retries_transient_budget_exceeded_per_slot() {
     stop.store(true, Ordering::Relaxed);
     handle.join().unwrap();
 }
+
+#[tokio::test]
+async fn canary_auto_graduation_preserves_live_chunk_catalog_when_no_cleanup_or_verify_set() {
+    use crate::drain::{AutoGraduateOptions, GRADUATED_MARKER_FILE, SUCCESSOR_FILE};
+    use blockzilla_finalized_chunks::{
+        ChunkCatalogBinding, ChunkCatalogWriter, EpochHandoffSuccessor, TailBlockhash,
+    };
+
+    let root = tempfile::Builder::new()
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let bridge_sock = root.path().join("bridge.sock");
+    let output_dir = root.path().join("finalized-chunks");
+    let catalog_path = root.path().join("chunk_catalog.sqlite");
+
+    let epoch = 1u64;
+    let first_slot = SLOTS_PER_EPOCH;
+    let last_slot = 2 * SLOTS_PER_EPOCH - 1;
+    let first_block = ArchiveBlockPayloadV1 {
+        slot: first_slot,
+        parent_slot: first_slot - 1,
+        blockhash: [0x41; 32],
+        previous_blockhash: [0x40; 32],
+        block_time: Some(1_700_000_000),
+        block_height: Some(10),
+        consensus_block_id: [0x42; 32],
+        markers: vec![],
+        rewards_proto: vec![],
+        entries: vec![ArchiveEntry {
+            num_hashes: 1,
+            hash: [0x41; 32],
+            tx_count: 0,
+            signature_count: 0,
+        }],
+        shredding: vec![ArchiveShredGroup {
+            entry_end_idx: 1,
+            shred_end_idx: 1,
+        }],
+        transactions: vec![],
+    };
+    let last_block = ArchiveBlockPayloadV1 {
+        slot: last_slot,
+        parent_slot: first_slot,
+        blockhash: [0x51; 32],
+        previous_blockhash: [0x41; 32],
+        block_time: Some(1_700_000_100),
+        block_height: Some(11),
+        consensus_block_id: [0x52; 32],
+        markers: vec![],
+        rewards_proto: vec![],
+        entries: vec![ArchiveEntry {
+            num_hashes: 1,
+            hash: [0x51; 32],
+            tx_count: 0,
+            signature_count: 0,
+        }],
+        shredding: vec![ArchiveShredGroup {
+            entry_end_idx: 1,
+            shred_end_idx: 1,
+        }],
+        transactions: vec![],
+    };
+    let enc_first = blockzilla_finalized_chunks::encode_archive_payload(&first_block, 1).unwrap();
+    let enc_last = blockzilla_finalized_chunks::encode_archive_payload(&last_block, 1).unwrap();
+
+    {
+        let mut writer = ChunkCatalogWriter::open_or_create(
+            &catalog_path,
+            ChunkCatalogBinding {
+                version: 1,
+                generation: "gen-canary-grad".into(),
+                prefix: "finalized-chunks/canary".into(),
+            },
+        )
+        .unwrap();
+        let mut cursor = first_slot;
+        while cursor <= last_slot {
+            let chunk_end = blockzilla_finalized_chunks::chunk_window_end(cursor, 4096).unwrap();
+            let mut builder = blockzilla_finalized_chunks::ChunkBuilder::create_default(
+                &output_dir,
+                cursor,
+                chunk_end,
+            )
+            .unwrap();
+            if cursor == first_slot {
+                builder.set_previous_tail(vec![TailBlockhash {
+                    slot: first_slot - 1,
+                    blockhash: bs58::encode([0x40; 32]).into_string(),
+                }]);
+            }
+            for s in cursor..=chunk_end {
+                if s == first_slot {
+                    builder.add_block(&enc_first).unwrap();
+                } else if s == last_slot {
+                    builder.add_block(&enc_last).unwrap();
+                } else {
+                    builder.add_skip(s).unwrap();
+                }
+            }
+            let sealed = builder.finish().unwrap();
+            let bundles_path = sealed
+                .dir
+                .join(blockzilla_finalized_chunks::CHUNK_BUNDLES_FILE)
+                .canonicalize()
+                .unwrap();
+            writer
+                .register_chunk(
+                    &sealed.manifest,
+                    &sealed.index_bytes,
+                    ChunkStorageMode::Local,
+                    bundles_path.to_str().unwrap(),
+                    None,
+                )
+                .unwrap();
+            cursor = chunk_end + 1;
+        }
+    }
+
+    let epoch2_start = 2 * SLOTS_PER_EPOCH;
+    let successor = EpochHandoffSuccessor {
+        slot: epoch2_start,
+        parent_slot: last_slot,
+        blockhash: bs58::encode([0x61; 32]).into_string(),
+        previous_blockhash: bs58::encode([0x51; 32]).into_string(),
+    };
+    let successor_path = output_dir
+        .join(format!("epoch-{epoch}"))
+        .join(SUCCESSOR_FILE);
+    std::fs::write(&successor_path, serde_json::to_vec_pretty(&successor).unwrap()).unwrap();
+
+    let r2_server = MockR2Server::start("blockzilla-canary-grad-test");
+    let publish_r2 = r2_server.settings("compact-v2-canary/bz2");
+
+    let (bridge_stop, bridge_handle) = spawn_mock_live_bridge_at_tip(
+        &bridge_sock,
+        epoch2_start,
+        HashMap::new(),
+        epoch2_start + 1,
+    );
+
+    let summary = run_drain(DrainConfig {
+        native_socket: bridge_sock.clone(),
+        source: source_identity(),
+        source_json_path: None,
+        client_timeout: Duration::from_secs(5),
+        output_dir: output_dir.clone(),
+        chunk_slots: 4,
+        zstd_level: 1,
+        start_slot: None,
+        once: true,
+        poll_interval: Duration::from_millis(25),
+        r2: None,
+        catalog: Some(CatalogOptions {
+            path: catalog_path.clone(),
+            generation: "gen-canary-grad".into(),
+            prefix: "finalized-chunks/canary".into(),
+        }),
+        evict_local_payloads: false,
+        purge: None,
+        gap_recovery: GapRecoveryConfig::default(),
+        stall_alert_after: None,
+        stall_repeat_interval: Duration::from_secs(60),
+        min_free_disk_gib: 0,
+        slot_pace: Duration::ZERO,
+        snapshot_safety_margin: 0,
+        auto_graduate: Some(AutoGraduateOptions {
+            publish_r2,
+            staging_dir: root.path().join("staging"),
+            zstd_level: 1,
+            handoff_command: None,
+            verify_catalog_json: None,
+            cleanup_r2_chunks: false,
+            cleanup_local_chunks: false,
+            retry_interval: Duration::from_millis(25),
+        }),
+        shutdown: None,
+    })
+    .await
+    .expect("canary auto-graduation");
+
+    assert_eq!(summary.epochs_graduated, vec![epoch]);
+    assert!(
+        output_dir
+            .join(format!("epoch-{epoch}"))
+            .join(GRADUATED_MARKER_FILE)
+            .is_file()
+    );
+    // Canary graduation published GETBLOCK-EPOCH-READY.json to the canary R2 prefix...
+    assert!(
+        r2_server
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key("compact-v2-canary/bz2/epoch-1/GETBLOCK-EPOCH-READY.json")
+    );
+    // ...AND MUST leave live `chunk_catalog.sqlite` rows untouched!
+    let lookup_after = ChunkCatalogReader::lookup(
+        &catalog_path.canonicalize().unwrap(),
+        "gen-canary-grad",
+        "finalized-chunks/canary",
+        first_slot,
+    )
+    .unwrap();
+    assert!(
+        matches!(lookup_after, Some(ChunkCatalogLookup::ProducedBlock { .. })),
+        "canary auto-graduation must preserve live chunk catalog entries"
+    );
+
+    bridge_stop.store(true, Ordering::Relaxed);
+    bridge_handle.join().unwrap();
+}
