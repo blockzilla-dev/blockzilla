@@ -17,7 +17,9 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use worker::{ResponseBody, web_sys};
 mod finalized;
 mod recent;
-pub(super) use finalized::{LedgerCompactMetadata, NativeArchiveV1, read_native_frame};
+pub(super) use finalized::{
+    ChunkBundleLocatorV1, LedgerCompactMetadata, NativeArchiveV1, decode_digest, read_native_frame,
+};
 pub(super) use recent::{RecentMetadata, RecentOutcome, RecentRequest, RecentSource};
 
 const PROTOCOL: &str = "1";
@@ -48,6 +50,8 @@ pub(super) struct Config {
     native_producer_generation: Option<String>,
     native_archive_prefix: Option<String>,
     ledger_generation: Option<String>,
+    chunk_generation: Option<String>,
+    chunk_prefix: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +70,9 @@ pub(super) enum Outcome {
     },
     NativeArchive {
         record: NativeArchiveV1,
+    },
+    ChunkBundle {
+        locator: ChunkBundleLocatorV1,
     },
     NativeUnavailable {
         status: u16,
@@ -319,6 +326,8 @@ impl Config {
             native_producer_generation: None,
             native_archive_prefix: None,
             ledger_generation: None,
+            chunk_generation: None,
+            chunk_prefix: None,
         })
     }
 
@@ -401,6 +410,7 @@ impl Config {
             | Outcome::Complete { .. }
             | Outcome::Native { .. }
             | Outcome::NativeArchive { .. }
+            | Outcome::ChunkBundle { .. }
             | Outcome::NativeUnavailable { .. }
             | Outcome::LedgerCompact { .. } => {
                 Err("Foundation ID resolution returned an invalid result type".into())
@@ -451,6 +461,7 @@ impl Config {
             | Outcome::Complete { .. }
             | Outcome::Native { .. }
             | Outcome::NativeArchive { .. }
+            | Outcome::ChunkBundle { .. }
             | Outcome::NativeUnavailable { .. }
             | Outcome::LedgerCompact { .. } => {
                 Err("Foundation raw-block resolution returned an invalid result type".into())
@@ -1710,5 +1721,98 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn chunk_bundle_locator_validates_prefix_generation_etag_bounds_and_metadata() {
+        let mut cfg = config();
+        cfg.chunk_generation = Some("chunk-gen-1".into());
+        cfg.chunk_prefix = Some("finalized-chunks/mainnet".into());
+
+        let bh = five8::encode_32(&[0x22; 32], &mut [0u8; 44]);
+        let mut bh_buf = [0u8; 44];
+        let bh_len = five8::encode_32(&[0x22; 32], &mut bh_buf) as usize;
+        let _ = bh;
+        let bh_str = std::str::from_utf8(&bh_buf[..bh_len]).unwrap().to_owned();
+        let mut prev_buf = [0u8; 44];
+        let prev_len = five8::encode_32(&[0x11; 32], &mut prev_buf) as usize;
+        let prev_str = std::str::from_utf8(&prev_buf[..prev_len])
+            .unwrap()
+            .to_owned();
+
+        let valid = ChunkBundleLocatorV1 {
+            version: 1,
+            generation: "chunk-gen-1".into(),
+            object: finalized::ChunkBundleObjectV1 {
+                key: "finalized-chunks/mainnet/epoch-1/chunk-000000432000-000000436095/chunk.bundles.bin".into(),
+                etag: "\"chunk-etag-v1\"".into(),
+                object_length: 10_000,
+                object_sha256: "a".repeat(64),
+                offset: 128,
+                length: 512,
+            },
+            metadata: LedgerCompactMetadata {
+                version: 1,
+                slot: 432_000,
+                parent_slot: 431_999,
+                blockhash: bh_str,
+                previous_blockhash: prev_str,
+                tx_count: 1,
+                hot: crate::slot_resolution::ResolutionHotRow {
+                    block_id: 1,
+                    slot: 432_000,
+                    compressed_offset: 0,
+                    compressed_len: 200,
+                    uncompressed_len: 400,
+                    tx_count: 1,
+                    first_tx_ordinal: 0,
+                    first_signature_ordinal: 0,
+                    signature_count: 1,
+                },
+                sha256: "b".repeat(64),
+                length: 512,
+                message_schema: 0,
+                metadata_schema: 0,
+                rooted: true,
+                metadata_complete: true,
+            },
+        };
+        assert!(valid.validate(&cfg, 432_000).is_ok());
+
+        // Disabled config rejects
+        let mut disabled = cfg.clone();
+        disabled.chunk_prefix = None;
+        assert!(valid.validate(&disabled, 432_000).is_err());
+
+        // Wrong generation
+        let mut bad = valid.clone();
+        bad.generation = "other".into();
+        assert!(bad.validate(&cfg, 432_000).is_err());
+
+        // Wrong prefix & path traversal
+        let mut bad = valid.clone();
+        bad.object.key = "other/epoch-1/chunk.bundles.bin".into();
+        assert!(bad.validate(&cfg, 432_000).is_err());
+        let mut bad = valid.clone();
+        bad.object.key = "finalized-chunks/mainnet/../secret.bin".into();
+        assert!(bad.validate(&cfg, 432_000).is_err());
+
+        // Invalid ETag
+        let mut bad = valid.clone();
+        bad.object.etag = "unquoted".into();
+        assert!(bad.validate(&cfg, 432_000).is_err());
+
+        // Range out of object bounds
+        let mut bad = valid.clone();
+        bad.object.offset = 9_600;
+        assert!(bad.validate(&cfg, 432_000).is_err());
+
+        // Metadata length disagrees with object slice length
+        let mut bad = valid.clone();
+        bad.metadata.length = 513;
+        assert!(bad.validate(&cfg, 432_000).is_err());
+
+        // Wrong slot
+        assert!(valid.validate(&cfg, 432_001).is_err());
     }
 }

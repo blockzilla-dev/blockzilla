@@ -455,6 +455,7 @@ async fn finalized_slot_http_returns_verified_native_locator_after_local_retirem
         source: f.frame.source.clone(),
         producer_generation: "a".repeat(64),
         native_archive_catalog: Some(directory.path().join("archive.sqlite")),
+        chunk_archive: None,
         ledger_compact: None,
     })
     .unwrap();
@@ -515,6 +516,7 @@ fn ledger_app(
         source: f.frame.source.clone(),
         producer_generation: "a".repeat(64),
         native_archive_catalog: None,
+        chunk_archive: None,
         ledger_compact: Some(config.clone()),
     })
     .unwrap();
@@ -875,6 +877,9 @@ async fn cancelling_native_http_keeps_its_blocking_permit(finalized_by_slot: boo
         }
         fn archived_blockhash(&self, slot: u64) -> Result<Option<[u8; 32]>> {
             Ok((slot == SLOT).then_some([5; 32]))
+        }
+        fn has_epoch(&self, epoch: u64) -> bool {
+            epoch == SLOT / crate::catalog::SLOTS
         }
         fn resolve(&self, _: &ResolveRequestV1) -> Result<Resolved> {
             anyhow::bail!("resolution is not part of this recent-read test")
@@ -1336,4 +1341,220 @@ fn a_nonzero_result_cache_budget_is_rejected() {
         calls: AtomicUsize::new(0),
     });
     assert!(router(catalog, TOKEN, 1, 1).is_err());
+}
+
+#[tokio::test]
+async fn finalized_slot_http_serves_r2_chunk_locator_local_chunk_bundle_and_proven_skips() {
+    use blockzilla_finalized_chunks::ChunkStorageMode;
+
+    // 1. R2 mode: returns 404 not_cached JSON carrying verified chunk_bundle locator,
+    // and returns instant 404 unavailable for proven skip / abandoned fork.
+    {
+        let dir = crate::chunk_archive::tests::fixture_dir();
+        let (catalog_path, slot, bundle_bytes) = crate::chunk_archive::tests::seed_catalog(
+            dir.path(),
+            ChunkStorageMode::R2,
+            "chunk-gen-http-r2",
+            "finalized-chunks/mainnet",
+        );
+        let f = crate::recent::tests::fixture();
+        f.db.execute("DELETE FROM banks", []).unwrap();
+        f.db.execute("DELETE FROM feed_events", []).unwrap();
+        let recent = RecentClient::new(crate::recent::RecentConfig {
+            bank_source_root: f.root.path().canonicalize().unwrap(),
+            payload_root: f.root.path().join("processed").canonicalize().unwrap(),
+            source: f.frame.source.clone(),
+            producer_generation: "a".repeat(64),
+            native_archive_catalog: None,
+            chunk_archive: Some(crate::chunk_archive::Config {
+                catalog: catalog_path,
+                generation: "chunk-gen-http-r2".into(),
+                prefix: "finalized-chunks/mainnet".into(),
+                minimum_slot: 0,
+            }),
+            ledger_compact: None,
+        })
+        .unwrap();
+        let app = router_with_recent(
+            Arc::new(MockCatalog {
+                calls: AtomicUsize::new(0),
+            }),
+            TOKEN,
+            0,
+            2,
+            Some(Arc::new(recent)),
+        )
+        .unwrap();
+
+        // Produced block -> R2 range locator JSON
+        let response = app
+            .clone()
+            .oneshot(get_request(&format!("/v1/finalized/{slot}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()["x-bz-foundation-result"], "not_cached");
+        let body = bytes(response).await;
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["slot"], slot);
+        assert_eq!(json["chunk_bundle"]["generation"], "chunk-gen-http-r2");
+        assert_eq!(json["chunk_bundle"]["object"]["offset"], 0);
+        assert_eq!(
+            json["chunk_bundle"]["object"]["length"],
+            bundle_bytes.len() as u64
+        );
+        assert_eq!(json["chunk_bundle"]["object"]["etag"], "\"chunk-etag-v1\"");
+
+        // ProvenSkip -> instant 404 unavailable
+        let skip_response = app
+            .clone()
+            .oneshot(get_request(&format!("/v1/finalized/{}", slot + 1)))
+            .await
+            .unwrap();
+        assert_eq!(skip_response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            skip_response.headers()["x-bz-foundation-result"],
+            "unavailable"
+        );
+        let skip_json: serde_json::Value =
+            serde_json::from_slice(&bytes(skip_response).await).unwrap();
+        assert_eq!(skip_json["reason"], "unavailable");
+    }
+
+    // 2. Local mode: preads verified bundle bytes and returns 200 OK ledger_compact directly.
+    {
+        let dir = crate::chunk_archive::tests::fixture_dir();
+        let (catalog_path, slot, bundle_bytes) = crate::chunk_archive::tests::seed_catalog(
+            dir.path(),
+            ChunkStorageMode::Local,
+            "chunk-gen-http-local",
+            "finalized-chunks/mainnet",
+        );
+        let f = crate::recent::tests::fixture();
+        f.db.execute("DELETE FROM banks", []).unwrap();
+        f.db.execute("DELETE FROM feed_events", []).unwrap();
+        let recent = RecentClient::new(crate::recent::RecentConfig {
+            bank_source_root: f.root.path().canonicalize().unwrap(),
+            payload_root: f.root.path().join("processed").canonicalize().unwrap(),
+            source: f.frame.source.clone(),
+            producer_generation: "a".repeat(64),
+            native_archive_catalog: None,
+            chunk_archive: Some(crate::chunk_archive::Config {
+                catalog: catalog_path,
+                generation: "chunk-gen-http-local".into(),
+                prefix: "finalized-chunks/mainnet".into(),
+                minimum_slot: 0,
+            }),
+            ledger_compact: None,
+        })
+        .unwrap();
+        let app = router_with_recent(
+            Arc::new(MockCatalog {
+                calls: AtomicUsize::new(0),
+            }),
+            TOKEN,
+            0,
+            2,
+            Some(Arc::new(recent)),
+        )
+        .unwrap();
+
+        let response = app
+            .oneshot(get_request(&format!("/v1/finalized/{slot}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["x-bz-foundation-result"],
+            "ledger_compact"
+        );
+        assert_eq!(
+            response.headers()["x-bz-ledger-generation"],
+            "chunk-gen-http-local"
+        );
+        assert_eq!(bytes(response).await, bundle_bytes);
+    }
+}
+
+#[tokio::test]
+async fn admitted_archive_precedes_recent_native_ring_in_finalized_endpoint() {
+    // Regression test: when a closed epoch is admitted in `catalog.json` while
+    // its last slot (here slot 100) is STILL retained in the 4,096-bank native
+    // ring (`recent`), `/v1/finalized/:slot` MUST return the admitted ARCHIVE
+    // locator (`not_cached` with `source` + `x-bz-recent-blockhash`) instead of
+    // `recent`, so `archive_index_handoff.py`'s probe(z) deterministically hits
+    // ARCHIVE.
+    struct AdmittedSlot100Catalog;
+    impl ResolutionCatalog for AdmittedSlot100Catalog {
+        fn source_prefix(&self) -> &str {
+            PREFIX
+        }
+        fn generation(&self) -> &str {
+            GEN
+        }
+        fn pending(&self, slot: u64) -> Result<Option<PendingLocatorV1>> {
+            Ok((slot == 100).then(pending))
+        }
+        fn has_epoch(&self, epoch: u64) -> bool {
+            epoch == 0
+        }
+        fn archived_blockhash(&self, slot: u64) -> Result<Option<[u8; 32]>> {
+            Ok((slot == 100).then_some([100; 32]))
+        }
+        fn resolve(&self, _: &ResolveRequestV1) -> Result<Resolved> {
+            anyhow::bail!("unexpected resolve call")
+        }
+    }
+
+    let f = crate::recent::tests::fixture();
+    // Confirm slot 100 IS present in the healthy native ring.
+    assert!(f.client.read_finalized_by_slot(100).unwrap().is_some());
+    let app = router_with_recent(
+        Arc::new(AdmittedSlot100Catalog),
+        TOKEN,
+        0,
+        2,
+        Some(Arc::new(f.client)),
+    )
+    .unwrap();
+    let response = app.oneshot(get_request("/v1/finalized/100")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.headers()["x-bz-foundation-result"], "not_cached");
+    assert_eq!(
+        response.headers()["x-bz-recent-blockhash"],
+        crate::recent::encode_hash(&[100; 32])
+    );
+    let value: serde_json::Value = serde_json::from_slice(&bytes(response).await).unwrap();
+    assert_eq!(value["source"], serde_json::to_value(pending()).unwrap());
+}
+
+#[tokio::test]
+async fn skipped_slot_in_admitted_archive_epoch_short_circuits_without_ledger_helper() {
+    // Regression test: for a skipped slot (pending == None) inside an already
+    // admitted ARCHIVE epoch (`has_epoch(epoch) == true`), `/v1/finalized/:slot`
+    // MUST return 404 unavailable immediately in O(1) RAM without falling through
+    // to `ledger_compact` (spawning the helper subprocess) or enqueueing a bogus
+    // archive miss.
+    for native_failed in [false, true] {
+        let (app, _native, directory, config) = ledger_app("emit", 1000, native_failed);
+        let skipped_slot = SLOT + 1; // Same admitted epoch 1 as SLOT, not in index.
+        let response = app
+            .oneshot(get_request(&format!("/v1/finalized/{skipped_slot}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()["x-bz-foundation-result"], "unavailable");
+        assert_eq!(response.headers()["x-bz-foundation-cache"], "BYPASS");
+        let value: serde_json::Value = serde_json::from_slice(&bytes(response).await).unwrap();
+        assert_eq!(value["reason"], "unavailable");
+        assert!(
+            !config.ledger.join("helper.pid").exists(),
+            "admitted archive skipped slot must never spawn ledger_compact helper"
+        );
+        assert!(
+            !directory.path().join("epoch-misses/epoch-1").exists(),
+            "admitted archive skipped slot must never enqueue an archive miss"
+        );
+    }
 }

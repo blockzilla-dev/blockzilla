@@ -498,3 +498,235 @@ fn ledger_block_accepts_extended_v1_transactions_without_relaxing_legacy_or_v0()
     block.transactions[0].transaction_base64 = STANDARD.encode(bytes);
     assert!(block.validate().is_err());
 }
+
+#[test]
+fn archive_payload_binary_codec_round_trips_and_rejects_corruption() {
+    let mut v1_tx = vec![0u8; MAX_LEGACY_TRANSACTION_BYTES + 64];
+    v1_tx[0] = V1_TRANSACTION_PREFIX;
+    let payload = ArchiveBlockPayloadV1 {
+        slot: 420_000,
+        parent_slot: 419_999,
+        blockhash: [11; 32],
+        previous_blockhash: [10; 32],
+        consensus_block_id: [12; 32],
+        block_time: Some(1_760_000_000),
+        block_height: Some(390_000),
+        rewards_proto: vec![1, 2, 3, 4],
+        markers: vec![vec![0xaa, 0xbb, 0xcc]],
+        entries: vec![
+            ArchiveEntry {
+                num_hashes: 64,
+                hash: [21; 32],
+                tx_count: 1,
+                signature_count: 1,
+            },
+            ArchiveEntry {
+                num_hashes: 1,
+                hash: [11; 32],
+                tx_count: 1,
+                signature_count: 2,
+            },
+        ],
+        shredding: vec![
+            ArchiveShredGroup {
+                entry_end_idx: 1,
+                shred_end_idx: 31,
+            },
+            ArchiveShredGroup {
+                entry_end_idx: 2,
+                shred_end_idx: 63,
+            },
+        ],
+        transactions: vec![
+            ArchiveTransaction {
+                wire_bytes: vec![1, 2, 3, 4, 5],
+                status_proto: vec![9, 8, 7],
+            },
+            ArchiveTransaction {
+                wire_bytes: v1_tx,
+                status_proto: vec![],
+            },
+        ],
+    };
+    let encoded = payload.encode().unwrap();
+    let decoded = ArchiveBlockPayloadV1::decode(&encoded).unwrap();
+    assert_eq!(decoded, payload);
+
+    // Trailing byte must fail.
+    let mut trailing = encoded.clone();
+    trailing.push(0);
+    assert!(ArchiveBlockPayloadV1::decode(&trailing).is_err());
+
+    // Truncated payload must fail.
+    assert!(ArchiveBlockPayloadV1::decode(&encoded[..encoded.len() - 1]).is_err());
+
+    // Bad magic must fail.
+    let mut bad_magic = encoded.clone();
+    bad_magic[0] = b'X';
+    assert!(ArchiveBlockPayloadV1::decode(&bad_magic).is_err());
+
+    // Mismatched entry tx sum must fail.
+    let mut mismatch = payload.clone();
+    mismatch.entries[0].tx_count += 1;
+    assert!(mismatch.validate().is_err());
+}
+
+#[test]
+fn archive_operations_validate_ranges_order_and_envelopes() {
+    let status_req = Request::new(10, source(), Operation::GetLedgerStatus);
+    let status_resp = Response::ok(
+        &status_req,
+        source(),
+        ResponseData::GetLedgerStatus {
+            status: LedgerStatus {
+                lowest_slot: 100,
+                lowest_cleanup_slot: 99,
+                max_root: 200,
+                highest_slot: Some(205),
+            },
+        },
+    );
+    decode_response(&encode_response(&status_resp).unwrap())
+        .unwrap()
+        .validate_for(&status_req)
+        .unwrap();
+
+    let states_req = Request::new(
+        11,
+        source(),
+        Operation::GetSlotStates {
+            start_slot: 10,
+            end_slot: 12,
+        },
+    );
+    let states_resp = Response::ok(
+        &states_req,
+        source(),
+        ResponseData::GetSlotStates {
+            states: SlotStates {
+                start_slot: 10,
+                end_slot: 12,
+                states: vec![
+                    SlotStateCode::RootedFull,
+                    SlotStateCode::Absent,
+                    SlotStateCode::NonRoot,
+                ],
+            },
+        },
+    );
+    decode_response(&encode_response(&states_resp).unwrap())
+        .unwrap()
+        .validate_for(&states_req)
+        .unwrap();
+
+    // Oversized slot state range rejected before wire send.
+    let too_wide = Request::new(
+        12,
+        source(),
+        Operation::GetSlotStates {
+            start_slot: 0,
+            end_slot: MAX_SLOT_STATES_RANGE,
+        },
+    );
+    assert!(too_wide.validate().is_err());
+
+    let inspect_req = Request::new(
+        13,
+        source(),
+        Operation::InspectSlot {
+            slot: 11,
+            include_markers: true,
+        },
+    );
+    let inspect_resp = Response::ok(
+        &inspect_req,
+        source(),
+        ResponseData::InspectSlot {
+            inspection: SlotInspection {
+                slot: 11,
+                state: SlotStateCode::Absent,
+                parent_slot: None,
+                blockhash: None,
+                markers_base64: Some(vec![STANDARD.encode([1, 2, 3])]),
+                chain_relation: Some(SlotChainRelation::JumpsOver { next_root: 14 }),
+            },
+        },
+    );
+    decode_response(&encode_response(&inspect_resp).unwrap())
+        .unwrap()
+        .validate_for(&inspect_req)
+        .unwrap();
+
+    let ancestors_req = Request::new(
+        14,
+        source(),
+        Operation::GetAncestorBlockhashes {
+            before_slot: 100,
+            max_count: 2,
+        },
+    );
+    let ancestors_resp = Response::ok(
+        &ancestors_req,
+        source(),
+        ResponseData::GetAncestorBlockhashes {
+            ancestors: vec![
+                SlotBlockhash {
+                    slot: 98,
+                    blockhash: hash(98),
+                },
+                SlotBlockhash {
+                    slot: 99,
+                    blockhash: hash(99),
+                },
+            ],
+        },
+    );
+    decode_response(&encode_response(&ancestors_resp).unwrap())
+        .unwrap()
+        .validate_for(&ancestors_req)
+        .unwrap();
+
+    // Ancestor >= before_slot must fail admission.
+    let bad_ancestors = Response::ok(
+        &ancestors_req,
+        source(),
+        ResponseData::GetAncestorBlockhashes {
+            ancestors: vec![SlotBlockhash {
+                slot: 100,
+                blockhash: hash(100),
+            }],
+        },
+    );
+    assert!(matches!(
+        bad_ancestors.validate_for(&ancestors_req),
+        Err(Error::BlockMismatch)
+    ));
+
+    let archive_req = Request::new(
+        15,
+        source(),
+        Operation::GetArchiveBlock {
+            slot: 50,
+            expected_blockhash: Some(hash(50)),
+        },
+    );
+    let envelope = ArchiveBlockEnvelope {
+        slot: 50,
+        parent_slot: 49,
+        blockhash: hash(50),
+        previous_blockhash: hash(49),
+        consensus_block_id: hash(51),
+        payload_uncompressed_len: 128,
+        payload_sha256: "a".repeat(64),
+        payload_zstd_base64: STANDARD.encode([0x28, 0xb5, 0x2f, 0xfd]),
+    };
+    let archive_resp = Response::ok(
+        &archive_req,
+        source(),
+        ResponseData::GetArchiveBlock { block: envelope },
+    );
+    decode_response(&encode_response(&archive_resp).unwrap())
+        .unwrap()
+        .validate_for(&archive_req)
+        .unwrap();
+}

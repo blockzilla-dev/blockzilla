@@ -23,11 +23,14 @@ pub struct RecentConfig {
     #[serde(default)]
     pub native_archive_catalog: Option<PathBuf>,
     #[serde(default)]
+    pub chunk_archive: Option<crate::chunk_archive::Config>,
+    #[serde(default)]
     pub ledger_compact: Option<crate::ledger_compact::Config>,
 }
 
 pub struct RecentClient {
     config: RecentConfig,
+    chunk_archive: Option<crate::chunk_archive::Client>,
     ledger: Option<crate::ledger_compact::Client>,
 }
 
@@ -144,14 +147,25 @@ impl RecentClient {
                 "recent_source_requires_real_absolute_directory"
             );
         }
+        let chunk_archive = config
+            .chunk_archive
+            .clone()
+            .map(crate::chunk_archive::Client::new)
+            .transpose()?;
         let ledger = config
             .ledger_compact
             .clone()
             .map(crate::ledger_compact::Client::new)
             .transpose()?;
-        let client = Self { config, ledger };
+        let client = Self {
+            config,
+            chunk_archive,
+            ledger,
+        };
         ensure!(
-            client.open_checked()?.is_some() || client.ledger.is_some(),
+            client.open_checked()?.is_some()
+                || client.chunk_archive.is_some()
+                || client.ledger.is_some(),
             "recent_source_failed"
         );
         Ok(client)
@@ -180,6 +194,12 @@ impl RecentClient {
                     slot,
                 )
             })
+    }
+
+    pub fn chunk_archive(&self, slot: u64) -> Result<Option<crate::chunk_archive::ChunkOutcome>> {
+        self.chunk_archive
+            .as_ref()
+            .map_or(Ok(None), |client| client.read(slot))
     }
 
     pub fn ledger_compact(&self, slot: u64) -> Result<Option<crate::ledger_compact::Block>> {

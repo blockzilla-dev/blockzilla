@@ -24,12 +24,14 @@ members = [
 ]
 exclude = [
     "blockzilla/builder",
+    "blockzilla/finalized-ledger",
     "blockzilla/ledger-archive",
     "blockzilla/get-block/resolver",
     "crates/blockzilla-account-bridge-protocol",
     "crates/blockzilla-account-client",
     "crates/blockzilla-bank-client",
     "crates/blockzilla-bank-stream-v2",
+    "crates/blockzilla-finalized-chunks",
     "zillastream/capture-core",
     "zillastream/geyser-plugin",
     "zillastream/relay",

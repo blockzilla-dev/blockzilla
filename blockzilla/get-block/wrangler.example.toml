@@ -30,6 +30,11 @@ BZ_R2_BUCKET_BINDING = "BZ_ARCHIVE_BUCKET"
 # BZ_INDEX_MIRROR_BUCKET_BINDING = "BZ_RESOLUTION"
 # BZ_INDEX_MIRROR_PREFIX = "index-mirror/compact-v2/blockzilla-20261004"
 
+# Optional finalized-ledger ChunkBundle serving (requires both vars together and
+# a matching chunk_archive entry in blockzilla-resolution-service's recent-config).
+# BZ_FOUNDATION_CHUNK_GENERATION = "bz2-chunks-v1"
+# BZ_FOUNDATION_CHUNK_PREFIX = "finalized-chunks-canary/bz2"
+
 [[r2_buckets]]
 binding = "BZ_ARCHIVE_BUCKET"
 bucket_name = "replace-with-archive-bucket"
