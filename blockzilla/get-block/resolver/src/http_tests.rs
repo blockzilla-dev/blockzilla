@@ -878,6 +878,9 @@ async fn cancelling_native_http_keeps_its_blocking_permit(finalized_by_slot: boo
         fn archived_blockhash(&self, slot: u64) -> Result<Option<[u8; 32]>> {
             Ok((slot == SLOT).then_some([5; 32]))
         }
+        fn has_epoch(&self, epoch: u64) -> bool {
+            epoch == SLOT / crate::catalog::SLOTS
+        }
         fn resolve(&self, _: &ResolveRequestV1) -> Result<Resolved> {
             anyhow::bail!("resolution is not part of this recent-read test")
         }
@@ -1524,4 +1527,34 @@ async fn admitted_archive_precedes_recent_native_ring_in_finalized_endpoint() {
     );
     let value: serde_json::Value = serde_json::from_slice(&bytes(response).await).unwrap();
     assert_eq!(value["source"], serde_json::to_value(pending()).unwrap());
+}
+
+#[tokio::test]
+async fn skipped_slot_in_admitted_archive_epoch_short_circuits_without_ledger_helper() {
+    // Regression test: for a skipped slot (pending == None) inside an already
+    // admitted ARCHIVE epoch (`has_epoch(epoch) == true`), `/v1/finalized/:slot`
+    // MUST return 404 unavailable immediately in O(1) RAM without falling through
+    // to `ledger_compact` (spawning the helper subprocess) or enqueueing a bogus
+    // archive miss.
+    for native_failed in [false, true] {
+        let (app, _native, directory, config) = ledger_app("emit", 1000, native_failed);
+        let skipped_slot = SLOT + 1; // Same admitted epoch 1 as SLOT, not in index.
+        let response = app
+            .oneshot(get_request(&format!("/v1/finalized/{skipped_slot}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()["x-bz-foundation-result"], "unavailable");
+        assert_eq!(response.headers()["x-bz-foundation-cache"], "BYPASS");
+        let value: serde_json::Value = serde_json::from_slice(&bytes(response).await).unwrap();
+        assert_eq!(value["reason"], "unavailable");
+        assert!(
+            !config.ledger.join("helper.pid").exists(),
+            "admitted archive skipped slot must never spawn ledger_compact helper"
+        );
+        assert!(
+            !directory.path().join("epoch-misses/epoch-1").exists(),
+            "admitted archive skipped slot must never enqueue an archive miss"
+        );
+    }
 }

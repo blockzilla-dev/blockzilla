@@ -223,7 +223,9 @@ pub(crate) mod tests {
     ) -> (PathBuf, u64, Vec<u8>) {
         let chunks_root = root.join("chunks");
         let catalog_path = root.join("chunk_catalog.sqlite");
-        let slot = SLOTS_PER_EPOCH;
+        // Use epoch 2 so tests that share `MockCatalog` (which admits epoch 1)
+        // exercise `chunk_archive` on an unadmitted/active epoch just like production.
+        let slot = 2 * SLOTS_PER_EPOCH;
         let payload = ArchiveBlockPayloadV1 {
             slot,
             parent_slot: slot - 1,
@@ -262,7 +264,7 @@ pub(crate) mod tests {
         match mode {
             ChunkStorageMode::R2 => {
                 let key = format!(
-                    "{prefix}/epoch-1/{}/{CHUNK_BUNDLES_FILE}",
+                    "{prefix}/epoch-2/{}/{CHUNK_BUNDLES_FILE}",
                     chunk_dir_name(slot, slot + 2)
                 );
                 writer
@@ -360,7 +362,7 @@ pub(crate) mod tests {
         // Tampering with local bundle bytes must fail closed!
         let bundles_file = dir
             .path()
-            .join("chunks/epoch-1")
+            .join("chunks/epoch-2")
             .join(chunk_dir_name(slot, slot + 2))
             .join(CHUNK_BUNDLES_FILE);
         let mut tampered = std::fs::read(&bundles_file).unwrap();

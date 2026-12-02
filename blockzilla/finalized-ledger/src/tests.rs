@@ -587,6 +587,7 @@ async fn end_to_end_drain_r2_catalog_evict_purge_and_streaming_compact() {
         stall_repeat_interval: Duration::from_secs(60),
         min_free_disk_gib: 0,
         slot_pace: Duration::ZERO,
+        snapshot_safety_margin: 0,
         auto_graduate: None,
         shutdown: None,
     })
@@ -1051,6 +1052,7 @@ async fn restart_gap_drains_live_immediately_and_wait_for_car_writes_receipt_and
         stall_repeat_interval: Duration::from_secs(60),
         min_free_disk_gib: 0,
         slot_pace: Duration::ZERO,
+        snapshot_safety_margin: 0,
         auto_graduate: None,
         shutdown: None,
     })
@@ -1304,6 +1306,7 @@ async fn restart_gap_rpc_fallback_seals_degraded_chunk_blocks_compaction_and_ale
         stall_repeat_interval: Duration::from_secs(60),
         min_free_disk_gib: 0,
         slot_pace: Duration::ZERO,
+        snapshot_safety_margin: 0,
         auto_graduate: None,
         shutdown: None,
     })
@@ -1553,6 +1556,7 @@ async fn catchup_stall_alerts_telegram_and_sends_recovery_when_max_root_advances
         stall_repeat_interval: Duration::from_secs(30),
         min_free_disk_gib: 0,
         slot_pace: Duration::ZERO,
+        snapshot_safety_margin: 0,
         auto_graduate: None,
         shutdown: Some(shutdown.clone()),
     })
@@ -1781,6 +1785,7 @@ async fn mid_run_validator_restart_reloads_source_and_triggers_parallel_gap_reco
         stall_repeat_interval: Duration::from_secs(60),
         min_free_disk_gib: 0,
         slot_pace: Duration::ZERO,
+        snapshot_safety_margin: 0,
         auto_graduate: None,
         shutdown: Some(shutdown.clone()),
     })
@@ -1840,6 +1845,7 @@ async fn fatal_drain_error_sends_telegram_alert_before_exiting() {
         stall_repeat_interval: Duration::from_secs(60),
         min_free_disk_gib: 0,
         slot_pace: Duration::ZERO,
+        snapshot_safety_margin: 0,
         auto_graduate: None,
         shutdown: None,
     })
@@ -2007,6 +2013,7 @@ async fn startup_crash_recovery_sweeps_stale_temps_and_publishes_unregistered_lo
         stall_repeat_interval: Duration::from_secs(60),
         min_free_disk_gib: 0,
         slot_pace: Duration::ZERO,
+        snapshot_safety_margin: 0,
         auto_graduate: None,
         shutdown: None,
     })
@@ -2083,6 +2090,7 @@ async fn low_disk_space_guard_refuses_sealing_and_alerts_telegram() {
         stall_repeat_interval: Duration::from_secs(60),
         min_free_disk_gib: 10_000_000_000,
         slot_pace: Duration::ZERO,
+        snapshot_safety_margin: 0,
         auto_graduate: None,
         shutdown: None,
     })
@@ -2143,26 +2151,41 @@ fn r2_put_bytes_delete_prefix_and_catalog_admission_verification() {
 
 #[test]
 fn initial_canonical_start_slot_snaps_mid_chunk_snapshot_boundary_up() {
-    use crate::drain::initial_canonical_start_slot;
-    // Genesis and exact canonical boundaries stay unchanged.
-    assert_eq!(initial_canonical_start_slot(0, 4096).unwrap(), 0);
+    use crate::drain::{DEFAULT_PURGE_SAFETY_TAIL, initial_canonical_start_slot};
+    let margin = DEFAULT_PURGE_SAFETY_TAIL; // 512 slots (>= 300 ancestor blocks + skips)
+
+    // Genesis stays at 0 even with a non-zero safety margin.
+    assert_eq!(initial_canonical_start_slot(0, 4096, margin).unwrap(), 0);
+    // Zero-margin exact canonical boundaries stay unchanged.
     assert_eq!(
-        initial_canonical_start_slot(476_496_000, 4096).unwrap(),
-        476_496_000
-    );
-    assert_eq!(
-        initial_canonical_start_slot(476_631_168, 4096).unwrap(),
+        initial_canonical_start_slot(476_631_168, 4096, 0).unwrap(),
         476_631_168
     );
-    // Live bz-2 snapshot boundary: lowest_slot=476_627_910 (1 slot past snapshot
-    // 476_627_909 where parent_blockhash is absent) snaps up to canonical 476_631_168.
     assert_eq!(
-        initial_canonical_start_slot(476_627_910, 4096).unwrap(),
+        initial_canonical_start_slot(476_927_999, 4096, 0).unwrap(),
+        476_928_000
+    );
+    // Live bz-2 snapshot boundary: lowest_slot=476_627_910 + 512 = 476_628_422
+    // snaps up to canonical 476_631_168 (3,258 slots of parent headroom).
+    assert_eq!(
+        initial_canonical_start_slot(476_627_910, 4096, margin).unwrap(),
         476_631_168
     );
-    // Last slot of epoch 1103 snaps cleanly to exact epoch 1104 start.
+    // Exact chunk boundary snapshot (476_631_168) MUST advance to the next chunk
+    // (476_635_264) so `get_archive_block(476_631_168)` cannot hit ParentUnavailable.
     assert_eq!(
-        initial_canonical_start_slot(476_927_999, 4096).unwrap(),
+        initial_canonical_start_slot(476_631_168, 4096, margin).unwrap(),
+        476_635_264
+    );
+    // Snapshot < 512 slots before epoch 1104 start (476_928_000) MUST advance past
+    // epoch_start so `get_ancestor_blockhashes(first_rooted, 300)` cannot fail.
+    assert_eq!(
+        initial_canonical_start_slot(476_927_900, 4096, margin).unwrap(),
+        476_932_096
+    );
+    // Snapshot exactly 512 slots before epoch 1104 start lands cleanly on 476_928_000.
+    assert_eq!(
+        initial_canonical_start_slot(476_928_000 - margin, 4096, margin).unwrap(),
         476_928_000
     );
 }
@@ -2373,6 +2396,7 @@ async fn auto_graduate_retries_after_handoff_failure_and_persists_graduated_mark
         stall_repeat_interval: Duration::from_secs(60),
         min_free_disk_gib: 0,
         slot_pace: Duration::ZERO,
+        snapshot_safety_margin: 0,
         auto_graduate: Some(AutoGraduateOptions {
             publish_r2: publish_r2.clone(),
             staging_dir: root.path().join("staging"),
@@ -2437,6 +2461,7 @@ async fn auto_graduate_retries_after_handoff_failure_and_persists_graduated_mark
         stall_repeat_interval: Duration::from_secs(60),
         min_free_disk_gib: 0,
         slot_pace: Duration::ZERO,
+        snapshot_safety_margin: 0,
         auto_graduate: Some(AutoGraduateOptions {
             publish_r2,
             staging_dir: root.path().join("staging"),

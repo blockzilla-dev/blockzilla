@@ -112,6 +112,11 @@ pub struct DrainConfig {
     /// Optional per-block pacing delay during bridge reads to limit NVMe/CPU
     /// contention with co-located services during backlog catchup.
     pub slot_pace: Duration,
+    /// Minimum slots skipped past a non-genesis snapshot boundary `lowest_slot`
+    /// before snapping up to a canonical chunk start (default 512 in CLI) so
+    /// `get_archive_block(S)` never hits `ParentUnavailable` across skip runs
+    /// and `start_slot == epoch_start` has >= 300 ancestor blocks in Blockstore.
+    pub snapshot_safety_margin: u64,
     /// Optional opt-in automatic epoch graduation triggered when chunk 0 of
     /// `epoch + 1` seals a produced block. Disabled by default so canary nodes
     /// never publish to production Compact V2 prefixes unless explicitly armed.
@@ -404,12 +409,15 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
         let slot_cursor = match next_slot {
             Some(slot) => slot,
             None => {
-                let snapped =
-                    initial_canonical_start_slot(status.lowest_slot, config.chunk_slots)?;
+                let snapped = initial_canonical_start_slot(
+                    status.lowest_slot,
+                    config.chunk_slots,
+                    config.snapshot_safety_margin,
+                )?;
                 if snapped != status.lowest_slot {
                     eprintln!(
-                        "fresh drain init: snapping lowest_slot={} up to next canonical chunk boundary {snapped} (avoids missing snapshot parent_blockhash)",
-                        status.lowest_slot
+                        "fresh drain init: snapping lowest_slot={} up to next canonical chunk boundary {snapped} (safety_margin={} avoids missing snapshot parent/ancestor blockhashes)",
+                        status.lowest_slot, config.snapshot_safety_margin,
                     );
                 }
                 next_slot = Some(snapped);
@@ -432,9 +440,15 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
 
         // Detect restart/prune gaps BOTH on startup AND mid-run if Agave restarts
         // from a newer snapshot while `drain-chunks` is already running!
-        let current_slot = if slot_cursor < status.lowest_slot {
-            let resume_slot =
-                initial_canonical_start_slot(status.lowest_slot, config.chunk_slots)?;
+        let snapshot_boundary_hit = config.snapshot_safety_margin > 0
+            && status.lowest_slot > 0
+            && slot_cursor == status.lowest_slot;
+        let current_slot = if slot_cursor < status.lowest_slot || snapshot_boundary_hit {
+            let resume_slot = initial_canonical_start_slot(
+                status.lowest_slot,
+                config.chunk_slots,
+                config.snapshot_safety_margin,
+            )?;
             let gap_start = slot_cursor;
             let gap_end = resume_slot - 1;
             let mut recovery_cfg = config.gap_recovery.clone();
@@ -548,7 +562,10 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
                         &mut client,
                     )
                     .await
-                    && rechecked.lowest_slot > current_slot
+                    && (rechecked.lowest_slot > current_slot
+                        || (config.snapshot_safety_margin > 0
+                            && rechecked.lowest_slot > 0
+                            && rechecked.lowest_slot == current_slot))
                 {
                     eprintln!(
                         "WARN: validator jumped to lowest_slot={} mid-chunk ({current_slot}..={end_slot}): {err:#}; handing off to parallel gap recovery",
@@ -731,17 +748,29 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
     Ok(summary)
 }
 
-/// Snap an unaligned snapshot-boundary `lowest_slot` UP to the next canonical
-/// epoch-aligned chunk start so fresh initialization (or post-restart resume)
-/// never attempts to read the snapshot boundary block whose `parent_blockhash`
-/// lies outside Agave's RocksDB Blockstore.
-pub(crate) fn initial_canonical_start_slot(lowest_slot: u64, chunk_slots: u64) -> Result<u64> {
-    let epoch = epoch_for_slot(lowest_slot);
-    let (epoch_start, _) = epoch_slot_range(epoch)?;
-    if (lowest_slot - epoch_start) % chunk_slots == 0 {
-        return Ok(lowest_slot);
+/// Snap a snapshot-boundary `lowest_slot` UP to a canonical epoch-aligned chunk
+/// start that sits at least `safety_margin` slots past `lowest_slot` (except
+/// genesis `lowest_slot == 0`), so fresh initialization and post-restart resume
+/// never hit `ParentUnavailable` across skip runs and `start_slot == epoch_start`
+/// always has >= 300 ancestor blocks in Blockstore for
+/// `get_ancestor_blockhashes(first_rooted, 300)`.
+pub(crate) fn initial_canonical_start_slot(
+    lowest_slot: u64,
+    chunk_slots: u64,
+    safety_margin: u64,
+) -> Result<u64> {
+    if lowest_slot == 0 {
+        return Ok(0);
     }
-    let window_end = chunk_window_end(lowest_slot, chunk_slots)?;
+    let min_safe = lowest_slot
+        .checked_add(safety_margin)
+        .context("initial canonical start safety margin overflow")?;
+    let epoch = epoch_for_slot(min_safe);
+    let (epoch_start, _) = epoch_slot_range(epoch)?;
+    if (min_safe - epoch_start) % chunk_slots == 0 {
+        return Ok(min_safe);
+    }
+    let window_end = chunk_window_end(min_safe, chunk_slots)?;
     window_end
         .checked_add(1)
         .context("initial canonical start slot overflow")

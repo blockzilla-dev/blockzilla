@@ -398,6 +398,7 @@ fn main() -> Result<()> {
                 stall_repeat_interval: Duration::from_secs(stall_repeat_secs.max(1)),
                 min_free_disk_gib,
                 slot_pace: Duration::from_millis(slot_pace_ms),
+                snapshot_safety_margin: purge_safety_tail.max(DEFAULT_PURGE_SAFETY_TAIL),
                 auto_graduate,
                 shutdown: None,
             }))?;

@@ -68,11 +68,24 @@ pub(super) async fn block(
             // ARCHIVE is canonical, immutable-cacheable, and guarantees
             // `archive_index_handoff.py`'s probe(z) never hits NATIVE_RECENT
             // while the last slot of the closed epoch is still in the native ring.
-            let pending = catalog.pending(slot)?;
-            if pending.is_some() {
-                let hash = catalog.archived_blockhash(slot)?;
-                ensure!(hash.is_some(), "archive_hash_unavailable");
-                return Ok((None, None, Some((pending, hash)), None, None));
+            // Likewise, if the epoch is already admitted and `pending(slot)` is
+            // None, the slot was skipped in that closed epoch — short-circuit to
+            // `ChunkOutcome::Skipped` (404 unavailable) in O(1) RAM without
+            // falling through to `recent`, `chunk_archive`, or `ledger_compact`.
+            if catalog.has_epoch(slot / crate::catalog::SLOTS) {
+                let pending = catalog.pending(slot)?;
+                if pending.is_some() {
+                    let hash = catalog.archived_blockhash(slot)?;
+                    ensure!(hash.is_some(), "archive_hash_unavailable");
+                    return Ok((None, None, Some((pending, hash)), None, None));
+                }
+                return Ok((
+                    None,
+                    None,
+                    None,
+                    Some(crate::chunk_archive::ChunkOutcome::Skipped),
+                    None,
+                ));
             }
             let (found, native_unavailable) = match recent.read_finalized_by_slot(slot) {
                 Ok(found) => (found, false),
