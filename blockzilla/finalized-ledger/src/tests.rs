@@ -2487,3 +2487,159 @@ async fn auto_graduate_retries_after_handoff_failure_and_persists_graduated_mark
     bridge_stop.store(true, Ordering::Relaxed);
     bridge_handle.join().unwrap();
 }
+
+#[tokio::test]
+async fn drain_retries_transient_budget_exceeded_per_slot() {
+    use blockzilla_account_bridge_protocol::BridgeErrorCode;
+    use std::sync::atomic::AtomicUsize;
+
+    let root = tempfile::Builder::new()
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let bridge_sock = root.path().join("bridge.sock");
+    let output_dir = root.path().join("finalized-chunks");
+
+    let s0 = SLOTS_PER_EPOCH + 4; // non-epoch-start canonical chunk boundary
+    let parent_bh = [0x60; 32];
+    let bh0 = [0x61; 32];
+    let env0 = make_envelope(s0, s0 - 1, bh0, parent_bh, [0xa1; 64], parent_bh);
+
+    let budget_failures = Arc::new(AtomicUsize::new(0));
+    let budget_failures_srv = budget_failures.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = stop.clone();
+    let listener = UnixListener::bind(&bridge_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let handle = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let req = read_request(&mut stream).unwrap();
+                    let resp = match &req.operation {
+                        Operation::GetLedgerStatus => Response::ok(
+                            &req,
+                            source_identity(),
+                            ResponseData::GetLedgerStatus {
+                                status: LedgerStatus {
+                                    lowest_slot: s0 - 1,
+                                    lowest_cleanup_slot: s0 - 1,
+                                    max_root: s0 + 11,
+                                    highest_slot: Some(s0 + 11),
+                                },
+                            },
+                        ),
+                        Operation::GetSlotStates {
+                            start_slot,
+                            end_slot,
+                        } => {
+                            let states = (*start_slot..=*end_slot)
+                                .map(|s| {
+                                    if s == s0 {
+                                        SlotStateCode::RootedFull
+                                    } else {
+                                        SlotStateCode::Absent
+                                    }
+                                })
+                                .collect();
+                            Response::ok(
+                                &req,
+                                source_identity(),
+                                ResponseData::GetSlotStates {
+                                    states: SlotStates {
+                                        start_slot: *start_slot,
+                                        end_slot: *end_slot,
+                                        states,
+                                    },
+                                },
+                            )
+                        }
+                        Operation::InspectSlot {
+                            slot,
+                            include_markers,
+                        } => Response::ok(
+                            &req,
+                            source_identity(),
+                            ResponseData::InspectSlot {
+                                inspection: SlotInspection {
+                                    slot: *slot,
+                                    state: if *include_markers {
+                                        SlotStateCode::RootedFull
+                                    } else {
+                                        SlotStateCode::Absent
+                                    },
+                                    parent_slot: (*include_markers).then(|| *slot - 1),
+                                    blockhash: (*include_markers).then(|| hash_b58(0x62)),
+                                    chain_relation: (!*include_markers).then_some(
+                                        SlotChainRelation::JumpsOver { next_root: s0 + 4 },
+                                    ),
+                                    markers_base64: None,
+                                },
+                            },
+                        ),
+                        Operation::GetArchiveBlock { slot, .. } if *slot == s0 => {
+                            let prev = budget_failures_srv.fetch_add(1, Ordering::Relaxed);
+                            if prev < 2 {
+                                Response::error(
+                                    &req,
+                                    source_identity(),
+                                    BridgeErrorCode::BudgetExceeded,
+                                    "native block read budget exceeded",
+                                )
+                            } else {
+                                Response::ok(
+                                    &req,
+                                    source_identity(),
+                                    ResponseData::GetArchiveBlock {
+                                        block: env0.clone(),
+                                    },
+                                )
+                            }
+                        }
+                        other => panic!("unexpected op {other:?}"),
+                    };
+                    write_response(&mut stream, &resp).unwrap();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let summary = run_drain(DrainConfig {
+        native_socket: bridge_sock.clone(),
+        source: source_identity(),
+        source_json_path: None,
+        client_timeout: Duration::from_secs(5),
+        output_dir: output_dir.clone(),
+        chunk_slots: 4,
+        zstd_level: 1,
+        start_slot: Some(s0),
+        once: true,
+        poll_interval: Duration::from_millis(20),
+        r2: None,
+        catalog: None,
+        evict_local_payloads: false,
+        purge: None,
+        gap_recovery: GapRecoveryConfig::default(),
+        stall_alert_after: None,
+        stall_repeat_interval: Duration::from_secs(60),
+        min_free_disk_gib: 0,
+        slot_pace: Duration::ZERO,
+        snapshot_safety_margin: 0,
+        auto_graduate: None,
+        shutdown: None,
+    })
+    .await
+    .expect("chunk must seal after transient BudgetExceeded retries");
+
+    assert_eq!(summary.chunks_sealed, 1);
+    assert_eq!(summary.blocks_sealed, 1);
+    assert_eq!(summary.skips_sealed, 3);
+    assert_eq!(budget_failures.load(Ordering::Relaxed), 3);
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+}

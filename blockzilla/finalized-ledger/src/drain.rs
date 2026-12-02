@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use blockzilla_account_bridge_protocol::{
-    ArchiveBlockEnvelope, ArchiveBlockPayloadV1, MAX_ARCHIVE_PAYLOAD_UNCOMPRESSED_BYTES,
-    MAX_SLOT_STATES_RANGE, SlotStateCode,
+    ArchiveBlockEnvelope, ArchiveBlockPayloadV1, BridgeErrorCode,
+    MAX_ARCHIVE_PAYLOAD_UNCOMPRESSED_BYTES, MAX_SLOT_STATES_RANGE, SlotStateCode,
 };
-use blockzilla_account_client::{AccountClient, ClientOptions, SourceIdentity};
+use blockzilla_account_client::{AccountClient, ClientOptions, Error as BridgeClientError, SourceIdentity};
 use blockzilla_finalized_chunks::{
     CHUNK_BUNDLES_FILE, CHUNK_COUNTS_FILE, CHUNK_EXTRAS_FILE, CHUNK_INDEX_FILE,
     CHUNK_MANIFEST_FILE, ChunkBuilder, ChunkCatalogBinding, ChunkCatalogWriter, ChunkIndexV1,
@@ -1260,6 +1260,51 @@ fn highest_local_chunk_end(root: &Path) -> Result<Option<u64>> {
     Ok(highest)
 }
 
+const BRIDGE_READ_MAX_RETRIES: usize = 5;
+const BRIDGE_READ_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
+
+fn is_transient_bridge_error(err: &BridgeClientError) -> bool {
+    match err {
+        BridgeClientError::Timeout => true,
+        BridgeClientError::Remote(remote) => remote.code == BridgeErrorCode::BudgetExceeded,
+        BridgeClientError::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    }
+}
+
+async fn retry_bridge_read<T, F, Fut>(op_label: &str, mut f: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, BridgeClientError>>,
+{
+    let mut backoff = BRIDGE_READ_INITIAL_BACKOFF;
+    for attempt in 0..=BRIDGE_READ_MAX_RETRIES {
+        match f().await {
+            Ok(val) => return Ok(val),
+            Err(err) if attempt < BRIDGE_READ_MAX_RETRIES && is_transient_bridge_error(&err) => {
+                eprintln!(
+                    "WARN: transient bridge error during {op_label} (attempt {}/{}): {err}; retrying in {:?}",
+                    attempt + 1,
+                    BRIDGE_READ_MAX_RETRIES + 1,
+                    backoff
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff.saturating_mul(2)).min(Duration::from_secs(4));
+            }
+            Err(err) => return Err(err).with_context(|| op_label.to_owned()),
+        }
+    }
+    unreachable!("retry loop always returns")
+}
+
 async fn seal_chunk_from_bridge(
     client: &AccountClient,
     output_dir: &Path,
@@ -1268,10 +1313,10 @@ async fn seal_chunk_from_bridge(
     zstd_level: i32,
     slot_pace: Duration,
 ) -> Result<SealedChunk> {
-    let slot_states = client
-        .get_slot_states(start_slot, end_slot)
-        .await
-        .with_context(|| format!("get_slot_states({start_slot}..={end_slot})"))?;
+    let slot_states = retry_bridge_read(&format!("get_slot_states({start_slot}..={end_slot})"), || {
+        client.get_slot_states(start_slot, end_slot)
+    })
+    .await?;
     let expected_len = usize::try_from(end_slot - start_slot + 1)?;
     ensure!(
         slot_states.states.len() == expected_len,
@@ -1290,10 +1335,10 @@ async fn seal_chunk_from_bridge(
             .position(|state| *state == SlotStateCode::RootedFull)
         {
             let first_rooted = start_slot + first_offset as u64;
-            let ancestors = client
-                .get_ancestor_blockhashes(first_rooted, 300)
-                .await
-                .with_context(|| format!("get_ancestor_blockhashes({first_rooted})"))?;
+            let ancestors = retry_bridge_read(&format!("get_ancestor_blockhashes({first_rooted})"), || {
+                client.get_ancestor_blockhashes(first_rooted, 300)
+            })
+            .await?;
             let tail = ancestors
                 .into_iter()
                 .map(|a| TailBlockhash {
@@ -1312,10 +1357,10 @@ async fn seal_chunk_from_bridge(
                 if !slot_pace.is_zero() {
                     tokio::time::sleep(slot_pace).await;
                 }
-                let envelope = client
-                    .get_archive_block(slot, None)
-                    .await
-                    .with_context(|| format!("get_archive_block({slot})"))?;
+                let envelope = retry_bridge_read(&format!("get_archive_block({slot})"), || {
+                    client.get_archive_block(slot, None)
+                })
+                .await?;
                 let payload = decode_archive_envelope(slot, &envelope)?;
                 let encoded = encode_archive_payload(&payload, zstd_level)?;
                 builder.add_block(&encoded)?;
@@ -1324,17 +1369,18 @@ async fn seal_chunk_from_bridge(
                 let carrier = slot
                     .checked_add(REWARD_SLOT_DISTANCE)
                     .context("carrier slot overflow")?;
-                let carrier_info = client
-                    .inspect_slot(carrier, true)
-                    .await
-                    .with_context(|| format!("inspect carrier slot {carrier}"))?;
+                let carrier_info =
+                    retry_bridge_read(&format!("inspect carrier slot {carrier}"), || {
+                        client.inspect_slot(carrier, true)
+                    })
+                    .await?;
                 let carrier_markers = decode_optional_markers(&carrier_info.markers_base64)?;
                 let chain = if check::hole_uses_parent_chain(slot, carrier_markers.as_deref())? {
-                    client
-                        .inspect_slot(slot, false)
-                        .await
-                        .with_context(|| format!("inspect hole slot {slot}"))?
-                        .chain_relation
+                    retry_bridge_read(&format!("inspect hole slot {slot}"), || {
+                        client.inspect_slot(slot, false)
+                    })
+                    .await?
+                    .chain_relation
                 } else {
                     None
                 };
@@ -1342,20 +1388,21 @@ async fn seal_chunk_from_bridge(
                 builder.add_skip(slot)?;
             }
             SlotStateCode::NonRoot => {
-                let slot_info = client
-                    .inspect_slot(slot, false)
-                    .await
-                    .with_context(|| format!("inspect non-root slot {slot}"))?;
+                let slot_info = retry_bridge_read(&format!("inspect non-root slot {slot}"), || {
+                    client.inspect_slot(slot, false)
+                })
+                .await?;
                 let chain = slot_info
                     .chain_relation
                     .with_context(|| format!("non-root slot {slot} missing chain_relation"))?;
                 let carrier = slot
                     .checked_add(REWARD_SLOT_DISTANCE)
                     .context("carrier slot overflow")?;
-                let carrier_info = client
-                    .inspect_slot(carrier, true)
-                    .await
-                    .with_context(|| format!("inspect carrier slot {carrier}"))?;
+                let carrier_info =
+                    retry_bridge_read(&format!("inspect carrier slot {carrier}"), || {
+                        client.inspect_slot(carrier, true)
+                    })
+                    .await?;
                 let carrier_markers = decode_optional_markers(&carrier_info.markers_base64)?;
                 check::classify_abandoned_fork(slot, chain, carrier_markers.as_deref())?;
                 builder.add_abandoned_fork(slot)?;
