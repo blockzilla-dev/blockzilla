@@ -10,13 +10,15 @@ autobins = false
 description = "Compact record model: blocks, transactions, metadata and logs"
 
 [features]
-default = ["known-program-logs", "protobuf"]
+default = ["known-program-logs", "protobuf", "native-registry"]
 known-program-logs = ["blockzilla-program-logs/known-program-logs"]
 protobuf = ["dep:prost", "blockzilla-solana-wire/protobuf"]
+native-registry = ["blockzilla-registry/native-registry"]
+portable-registry = ["blockzilla-registry/portable-registry"]
 
 [dependencies]
 blockzilla-primitives = { path = "../../blockzilla-primitives", version = "0.3.0" }
-blockzilla-registry = { path = "../blockzilla-registry", version = "0.3.0" }
+blockzilla-registry = { path = "../blockzilla-registry", version = "0.3.0", default-features = false }
 blockzilla-program-logs = { path = "../../parser/blockzilla-program-logs", default-features = false, version = "0.3.0" }
 anyhow = "1.0.104"
 data-encoding = "2.11.1"
