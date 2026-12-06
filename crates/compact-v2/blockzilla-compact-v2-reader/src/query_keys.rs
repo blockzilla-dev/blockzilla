@@ -4,11 +4,12 @@ use std::collections::HashMap;
 
 use crate::RangeSource;
 use anyhow::{Result, ensure};
-use blockzilla_archive_v2::{
-    ARCHIVE_V2_PUBKEY_REGISTRY_FILE as REGISTRY, ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE as INDEX,
-};
+use blockzilla_archive_v2::ARCHIVE_V2_PUBKEY_REGISTRY_FILE as REGISTRY;
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+use blockzilla_archive_v2::ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE as INDEX;
 use blockzilla_model::{InstructionDataRequirement, ScanRequest, TokenBalanceRequirement};
 use blockzilla_primitives::CompactPubkey;
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 use blockzilla_registry::{registry::KeyIndexRangeSource, registry::RangeBackedKeyIndex};
 
 #[derive(Debug, Default)]
@@ -46,6 +47,7 @@ impl IndexSource<'_> {
     }
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 impl KeyIndexRangeSource for &IndexSource<'_> {
     fn object_len(&self) -> Result<u64> {
         self.source
@@ -151,6 +153,7 @@ impl BoundQueryKeys {
             calls: Cell::new(0),
             bytes: Cell::new(0),
         };
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
         if source.size(INDEX)?.is_some() {
             let index = RangeBackedKeyIndex::load(&input)?;
             ensure!(
@@ -169,17 +172,20 @@ impl BoundQueryKeys {
                     ensure!(row.as_slice() == key, "registry index key mismatch");
                 }
             }
-        } else {
-            let positions = result.key_positions();
-            let size = u64::from(entries) * 32;
-            let mut offset = 0;
-            let mut bytes = Vec::new();
-            while offset < size {
-                let length = (size - offset).min(4 << 20) as usize;
-                input.read_into(REGISTRY, offset, length, &mut bytes)?;
-                result.record_registry_matches(&bytes, offset / 32, positions.as_ref())?;
-                offset += length as u64;
-            }
+            result.read_calls = input.calls.get();
+            result.read_bytes = input.bytes.get();
+            return Ok(result);
+        }
+
+        let positions = result.key_positions();
+        let size = u64::from(entries) * 32;
+        let mut offset = 0;
+        let mut bytes = Vec::new();
+        while offset < size {
+            let length = (size - offset).min(4 << 20) as usize;
+            input.read_into(REGISTRY, offset, length, &mut bytes)?;
+            result.record_registry_matches(&bytes, offset / 32, positions.as_ref())?;
+            offset += length as u64;
         }
         result.read_calls = input.calls.get();
         result.read_bytes = input.bytes.get();
@@ -251,7 +257,7 @@ mod tests {
             }
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
         fn with_index(mut self, rows: &[[u8; 32]]) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join(INDEX);
@@ -265,6 +271,7 @@ mod tests {
         fn object(&self, object: &str) -> Option<&[u8]> {
             match object {
                 REGISTRY => Some(&self.registry),
+                #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
                 INDEX => self.index.as_deref(),
                 _ => None,
             }
@@ -342,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     fn indexed_binding_reads_only_complete_positive_registry_rows() {
         let hit = [1; 32];
         let missing = [2; 32];
@@ -360,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     fn indexed_binding_rejects_a_result_from_the_wrong_registry() {
         let first = [1; 32];
         let second = [2; 32];

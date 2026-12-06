@@ -313,6 +313,511 @@ impl CompactV2MessageProjector {
         }
         Ok(projected)
     }
+
+    /// Zero-allocation fast scan of one Compact V2 message for SPL Token and
+    /// Token-2022 invocations.
+    ///
+    /// Writes static account keys into `accounts_out[..static_account_count]`.
+    /// When `can_skip_if_no_static_token` is true and no static account matches
+    /// `token_program`, returns immediately after reading static keys with
+    /// `early_skipped = true` (skipping blockhash, all instructions, and V0
+    /// lookup descriptors).
+    #[inline]
+    pub fn visit_for_token_events<'de>(
+        self,
+        bytes: &'de [u8],
+        accounts_out: &mut [CompactPubkey; MAX_COMPACT_V2_MESSAGE_ACCOUNTS],
+        can_skip_if_no_static_token: bool,
+        has_loaded_addresses: bool,
+        token_program: impl Fn(CompactPubkey) -> Option<u8>,
+        on_outer_token_ix: impl FnMut(u16, u8, &'de [u8], &'de [u8]),
+    ) -> CompactV2MessageProjectionResult<TokenMessageScan> {
+        match self.schema {
+            CompactV2MessageSchema::Current => visit_token_message::<false>(
+                bytes,
+                self.registry_entries,
+                accounts_out,
+                can_skip_if_no_static_token,
+                has_loaded_addresses,
+                token_program,
+                on_outer_token_ix,
+            ),
+            CompactV2MessageSchema::May24PreUnknownFallbacks => visit_token_message::<true>(
+                bytes,
+                self.registry_entries,
+                accounts_out,
+                can_skip_if_no_static_token,
+                has_loaded_addresses,
+                token_program,
+                on_outer_token_ix,
+            ),
+        }
+    }
+}
+
+/// Summary returned by [`CompactV2MessageProjector::visit_for_token_events`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenMessageScan {
+    pub static_account_count: usize,
+    pub instruction_count: usize,
+    pub expected_loaded_writable: usize,
+    pub expected_loaded_readonly: usize,
+    pub has_static_token_program: bool,
+    pub early_skipped: bool,
+    /// Bitmask over static account indexes `0..256` whose key matched SPL Token
+    /// or Token-2022.
+    pub static_token_mask: [u64; 4],
+}
+
+impl TokenMessageScan {
+    #[inline]
+    pub const fn metadata_limits(self) -> crate::CompactV2MetadataProjectionLimits {
+        crate::CompactV2MetadataProjectionLimits {
+            total_message_accounts: self.static_account_count
+                + self.expected_loaded_writable
+                + self.expected_loaded_readonly,
+            top_level_instruction_count: self.instruction_count,
+            expected_loaded_writable: self.expected_loaded_writable,
+            expected_loaded_readonly: self.expected_loaded_readonly,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_static_token_program(self, account_index: u16) -> bool {
+        let idx = account_index as usize;
+        if idx >= MAX_COMPACT_V2_MESSAGE_ACCOUNTS {
+            return false;
+        }
+        ((self.static_token_mask[idx >> 6] >> (idx & 63)) & 1) != 0
+    }
+}
+
+#[cold]
+fn read_leb128_u32_cold(cursor: &mut &[u8]) -> ReadResult<u32> {
+    get::<u32>(cursor)
+}
+
+#[cold]
+fn read_leb128_u64_cold(cursor: &mut &[u8]) -> ReadResult<u64> {
+    get::<u64>(cursor)
+}
+
+#[inline(always)]
+fn read_u8_fast(cursor: &mut &[u8]) -> ReadResult<u8> {
+    if let Some((&b, rest)) = cursor.split_first() {
+        *cursor = rest;
+        Ok(b)
+    } else {
+        get::<u8>(cursor)
+    }
+}
+
+#[inline(always)]
+fn read_leb128_u32_fast(cursor: &mut &[u8]) -> ReadResult<u32> {
+    let s = *cursor;
+    if let Some(&b0) = s.first() {
+        if b0 < 0x80 {
+            *cursor = &s[1..];
+            return Ok(u32::from(b0));
+        }
+        if s.len() >= 4 {
+            let b1 = s[1];
+            let v = u32::from(b0 & 0x7f) | (u32::from(b1 & 0x7f) << 7);
+            if b1 < 0x80 {
+                *cursor = &s[2..];
+                return Ok(v);
+            }
+            let b2 = s[2];
+            let v = v | (u32::from(b2 & 0x7f) << 14);
+            if b2 < 0x80 {
+                *cursor = &s[3..];
+                return Ok(v);
+            }
+            let b3 = s[3];
+            let v = v | (u32::from(b3 & 0x7f) << 21);
+            if b3 < 0x80 {
+                *cursor = &s[4..];
+                return Ok(v);
+            }
+        }
+    }
+    read_leb128_u32_cold(cursor)
+}
+
+#[inline(always)]
+fn read_leb128_u64_fast(cursor: &mut &[u8]) -> ReadResult<u64> {
+    let s = *cursor;
+    if let Some(&b0) = s.first() {
+        if b0 < 0x80 {
+            *cursor = &s[1..];
+            return Ok(u64::from(b0));
+        }
+        if s.len() >= 2 {
+            let b1 = s[1];
+            if b1 < 0x80 {
+                *cursor = &s[2..];
+                return Ok(u64::from(b0 & 0x7f) | (u64::from(b1) << 7));
+            }
+        }
+    }
+    read_leb128_u64_cold(cursor)
+}
+
+#[inline(always)]
+fn read_bounded_len_fast(
+    cursor: &mut &[u8],
+    maximum: usize,
+    error: &'static str,
+) -> ReadResult<usize> {
+    let len = read_leb128_u64_fast(cursor)?;
+    let len = usize::try_from(len).map_err(|_| wincode::error::pointer_sized_decode_error())?;
+    if len > maximum {
+        return Err(wincode::error::invalid_value(error));
+    }
+    Ok(len)
+}
+
+#[inline(always)]
+fn read_bytes_bounded_fast<'de>(
+    cursor: &mut &'de [u8],
+    maximum: usize,
+    error: &'static str,
+) -> ReadResult<&'de [u8]> {
+    let len = read_bounded_len_fast(cursor, maximum.min(cursor.len()), error)?;
+    let (head, tail) = cursor.split_at(len);
+    *cursor = tail;
+    Ok(head)
+}
+
+#[inline(always)]
+fn read_compact_pubkey_fast(
+    cursor: &mut &[u8],
+    registry_entries: u32,
+) -> ReadResult<CompactPubkey> {
+    let id = read_leb128_u32_fast(cursor)?;
+    if id != 0 {
+        if id > registry_entries {
+            return Err(wincode::error::invalid_value(
+                "pubkey registry ID is outside the admitted registry",
+            ));
+        }
+        return Ok(CompactPubkey::Id(id));
+    }
+    let bytes = cursor.take_array::<32>()?;
+    Ok(CompactPubkey::Raw(bytes))
+}
+
+#[inline]
+fn skip_recent_blockhash_fast(cursor: &mut &[u8]) -> ReadResult<()> {
+    match read_leb128_u32_fast(cursor)? {
+        0 => {
+            read_leb128_u32_fast(cursor)?;
+            Ok(())
+        }
+        1 => {
+            let _ = cursor.take_array::<32>()?;
+            Ok(())
+        }
+        other => Err(invalid_tag_encoding(other as usize)),
+    }
+}
+
+#[inline]
+fn skip_compute_budget_fast(cursor: &mut &[u8]) -> ReadResult<()> {
+    match read_leb128_u32_fast(cursor)? {
+        0 => Ok(()),
+        1 | 2 | 4 => {
+            read_leb128_u32_fast(cursor)?;
+            Ok(())
+        }
+        3 => {
+            read_leb128_u64_fast(cursor)?;
+            Ok(())
+        }
+        other => Err(invalid_tag_encoding(other as usize)),
+    }
+}
+
+#[inline]
+fn skip_system_instruction_fast(cursor: &mut &[u8]) -> ReadResult<()> {
+    match read_leb128_u32_fast(cursor)? {
+        0 | 13 => {
+            read_leb128_u64_fast(cursor)?;
+            read_leb128_u64_fast(cursor)?;
+            let _ = cursor.take_array::<32>()?;
+            Ok(())
+        }
+        1 | 6 | 7 => {
+            let _ = cursor.take_array::<32>()?;
+            Ok(())
+        }
+        2 | 5 | 8 => {
+            read_leb128_u64_fast(cursor)?;
+            Ok(())
+        }
+        4 | 12 => Ok(()),
+        other => match other {
+            3 => {
+                let _ = cursor.take_array::<32>()?;
+                read_string_bounded(cursor, MAX_CREATE_ACCOUNT_WITH_SEED_BYTES)?;
+                read_leb128_u64_fast(cursor)?;
+                read_leb128_u64_fast(cursor)?;
+                let _ = cursor.take_array::<32>()?;
+                Ok(())
+            }
+            9 => {
+                let _ = cursor.take_array::<32>()?;
+                read_string_bounded(cursor, MAX_ALLOCATE_WITH_SEED_BYTES)?;
+                read_leb128_u64_fast(cursor)?;
+                let _ = cursor.take_array::<32>()?;
+                Ok(())
+            }
+            10 => {
+                let _ = cursor.take_array::<32>()?;
+                read_string_bounded(cursor, MAX_ASSIGN_WITH_SEED_BYTES)?;
+                let _ = cursor.take_array::<32>()?;
+                Ok(())
+            }
+            11 => {
+                read_leb128_u64_fast(cursor)?;
+                read_string_bounded(cursor, MAX_TRANSFER_WITH_SEED_BYTES)?;
+                let _ = cursor.take_array::<32>()?;
+                Ok(())
+            }
+            _ => Err(invalid_tag_encoding(other as usize)),
+        },
+    }
+}
+
+#[inline]
+fn skip_instruction_data_fast<const MAY24: bool>(cursor: &mut &[u8]) -> ReadResult<()> {
+    let tag = read_leb128_u32_fast(cursor)?;
+    if MAY24 {
+        match tag {
+            0 => {
+                read_bytes_bounded_fast(
+                    cursor,
+                    MAX_SOLANA_SHORT_VEC_ITEMS,
+                    "instruction data length exceeds its signed-message bound or remaining input",
+                )?;
+                Ok(())
+            }
+            1 => skip_compute_budget_fast(cursor),
+            2 => skip_system_instruction_fast(cursor),
+            3 => skip_vote_state_update(cursor),
+            4 => {
+                skip_vote_state_update(cursor)?;
+                validate_auxiliary_vote_hash(get::<ArchiveV2VoteHashRef>(cursor)?)
+            }
+            5 => skip_vote_tower_sync(cursor),
+            6 => {
+                skip_vote_tower_sync(cursor)?;
+                validate_auxiliary_vote_hash(get::<ArchiveV2VoteHashRef>(cursor)?)
+            }
+            other => Err(invalid_tag_encoding(other as usize)),
+        }
+    } else {
+        match tag {
+            0..=2 => {
+                read_bytes_bounded_fast(
+                    cursor,
+                    MAX_SOLANA_SHORT_VEC_ITEMS,
+                    "instruction data length exceeds its signed-message bound or remaining input",
+                )?;
+                Ok(())
+            }
+            3 => skip_compute_budget_fast(cursor),
+            4 => skip_system_instruction_fast(cursor),
+            5 => skip_vote_state_update(cursor),
+            6 => {
+                skip_vote_state_update(cursor)?;
+                validate_auxiliary_vote_hash(get::<ArchiveV2VoteHashRef>(cursor)?)
+            }
+            7 => skip_vote_tower_sync(cursor),
+            8 => {
+                skip_vote_tower_sync(cursor)?;
+                validate_auxiliary_vote_hash(get::<ArchiveV2VoteHashRef>(cursor)?)
+            }
+            other => Err(invalid_tag_encoding(other as usize)),
+        }
+    }
+}
+
+fn visit_token_message<'de, const MAY24: bool>(
+    bytes: &'de [u8],
+    registry_entries: u32,
+    accounts_out: &mut [CompactPubkey; MAX_COMPACT_V2_MESSAGE_ACCOUNTS],
+    can_skip_if_no_static_token: bool,
+    has_loaded_addresses: bool,
+    token_program: impl Fn(CompactPubkey) -> Option<u8>,
+    mut on_outer_token_ix: impl FnMut(u16, u8, &'de [u8], &'de [u8]),
+) -> CompactV2MessageProjectionResult<TokenMessageScan> {
+    let mut cursor = bytes;
+    let kind = match read_leb128_u32_fast(&mut cursor)? {
+        0 => MessageKind::Legacy,
+        1 => MessageKind::V0,
+        2 if !MAY24 => MessageKind::V1,
+        other => return Err(invalid_tag_encoding(other as usize).into()),
+    };
+    let header_bytes = cursor
+        .take_array::<3>()
+        .map_err(wincode::error::ReadError::from)?;
+    let header = CompactMessageHeader {
+        num_required_signatures: header_bytes[0],
+        num_readonly_signed_accounts: header_bytes[1],
+        num_readonly_unsigned_accounts: header_bytes[2],
+    };
+    if kind == MessageKind::V1 {
+        let _ = get::<CompactTransactionConfig>(&mut cursor)?;
+    }
+    let maximum_static_accounts = if kind == MessageKind::V1 {
+        MAX_V1_STATIC_ACCOUNTS
+    } else {
+        MAX_COMPACT_V2_MESSAGE_ACCOUNTS
+    };
+    let max_static = maximum_static_accounts.min(cursor.len());
+    let static_account_count = read_bounded_len_fast(
+        &mut cursor,
+        max_static,
+        "static account count exceeds its message bound or remaining input",
+    )?;
+
+    let mut has_static_token_program = false;
+    let mut static_token_mask = [0u64; 4];
+    for (idx, slot) in accounts_out[..static_account_count].iter_mut().enumerate() {
+        let key = read_compact_pubkey_fast(&mut cursor, registry_entries)?;
+        *slot = key;
+        if token_program(key).is_some() {
+            has_static_token_program = true;
+            static_token_mask[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+
+    if !has_static_token_program && can_skip_if_no_static_token {
+        return Ok(TokenMessageScan {
+            static_account_count,
+            instruction_count: 0,
+            expected_loaded_writable: 0,
+            expected_loaded_readonly: 0,
+            has_static_token_program: false,
+            early_skipped: true,
+            static_token_mask,
+        });
+    }
+
+    validate_header(kind, header, static_account_count)?;
+    skip_recent_blockhash_fast(&mut cursor)?;
+
+    let maximum_instructions = if kind == MessageKind::V1 {
+        MAX_V1_INSTRUCTIONS
+    } else {
+        MAX_SOLANA_SHORT_VEC_ITEMS
+    };
+    let max_ix = maximum_instructions.min(cursor.len());
+    let instruction_count = read_bounded_len_fast(
+        &mut cursor,
+        max_ix,
+        "top-level instruction count exceeds its signed-message bound or remaining input",
+    )?;
+
+    let account_limit = if kind == MessageKind::V1 {
+        u8::MAX as usize
+    } else {
+        MAX_SOLANA_SHORT_VEC_ITEMS
+    };
+    for outer_idx in 0..instruction_count {
+        let program_id_index = read_u8_fast(&mut cursor)?;
+        if program_id_index == 0 || usize::from(program_id_index) >= static_account_count {
+            return Err(wincode::error::invalid_value(
+                "instruction program ID is not a non-payer static account",
+            )
+            .into());
+        }
+        let ix_accounts = read_bytes_bounded_fast(
+            &mut cursor,
+            account_limit,
+            "instruction account count exceeds its signed-message bound or remaining input",
+        )?;
+        let prog_usize = usize::from(program_id_index);
+        if has_static_token_program
+            && ((static_token_mask[prog_usize >> 6] >> (prog_usize & 63)) & 1) != 0
+            && let Some(prog_tag) = token_program(accounts_out[prog_usize])
+        {
+            let tag = read_leb128_u32_fast(&mut cursor)?;
+            let is_raw = if MAY24 { tag == 0 } else { tag <= 2 };
+            if !is_raw {
+                return Err(wincode::error::invalid_value(
+                    "token program instruction payload is not raw",
+                )
+                .into());
+            }
+            let ix_data = read_bytes_bounded_fast(
+                &mut cursor,
+                MAX_SOLANA_SHORT_VEC_ITEMS,
+                "instruction data length exceeds its signed-message bound or remaining input",
+            )?;
+            let outer_u16 = u16::try_from(outer_idx).map_err(|_| {
+                wincode::error::invalid_value("outer instruction index exceeds u16")
+            })?;
+            on_outer_token_ix(outer_u16, prog_tag, ix_accounts, ix_data);
+        } else {
+            skip_instruction_data_fast::<MAY24>(&mut cursor)?;
+        }
+    }
+
+    let mut expected_loaded_writable = 0usize;
+    let mut expected_loaded_readonly = 0usize;
+    if kind == MessageKind::V0 && has_loaded_addresses {
+        let max_lookups = MAX_COMPACT_V2_MESSAGE_ACCOUNTS.min(cursor.len());
+        let lookup_count = read_bounded_len_fast(
+            &mut cursor,
+            max_lookups,
+            "address-table lookup count exceeds its message bound or remaining input",
+        )?;
+        for _ in 0..lookup_count {
+            let _ = read_compact_pubkey_fast(&mut cursor, registry_entries)?;
+            let writable_indexes = read_bytes_bounded_fast(
+                &mut cursor,
+                MAX_COMPACT_V2_MESSAGE_ACCOUNTS,
+                "writable lookup index count exceeds the message account bound or remaining input",
+            )?;
+            let readonly_indexes = read_bytes_bounded_fast(
+                &mut cursor,
+                MAX_COMPACT_V2_MESSAGE_ACCOUNTS,
+                "readonly lookup index count exceeds the message account bound or remaining input",
+            )?;
+            expected_loaded_writable = expected_loaded_writable
+                .checked_add(writable_indexes.len())
+                .ok_or_else(|| {
+                    wincode::error::invalid_value("loaded writable account count overflow")
+                })?;
+            expected_loaded_readonly = expected_loaded_readonly
+                .checked_add(readonly_indexes.len())
+                .ok_or_else(|| {
+                    wincode::error::invalid_value("loaded readonly account count overflow")
+                })?;
+            let total_accounts = static_account_count
+                .checked_add(expected_loaded_writable)
+                .and_then(|count| count.checked_add(expected_loaded_readonly))
+                .ok_or_else(|| wincode::error::invalid_value("message account count overflow"))?;
+            if total_accounts > MAX_COMPACT_V2_MESSAGE_ACCOUNTS {
+                return Err(wincode::error::invalid_value(
+                    "static and loaded account count exceeds the message account bound",
+                )
+                .into());
+            }
+        }
+    }
+
+    Ok(TokenMessageScan {
+        static_account_count,
+        instruction_count,
+        expected_loaded_writable,
+        expected_loaded_readonly,
+        has_static_token_program,
+        early_skipped: false,
+        static_token_mask,
+    })
 }
 
 /// The message version and its version-specific signed fields.
