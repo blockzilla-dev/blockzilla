@@ -232,6 +232,7 @@ unsafe fn avx2_transpose8(rows: &mut [core::arch::x86_64::__m256i; 8]) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
+#[allow(unused_unsafe)]
 unsafe fn avx2_rotr16(x: core::arch::x86_64::__m256i, shuf16: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i {
     unsafe { core::arch::x86_64::_mm256_shuffle_epi8(x, shuf16) }
 }
@@ -239,6 +240,7 @@ unsafe fn avx2_rotr16(x: core::arch::x86_64::__m256i, shuf16: core::arch::x86_64
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
+#[allow(unused_unsafe)]
 unsafe fn avx2_rotr8(x: core::arch::x86_64::__m256i, shuf8: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i {
     unsafe { core::arch::x86_64::_mm256_shuffle_epi8(x, shuf8) }
 }
@@ -426,6 +428,7 @@ unsafe fn hash_8_short_blake3_avx2(inputs: [&[u8]; 8], out: &mut [[u8; 32]; 8]) 
 /// `1024 B` fall through cleanly via `portable` streaming without disturbing the SIMD buckets.
 pub struct DomainBlake3Batcher {
     domain: &'static [u8],
+    fallback_hasher: fn(&[u8]) -> [u8; 32],
     small_bufs: [[u8; 256]; 8],
     small_lens: [u16; 8],
     small_tags: [u32; 8],
@@ -447,6 +450,15 @@ pub struct DomainBlake3Batcher {
 
 impl DomainBlake3Batcher {
     pub fn new(domain: &'static [u8]) -> Self {
+        Self::with_fallback_hasher(domain, blake3_hash_portable)
+    }
+
+    /// Construct a domain batcher using a caller-supplied fast single-message BLAKE3 fallback
+    /// for `> 1024 B` overflow payloads and `< 4`-lane bucket tails.
+    pub fn with_fallback_hasher(
+        domain: &'static [u8],
+        fallback_hasher: fn(&[u8]) -> [u8; 32],
+    ) -> Self {
         assert!(
             domain.len() <= 128,
             "domain prefix must fit comfortably in short staging buffer"
@@ -468,6 +480,7 @@ impl DomainBlake3Batcher {
 
         Self {
             domain,
+            fallback_hasher,
             small_bufs,
             small_lens: [0; 8],
             small_tags: [0; 8],
@@ -511,7 +524,7 @@ impl DomainBlake3Batcher {
             self.overflow_buf.reserve(total_len);
             self.overflow_buf.extend_from_slice(self.domain);
             self.overflow_buf.extend_from_slice(message);
-            let hash = blake3_hash_portable(&self.overflow_buf);
+            let hash = (self.fallback_hasher)(&self.overflow_buf);
             self.overflow_buf.clear();
             emit(tag, hash);
             return;
@@ -525,7 +538,7 @@ impl DomainBlake3Batcher {
         F: FnMut(u32, [u8; 32]),
     {
         if in_overflow {
-            let hash = blake3_hash_portable(&self.overflow_buf);
+            let hash = (self.fallback_hasher)(&self.overflow_buf);
             self.overflow_buf.clear();
             emit(tag, hash);
             return;
@@ -600,9 +613,9 @@ impl DomainBlake3Batcher {
     where
         F: FnMut(u32, [u8; 32]),
     {
-        flush_bucket(&self.small_bufs, &self.small_lens, &self.small_tags, &mut self.small_count, &mut emit);
-        flush_bucket(&self.med_bufs, &self.med_lens, &self.med_tags, &mut self.med_count, &mut emit);
-        flush_bucket(&self.large_bufs, &self.large_lens, &self.large_tags, &mut self.large_count, &mut emit);
+        flush_bucket(&self.small_bufs, &self.small_lens, &self.small_tags, &mut self.small_count, self.fallback_hasher, &mut emit);
+        flush_bucket(&self.med_bufs, &self.med_lens, &self.med_tags, &mut self.med_count, self.fallback_hasher, &mut emit);
+        flush_bucket(&self.large_bufs, &self.large_lens, &self.large_tags, &mut self.large_count, self.fallback_hasher, &mut emit);
     }
 
     pub fn clear_pending(&mut self) {
@@ -649,6 +662,7 @@ fn flush_bucket<const CAP: usize, F>(
     lens: &[u16; 8],
     tags: &[u32; 8],
     count: &mut usize,
+    fallback_hasher: fn(&[u8]) -> [u8; 32],
     emit: &mut F,
 ) where
     F: FnMut(u32, [u8; 32]),
@@ -673,7 +687,7 @@ fn flush_bucket<const CAP: usize, F>(
         }
     } else {
         for i in 0..n {
-            emit(tags[i], blake3_hash_portable(&bufs[i][..usize::from(lens[i])]));
+            emit(tags[i], fallback_hasher(&bufs[i][..usize::from(lens[i])]));
         }
     }
 }

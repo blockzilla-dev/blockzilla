@@ -6,7 +6,7 @@
 //! radix-`2^w` digit loops (halving work for 64-bit / 128-bit `z_i` coefficients).
 
 #![cfg(target_arch = "x86_64")]
-#![allow(non_snake_case)]
+#![allow(non_snake_case, unused_unsafe)]
 
 use core::arch::x86_64::*;
 use std::cmp::Ordering;
