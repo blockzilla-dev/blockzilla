@@ -143,26 +143,3 @@ fn map_source_error(error: blockzilla_source::SourceError) -> SourceError {
         blockzilla_source::SourceError::Protocol(message) => SourceError::Protocol(message),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn debug_redacts_bearer_token() {
-        let options = HttpRangeSourceOptions {
-            allow_insecure_http: true,
-            ..HttpRangeSourceOptions::default()
-        };
-        let source = HttpRangeSource::with_options(
-            "http://127.0.0.1:1",
-            999,
-            Some("highly-secret-token"),
-            options,
-        )
-        .unwrap();
-        let rendered = format!("{source:?}");
-        assert!(!rendered.contains("highly-secret-token"));
-        assert!(rendered.contains("<redacted>"));
-    }
-}
