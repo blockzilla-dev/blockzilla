@@ -20,7 +20,7 @@ known-program-logs = [
 blockzilla-archive-v2 = { path = "../compact-v2/blockzilla-archive-v2", default-features = false, version = "0.3.0" }
 blockzilla-compact = { path = "../compact-v2/blockzilla-compact", default-features = false, version = "0.3.0" }
 serde = { version = "1.0.229", features = ["derive"] }
-wincode = { version = "=0.6.1", features = ["derive"] }
+wincode = { version = "=0.6.3", features = ["derive"] }
 
 [dev-dependencies]
 blockzilla-primitives = { path = "../blockzilla-primitives", version = "0.3.0" }
