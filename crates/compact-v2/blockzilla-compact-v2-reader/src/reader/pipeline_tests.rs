@@ -991,4 +991,96 @@ mod incremental_pipeline_regressions {
             assert!(err.is_err());
         });
     }
+
+    #[test]
+    fn parallel_ordered_grouped_reusing_batches_and_preserves_order() {
+        with_completion_watchdog(|| {
+            let fixture = Fixture::parallel_blocks(48);
+            let archive = ArchiveReader::open(fixture.source()).unwrap();
+            let config = OrderedParallelBlockConfig {
+                decode_workers: 4,
+                max_blocks_per_batch: 16,
+                compressed_buffer_count: 2,
+                discard_rewards: true,
+                ..OrderedParallelBlockConfig::default()
+            };
+
+            #[derive(Default)]
+            struct GroupedOut {
+                slot: u64,
+                tx_hashes_len: usize,
+                flushed: bool,
+                group_len: usize,
+            }
+
+            #[derive(Default)]
+            struct WorkerBatch {
+                pending_slots: Vec<u64>,
+            }
+
+            let mut seen_slots = Vec::new();
+            let stats = archive
+                .process_borrowed_blocks_parallel_ordered_grouped_reusing(
+                    0..48,
+                    config,
+                    8,
+                    |_| Ok::<_, Error>(WorkerBatch::default()),
+                    || Ok(GroupedOut::default()),
+                    |state, _row_idx, block, out| {
+                        out.slot = block.header().slot;
+                        out.tx_hashes_len = block.tx_rows_len();
+                        out.flushed = false;
+                        out.group_len = 0;
+                        state.pending_slots.push(out.slot);
+                        Ok(())
+                    },
+                    |state, group| {
+                        assert_eq!(state.pending_slots.len(), group.len());
+                        let len = group.len();
+                        for (slot, out) in state.pending_slots.drain(..).zip(group.iter_mut()) {
+                            assert_eq!(out.slot, slot);
+                            out.flushed = true;
+                            out.group_len = len;
+                        }
+                        Ok(())
+                    },
+                    |row_idx, out| {
+                        assert!(out.flushed, "row {row_idx} must be flushed before consume");
+                        assert!(out.group_len >= 1 && out.group_len <= 8);
+                        assert_eq!(out.slot, archive.index().rows[row_idx].slot);
+                        assert_eq!(
+                            out.tx_hashes_len,
+                            archive.index().rows[row_idx].tx_count as usize
+                        );
+                        seen_slots.push(out.slot);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+
+            assert_eq!(stats.block_count, 48);
+            let expected_slots: Vec<u64> = archive.index().rows.iter().map(|r| r.slot).collect();
+            assert_eq!(seen_slots, expected_slots);
+
+            let err = archive.process_borrowed_blocks_parallel_ordered_grouped_reusing(
+                0..24,
+                config,
+                8,
+                |_| Ok::<(), Error>(()),
+                || Ok(GroupedOut::default()),
+                |_, _row_idx, block, out| {
+                    out.slot = block.header().slot;
+                    Ok(())
+                },
+                |_, group| {
+                    if group.iter().any(|o| o.slot == archive.index().rows[9].slot) {
+                        return Err(Error::InvalidIndex("injected group flush error".into()));
+                    }
+                    Ok(())
+                },
+                |_row_idx, _out| Ok(()),
+            );
+            assert!(err.is_err());
+        });
+    }
 }

@@ -1830,10 +1830,10 @@ impl<S: RangeSource> ArchiveReader<S> {
         &self,
         range: Range<usize>,
         config: OrderedParallelBlockConfig,
-        mut make_worker_state: MakeWorkerState,
-        mut make_output: MakeOutput,
+        make_worker_state: MakeWorkerState,
+        make_output: MakeOutput,
         project: Project,
-        mut consume_ordered: Consume,
+        consume_ordered: Consume,
     ) -> std::result::Result<OrderedParallelBlockStats, E>
     where
         WorkerState: Send,
@@ -1851,6 +1851,60 @@ impl<S: RangeSource> ArchiveReader<S> {
             + Sync,
         Consume: FnMut(usize, &mut Output) -> std::result::Result<(), E>,
     {
+        self.process_borrowed_blocks_parallel_ordered_grouped_reusing(
+            range,
+            config,
+            1,
+            make_worker_state,
+            make_output,
+            project,
+            |_, _| Ok(()),
+            consume_ordered,
+        )
+    }
+
+    /// Process a contiguous range of blocks across bounded worker threads while allowing each
+    /// worker to project up to `group_blocks` consecutive blocks and run `flush_group` (e.g. for
+    /// cross-block batch verification) before publishing all grouped outputs in ascending order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_borrowed_blocks_parallel_ordered_grouped_reusing<
+        WorkerState,
+        Output,
+        E,
+        MakeWorkerState,
+        MakeOutput,
+        Project,
+        FlushGroup,
+        Consume,
+    >(
+        &self,
+        range: Range<usize>,
+        config: OrderedParallelBlockConfig,
+        group_blocks: usize,
+        mut make_worker_state: MakeWorkerState,
+        mut make_output: MakeOutput,
+        project: Project,
+        flush_group: FlushGroup,
+        mut consume_ordered: Consume,
+    ) -> std::result::Result<OrderedParallelBlockStats, E>
+    where
+        WorkerState: Send,
+        Output: Send,
+        E: From<Error> + Send,
+        MakeWorkerState: FnMut(usize) -> std::result::Result<WorkerState, E>,
+        MakeOutput: FnMut() -> std::result::Result<Output, E>,
+        Project: for<'block> Fn(
+                &mut WorkerState,
+                usize,
+                BorrowedDecodedBlock<'block>,
+                &mut Output,
+            ) -> std::result::Result<(), E>
+            + Send
+            + Sync,
+        FlushGroup: Fn(&mut WorkerState, &mut [Output]) -> std::result::Result<(), E> + Send + Sync,
+        Consume: FnMut(usize, &mut Output) -> std::result::Result<(), E>,
+    {
+        let group_blocks = group_blocks.max(1);
         let row_count = self.index.rows.len();
         if range.start > range.end || range.end > row_count {
             return Err(E::from(Error::InvalidIndex(format!(
@@ -1907,8 +1961,11 @@ impl<S: RangeSource> ArchiveReader<S> {
                 })
             })
             .collect::<std::result::Result<_, E>>()?;
-        let slot_count = (range.end - range.start)
-            .min(2 * config.max_blocks_per_batch.min(4 * config.decode_workers));
+        let slot_count = (range.end - range.start).min(
+            2 * config
+                .max_blocks_per_batch
+                .min(group_blocks.max(4) * config.decode_workers),
+        );
         let mut initial_outputs = Vec::with_capacity(slot_count);
         for _ in 0..slot_count {
             initial_outputs.push(make_output()?);
@@ -1938,6 +1995,7 @@ impl<S: RangeSource> ArchiveReader<S> {
             for (worker_number, mut worker) in workers.into_iter().enumerate() {
                 let window = &window;
                 let project = &project;
+                let flush_group = &flush_group;
                 let active_workers = &active_workers;
                 let max_active_workers = &max_active_workers;
                 worker_handles.push(
@@ -1948,45 +2006,80 @@ impl<S: RangeSource> ArchiveReader<S> {
                                 window,
                                 armed: true,
                             };
-                            while let Some((job, mut output)) = window.next_job() {
+                            let mut pulled = Vec::with_capacity(group_blocks);
+                            let mut group_rows = Vec::with_capacity(group_blocks);
+                            let mut group_outputs = Vec::with_capacity(group_blocks);
+                            while window.next_job_group(group_blocks, &mut pulled) {
                                 worker.used = true;
                                 let active = active_workers.fetch_add(1, Ordering::AcqRel) + 1;
                                 max_active_workers.fetch_max(active, Ordering::Relaxed);
-                                let result = (|| {
-                                    let start = job
-                                        .row
-                                        .compressed_offset
-                                        .checked_sub(job.batch.plan.compressed_offset)
-                                        .and_then(|offset| usize::try_from(offset).ok())
-                                        .ok_or_else(|| {
-                                            E::from(Error::Overflow("parallel frame offset"))
-                                        })?;
-                                    let end = start
-                                        .checked_add(job.row.compressed_len as usize)
-                                        .ok_or_else(|| {
-                                            E::from(Error::Overflow("parallel frame end"))
-                                        })?;
-                                    let compressed = job.batch.bytes.get(start..end).ok_or_else(|| {
-                                    E::from(Error::InvalidIndex(format!(
-                                        "ordered block row {} is outside its compressed batch",
-                                        job.row_number,
-                                    )))
-                                })?;
-                                    worker.decode_and_project(
-                                        self,
-                                        job.row,
-                                        compressed,
-                                        job.row_number,
-                                        config.discard_rewards,
-                                        config.retained_decompressed_bytes_per_worker,
-                                        &mut output,
-                                        project,
-                                    )
-                                })();
+
+                                group_rows.clear();
+                                group_outputs.clear();
+                                let mut first_error: Option<E> = None;
+
+                                for (job, mut output) in pulled.drain(..) {
+                                    let row_number = job.row_number;
+                                    if first_error.is_none() {
+                                        let step_res = (|| {
+                                            let start = job
+                                                .row
+                                                .compressed_offset
+                                                .checked_sub(job.batch.plan.compressed_offset)
+                                                .and_then(|offset| usize::try_from(offset).ok())
+                                                .ok_or_else(|| {
+                                                    E::from(Error::Overflow("parallel frame offset"))
+                                                })?;
+                                            let end = start
+                                                .checked_add(job.row.compressed_len as usize)
+                                                .ok_or_else(|| {
+                                                    E::from(Error::Overflow("parallel frame end"))
+                                                })?;
+                                            let compressed =
+                                                job.batch.bytes.get(start..end).ok_or_else(|| {
+                                                    E::from(Error::InvalidIndex(format!(
+                                                        "ordered block row {} is outside its compressed batch",
+                                                        job.row_number,
+                                                    )))
+                                                })?;
+                                            worker.decode_and_project(
+                                                self,
+                                                job.row,
+                                                compressed,
+                                                job.row_number,
+                                                config.discard_rewards,
+                                                config.retained_decompressed_bytes_per_worker,
+                                                &mut output,
+                                                project,
+                                            )
+                                        })();
+                                        if let Err(err) = step_res {
+                                            first_error = Some(err);
+                                        }
+                                    }
+                                    drop(job);
+                                    group_rows.push(row_number);
+                                    group_outputs.push(output);
+                                }
+
+                                let group_result = match first_error {
+                                    Some(err) => Err(err),
+                                    None => {
+                                        let flush_started = Instant::now();
+                                        let res = flush_group(&mut worker.caller, &mut group_outputs);
+                                        worker.projection_sum_time = worker
+                                            .projection_sum_time
+                                            .saturating_add(flush_started.elapsed());
+                                        res
+                                    }
+                                };
+
                                 active_workers.fetch_sub(1, Ordering::AcqRel);
-                                let row_number = job.row_number;
-                                drop(job);
-                                window.publish(row_number, output, result);
+                                window.publish_group(
+                                    &group_rows,
+                                    &mut group_outputs,
+                                    group_result,
+                                );
                             }
                             shutdown.armed = false;
                             worker
@@ -3103,9 +3196,8 @@ impl<Output, E> OrderedRollingWindow<Output, E> {
         free_sender: SyncSender<Option<Vec<u8>>>,
         free_outputs: Vec<Output>,
     ) -> Self {
-        let slots = (range.end - range.start)
-            .min(2 * config.max_blocks_per_batch.min(4 * config.decode_workers));
-        debug_assert_eq!(free_outputs.len(), slots);
+        let slots = free_outputs.len();
+        debug_assert!(slots > 0 || range.is_empty());
         Self {
             state: Mutex::new(OrderedRollingState {
                 slots: (0..slots)
@@ -3203,27 +3295,36 @@ impl<Output, E> OrderedRollingWindow<Output, E> {
         true
     }
 
-    fn next_job(&self) -> Option<(OrderedRollingJob, Output)> {
+    fn next_job_group(
+        &self,
+        group_blocks: usize,
+        out_group: &mut Vec<(OrderedRollingJob, Output)>,
+    ) -> bool {
+        out_group.clear();
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         loop {
             if self.cancelled.load(Ordering::Acquire) {
-                return None;
+                return false;
             }
             if state.next_start < state.next_admit {
-                let index = state.next_start % state.slots.len();
-                let job = state.slots[index]
-                    .job
-                    .take()
-                    .expect("admitted job remains in its reserved slot");
-                let output = state
-                    .free_outputs
-                    .pop()
-                    .expect("admission credit guarantees a free recycled output buffer");
-                state.next_start += 1;
-                return Some((job, output));
+                let want = group_blocks.max(1);
+                while out_group.len() < want && state.next_start < state.next_admit {
+                    let index = state.next_start % state.slots.len();
+                    let job = state.slots[index]
+                        .job
+                        .take()
+                        .expect("admitted job remains in its reserved slot");
+                    let output = state
+                        .free_outputs
+                        .pop()
+                        .expect("admission credit guarantees a free recycled output buffer");
+                    state.next_start += 1;
+                    out_group.push((job, output));
+                }
+                return true;
             }
             if state.dispatcher_finished {
-                return None;
+                return false;
             }
             state = self
                 .jobs_ready
@@ -3232,23 +3333,39 @@ impl<Output, E> OrderedRollingWindow<Output, E> {
         }
     }
 
-    fn publish(&self, row_number: usize, output: Output, result: std::result::Result<(), E>) {
+    fn publish_group(
+        &self,
+        row_numbers: &[usize],
+        outputs: &mut Vec<Output>,
+        result: std::result::Result<(), E>,
+    ) {
+        debug_assert_eq!(row_numbers.len(), outputs.len());
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if self.cancelled.load(Ordering::Acquire) {
             // Caller-owned output destructors must never run under this lock.
             drop(state);
-            drop(output);
+            outputs.clear();
             drop(result);
             return;
         }
-        let index = row_number % state.slots.len();
-        debug_assert_eq!(state.slots[index].sequence, Some(row_number));
-        debug_assert!(state.slots[index].result.is_none());
-        state.slots[index].result = Some((output, result));
+        let mut first_result = Some(result);
+        let mut notify_next = false;
+        let slots_len = state.slots.len();
+        for (&row_number, output) in row_numbers.iter().zip(outputs.drain(..)) {
+            let index = row_number % slots_len;
+            debug_assert_eq!(state.slots[index].sequence, Some(row_number));
+            debug_assert!(state.slots[index].result.is_none());
+            // Put any group error on the lowest row in this contiguous group so the ordered
+            // consumer encounters it first before reading any sibling output.
+            let slot_res = first_result.take().unwrap_or(Ok(()));
+            state.slots[index].result = Some((output, slot_res));
+            if row_number == state.next_consume {
+                notify_next = true;
+            }
+        }
         state.last_completion = Some(Instant::now());
-        let is_next = row_number == state.next_consume;
         drop(state);
-        if is_next {
+        if notify_next {
             self.results_ready.notify_one();
         }
     }

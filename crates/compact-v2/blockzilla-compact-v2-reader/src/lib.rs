@@ -9,11 +9,14 @@ mod account_references;
 pub mod archive;
 pub mod archive_integrity;
 pub mod archive_signatures;
+pub mod blake3_batch;
 pub mod blockhash;
 mod compact_query;
 pub mod count_projection;
 mod cursor;
 pub mod descriptor;
+#[cfg(target_arch = "x86_64")]
+pub mod ed25519_avx2;
 pub mod ed25519_batch;
 mod error;
 mod finalized_block;
@@ -47,6 +50,7 @@ pub use archive_signatures::{
     ArchiveSignatureConfig, ArchiveSignatureError, ArchiveSignatureReport, SignatureResult,
     verify_archive_v2_signatures,
 };
+pub use blake3_batch::{DomainBlake3Batcher, StageSlotSink, blake3_hash_portable, hash_8_short_blake3};
 pub use blockhash::{
     BLOCKHASH_RECORD_LEN, BlockhashResolver, BlockhashResolverError, MAX_BLOCKHASH_REGISTRY_BYTES,
     PREVIOUS_BLOCKHASH_CURRENT_RECORD_LEN, PREVIOUS_BLOCKHASH_LEGACY_RECORD_LEN,
@@ -72,8 +76,9 @@ pub use descriptor::{
     COMPACT_V2_OPTIONAL_OBJECTS, COMPACT_V2_REQUIRED_OBJECTS, mainnet_identity_for_slot,
 };
 pub use ed25519_batch::{
-    Ed25519BatchItem, Ed25519BatchScratch, MAX_DENSE_CACHE_ENTRIES, ValidatorPointCache,
-    verify_ed25519_batch, verify_ed25519_single_strict,
+    Ed25519BatchItem, Ed25519BatchScratch, Ed25519BatchZMode, MAX_DENSE_CACHE_ENTRIES,
+    ValidatorPointCache, verify_ed25519_batch, verify_ed25519_batch_with_mode,
+    verify_ed25519_single_strict,
 };
 pub use error::{Error, Result, SourceError};
 pub use finalized_block::FinalizedArchiveBlock;
