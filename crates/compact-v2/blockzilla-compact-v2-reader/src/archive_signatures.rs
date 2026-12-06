@@ -7,36 +7,29 @@ use std::{
 };
 
 use blockzilla_archive_v2::{
-    ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE, ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE,
-    ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK, ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE,
-    ArchiveV2HotInstruction, ArchiveV2HotMessagePayload,
+    ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK, ArchiveV2HotInstruction, ArchiveV2HotMessagePayload,
 };
 use blockzilla_compact::{CompactMessageHeader, OwnedCompactRecentBlockhash};
 use blockzilla_primitives::CompactPubkey;
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::blockhash::blockhash_registry_offset;
 use crate::{
     ArchiveReader, BlockhashResolver, BlockhashResolverError, BorrowedDecodedBlock,
-    Error as ReaderError, OrderedParallelBlockConfig, PreviousBlockhashTail,
-    PreviousBlockhashTailSchema, RangeSource, SourceError,
+    Error as ReaderError, OrderedParallelBlockConfig, RangeSource, SourceError,
     archive_integrity::IntegrityReaderReport,
+    ed25519_batch::{Ed25519BatchItem, Ed25519BatchScratch, ValidatorPointCache, verify_ed25519_batch},
     manifest::SIGNATURES_FILE,
-    parse_previous_blockhash_tail,
     signed_message::{
-        MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS, ResolvedAddressTableLookup,
-        SignedInstructionCandidates, SignedMessageCandidates, SignedMessageError,
+        MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS, ResolvedAddressTableLookup, SignedInstruction,
+        SignedInstructionCandidates, SignedMessage, SignedMessageCandidates, SignedMessageError,
         SignedMessageVersion, SignedTransactionConfig, VoteHashRegistry, VoteHashResolver,
         reconstruct_instruction_data_candidates, select_signed_message_candidate_ed25519,
+        serialize_signed_message,
     },
 };
 
-const HASH_BYTES: usize = 32;
 const SIGNATURE_BYTES: usize = 64;
-const PREDECESSOR_TAIL_RECORDS: usize = 300;
-const PREDECESSOR_TAIL_RECORD_BYTES: usize = 40;
-const VOTE_HASH_RECORD_BYTES: usize = 65;
 const DEFAULT_REGISTRY_CACHE_ENTRIES: usize = 16_384;
 const MAX_SIGNATURE_BYTES_PER_BLOCK: usize = 256 << 20;
 const MAX_TOTAL_WORKER_SIGNATURE_BYTES: usize = 256 << 20;
@@ -75,69 +68,34 @@ pub enum ArchiveSignatureError {
 
 pub type SignatureResult<T> = std::result::Result<T, ArchiveSignatureError>;
 
-fn load_blockhash_resolver<S: RangeSource>(
-    reader: &ArchiveReader<S>,
-) -> SignatureResult<BlockhashResolver> {
-    let current_size = reader
-        .source()
-        .size(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE)?
-        .ok_or_else(|| {
-            ArchiveSignatureError::Invalid("blockhash registry is missing".to_owned())
-        })?;
-    if current_size % HASH_BYTES as u64 != 0 {
-        return Err(ArchiveSignatureError::Invalid(format!(
-            "blockhash registry size {current_size} is not a multiple of {HASH_BYTES}"
-        )));
-    }
-    let maximum_records = reader.index().rows.len().checked_add(1).ok_or_else(|| {
-        ArchiveSignatureError::Invalid("blockhash registry bound overflow".to_owned())
-    })?;
-    let maximum_bytes = maximum_records.checked_mul(HASH_BYTES).ok_or_else(|| {
-        ArchiveSignatureError::Invalid("blockhash registry bound overflow".to_owned())
-    })?;
-    let current_size = usize::try_from(current_size).map_err(|_| {
-        ArchiveSignatureError::Invalid("blockhash registry size exceeds address space".to_owned())
-    })?;
-    let registry_offset = blockhash_registry_offset(current_size, reader.index().rows.len())?;
-    let current = reader
-        .source()
-        .read_all_bounded(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE, maximum_bytes)?;
-
-    let previous = if reader.epoch() == 0 || registry_offset == 1 {
-        PreviousBlockhashTail {
-            schema: PreviousBlockhashTailSchema::CurrentHashAndSlot,
-            entries: Vec::new(),
-        }
-    } else {
-        let bytes = reader.source().read_all_bounded(
-            ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE,
-            PREDECESSOR_TAIL_RECORDS * PREDECESSOR_TAIL_RECORD_BYTES,
-        )?;
-        if bytes.len() != PREDECESSOR_TAIL_RECORDS * PREDECESSOR_TAIL_RECORD_BYTES {
-            return Err(ArchiveSignatureError::Invalid(format!(
-                "predecessor blockhash tail has {} bytes, expected {}",
-                bytes.len(),
-                PREDECESSOR_TAIL_RECORDS * PREDECESSOR_TAIL_RECORD_BYTES
-            )));
-        }
-        parse_previous_blockhash_tail(&bytes, PreviousBlockhashTailSchema::CurrentHashAndSlot)?
-    };
-    BlockhashResolver::from_bytes(&current, previous).map_err(Into::into)
+struct SignatureBatchCheck {
+    wire_start: usize,
+    wire_len: usize,
+    sig_offset: usize,
+    pubkey: [u8; 32],
+    reg_id: Option<u32>,
 }
 
-#[derive(Debug)]
 struct SignatureWorker {
     registry: RegistryCache,
     signature_bytes: Vec<u8>,
     max_signature_bytes: usize,
+    point_cache: ValidatorPointCache,
+    batch_scratch: Ed25519BatchScratch,
+    batch_wire: Vec<u8>,
+    batch_checks: Vec<SignatureBatchCheck>,
 }
 
 impl SignatureWorker {
-    fn new(max_signature_bytes: usize) -> Self {
+    fn new(max_signature_bytes: usize, registry_entries: u32) -> Self {
         Self {
             registry: RegistryCache::new(DEFAULT_REGISTRY_CACHE_ENTRIES),
             signature_bytes: Vec::new(),
             max_signature_bytes,
+            point_cache: ValidatorPointCache::new(registry_entries),
+            batch_scratch: Ed25519BatchScratch::default(),
+            batch_wire: Vec::with_capacity(64 * 1024),
+            batch_checks: Vec::with_capacity(512),
         }
     }
 }
@@ -212,12 +170,13 @@ pub fn verify_archive_v2_signatures<S: RangeSource>(
             "signatures.bin is required for Ed25519 verification".to_owned(),
         ));
     }
-    let blockhashes = load_blockhash_resolver(reader)?;
-    let vote_hashes = read_vote_hash_registry(reader)?;
+    let blockhashes = reader.load_blockhash_resolver()?;
+    let vote_hashes = reader.load_vote_hash_registry()?;
     let retained_per_worker = (32 * 1024 * 1024)
         .min(crate::MAX_ORDERED_PARALLEL_RETAINED_DECOMPRESSED_BYTES / config.workers);
     let signature_bytes_per_worker =
         (MAX_TOTAL_WORKER_SIGNATURE_BYTES / config.workers).min(MAX_SIGNATURE_BYTES_PER_BLOCK);
+    let registry_entries = reader.registry_entries();
     let mut totals = SignatureBlockReport::default();
     let stats = reader.process_borrowed_blocks_parallel_ordered(
         Range {
@@ -233,7 +192,7 @@ pub fn verify_archive_v2_signatures<S: RangeSource>(
             discard_rewards: true,
             ..OrderedParallelBlockConfig::default()
         },
-        |_| Ok(SignatureWorker::new(signature_bytes_per_worker)),
+        |_| Ok(SignatureWorker::new(signature_bytes_per_worker, registry_entries)),
         |worker, sequence, block| {
             verify_signature_block(
                 reader,
@@ -331,8 +290,12 @@ fn verify_signature_block<S: RangeSource>(
         )?;
     }
 
+    worker.batch_wire.clear();
+    worker.batch_checks.clear();
     let mut signature_cursor = 0usize;
+    let mut all_unambiguous = true;
     let mut report = SignatureBlockReport::default();
+
     for row in block.tx_rows() {
         let context = || {
             format!(
@@ -384,21 +347,54 @@ fn verify_signature_block<S: RangeSource>(
                     context()
                 ))
             })?;
-        let signatures = worker.signature_bytes[signature_cursor..signature_end]
-            .chunks_exact(SIGNATURE_BYTES)
-            .map(|bytes| bytes.try_into().expect("signature chunk is 64 bytes"))
-            .collect::<Vec<[u8; 64]>>();
-        verify_message(
-            reader,
-            &mut worker.registry,
-            blockhashes,
-            vote_hashes,
-            &message,
-            &signatures,
-        )
-        .map_err(|error| {
-            ArchiveSignatureError::Invalid(format!("verify {}: {error}", context()))
-        })?;
+
+        if all_unambiguous {
+            if let Some(wire) = try_serialize_unambiguous(
+                reader,
+                &mut worker.registry,
+                blockhashes,
+                vote_hashes,
+                &message,
+            )
+            .map_err(|error| {
+                ArchiveSignatureError::Invalid(format!("verify {}: {error}", context()))
+            })? {
+                let wire_start = worker.batch_wire.len();
+                let wire_len = wire.len();
+                worker.batch_wire.extend_from_slice(&wire);
+                let required = usize::from(header.num_required_signatures);
+                let (_, account_keys, _, _) = message_parts(&message);
+                let signer_refs = account_keys.get(..required).ok_or_else(|| {
+                    ArchiveSignatureError::Invalid(format!(
+                        "verify {}: {}",
+                        context(),
+                        SignedMessageError::RequiredSignaturesExceedStaticKeys {
+                            required: header.num_required_signatures,
+                            static_keys: account_keys.len(),
+                        }
+                    ))
+                })?;
+                for (s_idx, key_ref) in signer_refs.iter().enumerate() {
+                    let reg_id = match key_ref {
+                        CompactPubkey::Id(id) => Some(*id),
+                        CompactPubkey::Raw(_) => None,
+                    };
+                    let pubkey = worker.registry.resolve(reader, key_ref)?;
+                    worker.batch_checks.push(SignatureBatchCheck {
+                        wire_start,
+                        wire_len,
+                        sig_offset: signature_cursor + s_idx * SIGNATURE_BYTES,
+                        pubkey,
+                        reg_id,
+                    });
+                }
+            } else {
+                all_unambiguous = false;
+                worker.batch_wire.clear();
+                worker.batch_checks.clear();
+            }
+        }
+
         signature_cursor = signature_end;
         report.transactions_verified =
             report.transactions_verified.checked_add(1).ok_or_else(|| {
@@ -421,7 +417,146 @@ fn verify_signature_block<S: RangeSource>(
             worker.signature_bytes.len()
         )));
     }
+
+    if all_unambiguous && !worker.batch_checks.is_empty() {
+        let sig_buf = &worker.signature_bytes;
+        let wire_buf = &worker.batch_wire;
+        let batch_ok = verify_ed25519_batch(
+            worker.batch_checks.iter().map(|c| {
+                let sig: &[u8; 64] = sig_buf[c.sig_offset..c.sig_offset + 64]
+                    .try_into()
+                    .expect("checked 64B signature");
+                Ed25519BatchItem {
+                    message: &wire_buf[c.wire_start..c.wire_start + c.wire_len],
+                    signature: sig,
+                    pubkey: &c.pubkey,
+                    registry_id: c.reg_id,
+                }
+            }),
+            &mut worker.point_cache,
+            &mut worker.batch_scratch,
+        );
+        if batch_ok {
+            return Ok(report);
+        }
+    }
+
+    // Fallback: strict per-tx candidate verification & exact error reporting.
+    signature_cursor = 0;
+    for row in block.tx_rows() {
+        let context = || {
+            format!(
+                "epoch {} slot {} transaction {}",
+                reader.epoch(),
+                block.index_row.slot,
+                row.tx_index
+            )
+        };
+        let message_bytes = lane_region(
+            block.message_bytes(),
+            row.message_offset,
+            row.message_len,
+            "message",
+            &context(),
+        )?;
+        let message = reader.decode_message(message_bytes).map_err(|error| {
+            ArchiveSignatureError::Invalid(format!("decode {} message: {error}", context()))
+        })?;
+        let transaction_signature_len = usize::from(row.signature_count) * SIGNATURE_BYTES;
+        let signature_end = signature_cursor + transaction_signature_len;
+        let signatures = worker.signature_bytes[signature_cursor..signature_end]
+            .chunks_exact(SIGNATURE_BYTES)
+            .map(|bytes| bytes.try_into().expect("signature chunk is 64 bytes"))
+            .collect::<Vec<[u8; 64]>>();
+        verify_message(
+            reader,
+            &mut worker.registry,
+            blockhashes,
+            vote_hashes,
+            &message,
+            &signatures,
+        )
+        .map_err(|error| {
+            ArchiveSignatureError::Invalid(format!("verify {}: {error}", context()))
+        })?;
+        signature_cursor = signature_end;
+    }
     Ok(report)
+}
+
+fn try_serialize_unambiguous<S: RangeSource>(
+    reader: &ArchiveReader<S>,
+    registry: &mut RegistryCache,
+    blockhashes: &BlockhashResolver,
+    vote_hashes: Option<&VoteHashRegistry>,
+    payload: &ArchiveV2HotMessagePayload,
+) -> SignatureResult<Option<Vec<u8>>> {
+    let (header, account_keys, recent_blockhash, instructions) = message_parts(payload);
+    let mut ix_data = Vec::with_capacity(instructions.len());
+    for instruction in instructions {
+        let mut cands = reconstruct_instruction_data_candidates(
+            &instruction.data,
+            vote_hashes.map(|resolver| resolver as &dyn VoteHashResolver),
+        )?;
+        if cands.len() != 1 {
+            return Ok(None);
+        }
+        ix_data.push((instruction, cands.pop().unwrap().bytes));
+    }
+    let static_account_keys = account_keys
+        .iter()
+        .map(|reference| registry.resolve(reader, reference))
+        .collect::<SignatureResult<Vec<_>>>()?;
+    let recent_blockhash = match recent_blockhash {
+        OwnedCompactRecentBlockhash::Id(id) => blockhashes.resolve(*id)?,
+        OwnedCompactRecentBlockhash::Nonce(hash) => *hash,
+    };
+    let resolved_lookups = match payload {
+        ArchiveV2HotMessagePayload::Legacy(_) | ArchiveV2HotMessagePayload::V1(_) => Vec::new(),
+        ArchiveV2HotMessagePayload::V0(message) => message
+            .address_table_lookups
+            .iter()
+            .map(|lookup| {
+                registry
+                    .resolve(reader, &lookup.account_key)
+                    .map(|account_key| ResolvedAddressTableLookup {
+                        account_key,
+                        writable_indexes: &lookup.writable_indexes,
+                        readonly_indexes: &lookup.readonly_indexes,
+                    })
+            })
+            .collect::<SignatureResult<Vec<_>>>()?,
+    };
+    let version = match payload {
+        ArchiveV2HotMessagePayload::Legacy(_) => SignedMessageVersion::Legacy,
+        ArchiveV2HotMessagePayload::V0(_) => SignedMessageVersion::V0 {
+            address_table_lookups: &resolved_lookups,
+        },
+        ArchiveV2HotMessagePayload::V1(message) => SignedMessageVersion::V1 {
+            config: SignedTransactionConfig {
+                priority_fee: message.config.priority_fee,
+                compute_unit_limit: message.config.compute_unit_limit,
+                loaded_accounts_data_size_limit: message.config.loaded_accounts_data_size_limit,
+                heap_size: message.config.heap_size,
+            },
+        },
+    };
+    let signed_ixs: Vec<SignedInstruction<'_>> = ix_data
+        .iter()
+        .map(|(ix, bytes)| SignedInstruction {
+            program_id_index: ix.program_id_index,
+            accounts: &ix.accounts,
+            data: bytes.as_ref(),
+        })
+        .collect();
+    let wire = serialize_signed_message(&SignedMessage {
+        version,
+        header: *header,
+        static_account_keys: &static_account_keys,
+        recent_blockhash,
+        instructions: &signed_ixs,
+    })?;
+    Ok(Some(wire))
 }
 
 fn verify_message<S: RangeSource>(
@@ -533,36 +668,6 @@ fn message_parts(
     }
 }
 
-fn read_vote_hash_registry<S: RangeSource>(
-    reader: &ArchiveReader<S>,
-) -> SignatureResult<Option<VoteHashRegistry>> {
-    let Some(binding_size) = reader.file_size(ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE) else {
-        return Ok(None);
-    };
-    let maximum = reader
-        .index()
-        .rows
-        .len()
-        .checked_mul(VOTE_HASH_RECORD_BYTES)
-        .ok_or_else(|| {
-            ArchiveSignatureError::Invalid("vote-hash registry bound overflow".to_owned())
-        })?;
-    let size = usize::try_from(binding_size).map_err(|_| {
-        ArchiveSignatureError::Invalid("vote-hash registry exceeds address space".to_owned())
-    })?;
-    if size > maximum {
-        return Err(ArchiveSignatureError::Invalid(format!(
-            "vote-hash registry has {size} bytes, above the {maximum}-byte block bound"
-        )));
-    }
-    let bytes = reader
-        .source()
-        .read_all_bounded(ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE, maximum)?;
-    VoteHashRegistry::from_bytes(&bytes)
-        .map(Some)
-        .map_err(Into::into)
-}
-
 fn lane_region<'a>(
     lane: &'a [u8],
     offset: u32,
@@ -605,7 +710,8 @@ mod tests {
     use super::*;
 
     use blockzilla_archive_v2::{
-        ARCHIVE_V2_BLOCK_INDEX_FILE, ARCHIVE_V2_BLOCKS_FILE, ARCHIVE_V2_META_FILE,
+        ARCHIVE_V2_BLOCK_INDEX_FILE, ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE, ARCHIVE_V2_BLOCKS_FILE,
+        ARCHIVE_V2_META_FILE,
         ARCHIVE_V2_PUBKEY_REGISTRY_FILE, ARCHIVE_V2_SIGNATURES_FILE, ArchiveV2HotBlockBlob,
         ArchiveV2HotBlockHeader, ArchiveV2HotBlockIndexRow, ArchiveV2HotInstructionData,
         ArchiveV2HotLegacyMessage, ArchiveV2HotMetaRecord, WINCODE_ARCHIVE_V2_FLAG_LEB128,

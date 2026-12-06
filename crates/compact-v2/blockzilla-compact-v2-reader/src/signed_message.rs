@@ -17,6 +17,12 @@ use blockzilla_compact::CompactMessageHeader;
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use thiserror::Error;
 
+pub use crate::signed_message_stream::{
+    SignedMessageSink, SignedMessageStreamError, SignedMessageStreamMode,
+    SignedMessageStreamOutcome, SignedMessageStreamResult, SignedMessageStreamScratch,
+    stream_compact_v2_signed_message,
+};
+
 const VERSIONED_MESSAGE_PREFIX: u8 = 0x80;
 const V0_MESSAGE_VERSION: u8 = 0;
 const V1_MESSAGE_VERSION: u8 = 1;
@@ -861,6 +867,23 @@ impl VoteHashRegistry {
         }
         Ok(Self { rows })
     }
+    /// Resolve one block-local vote hash by reference without copying.
+    #[inline(always)]
+    pub fn resolve_vote_hash_ref(
+        &self,
+        block_id: u32,
+        kind: VoteHashKind,
+    ) -> Result<&[u8; 32], SignedMessageError> {
+        let row = usize::try_from(block_id)
+            .ok()
+            .and_then(|index| self.rows.get(index))
+            .ok_or(SignedMessageError::MissingVoteHash { block_id, kind })?;
+        let value = match kind {
+            VoteHashKind::Bank => row.bank_hash.as_ref(),
+            VoteHashKind::BlockId => row.block_id_hash.as_ref(),
+        };
+        value.ok_or(SignedMessageError::MissingVoteHash { block_id, kind })
+    }
 }
 
 impl VoteHashResolver for VoteHashRegistry {
@@ -869,15 +892,7 @@ impl VoteHashResolver for VoteHashRegistry {
         block_id: u32,
         kind: VoteHashKind,
     ) -> Result<[u8; 32], SignedMessageError> {
-        let row = usize::try_from(block_id)
-            .ok()
-            .and_then(|index| self.rows.get(index))
-            .ok_or(SignedMessageError::MissingVoteHash { block_id, kind })?;
-        let value = match kind {
-            VoteHashKind::Bank => row.bank_hash,
-            VoteHashKind::BlockId => row.block_id_hash,
-        };
-        value.ok_or(SignedMessageError::MissingVoteHash { block_id, kind })
+        self.resolve_vote_hash_ref(block_id, kind).copied()
     }
 }
 

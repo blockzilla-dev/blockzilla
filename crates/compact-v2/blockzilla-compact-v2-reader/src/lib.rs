@@ -14,6 +14,7 @@ mod compact_query;
 pub mod count_projection;
 mod cursor;
 pub mod descriptor;
+pub mod ed25519_batch;
 mod error;
 mod finalized_block;
 pub mod hot_block;
@@ -29,11 +30,13 @@ mod message_schema;
 mod metadata_projection;
 mod metadata_schema;
 pub mod poh;
+pub mod pubkey_registry;
 pub mod query_keys;
 mod reader;
 mod registry_filter_cache;
 pub mod retained_poh;
 pub mod signed_message;
+pub mod signed_message_stream;
 mod source;
 pub mod source_decode;
 pub mod token_events;
@@ -68,8 +71,20 @@ pub use descriptor::{
     ArchiveDescriptor, ArchiveIdentity, ArchiveObject, ArchiveSourceBinding,
     COMPACT_V2_OPTIONAL_OBJECTS, COMPACT_V2_REQUIRED_OBJECTS, mainnet_identity_for_slot,
 };
+pub use ed25519_batch::{
+    Ed25519BatchItem, Ed25519BatchScratch, MAX_DENSE_CACHE_ENTRIES, ValidatorPointCache,
+    verify_ed25519_batch, verify_ed25519_single_strict,
+};
 pub use error::{Error, Result, SourceError};
 pub use finalized_block::FinalizedArchiveBlock;
+pub use pubkey_registry::{
+    MmapPubkeyRegistry, PubkeySliceResolver, advise_file_dontneed_range, advise_file_sequential,
+};
+pub use signed_message_stream::{
+    SignedMessageSink, SignedMessageStreamError, SignedMessageStreamMode,
+    SignedMessageStreamOutcome, SignedMessageStreamResult, SignedMessageStreamScratch,
+    stream_compact_v2_signed_message,
+};
 #[cfg(feature = "http")]
 pub use http::{
     HttpJsonClient, HttpObjectIdentity, HttpObjectPathLayout, HttpRangeSource,

@@ -908,4 +908,87 @@ mod incremental_pipeline_regressions {
             });
         }
     }
+
+    #[test]
+    fn parallel_ordered_reusing_recycles_output_buffers_in_order() {
+        with_completion_watchdog(|| {
+            let fixture = Fixture::parallel_blocks(48);
+            let archive = ArchiveReader::open(fixture.source()).unwrap();
+            let config = OrderedParallelBlockConfig {
+                decode_workers: 4,
+                max_blocks_per_batch: 4,
+                compressed_buffer_count: 2,
+                discard_rewards: true,
+                ..OrderedParallelBlockConfig::default()
+            };
+
+            struct RecycledOut {
+                slot: u64,
+                tx_hashes_len: usize,
+                buf: Vec<u8>,
+            }
+
+            let mut seen_slots = Vec::new();
+            let mut ptrs = std::collections::HashSet::new();
+
+            let stats = archive
+                .process_borrowed_blocks_parallel_ordered_reusing(
+                    0..48,
+                    config,
+                    |_| Ok::<(), Error>(()),
+                    || {
+                        Ok(RecycledOut {
+                            slot: 0,
+                            tx_hashes_len: 0,
+                            buf: Vec::with_capacity(4096),
+                        })
+                    },
+                    |_, _row_idx, block, out| {
+                        out.slot = block.header().slot;
+                        out.tx_hashes_len = block.tx_rows_len();
+                        out.buf.clear();
+                        out.buf.extend_from_slice(block.message_bytes());
+                        Ok(())
+                    },
+                    |row_idx, out| {
+                        assert_eq!(out.slot, archive.index().rows[row_idx].slot);
+                        assert_eq!(
+                            out.tx_hashes_len,
+                            archive.index().rows[row_idx].tx_count as usize
+                        );
+                        seen_slots.push(out.slot);
+                        ptrs.insert(out.buf.as_ptr() as usize);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+
+            assert_eq!(stats.block_count, 48);
+            let expected_slots: Vec<u64> = archive.index().rows.iter().map(|r| r.slot).collect();
+            assert_eq!(seen_slots, expected_slots);
+            // At most `slot_count` buffers were allocated across all 48 blocks.
+            assert!(
+                ptrs.len() <= 8,
+                "expected output buffers to be recycled, saw {} distinct pointers",
+                ptrs.len()
+            );
+
+            // Verify error propagation cleans up and preserves row-order guarantee.
+            let err = archive.process_borrowed_blocks_parallel_ordered_reusing(
+                0..24,
+                config,
+                |_| Ok(()),
+                || Ok(Vec::<u8>::with_capacity(64)),
+                |_, row_idx, _block, out| {
+                    out.clear();
+                    if row_idx == 7 {
+                        return Err(Error::InvalidIndex("injected reusing error".into()));
+                    }
+                    Ok(())
+                },
+                |_row_idx, _out| Ok(()),
+            );
+            assert!(err.is_err());
+        });
+    }
 }
