@@ -3502,11 +3502,28 @@ impl ArchiveReader<PinnedLocalRangeSource> {
     /// Open and optionally pre-warm `registry.bin` using the source's pinned file descriptor
     /// so memory mapping uses the exact verified inode without a pathname-replacement race.
     pub fn open_mmap_pubkey_registry(&self, prewarm: bool) -> Result<(MmapPubkeyRegistry, Duration)> {
+        self.open_mmap_pubkey_registry_staged(None, u64::MAX, prewarm)
+    }
+
+    /// Open `registry.bin` from the pinned descriptor, optionally staging files `>= stage_threshold_bytes`
+    /// sequentially onto `stage_dir` (e.g. NVMe) to prevent HDD random page-fault stalls.
+    pub fn open_mmap_pubkey_registry_staged(
+        &self,
+        stage_dir: Option<&std::path::Path>,
+        stage_threshold_bytes: u64,
+        prewarm: bool,
+    ) -> Result<(MmapPubkeyRegistry, Duration)> {
         let file = self
             .source
             .pinned_file_clone(REGISTRY_FILE)?
             .ok_or_else(|| Error::MissingLocalFile(REGISTRY_FILE.to_owned()))?;
-        MmapPubkeyRegistry::open_from_file_with_prewarm(file, self.registry_entries, prewarm)
+        MmapPubkeyRegistry::open_from_file_staged_with_prewarm(
+            file,
+            stage_dir,
+            stage_threshold_bytes,
+            self.registry_entries,
+            prewarm,
+        )
     }
 }
 
