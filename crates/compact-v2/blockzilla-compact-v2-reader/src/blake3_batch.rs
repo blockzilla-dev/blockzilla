@@ -421,30 +421,22 @@ unsafe fn hash_8_short_blake3_avx2(inputs: [&[u8]; 8], out: &mut [[u8; 32]; 8]) 
     }
 }
 
-/// L1-resident length-grouped 8-way BLAKE3 batcher with pre-seeded domain prefix bytes.
+const BATCH_MAX_LEN: usize = 256;
+const SLOT_BUF_LEN: usize = 2048;
+
+/// Zero-copy L1-resident 8-way BLAKE3 batcher with pre-seeded domain prefix bytes.
 ///
-/// Groups short messages into `<= 256 B`, `<= 512 B`, and `<= 1024 B` 8-lane buckets so lanes
-/// inside a SIMD batch execute the same number of 64-byte compression rounds. Messages exceeding
-/// `1024 B` fall through cleanly via `portable` streaming without disturbing the SIMD buckets.
+/// Streams each serialized message directly into the next `2048 B` L1 slot. Messages `<= 256 B`
+/// are retained zero-copy until 8 accumulate and then compressed in parallel via 8-lane AVX2;
+/// larger `257..=2048 B` messages hash in-place via `fallback_hasher` (SSE4.1/AVX2 single-message
+/// tree) without copying or overflowing to heap, and `> 2048 B` spills cleanly to a cold `Vec`.
 pub struct DomainBlake3Batcher {
     domain: &'static [u8],
     fallback_hasher: fn(&[u8]) -> [u8; 32],
-    small_bufs: [[u8; 256]; 8],
-    small_lens: [u16; 8],
-    small_tags: [u32; 8],
-    small_count: usize,
-
-    med_bufs: [[u8; 512]; 8],
-    med_lens: [u16; 8],
-    med_tags: [u32; 8],
-    med_count: usize,
-
-    large_bufs: [[u8; CHUNK_LEN]; 8],
-    large_lens: [u16; 8],
-    large_tags: [u32; 8],
-    large_count: usize,
-
-    stage_buf: [u8; CHUNK_LEN],
+    slots: Box<[[u8; SLOT_BUF_LEN]; 8]>,
+    lens: [u16; 8],
+    tags: [u32; 8],
+    count: usize,
     overflow_buf: Vec<u8>,
 }
 
@@ -454,7 +446,7 @@ impl DomainBlake3Batcher {
     }
 
     /// Construct a domain batcher using a caller-supplied fast single-message BLAKE3 fallback
-    /// for `> 1024 B` overflow payloads and `< 4`-lane bucket tails.
+    /// for `> 256 B` payloads and `< 4`-lane tail flushes.
     pub fn with_fallback_hasher(
         domain: &'static [u8],
         fallback_hasher: fn(&[u8]) -> [u8; 32],
@@ -463,55 +455,34 @@ impl DomainBlake3Batcher {
             domain.len() <= 128,
             "domain prefix must fit comfortably in short staging buffer"
         );
-        let mut small_bufs = [[0u8; 256]; 8];
-        let mut med_bufs = [[0u8; 512]; 8];
-        let mut large_bufs = [[0u8; CHUNK_LEN]; 8];
-        for buf in &mut small_bufs {
-            buf[..domain.len()].copy_from_slice(domain);
+        let mut slots = Box::new([[0u8; SLOT_BUF_LEN]; 8]);
+        for slot in slots.iter_mut() {
+            slot[..domain.len()].copy_from_slice(domain);
         }
-        for buf in &mut med_bufs {
-            buf[..domain.len()].copy_from_slice(domain);
-        }
-        for buf in &mut large_bufs {
-            buf[..domain.len()].copy_from_slice(domain);
-        }
-        let mut stage_buf = [0u8; CHUNK_LEN];
-        stage_buf[..domain.len()].copy_from_slice(domain);
 
         Self {
             domain,
             fallback_hasher,
-            small_bufs,
-            small_lens: [0; 8],
-            small_tags: [0; 8],
-            small_count: 0,
-            med_bufs,
-            med_lens: [0; 8],
-            med_tags: [0; 8],
-            med_count: 0,
-            large_bufs,
-            large_lens: [0; 8],
-            large_tags: [0; 8],
-            large_count: 0,
-            stage_buf,
+            slots,
+            lens: [0; 8],
+            tags: [0; 8],
+            count: 0,
             overflow_buf: Vec::new(),
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn begin_message(&mut self) -> StageSlotSink<'_> {
         let dom_len = self.domain.len();
-        self.overflow_buf.clear();
         StageSlotSink {
-            domain: self.domain,
-            stage_buf: &mut self.stage_buf,
+            slot_buf: &mut self.slots[self.count],
             len: dom_len,
-            overflow: &mut self.overflow_buf,
+            overflow: None,
         }
     }
 
-    /// Add a pre-serialized raw message slice directly into the matching L1 length bucket
-    /// without staging twice through `stage_buf`.
+    /// Add a pre-serialized raw message slice directly into the active L1 slot (or spill to
+    /// `overflow_buf` if `> 2048 B`), flushing 8-way AVX2 when 8 short (`<= 256 B`) lanes fill.
     #[inline]
     pub fn push_message_bytes<F>(&mut self, tag: u32, message: &[u8], mut emit: F)
     where
@@ -519,7 +490,7 @@ impl DomainBlake3Batcher {
     {
         let dom_len = self.domain.len();
         let total_len = dom_len + message.len();
-        if total_len > CHUNK_LEN {
+        if total_len > SLOT_BUF_LEN {
             self.overflow_buf.clear();
             self.overflow_buf.reserve(total_len);
             self.overflow_buf.extend_from_slice(self.domain);
@@ -529,83 +500,53 @@ impl DomainBlake3Batcher {
             emit(tag, hash);
             return;
         }
-        self.push_short_payload(tag, message, total_len, &mut emit);
-    }
-
-    #[inline]
-    pub fn finish_staged_message<F>(&mut self, tag: u32, stage_len: usize, in_overflow: bool, mut emit: F)
-    where
-        F: FnMut(u32, [u8; 32]),
-    {
-        if in_overflow {
-            let hash = (self.fallback_hasher)(&self.overflow_buf);
-            self.overflow_buf.clear();
-            emit(tag, hash);
-            return;
-        }
-        let dom_len = self.domain.len();
-        self.overflow_buf.clear();
-        let idx_len = stage_len;
-        if idx_len <= 256 {
-            let idx = self.small_count;
-            self.small_bufs[idx][dom_len..idx_len].copy_from_slice(&self.stage_buf[dom_len..idx_len]);
-            self.small_lens[idx] = idx_len as u16;
-            self.small_tags[idx] = tag;
-            self.small_count = idx + 1;
-            if self.small_count == 8 {
-                let mut hashes = [[0u8; 32]; 8];
-                let inputs = std::array::from_fn(|i| &self.small_bufs[i][..usize::from(self.small_lens[i])]);
-                hash_8_short_blake3(inputs, &mut hashes);
-                for i in 0..8 {
-                    emit(self.small_tags[i], hashes[i]);
-                }
-                self.small_count = 0;
-            }
-        } else if idx_len <= 512 {
-            let idx = self.med_count;
-            self.med_bufs[idx][dom_len..idx_len].copy_from_slice(&self.stage_buf[dom_len..idx_len]);
-            self.med_lens[idx] = idx_len as u16;
-            self.med_tags[idx] = tag;
-            self.med_count = idx + 1;
-            if self.med_count == 8 {
-                let mut hashes = [[0u8; 32]; 8];
-                let inputs = std::array::from_fn(|i| &self.med_bufs[i][..usize::from(self.med_lens[i])]);
-                hash_8_short_blake3(inputs, &mut hashes);
-                for i in 0..8 {
-                    emit(self.med_tags[i], hashes[i]);
-                }
-                self.med_count = 0;
-            }
-        } else {
-            let idx = self.large_count;
-            self.large_bufs[idx][dom_len..idx_len].copy_from_slice(&self.stage_buf[dom_len..idx_len]);
-            self.large_lens[idx] = idx_len as u16;
-            self.large_tags[idx] = tag;
-            self.large_count = idx + 1;
-            if self.large_count == 8 {
-                let mut hashes = [[0u8; 32]; 8];
-                let inputs = std::array::from_fn(|i| &self.large_bufs[i][..usize::from(self.large_lens[i])]);
-                hash_8_short_blake3(inputs, &mut hashes);
-                for i in 0..8 {
-                    emit(self.large_tags[i], hashes[i]);
-                }
-                self.large_count = 0;
-            }
-        }
+        let idx = self.count;
+        self.slots[idx][dom_len..total_len].copy_from_slice(message);
+        self.commit_slot(tag, total_len, &mut emit);
     }
 
     #[inline(always)]
-    fn push_short_payload<F>(&mut self, tag: u32, payload: &[u8], total_len: usize, emit: &mut F)
+    pub fn finish_staged_message<F>(
+        &mut self,
+        tag: u32,
+        stage_len: usize,
+        overflow: Option<Vec<u8>>,
+        mut emit: F,
+    ) where
+        F: FnMut(u32, [u8; 32]),
+    {
+        if let Some(ovf) = overflow {
+            let hash = (self.fallback_hasher)(&ovf);
+            emit(tag, hash);
+            return;
+        }
+        self.commit_slot(tag, stage_len, &mut emit);
+    }
+
+    #[inline(always)]
+    fn commit_slot<F>(&mut self, tag: u32, stage_len: usize, emit: &mut F)
     where
         F: FnMut(u32, [u8; 32]),
     {
-        let dom_len = self.domain.len();
-        if total_len <= 256 {
-            push_lane(&mut self.small_bufs, &mut self.small_lens, &mut self.small_tags, &mut self.small_count, dom_len, total_len, tag, payload, emit);
-        } else if total_len <= 512 {
-            push_lane(&mut self.med_bufs, &mut self.med_lens, &mut self.med_tags, &mut self.med_count, dom_len, total_len, tag, payload, emit);
+        let idx = self.count;
+        if stage_len <= BATCH_MAX_LEN {
+            self.lens[idx] = stage_len as u16;
+            self.tags[idx] = tag;
+            let next = idx + 1;
+            if next == 8 {
+                let mut hashes = [[0u8; 32]; 8];
+                let inputs = std::array::from_fn(|i| &self.slots[i][..usize::from(self.lens[i])]);
+                hash_8_short_blake3(inputs, &mut hashes);
+                for i in 0..8 {
+                    emit(self.tags[i], hashes[i]);
+                }
+                self.count = 0;
+            } else {
+                self.count = next;
+            }
         } else {
-            push_lane(&mut self.large_bufs, &mut self.large_lens, &mut self.large_tags, &mut self.large_count, dom_len, total_len, tag, payload, emit);
+            let hash = (self.fallback_hasher)(&self.slots[idx][..stage_len]);
+            emit(tag, hash);
         }
     }
 
@@ -613,137 +554,99 @@ impl DomainBlake3Batcher {
     where
         F: FnMut(u32, [u8; 32]),
     {
-        flush_bucket(&self.small_bufs, &self.small_lens, &self.small_tags, &mut self.small_count, self.fallback_hasher, &mut emit);
-        flush_bucket(&self.med_bufs, &self.med_lens, &self.med_tags, &mut self.med_count, self.fallback_hasher, &mut emit);
-        flush_bucket(&self.large_bufs, &self.large_lens, &self.large_tags, &mut self.large_count, self.fallback_hasher, &mut emit);
+        let n = self.count;
+        if n == 0 {
+            return;
+        }
+        self.count = 0;
+        if n >= 4 {
+            let mut hashes = [[0u8; 32]; 8];
+            let inputs = std::array::from_fn(|i| {
+                if i < n {
+                    &self.slots[i][..usize::from(self.lens[i])]
+                } else {
+                    &[][..]
+                }
+            });
+            hash_8_short_blake3(inputs, &mut hashes);
+            for i in 0..n {
+                emit(self.tags[i], hashes[i]);
+            }
+        } else {
+            for i in 0..n {
+                emit(
+                    self.tags[i],
+                    (self.fallback_hasher)(&self.slots[i][..usize::from(self.lens[i])]),
+                );
+            }
+        }
     }
 
     pub fn clear_pending(&mut self) {
-        self.small_count = 0;
-        self.med_count = 0;
-        self.large_count = 0;
+        self.count = 0;
         self.overflow_buf.clear();
     }
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn push_lane<const CAP: usize, F>(
-    bufs: &mut [[u8; CAP]; 8],
-    lens: &mut [u16; 8],
-    tags: &mut [u32; 8],
-    count: &mut usize,
-    dom_len: usize,
-    total_len: usize,
-    tag: u32,
-    payload: &[u8],
-    emit: &mut F,
-) where
-    F: FnMut(u32, [u8; 32]),
-{
-    let idx = *count;
-    bufs[idx][dom_len..total_len].copy_from_slice(payload);
-    lens[idx] = total_len as u16;
-    tags[idx] = tag;
-    *count = idx + 1;
-    if *count == 8 {
-        let mut hashes = [[0u8; 32]; 8];
-        let inputs = std::array::from_fn(|i| &bufs[i][..usize::from(lens[i])]);
-        hash_8_short_blake3(inputs, &mut hashes);
-        for i in 0..8 {
-            emit(tags[i], hashes[i]);
-        }
-        *count = 0;
-    }
-}
-
-fn flush_bucket<const CAP: usize, F>(
-    bufs: &[[u8; CAP]; 8],
-    lens: &[u16; 8],
-    tags: &[u32; 8],
-    count: &mut usize,
-    fallback_hasher: fn(&[u8]) -> [u8; 32],
-    emit: &mut F,
-) where
-    F: FnMut(u32, [u8; 32]),
-{
-    let n = *count;
-    if n == 0 {
-        return;
-    }
-    *count = 0;
-    if n >= 4 {
-        let mut hashes = [[0u8; 32]; 8];
-        let inputs = std::array::from_fn(|i| {
-            if i < n {
-                &bufs[i][..usize::from(lens[i])]
-            } else {
-                &[][..]
-            }
-        });
-        hash_8_short_blake3(inputs, &mut hashes);
-        for i in 0..n {
-            emit(tags[i], hashes[i]);
-        }
-    } else {
-        for i in 0..n {
-            emit(tags[i], fallback_hasher(&bufs[i][..usize::from(lens[i])]));
-        }
-    }
-}
-
-/// Zero-allocation sink capturing one serialized message into [`DomainBlake3Batcher`]'s staging buffer.
+/// Zero-allocation sink streaming directly into [`DomainBlake3Batcher`]'s active `2048 B` slot.
 pub struct StageSlotSink<'a> {
-    domain: &'static [u8],
-    stage_buf: &'a mut [u8; CHUNK_LEN],
+    slot_buf: &'a mut [u8; SLOT_BUF_LEN],
     len: usize,
-    overflow: &'a mut Vec<u8>,
+    overflow: Option<Vec<u8>>,
 }
 
 impl StageSlotSink<'_> {
     #[inline(always)]
-    pub fn finish(self) -> (usize, bool) {
-        (!self.overflow.is_empty())
-            .then(|| (self.overflow.len(), true))
-            .unwrap_or((self.len, false))
+    pub fn finish(self) -> (usize, Option<Vec<u8>>) {
+        (self.len, self.overflow)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_bytes_cold(&mut self, bytes: &[u8]) {
+        if let Some(ref mut ovf) = self.overflow {
+            ovf.extend_from_slice(bytes);
+            return;
+        }
+        let mut ovf = Vec::with_capacity((self.len + bytes.len()).max(4096));
+        ovf.extend_from_slice(&self.slot_buf[..self.len]);
+        ovf.extend_from_slice(bytes);
+        self.overflow = Some(ovf);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_byte_cold(&mut self, byte: u8) {
+        if let Some(ref mut ovf) = self.overflow {
+            ovf.push(byte);
+            return;
+        }
+        let mut ovf = Vec::with_capacity((self.len + 1).max(4096));
+        ovf.extend_from_slice(&self.slot_buf[..self.len]);
+        ovf.push(byte);
+        self.overflow = Some(ovf);
     }
 }
 
 impl SignedMessageSink for StageSlotSink<'_> {
     #[inline(always)]
     fn write_bytes(&mut self, bytes: &[u8]) {
-        if !self.overflow.is_empty() {
-            self.overflow.extend_from_slice(bytes);
-            return;
-        }
         let end = self.len + bytes.len();
-        if end <= CHUNK_LEN {
-            self.stage_buf[self.len..end].copy_from_slice(bytes);
+        if self.overflow.is_none() && end <= SLOT_BUF_LEN {
+            self.slot_buf[self.len..end].copy_from_slice(bytes);
             self.len = end;
         } else {
-            self.overflow.reserve(end.max(2048));
-            self.overflow.extend_from_slice(self.domain);
-            self.overflow
-                .extend_from_slice(&self.stage_buf[self.domain.len()..self.len]);
-            self.overflow.extend_from_slice(bytes);
+            self.write_bytes_cold(bytes);
         }
     }
 
     #[inline(always)]
     fn write_byte(&mut self, byte: u8) {
-        if !self.overflow.is_empty() {
-            self.overflow.push(byte);
-            return;
-        }
-        if self.len < CHUNK_LEN {
-            self.stage_buf[self.len] = byte;
+        if self.overflow.is_none() && self.len < SLOT_BUF_LEN {
+            self.slot_buf[self.len] = byte;
             self.len += 1;
         } else {
-            self.overflow.reserve(2048);
-            self.overflow.extend_from_slice(self.domain);
-            self.overflow
-                .extend_from_slice(&self.stage_buf[self.domain.len()..self.len]);
-            self.overflow.push(byte);
+            self.write_byte_cold(byte);
         }
     }
 }
@@ -764,7 +667,7 @@ mod tests {
             ]
         );
 
-        let mut msg = vec![0u8; 2048];
+        let mut msg = vec![0u8; 3000];
         for (i, b) in msg.iter_mut().enumerate() {
             *b = (i.wrapping_mul(37) ^ (i >> 3) ^ 0x5a) as u8;
         }
@@ -791,9 +694,9 @@ mod tests {
             assert_eq!(edge_out[k], blake3_hash_portable(edge_inputs[k]));
         }
 
-        // Verify multi-chunk portable hash matches known empty & long test properties.
+        // Verify staged messages across <=256B AVX2, 257..=2048B in-place, and >2048B overflow.
         let mut batcher = DomainBlake3Batcher::new(b"solana-tx-message-v1");
-        let test_sizes = [0, 40, 180, 240, 320, 490, 990, 1004, 1005, 1400, 1800];
+        let test_sizes = [0, 40, 180, 236, 237, 320, 490, 990, 1004, 1400, 2028, 2029, 2500];
         let mut expected = vec![[0u8; 32]; test_sizes.len()];
         let mut got = vec![[0u8; 32]; test_sizes.len()];
         for (idx, &sz) in test_sizes.iter().enumerate() {
@@ -813,8 +716,11 @@ mod tests {
         });
         assert_eq!(got, expected);
 
-        // Verify direct `push_message_bytes` path matches `blake3_hash_portable(domain || msg)` across 0..=1800.
-        let push_sizes: Vec<usize> = (0..=1800).step_by(37).chain([235, 236, 237, 491, 492, 493, 1003, 1004, 1005]).collect();
+        // Verify direct `push_message_bytes` path matches `blake3_hash_portable(domain || msg)` across 0..=2600.
+        let push_sizes: Vec<usize> = (0..=2600)
+            .step_by(53)
+            .chain([235, 236, 237, 491, 492, 493, 1003, 1004, 1005, 2027, 2028, 2029])
+            .collect();
         let mut push_expected = vec![[0u8; 32]; push_sizes.len()];
         let mut push_got = vec![[0u8; 32]; push_sizes.len()];
         for (idx, &sz) in push_sizes.iter().enumerate() {
