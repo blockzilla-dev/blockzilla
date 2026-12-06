@@ -1024,7 +1024,10 @@ fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> std::io
     Ok(())
 }
 
-#[cfg(all(all(not(target_arch = "wasm32"), feature = "native-registry"), not(any(unix, windows))))]
+#[cfg(all(
+    all(not(target_arch = "wasm32"), feature = "native-registry"),
+    not(any(unix, windows))
+))]
 fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
     let mut cloned = file.try_clone()?;
     cloned.seek(SeekFrom::Start(offset))?;

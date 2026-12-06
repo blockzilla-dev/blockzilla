@@ -1959,8 +1959,11 @@ pub fn try_render_logs<R: PubkeyResolver + ?Sized>(
         }
     }
 
-    let lines = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_logs(cls, resolver)))
-        .map_err(|_| CompactLogRenderError::InvalidReference("invalid_compact_log_reference"))?;
+    let lines =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_logs(cls, resolver)))
+            .map_err(|_| {
+                CompactLogRenderError::InvalidReference("invalid_compact_log_reference")
+            })?;
     let mut total_bytes = 0usize;
     for line in &lines {
         total_bytes = total_bytes.checked_add(line.len()).ok_or(

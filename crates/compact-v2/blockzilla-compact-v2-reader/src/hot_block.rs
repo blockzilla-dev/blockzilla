@@ -243,19 +243,20 @@ pub fn hot_block_payload_bytes<'a>(
     if flags != 0 && flags != ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS {
         return Err(HotBlockDecodeError::UnsupportedFlags(flags));
     }
-    let offset = usize::try_from(row.compressed_offset)
-        .map_err(|_| HotBlockDecodeError::RangeOutOfBounds {
+    let offset = usize::try_from(row.compressed_offset).map_err(|_| {
+        HotBlockDecodeError::RangeOutOfBounds {
             offset: usize::MAX,
             end: usize::MAX,
             blob_len: blob.len(),
-        })?;
-    let end = offset
-        .checked_add(row.compressed_len as usize)
-        .ok_or(HotBlockDecodeError::RangeOutOfBounds {
+        }
+    })?;
+    let end = offset.checked_add(row.compressed_len as usize).ok_or(
+        HotBlockDecodeError::RangeOutOfBounds {
             offset,
             end: usize::MAX,
             blob_len: blob.len(),
-        })?;
+        },
+    )?;
     let slice = blob
         .get(offset..end)
         .ok_or(HotBlockDecodeError::RangeOutOfBounds {
@@ -276,13 +277,12 @@ pub fn hot_block_payload_bytes<'a>(
         return Ok(Cow::Borrowed(slice));
     }
 
-    let first_frame_len =
-        zstd::zstd_safe::find_frame_compressed_size(slice).map_err(|code| {
-            HotBlockDecodeError::ZstdFrame {
-                slot: row.slot,
-                message: zstd::zstd_safe::get_error_name(code).to_string(),
-            }
-        })?;
+    let first_frame_len = zstd::zstd_safe::find_frame_compressed_size(slice).map_err(|code| {
+        HotBlockDecodeError::ZstdFrame {
+            slot: row.slot,
+            message: zstd::zstd_safe::get_error_name(code).to_string(),
+        }
+    })?;
     if first_frame_len != slice.len() {
         return Err(HotBlockDecodeError::ZstdFrame {
             slot: row.slot,
@@ -314,11 +314,10 @@ pub fn deserialize_hot_block_validated<'a>(
     row: &ArchiveV2HotBlockIndexRow,
     expected_parent_slot: Option<u64>,
 ) -> Result<BorrowedArchiveV2HotBlockBlob<'a>, HotBlockDecodeError> {
-    let block =
-        deserialize_archive_v2_hot_block_blob_borrowed_current_with_preallocation_limit::<1_048_576>(
-            bytes,
-        )
-        .map_err(|error| HotBlockDecodeError::DeserializeBlock(error.to_string()))?;
+    let block = deserialize_archive_v2_hot_block_blob_borrowed_current_with_preallocation_limit::<
+        1_048_576,
+    >(bytes)
+    .map_err(|error| HotBlockDecodeError::DeserializeBlock(error.to_string()))?;
     if block.header.slot != row.slot
         || expected_parent_slot.is_some_and(|parent| block.header.parent_slot != parent)
         || block.tx_count != row.tx_count
@@ -499,13 +498,12 @@ pub fn decode_get_block_blob(
                     ),
                 });
             }
-            let mut decoder =
-                zstd::stream::read::Decoder::new(input).map_err(|error| {
-                    HotBlockDecodeError::ZstdFrame {
-                        slot: 0,
-                        message: error.to_string(),
-                    }
-                })?;
+            let mut decoder = zstd::stream::read::Decoder::new(input).map_err(|error| {
+                HotBlockDecodeError::ZstdFrame {
+                    slot: 0,
+                    message: error.to_string(),
+                }
+            })?;
             let window_log = decoded_limit.max(1024).ilog2().min(27);
             decoder
                 .window_log_max(window_log)
@@ -546,8 +544,10 @@ pub fn decode_block_access_blob(
     let version: u16 = wincode::config::deserialize(bytes, config)
         .map_err(|error| HotBlockDecodeError::DeserializeBlock(error.to_string()))?;
     match version {
-        WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION => wincode::config::deserialize_exact(bytes, config)
-            .map_err(|error| HotBlockDecodeError::DeserializeBlock(error.to_string())),
+        WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION => {
+            wincode::config::deserialize_exact(bytes, config)
+                .map_err(|error| HotBlockDecodeError::DeserializeBlock(error.to_string()))
+        }
         1 => {
             let legacy: LegacyBlockAccessV1 = wincode::config::deserialize_exact(bytes, config)
                 .map_err(|error| HotBlockDecodeError::DeserializeBlock(error.to_string()))?;
@@ -589,7 +589,10 @@ mod tests {
         assert_eq!(reg.len(), 2);
         assert_eq!(reg.get(0), None);
         assert_eq!(reg.get(1), Some([1u8; 32]));
-        assert_eq!(reg.resolve_compact(&CompactPubkey::Id(2)).unwrap(), [2u8; 32]);
+        assert_eq!(
+            reg.resolve_compact(&CompactPubkey::Id(2)).unwrap(),
+            [2u8; 32]
+        );
         assert!(reg.resolve_compact(&CompactPubkey::Id(3)).is_err());
         assert_eq!(
             reg.resolve_compact(&CompactPubkey::raw([9u8; 32])).unwrap(),
@@ -664,10 +667,8 @@ mod tests {
         let raw_block = wincode::config::serialize(&blob, wincode_leb128_config()).unwrap();
         let compressed = zstd::bulk::compress(&raw_block, 1).unwrap();
 
-        let index_path = std::env::temp_dir().join(format!(
-            "hot-block-sdk-test-{}.index",
-            std::process::id()
-        ));
+        let index_path =
+            std::env::temp_dir().join(format!("hot-block-sdk-test-{}.index", std::process::id()));
         let row = ArchiveV2HotBlockIndexRow {
             block_id: 0,
             slot: 100,
@@ -684,8 +685,9 @@ mod tests {
         let index_bytes = std::fs::read(&index_path).unwrap();
         std::fs::remove_file(&index_path).unwrap();
 
-        let parsed = parse_hot_block_index(&index_bytes, compressed.len(), HotBlockLimits::BANK_STREAM)
-            .unwrap();
+        let parsed =
+            parse_hot_block_index(&index_bytes, compressed.len(), HotBlockLimits::BANK_STREAM)
+                .unwrap();
         let decoded_payload =
             hot_block_payload_bytes(&compressed, parsed.flags, &parsed.rows[0]).unwrap();
         let hot =

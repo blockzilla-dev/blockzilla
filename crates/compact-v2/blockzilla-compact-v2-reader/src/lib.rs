@@ -16,9 +16,9 @@ mod cursor;
 pub mod descriptor;
 mod error;
 mod finalized_block;
-pub mod hot_block;
 #[cfg(feature = "http")]
 pub mod firehose;
+pub mod hot_block;
 #[cfg(feature = "http")]
 mod http;
 #[cfg(feature = "http")]
