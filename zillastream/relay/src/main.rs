@@ -47,11 +47,29 @@ enum Mode {
         upstream_identity: Option<PathBuf>,
         #[arg(long)]
         source_file: PathBuf,
+        /// Consume a direct-beam upstream (/v2/banks/head + /v2/banks/beam)
+        /// and fan out /v2/banks/beam to downstream consumers.
+        #[arg(long)]
+        direct_beam: bool,
+        /// Optional second private Unix socket listener alongside --bind.
+        #[arg(long, conflicts_with = "unix_socket")]
+        also_unix_socket: Option<PathBuf>,
         /// Serve public signing blockhashes and confirmed block signatures.
         #[arg(long)]
         public_bank_views: bool,
         #[arg(long, default_value_t = 8)]
         public_max_requests: usize,
+        /// Optional validator JSON-RPC URL used by the relay to cache compact `/v2/tpu-topology`
+        /// snapshots for zero-RPC downstream ZillaNodes.
+        #[arg(long, conflicts_with = "tpu_topology_file")]
+        tpu_topology_rpc_url: Option<String>,
+        /// Optional pre-built TPU topology JSON file (written by a gossip/Agave sidecar) served
+        /// at `/v2/tpu-topology`.
+        #[arg(long, conflicts_with = "tpu_topology_rpc_url")]
+        tpu_topology_file: Option<PathBuf>,
+        /// Seconds between `getClusterNodes` refreshes for `/v2/tpu-topology` (default 300s).
+        #[arg(long, default_value_t = 300)]
+        tpu_topology_refresh_secs: u64,
     },
     Origin {
         #[command(flatten)]
@@ -286,8 +304,10 @@ async fn main() -> Result<()> {
                 origin: true,
                 output: Some(output),
                 public_views: None,
+                tpu_topology: None,
                 hot_upstream: None,
                 direct_beam,
+                serve_beam: false,
             });
             tokio::select! {
                 result=serve(http,a,true)=>result,
@@ -301,13 +321,20 @@ async fn main() -> Result<()> {
             upstream_ca,
             upstream_identity,
             source_file,
+            direct_beam,
+            also_unix_socket,
             public_bank_views,
             public_max_requests,
+            tpu_topology_rpc_url,
+            tpu_topology_file,
+            tpu_topology_refresh_secs,
         } => {
-            use hivezilla_stream::{bank_server::BankApi, bank_store::BankStore, bank_upstream};
+            use hivezilla_stream::{
+                bank_server::BankApi, bank_store::BankStore, bank_upstream, topology_view,
+            };
 
             ensure!(
-                (1..=128).contains(&public_max_requests),
+                (1..=512).contains(&public_max_requests),
                 "invalid_public_request_budget"
             );
             let expected: blockzilla_bank_stream_v2::SourceIdentity =
@@ -332,6 +359,19 @@ async fn main() -> Result<()> {
                 16 * 1024 * 1024 + 65552,
                 None,
             )?;
+            let tpu_topology = if tpu_topology_rpc_url.is_some() || tpu_topology_file.is_some() {
+                let view = Arc::new(topology_view::TopologyView::new());
+                tokio::spawn(topology_view::run_refresher(
+                    view.clone(),
+                    banks.clone(),
+                    tpu_topology_rpc_url,
+                    tpu_topology_file,
+                    Duration::from_secs(tpu_topology_refresh_secs.max(30)),
+                ));
+                Some(view)
+            } else {
+                None
+            };
             let mut a = api(&http, dummy)?;
             a.bank_only = true;
             a.public_requests = Arc::new(Semaphore::new(public_max_requests));
@@ -340,11 +380,33 @@ async fn main() -> Result<()> {
                 origin: false,
                 output: None,
                 public_views: public_bank_views.then(Default::default),
+                tpu_topology,
                 hot_upstream: Some((u.clone(), client.clone())),
                 direct_beam: false,
+                serve_beam: direct_beam,
             });
-            tokio::spawn(bank_upstream::run(u, client, banks));
-            serve(http, a, false).await
+            let unix_api = a.clone();
+            let unix_task = async move {
+                if let Some(socket) = also_unix_socket {
+                    hivezilla_stream::server::serve_unix(socket, unix_api).await
+                } else {
+                    std::future::pending::<Result<()>>().await
+                }
+            };
+            if direct_beam {
+                let upstream_task = bank_upstream::run_direct_beam(u, client, banks);
+                tokio::select! {
+                    r = serve(http, a, false) => r,
+                    r = unix_task => r,
+                    r = upstream_task => r.context("bank_relay_direct_beam_stopped"),
+                }
+            } else {
+                tokio::spawn(bank_upstream::run(u, client, banks));
+                tokio::select! {
+                    r = serve(http, a, false) => r,
+                    r = unix_task => r,
+                }
+            }
         }
         Mode::Origin {
             http,
@@ -473,8 +535,10 @@ async fn main() -> Result<()> {
                     origin: false,
                     output: None,
                     public_views: public_bank_views.then(Default::default),
+                    tpu_topology: None,
                     hot_upstream: Some((bu.clone(), bc.clone())),
                     direct_beam: false,
+                    serve_beam: false,
                 });
                 tokio::spawn(bank_upstream::run(bu, bc, banks));
             }

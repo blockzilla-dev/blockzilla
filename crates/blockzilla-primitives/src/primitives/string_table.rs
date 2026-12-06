@@ -33,6 +33,38 @@ impl StringTable {
     }
 
     #[inline]
+    pub fn try_resolve(&self, id: StrId) -> Option<&str> {
+        let idx = id as usize;
+        let len = *self.lengths.get(idx)? as usize;
+        let mut start = 0usize;
+        for &prev_len in &self.lengths[..idx] {
+            start = start.checked_add(prev_len as usize)?;
+        }
+        let end = start.checked_add(len)?;
+        let slice = self.bytes.get(start..end)?;
+        std::str::from_utf8(slice).ok()
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let mut offset = 0usize;
+        for &len in &self.lengths {
+            let end = offset
+                .checked_add(len as usize)
+                .ok_or("string_table_offset_overflow")?;
+            let slice = self
+                .bytes
+                .get(offset..end)
+                .ok_or("string_table_outside_bytes")?;
+            std::str::from_utf8(slice).map_err(|_| "string_table_invalid_utf8")?;
+            offset = end;
+        }
+        if offset != self.bytes.len() {
+            return Err("string_table_unconsumed_bytes");
+        }
+        Ok(())
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
         self.lengths.len()
     }

@@ -401,35 +401,26 @@ pub fn read_archive_v2_hot_block_index(path: &Path) -> Result<ArchiveV2HotBlockI
     read_archive_v2_hot_block_index_file(file, path)
 }
 
-/// Read the hot-block index through an already pinned descriptor.
-pub fn read_archive_v2_hot_block_index_file(
-    file: File,
-    label: &Path,
-) -> Result<ArchiveV2HotBlockIndex> {
-    let actual_len = file
-        .metadata()
-        .with_context(|| format!("stat {}", label.display()))?
-        .len();
-    let mut reader = BufReader::with_capacity(8 << 20, file);
-    let mut header = [0u8; ARCHIVE_V2_HOT_INDEX_HEADER_LEN];
-    reader
-        .read_exact(&mut header)
-        .with_context(|| format!("read {}", label.display()))?;
+struct HotIndexHeader {
+    row_count: usize,
+    blob_file_bytes: u64,
+    level: i32,
+    flags: u32,
+}
+
+fn parse_hot_index_header(header: &[u8; ARCHIVE_V2_HOT_INDEX_HEADER_LEN], actual_len: u64, label: &str) -> Result<HotIndexHeader> {
     anyhow::ensure!(
         &header[..8] == ARCHIVE_V2_HOT_INDEX_MAGIC,
-        "{} is not an Archive V2 hot-block index",
-        label.display()
+        "{label} is not an Archive V2 hot-block index"
     );
     let version = u16::from_le_bytes(header[8..10].try_into().unwrap());
     anyhow::ensure!(
         version == ARCHIVE_V2_HOT_INDEX_VERSION,
-        "{} has unsupported Archive V2 hot-block index version {version}",
-        label.display()
+        "{label} has unsupported Archive V2 hot-block index version {version}"
     );
     anyhow::ensure!(
         header[10..12] == [0, 0],
-        "{} has non-zero reserved Archive V2 hot-block index header bytes",
-        label.display()
+        "{label} has non-zero reserved Archive V2 hot-block index header bytes"
     );
     let row_count = u64::from_le_bytes(header[12..20].try_into().unwrap());
     let blob_file_bytes = u64::from_le_bytes(header[20..28].try_into().unwrap());
@@ -437,8 +428,7 @@ pub fn read_archive_v2_hot_block_index_file(
     let flags = u32::from_le_bytes(header[32..36].try_into().unwrap());
     anyhow::ensure!(
         flags & !ARCHIVE_V2_HOT_INDEX_KNOWN_FLAGS == 0,
-        "{} has unknown Archive V2 hot-block index flags {:#x}",
-        label.display(),
+        "{label} has unknown Archive V2 hot-block index flags {:#x}",
         flags & !ARCHIVE_V2_HOT_INDEX_KNOWN_FLAGS
     );
     let row_count_usize = usize::try_from(row_count).context("index row count exceeds usize")?;
@@ -450,37 +440,86 @@ pub fn read_archive_v2_hot_block_index_file(
         .context("Archive V2 hot-block index length overflows u64")?;
     anyhow::ensure!(
         actual_len == expected_len,
-        "{} has size {}, expected {} for {} rows",
-        label.display(),
-        actual_len,
-        expected_len,
-        row_count
+        "{label} has size {actual_len}, expected {expected_len} for {row_count} rows"
     );
-
-    let mut rows = Vec::new();
-    rows.try_reserve_exact(row_count_usize)
-        .context("allocate Archive V2 hot-block index rows")?;
-    let mut row_buf = [0u8; ARCHIVE_V2_HOT_INDEX_ROW_LEN];
-    for _ in 0..row_count_usize {
-        reader
-            .read_exact(&mut row_buf)
-            .with_context(|| format!("read row from {}", label.display()))?;
-        rows.push(ArchiveV2HotBlockIndexRow {
-            block_id: u32::from_le_bytes(row_buf[0..4].try_into().unwrap()),
-            slot: u64::from_le_bytes(row_buf[4..12].try_into().unwrap()),
-            compressed_offset: u64::from_le_bytes(row_buf[12..20].try_into().unwrap()),
-            compressed_len: u32::from_le_bytes(row_buf[20..24].try_into().unwrap()),
-            uncompressed_len: u32::from_le_bytes(row_buf[24..28].try_into().unwrap()),
-            tx_count: u32::from_le_bytes(row_buf[28..32].try_into().unwrap()),
-            first_tx_ordinal: u64::from_le_bytes(row_buf[32..40].try_into().unwrap()),
-            first_signature_ordinal: u64::from_le_bytes(row_buf[40..48].try_into().unwrap()),
-            signature_count: u32::from_le_bytes(row_buf[48..52].try_into().unwrap()),
-        });
-    }
-    Ok(ArchiveV2HotBlockIndex {
+    Ok(HotIndexHeader {
+        row_count: row_count_usize,
         blob_file_bytes,
         level,
         flags,
+    })
+}
+
+fn parse_hot_index_row(row_buf: &[u8; ARCHIVE_V2_HOT_INDEX_ROW_LEN]) -> ArchiveV2HotBlockIndexRow {
+    ArchiveV2HotBlockIndexRow {
+        block_id: u32::from_le_bytes(row_buf[0..4].try_into().unwrap()),
+        slot: u64::from_le_bytes(row_buf[4..12].try_into().unwrap()),
+        compressed_offset: u64::from_le_bytes(row_buf[12..20].try_into().unwrap()),
+        compressed_len: u32::from_le_bytes(row_buf[20..24].try_into().unwrap()),
+        uncompressed_len: u32::from_le_bytes(row_buf[24..28].try_into().unwrap()),
+        tx_count: u32::from_le_bytes(row_buf[28..32].try_into().unwrap()),
+        first_tx_ordinal: u64::from_le_bytes(row_buf[32..40].try_into().unwrap()),
+        first_signature_ordinal: u64::from_le_bytes(row_buf[40..48].try_into().unwrap()),
+        signature_count: u32::from_le_bytes(row_buf[48..52].try_into().unwrap()),
+    }
+}
+
+/// Parse an Archive V2 `BZV2HIX1` hot-block index directly from an in-memory byte slice.
+pub fn parse_archive_v2_hot_block_index_bytes(bytes: &[u8]) -> Result<ArchiveV2HotBlockIndex> {
+    anyhow::ensure!(
+        bytes.len() >= ARCHIVE_V2_HOT_INDEX_HEADER_LEN,
+        "truncated Archive V2 hot-block index header ({} bytes)",
+        bytes.len()
+    );
+    let header_bytes: &[u8; ARCHIVE_V2_HOT_INDEX_HEADER_LEN] =
+        bytes[..ARCHIVE_V2_HOT_INDEX_HEADER_LEN].try_into().unwrap();
+    let header = parse_hot_index_header(header_bytes, bytes.len() as u64, "in-memory hot-block index")?;
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(header.row_count)
+        .context("allocate Archive V2 hot-block index rows")?;
+    for chunk in bytes[ARCHIVE_V2_HOT_INDEX_HEADER_LEN..].chunks_exact(ARCHIVE_V2_HOT_INDEX_ROW_LEN) {
+        let row_buf: &[u8; ARCHIVE_V2_HOT_INDEX_ROW_LEN] = chunk.try_into().unwrap();
+        rows.push(parse_hot_index_row(row_buf));
+    }
+    Ok(ArchiveV2HotBlockIndex {
+        blob_file_bytes: header.blob_file_bytes,
+        level: header.level,
+        flags: header.flags,
+        rows,
+    })
+}
+
+/// Read the hot-block index through an already pinned descriptor.
+pub fn read_archive_v2_hot_block_index_file(
+    file: File,
+    label: &Path,
+) -> Result<ArchiveV2HotBlockIndex> {
+    let actual_len = file
+        .metadata()
+        .with_context(|| format!("stat {}", label.display()))?
+        .len();
+    let mut reader = BufReader::with_capacity(8 << 20, file);
+    let mut header_bytes = [0u8; ARCHIVE_V2_HOT_INDEX_HEADER_LEN];
+    reader
+        .read_exact(&mut header_bytes)
+        .with_context(|| format!("read {}", label.display()))?;
+    let label_str = label.display().to_string();
+    let header = parse_hot_index_header(&header_bytes, actual_len, &label_str)?;
+
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(header.row_count)
+        .context("allocate Archive V2 hot-block index rows")?;
+    let mut row_buf = [0u8; ARCHIVE_V2_HOT_INDEX_ROW_LEN];
+    for _ in 0..header.row_count {
+        reader
+            .read_exact(&mut row_buf)
+            .with_context(|| format!("read row from {}", label.display()))?;
+        rows.push(parse_hot_index_row(&row_buf));
+    }
+    Ok(ArchiveV2HotBlockIndex {
+        blob_file_bytes: header.blob_file_bytes,
+        level: header.level,
+        flags: header.flags,
         rows,
     })
 }
@@ -636,8 +675,14 @@ mod tests {
             &rows,
         )
         .unwrap();
+        let raw_bytes = std::fs::read(&path).unwrap();
+        let index_from_bytes = parse_archive_v2_hot_block_index_bytes(&raw_bytes).unwrap();
         let index = read_archive_v2_hot_block_index(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
+        assert_eq!(index_from_bytes.rows.len(), index.rows.len());
+        assert_eq!(index_from_bytes.blob_file_bytes, index.blob_file_bytes);
+        assert_eq!(index_from_bytes.flags, index.flags);
+        assert!(parse_archive_v2_hot_block_index_bytes(&raw_bytes[..10]).is_err());
 
         assert_eq!(index.blob_file_bytes, 444);
         assert_eq!(index.level, 1);

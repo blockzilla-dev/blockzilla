@@ -24,6 +24,7 @@ type Projection = Arc<OnceCell<Option<Bytes>>>;
 
 pub struct LandedView {
     recent: Mutex<VecDeque<(String, Projection)>>,
+    light_recent: Mutex<VecDeque<(String, Projection)>>,
     decoder: Arc<Semaphore>,
 }
 
@@ -31,12 +32,29 @@ impl Default for LandedView {
     fn default() -> Self {
         Self {
             recent: Mutex::new(VecDeque::new()),
+            light_recent: Mutex::new(VecDeque::new()),
             decoder: Arc::new(Semaphore::new(1)),
         }
     }
 }
 
 impl LandedView {
+    pub(crate) fn get_or_create_light_cell(&self, key: &str) -> Projection {
+        let mut recent = self.light_recent.lock().unwrap();
+        if let Some((_, projection)) = recent.iter().find(|(id, _)| id == key) {
+            return projection.clone();
+        }
+        if recent.len() == 16 {
+            recent.pop_front();
+        }
+        let projection = Arc::new(OnceCell::new());
+        recent.push_back((key.to_owned(), projection.clone()));
+        projection
+    }
+
+    pub(crate) async fn acquire_decoder_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        Ok(self.decoder.clone().acquire_owned().await?)
+    }
     async fn block(&self, store: &BankStore, confirmation: &Frame) -> Result<Option<Bytes>> {
         let projection = {
             let mut recent = self.recent.lock().unwrap();

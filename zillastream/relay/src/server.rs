@@ -104,10 +104,13 @@ fn authorized(req: &Request, api: &Api) -> bool {
 async fn access(State(api): State<Api>, req: Request, next: Next) -> Response {
     let public_route = match req.uri().path() {
         "/v1/blockhashes" | "/demo" | "/demo.js" | "/demo.css" => api.public_blockhashes,
-        "/v2/blockhashes" | "/v2/landed-blocks" => api
+        "/v2/blockhashes" | "/v2/landed-blocks" | "/v2/light-blocks" => api
             .banks
             .as_ref()
             .is_some_and(|banks| !banks.origin && banks.public_views.is_some()),
+        "/v2/tpu-topology" => api.banks.as_ref().is_some_and(|banks| {
+            !banks.origin && banks.public_views.is_some() && banks.tpu_topology.is_some()
+        }),
         _ => false,
     };
     let public = public_route
@@ -133,7 +136,7 @@ async fn access(State(api): State<Api>, req: Request, next: Next) -> Response {
         );
         r.headers_mut().insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            "Last-Event-ID".parse().unwrap(),
+            "Last-Event-ID, If-None-Match".parse().unwrap(),
         );
     }
     r
@@ -221,6 +224,7 @@ pub fn router(api: Api) -> Router {
         routes = routes.merge(crate::bank_server::routes(
             banks.origin,
             banks.public_views.is_some(),
+            banks.tpu_topology.is_some(),
         ));
     }
     if api.public_blockhashes {

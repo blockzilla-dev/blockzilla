@@ -23,10 +23,12 @@ pub struct BankApi {
     pub origin: bool,
     pub output: Option<PathBuf>,
     pub public_views: Option<Arc<crate::landed_view::LandedView>>,
+    pub tpu_topology: Option<Arc<crate::topology_view::TopologyView>>,
     pub hot_upstream: Option<(crate::upstream::Upstream, reqwest::Client)>,
     pub direct_beam: bool,
+    pub serve_beam: bool,
 }
-pub fn routes(origin: bool, public_views: bool) -> Router<Api> {
+pub fn routes(origin: bool, public_views: bool, has_tpu_topology: bool) -> Router<Api> {
     let mut r = Router::new()
         .route("/v2/banks/head", get(head))
         .route("/v2/banks/events", get(events))
@@ -54,7 +56,11 @@ pub fn routes(origin: bool, public_views: bool) -> Router<Api> {
     if !origin && public_views {
         r = r
             .route("/v2/blockhashes", get(crate::signing_view::events))
-            .route("/v2/landed-blocks", get(crate::landed_view::events));
+            .route("/v2/landed-blocks", get(crate::landed_view::events))
+            .route("/v2/light-blocks", get(crate::light_view::events));
+    }
+    if !origin && has_tpu_topology {
+        r = r.route("/v2/tpu-topology", get(crate::topology_view::get_topology));
     }
     r
 }
@@ -274,7 +280,7 @@ async fn coverage_gaps(
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Position {
-    after: Option<String>,
+    pub(crate) after: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -425,7 +431,7 @@ async fn beam(
     headers: HeaderMap,
 ) -> Response {
     let banks = api.banks.unwrap();
-    if !banks.direct_beam {
+    if !banks.direct_beam && !banks.serve_beam {
         return failure(
             StatusCode::NOT_FOUND,
             "direct_beam_not_available",
@@ -468,12 +474,33 @@ async fn beam(
     }
     let stream = async_stream::stream! {
         loop {
-            // Floor and membership are read for every frame, including after
-            // a slow reader resumes. A mid-body failure closes the response.
-            match replay_after(&banks,&after).await {
-                Ok(Some(frame))=>{ after=frame.cursor.clone();yield Ok::<bytes::Bytes,std::io::Error>(frame.wire.clone()); }
-                Ok(None)=>tokio::time::sleep(Duration::from_millis(20)).await,
-                Err(error)=>{yield Err(std::io::Error::other(error));break;}
+            if banks.direct_beam {
+                // Floor and membership are read for every frame, including after
+                // a slow reader resumes. A mid-body failure closes the response.
+                match replay_after(&banks,&after).await {
+                    Ok(Some(frame))=>{ after=frame.cursor.clone();yield Ok::<bytes::Bytes,std::io::Error>(frame.wire.clone()); }
+                    Ok(None)=>tokio::time::sleep(Duration::from_millis(20)).await,
+                    Err(error)=>{yield Err(std::io::Error::other(error));break;}
+                }
+            } else {
+                // Subscribe before checking BankStore so no admission wakeup is missed.
+                let ready = banks.store.notify.notified();
+                match banks.store.after(&after) {
+                    Ok(Some(frame))=>{
+                        after=frame.cursor.clone();
+                        let wire = frame.wire.clone();
+                        drop(frame);
+                        yield Ok::<bytes::Bytes,std::io::Error>(wire);
+                    }
+                    Ok(None)=>{
+                        if banks.store.head().status == "failed" {
+                            yield Err(std::io::Error::other("source_failed"));
+                            break;
+                        }
+                        let _ = tokio::time::timeout(STATUS_INTERVAL, ready).await;
+                    }
+                    Err(error)=>{yield Err(std::io::Error::other(error));break;}
+                }
             }
         }
     };
@@ -651,8 +678,10 @@ mod tests {
                 origin: false,
                 output: None,
                 public_views: None,
+                tpu_topology: None,
                 hot_upstream: None,
                 direct_beam: false,
+                serve_beam: false,
             }),
             bank_only: true,
         }

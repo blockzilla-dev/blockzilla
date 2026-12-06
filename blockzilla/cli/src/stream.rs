@@ -209,7 +209,7 @@ fn write_block_summary_line<W: Write>(
     )
 }
 
-fn fmt_u64(n: u64) -> String {
+pub(crate) fn fmt_u64(n: u64) -> String {
     let s = n.to_string();
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
@@ -222,7 +222,7 @@ fn fmt_u64(n: u64) -> String {
     out
 }
 
-fn fmt_tps(tps: f64) -> String {
+pub(crate) fn fmt_tps(tps: f64) -> String {
     if tps >= 1_000_000.0 {
         format!("{:.2}M tx/s", tps / 1_000_000.0)
     } else if tps >= 1_000.0 {
@@ -232,7 +232,7 @@ fn fmt_tps(tps: f64) -> String {
     }
 }
 
-fn progress_bar(frac: f64, width: usize) -> String {
+pub(crate) fn progress_bar(frac: f64, width: usize) -> String {
     let filled = ((frac.clamp(0.0, 1.0) * width as f64).round() as usize).min(width);
     let mut bar = String::with_capacity(width * 3);
     for _ in 0..filled {

@@ -12,6 +12,7 @@ mod first_seen_finalization;
 mod progress;
 mod stream;
 mod token_dump;
+mod token_sqlite;
 use progress::{ProgressTracker, file_nonempty};
 
 pub const BUFFER_SIZE: usize = 256 << 20;

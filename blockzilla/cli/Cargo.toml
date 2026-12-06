@@ -21,6 +21,7 @@ known-program-logs = [
     "blockzilla-compact/known-program-logs",
     "blockzilla-archive-v2/known-program-logs",
 ]
+profile = ["dep:pprof"]
 
 [[bin]]
 name = "blockzilla"
@@ -39,6 +40,7 @@ anyhow = "1.0.104"
 # Allocation-free base58 and integer text for dump rows.
 five8 = "1.0.0"
 itoa = "1.0.18"
+rusqlite = { version = "=0.40.2", features = ["bundled"] }
 clap = { version = "4.6.6", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
 gxhash = "3.5.0"
 memmap2 = "0.9.11"
@@ -53,6 +55,7 @@ zstd = { version = "0.14.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"
+pprof = { version = "0.14", features = ["flamegraph"], optional = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"

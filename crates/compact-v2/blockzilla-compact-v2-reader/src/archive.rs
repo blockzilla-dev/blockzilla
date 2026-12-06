@@ -777,6 +777,15 @@ impl CompactV2Archive {
         self.candidate_id.as_deref()
     }
 
+    /// Borrow the underlying pinned local [`ArchiveReader`] when this archive
+    /// was opened from a local directory.
+    pub fn local_reader(&self) -> Option<&ArchiveReader<PinnedLocalRangeSource>> {
+        match &self.source {
+            CompactV2ArchiveSource::Local(local) => Some(local.reader()),
+            CompactV2ArchiveSource::Network(_) => None,
+        }
+    }
+
     pub const fn transport_kind(&self) -> CompactV2TransportKind {
         self.transport_kind
     }

@@ -506,6 +506,230 @@ pub fn bank_first_signatures(frame: &blockzilla_bank_stream_v2::Frame) -> Result
     Ok(first)
 }
 
+/// Compact non-vote transaction outcome for the `light-block-v1` stream.
+#[cfg(all(not(target_arch = "wasm32"), feature = "banks"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LightTxOutcome {
+    pub signature: [u8; 64],
+    pub ok: bool,
+}
+
+/// Minimal block summary computed once on the relay for downstream light ZillaNodes.
+#[cfg(all(not(target_arch = "wasm32"), feature = "banks"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BankLightSummary {
+    /// Global priority-fee percentiles `[p25, p50, p75, p90]` in microlamports/CU.
+    pub fee_percentiles: [u64; 4],
+    /// Top contended writable accounts `(pubkey, p75_micro_lamports_per_cu)`.
+    pub hot_accounts: Vec<([u8; 32], u64)>,
+    /// Non-vote transactions only (excludes `ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX`).
+    pub transactions: Vec<LightTxOutcome>,
+}
+
+/// Extract non-vote `(signature, ok)` outcomes and a compact priority-fee summary from
+/// one native Bank frame. Skips validator vote transactions directly via row flags.
+#[cfg(all(not(target_arch = "wasm32"), feature = "banks"))]
+pub fn bank_light_summary(frame: &blockzilla_bank_stream_v2::Frame) -> Result<BankLightSummary> {
+    const COMPUTE_BUDGET_ID: [u8; 32] = [
+        3, 6, 70, 111, 229, 33, 23, 50, 255, 236, 173, 186, 114, 195, 155, 231, 188, 140, 229, 187,
+        197, 247, 18, 107, 44, 67, 155, 58, 64, 0, 0, 0,
+    ];
+    const MAX_HOT_ACCOUNTS: usize = 32;
+
+    let envelope = &frame.envelope;
+    let event = &envelope.event;
+    let bank = &event.bank;
+    ensure!(
+        envelope.profile == blockzilla_bank_stream_v2::PROFILE
+            && event.kind == "block"
+            && !envelope.marker["finalized"].as_bool().unwrap_or(true)
+            && !envelope.marker["canonical"].as_bool().unwrap_or(true)
+            && !envelope.marker["publication_ready"]
+                .as_bool()
+                .unwrap_or(true),
+        "unsupported_projection"
+    );
+    ensure!(
+        blockzilla_bank_stream_v2::frame_length(&frame.wire)? == frame.wire.len(),
+        "invalid_transport_length"
+    );
+    let meta = u32_at(&frame.wire, 8)? as usize;
+    let payload = frame
+        .wire
+        .get(16 + meta..)
+        .context("invalid_transport_length")?;
+    let object = |name: &str| -> Result<&[u8]> {
+        let entry = envelope
+            .objects
+            .iter()
+            .find(|entry| entry.path == name)
+            .with_context(|| format!("missing_object:{name}"))?;
+        let end = entry
+            .offset
+            .checked_add(entry.bytes)
+            .context("object_overflow")?;
+        payload
+            .get(entry.offset..end)
+            .context("object_outside_payload")
+    };
+    let blob = object("archive-v2-blocks.zstd")?;
+    let (flags, rows) = index(object("archive-v2-blocks.index")?, blob.len())?;
+    let [row] = rows.as_slice() else {
+        anyhow::bail!("one_bank_required");
+    };
+    ensure!(
+        row.slot == bank.slot && envelope.marker["produced_blocks"][0]["block_id"] == row.block_id,
+        "index_identity_mismatch"
+    );
+    let registry = object("registry.bin")?;
+    let signatures = object("signatures.bin")?;
+    ensure!(
+        registry.len().is_multiple_of(32)
+            && signatures.len().is_multiple_of(64)
+            && signatures.len() / 64 == row.signatures,
+        "signature_file_count_mismatch"
+    );
+    let bytes = hot_block_bytes(blob, flags, row)?;
+    let block = hot_block(&bytes, row, bank.parent_slot)?;
+    ensure!(
+        block.header.block_height == event.block_height,
+        "native_payload_height_mismatch"
+    );
+
+    let mut transactions = Vec::with_capacity(row.transactions / 3 + 16);
+    let mut global_fees: Vec<u64> = Vec::with_capacity(256);
+    let mut acct_fees: HashMap<[u8; 32], Vec<u64>> = HashMap::new();
+    let mut sig_at = 0usize;
+
+    for (tx_index, tx) in block.tx_rows().enumerate() {
+        validate_transaction_row(&tx, tx_index)?;
+        ensure!(tx.signature_count > 0, "missing_transaction_signature");
+        let tx_sigs = take_signatures(signatures, &mut sig_at, tx.signature_count)?;
+
+        // Drop validator vote transactions directly via fixed row flag (70-80% volume cut).
+        if tx.flags & ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX != 0 {
+            continue;
+        }
+
+        let signature: [u8; 64] = tx_sigs[..64].try_into()?;
+        let ok = (tx.flags & ARCHIVE_V2_TX_FLAG_HAS_ERROR) == 0;
+        transactions.push(LightTxOutcome { signature, ok });
+
+        // Decode only the non-vote message to extract priority fees & writable accounts.
+        let msg_start = tx.message_offset as usize;
+        let msg_end = msg_start
+            .checked_add(tx.message_len as usize)
+            .context("message_overflow")?;
+        let Some(msg_slice) = block.message_bytes.get(msg_start..msg_end) else {
+            continue;
+        };
+        let Ok(message) = exact::<ArchiveV2HotMessagePayload>(msg_slice) else {
+            continue;
+        };
+
+        let (header, static_keys, instructions, v1_price) = match &message {
+            ArchiveV2HotMessagePayload::Legacy(m) => {
+                (&m.header, &m.account_keys, &m.instructions, None)
+            }
+            ArchiveV2HotMessagePayload::V0(m) => {
+                (&m.header, &m.account_keys, &m.instructions, None)
+            }
+            ArchiveV2HotMessagePayload::V1(m) => {
+                let limit = u128::from(m.config.compute_unit_limit.unwrap_or(200_000));
+                let micro = m.config.priority_fee.map(|lamports| {
+                    u128::from(lamports)
+                        .saturating_mul(1_000_000)
+                        .checked_div(limit)
+                        .and_then(|v| u64::try_from(v).ok())
+                        .unwrap_or(0)
+                });
+                (&m.header, &m.account_keys, &m.instructions, micro)
+            }
+        };
+
+        let mut price = v1_price;
+        if price.is_none() {
+            for ix in instructions {
+                match &ix.data {
+                    ArchiveV2HotInstructionData::ComputeBudget(
+                        ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(p),
+                    ) => {
+                        price = Some(*p);
+                    }
+                    ArchiveV2HotInstructionData::Raw(raw)
+                        if static_keys
+                            .get(ix.program_id_index as usize)
+                            .and_then(|k| key(k, registry).ok())
+                            == Some(COMPUTE_BUDGET_ID) =>
+                    {
+                        if raw.len() == 9 && raw[0] == 3 {
+                            price = Some(u64::from_le_bytes(raw[1..9].try_into().unwrap()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some(p) = price
+            && p > 0
+        {
+            global_fees.push(p);
+            let req = usize::from(header.num_required_signatures);
+            let ro_signed = usize::from(header.num_readonly_signed_accounts);
+            let ro_unsigned = usize::from(header.num_readonly_unsigned_accounts);
+            let ws_end = req.saturating_sub(ro_signed).min(static_keys.len());
+            let wu_end = static_keys.len().saturating_sub(ro_unsigned);
+            for k in static_keys[..ws_end]
+                .iter()
+                .chain(static_keys[req.min(wu_end)..wu_end].iter())
+            {
+                if let Ok(resolved) = key(k, registry) {
+                    acct_fees.entry(resolved).or_default().push(p);
+                }
+            }
+        }
+    }
+    ensure!(sig_at == signatures.len(), "signature_file_count_mismatch");
+
+    let pct = |vals: &mut [u64], p: usize| -> u64 {
+        if vals.is_empty() {
+            return 0;
+        }
+        vals.sort_unstable();
+        vals[((vals.len() - 1) * p) / 100]
+    };
+
+    let fee_percentiles = [
+        pct(&mut global_fees, 25),
+        pct(&mut global_fees, 50),
+        pct(&mut global_fees, 75),
+        pct(&mut global_fees, 90),
+    ];
+
+    let mut ranked: Vec<([u8; 32], usize, u64)> = acct_fees
+        .into_iter()
+        .map(|(k, mut vals)| {
+            let count = vals.len();
+            let p75 = pct(&mut vals, 75);
+            (k, count, p75)
+        })
+        .collect();
+    // Keep the top-32 most contended / highest-fee writable accounts in this block.
+    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    let hot_accounts = ranked
+        .into_iter()
+        .take(MAX_HOT_ACCOUNTS)
+        .map(|(k, _, p75)| (k, p75))
+        .collect();
+
+    Ok(BankLightSummary {
+        fee_percentiles,
+        hot_accounts,
+        transactions,
+    })
+}
+
 /// Native consumer projection. Uses the same typed metadata and key resolver,
 /// and emits exact recorded token balances without expanding messages or logs.
 #[cfg(not(target_arch = "wasm32"))]

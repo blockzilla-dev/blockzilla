@@ -13,8 +13,18 @@ keywords = ["solana", "archive", "streaming", "indexer"]
 categories = ["database", "filesystem"]
 
 [features]
-default = []
+default = ["native-registry"]
 http = ["dep:blockzilla-source-http", "dep:blockzilla-source-cache", "dep:url"]
+native-registry = [
+    "blockzilla-registry/native-registry",
+    "blockzilla-archive-v2/native-registry",
+    "blockzilla-compact/native-registry",
+]
+portable-registry = [
+    "blockzilla-registry/portable-registry",
+    "blockzilla-archive-v2/portable-registry",
+    "blockzilla-compact/portable-registry",
+]
 
 [dependencies]
 # The reader must decode known-program log variants, including in isolated builds.

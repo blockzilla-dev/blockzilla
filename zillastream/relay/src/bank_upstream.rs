@@ -434,6 +434,223 @@ async fn flush(store: &Arc<BankStore>, batch: &mut Vec<(Frame, Option<Frame>)>) 
     }
     Ok(())
 }
+async fn bootstrap_direct_beam(
+    u: &Upstream,
+    client: &reqwest::Client,
+    store: &Arc<BankStore>,
+) -> Result<()> {
+    let h = head(u, client, &store.source).await?;
+    ensure!(h.status != "failed", "source_failed");
+    let mut chain = v2::chain::Chain::default();
+    let mut dependencies = Vec::new();
+    let head_cursor = h.cursor.clone().context("source_not_started")?;
+    let earliest_seq = h
+        .earliest_after
+        .as_deref()
+        .map(v2::parse_cursor)
+        .transpose()?
+        .map_or(0, |(_, n, _)| n);
+    let cursor = if let Some(selected) = h.latest_confirmed.clone() {
+        let control = fetch(
+            u,
+            client,
+            v2::parse_cursor(&selected.event_cursor)?.2,
+            &store.source,
+        )
+        .await?;
+        ensure!(
+            v2::ConfirmedObservation::from_frame(&control)? == selected,
+            "bootstrap_head_changed"
+        );
+        let payload = fetch(u, client, &selected.payload_frame_sha256, &store.source).await?;
+        control.envelope.event.matches_payload(&payload)?;
+        chain.seed(selected.clone(), &payload)?;
+        dependencies.push(control);
+        dependencies.push(payload);
+        if selected.event_sequence >= earliest_seq {
+            selected.event_cursor
+        } else {
+            head_cursor
+        }
+    } else {
+        head_cursor
+    };
+    let b = Bootstrap {
+        source: store.source.clone(),
+        cursor,
+        chain,
+    };
+    let s = store.clone();
+    tokio::task::spawn_blocking(move || s.install_bootstrap(b, dependencies)).await??;
+    store.set_health(&h.status, None);
+    Ok(())
+}
+
+async fn receive_beam(
+    u: &Upstream,
+    client: &reqwest::Client,
+    store: &Arc<BankStore>,
+) -> Result<()> {
+    let after = store.latest();
+    let mut expected_sequence = v2::parse_cursor(&after)?
+        .1
+        .checked_add(1)
+        .context("sequence_overflow")?;
+    let mut url = reqwest::Url::parse(&format!("{}v2/banks/beam", u.url))?;
+    url.query_pairs_mut().append_pair("after", &after);
+    let r = client.get(url).bearer_auth(&u.token).send().await?;
+    ensure!(
+        !matches!(r.status().as_u16(), 400 | 401 | 403 | 410),
+        "upstream_terminal_http_{}",
+        r.status().as_u16()
+    );
+    let mut r = r.error_for_status()?;
+    ensure!(
+        r.headers()
+            .get("x-blockzilla-start-cursor")
+            .and_then(|v| v.to_str().ok())
+            == Some(&after),
+        "upstream_cursor_mismatch"
+    );
+    ensure!(
+        r.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            == Some("application/vnd.blockzilla.stream.v2"),
+        "upstream_content_type_mismatch"
+    );
+    let (status_fail_tx, mut status_fail_rx) = tokio::sync::oneshot::channel::<anyhow::Error>();
+    let status_u = u.clone();
+    let status_client = client.clone();
+    let status_store = store.clone();
+    let _status_task = IntakeTask(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(crate::bank_server::STATUS_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            match head(&status_u, &status_client, &status_store.source).await {
+                Ok(h) => {
+                    if h.status == "failed" {
+                        let _ = status_fail_tx.send(anyhow::anyhow!("source_failed"));
+                        return;
+                    }
+                    status_store.set_health(&h.status, None);
+                }
+                Err(e) => {
+                    if e.downcast_ref::<reqwest::Error>().is_some() {
+                        status_store.set_health("stale", Some(e.to_string()));
+                    } else {
+                        let _ = status_fail_tx.send(e);
+                        return;
+                    }
+                }
+            }
+        }
+    }));
+
+    let mut pending = BytesMut::new();
+    let mut batch: Vec<(Frame, Option<Frame>)> = Vec::new();
+    let mut batch_bytes = 0usize;
+    loop {
+        let part = tokio::select! {
+            biased;
+            res = &mut status_fail_rx => {
+                if let Ok(err) = res {
+                    return Err(err);
+                }
+                anyhow::bail!("upstream_closed");
+            }
+            chunk = r.chunk() => chunk?,
+        };
+        let Some(part) = part else {
+            break;
+        };
+        ensure!(
+            pending.len() + part.len() <= 2 * v2::MAX_FRAME,
+            "upstream_read_too_large"
+        );
+        pending.extend_from_slice(&part);
+        while pending.len() >= 16 {
+            let wanted = v2::frame_length(&pending)?;
+            if pending.len() < wanted {
+                break;
+            }
+            let wire = pending.split_to(wanted).freeze();
+            let frame = v2::decode(wire)?;
+            ensure!(frame.source == store.source, "source_changed");
+            ensure!(
+                frame.envelope.event.sequence == expected_sequence,
+                "event_sequence_gap"
+            );
+            expected_sequence = expected_sequence
+                .checked_add(1)
+                .context("sequence_overflow")?;
+            let dependency = if let Some(sha) = &frame.envelope.event.payload_frame_sha256 {
+                if store.chunk(sha).is_none()
+                    && !batch.iter().any(|(f, dep)| {
+                        &f.sha256 == sha || dep.as_ref().is_some_and(|d| &d.sha256 == sha)
+                    })
+                {
+                    Some(fetch(u, client, sha, &store.source).await?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let bytes = frame.wire.len() + dependency.as_ref().map_or(0, |f| f.wire.len());
+            if !batch.is_empty()
+                && (batch.len() >= crate::bank_store::MAX_BATCH_EVENTS
+                    || batch_bytes + bytes > crate::bank_store::MAX_BATCH_BYTES)
+            {
+                flush(store, &mut batch).await?;
+                batch_bytes = 0;
+            }
+            batch_bytes += bytes;
+            batch.push((frame, dependency));
+        }
+        if !batch.is_empty() {
+            flush(store, &mut batch).await?;
+            batch_bytes = 0;
+        }
+    }
+    flush(store, &mut batch).await?;
+    ensure!(pending.is_empty(), "upstream_truncated_frame");
+    anyhow::bail!("upstream_closed")
+}
+
+pub async fn run_direct_beam(
+    u: Upstream,
+    client: reqwest::Client,
+    store: Arc<BankStore>,
+) -> Result<()> {
+    let mut delay = 1;
+    loop {
+        let before = store.latest();
+        let result = async {
+            if store.needs_bootstrap() {
+                bootstrap_direct_beam(&u, &client, &store).await?;
+            }
+            receive_beam(&u, &client, &store).await
+        }
+        .await;
+        if let Err(e) = result {
+            let msg = e.to_string();
+            let retry = e.downcast_ref::<reqwest::Error>().is_some()
+                || matches!(msg.as_str(), "upstream_closed" | "upstream_truncated_frame");
+            store.set_health(if retry { "stale" } else { "failed" }, Some(msg));
+            if !retry {
+                return Err(e);
+            }
+        }
+        if store.latest() != before {
+            delay = 1;
+        }
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        delay = (delay * 2).min(10);
+    }
+}
+
 pub async fn run(u: Upstream, client: reqwest::Client, store: Arc<BankStore>) {
     let mut delay = 1;
     loop {
@@ -495,8 +712,10 @@ mod tests {
                 origin,
                 output: None,
                 public_views: None,
+                tpu_topology: None,
                 hot_upstream: None,
                 direct_beam: false,
+                serve_beam: false,
             }),
             bank_only: true,
         }
@@ -677,5 +896,92 @@ mod tests {
         assert!(relay.after(&cursor).unwrap().is_none());
         task.abort();
         server.abort();
+    }
+    #[tokio::test]
+    async fn direct_beam_relay_bootstraps_from_head_streams_beam_and_fans_out_beam() {
+        let t = tempfile::tempdir().unwrap();
+        let origin = store(&t.path().join("origin"));
+        let relay = BankStore::open_memory(
+            source(),
+            v2::cursor(&source().session_id, 0, "-"),
+            v2::MAX_FRAME,
+        )
+        .unwrap();
+        let b1 = fresh(block(1, 9, 1, 8, 9));
+        let r1 = control(&b1, 2, "root", crate::store::now_ms());
+        origin.admit(b1.clone(), None).unwrap();
+        origin.admit(r1.clone(), None).unwrap();
+        origin.set_health("live", None);
+        // Simulate a direct-beam origin: no /v2/banks/state route (origin=false),
+        // only /v2/banks/head, /v2/banks/chunks/{sha}, and /v2/banks/beam.
+        let mut origin_api = api(origin.clone(), false);
+        origin_api.banks.as_mut().unwrap().serve_beam = true;
+        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_server = tokio::spawn(async move {
+            axum::serve(origin_listener, server::router(origin_api))
+                .await
+                .unwrap();
+        });
+        let u = upstream(origin_addr);
+        let relay_task = tokio::spawn(run_direct_beam(
+            u.clone(),
+            u.client().unwrap(),
+            relay.clone(),
+        ));
+        // Emit a new block + confirmed after relay starts.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let b2 = fresh(block(3, 17, 2, 9, 10));
+        let c2 = control(&b2, 4, "confirmed", crate::store::now_ms());
+        origin.admit(b2.clone(), None).unwrap();
+        origin.admit(c2.clone(), None).unwrap();
+        wait_sequence(&relay, 4).await;
+        assert_eq!(relay.head().status, "live");
+        assert_eq!(
+            relay.head().latest_confirmed.unwrap().bank,
+            b2.envelope.event.bank
+        );
+        // Verify relay fans out /v2/banks/beam to downstream consumers.
+        let mut relay_api = api(relay.clone(), false);
+        relay_api.banks.as_mut().unwrap().serve_beam = true;
+        let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let relay_server = tokio::spawn(async move {
+            axum::serve(relay_listener, server::router(relay_api))
+                .await
+                .unwrap();
+        });
+        let http = reqwest::Client::new();
+        let resp = http
+            .get(format!(
+                "http://{relay_addr}/v2/banks/beam?after={}",
+                r1.cursor
+            ))
+            .bearer_auth("k".repeat(32))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            resp.headers()["content-type"],
+            "application/vnd.blockzilla.stream.v2"
+        );
+        assert_eq!(resp.headers()["x-blockzilla-start-cursor"], r1.cursor);
+        let mut body = resp.bytes_stream();
+        let expected: Vec<u8> = b2.wire.iter().chain(c2.wire.iter()).copied().collect();
+        let mut got = Vec::new();
+        while got.len() < expected.len() {
+            let chunk = tokio::time::timeout(Duration::from_secs(2), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            got.extend_from_slice(&chunk);
+        }
+        assert_eq!(got, expected);
+        relay_task.abort();
+        origin_server.abort();
+        relay_server.abort();
     }
 }

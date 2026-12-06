@@ -632,6 +632,678 @@ impl CompactV2MetadataProjector {
             inner,
         })
     }
+
+    /// Zero-allocation fast visit of one Compact V2 metadata record for token
+    /// event extraction.
+    ///
+    /// Returns `Ok((false, false))` immediately if execution failed. Otherwise
+    /// visits inner CPI instructions (when `visit_inner` is true; `on_inner`
+    /// returns `true` when that CPI needs loaded ALT addresses), optionally
+    /// visits pre/post token balance `(account_index, mint)` pairs (when
+    /// `visit_balances` is true), and fills loaded writable + readonly keys
+    /// directly into `accounts_buf[static_account_count..total_message_accounts]`.
+    ///
+    /// Returns `Ok((true, loaded_populated))`. When neither loaded addresses nor
+    /// token balances are needed, returns immediately after reading inner
+    /// instructions (skipping logs, balances, rewards, and trailing metadata).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn visit_for_token_events<'de>(
+        self,
+        bytes: &'de [u8],
+        limits: CompactV2MetadataProjectionLimits,
+        static_account_count: usize,
+        accounts_buf: &mut [CompactPubkey; MAX_COMPACT_V2_METADATA_ACCOUNTS],
+        visit_inner: bool,
+        visit_balances: bool,
+        initial_need_loaded: bool,
+        mut on_inner: impl FnMut(u16, u16, &'de [u8], &'de [u8]) -> bool,
+        mut on_balance: impl FnMut(u32, CompactPubkey),
+    ) -> CompactV2MetadataProjectionResult<(bool, bool)> {
+        let mut cursor = bytes;
+        let succeeded = self.read_prefix_token_fast(&mut cursor, limits)?;
+        if !succeeded {
+            return Ok((false, false));
+        }
+
+        let mut inner_needs_loaded = false;
+        if visit_inner {
+            visit_inner_instructions_borrowed(&mut cursor, limits, &mut |o, p, a, d| {
+                if on_inner(o, p, a, d) {
+                    inner_needs_loaded = true;
+                }
+            })?;
+        } else {
+            skip_inner_instruction_groups_fast(&mut cursor, limits)?;
+        }
+
+        let has_expected_loaded =
+            limits.expected_loaded_writable > 0 || limits.expected_loaded_readonly > 0;
+        let need_loaded =
+            has_expected_loaded && (initial_need_loaded || inner_needs_loaded || visit_balances);
+        if !need_loaded && !visit_balances {
+            return Ok((true, false));
+        }
+
+        skip_logs_fast(&mut cursor, self.registry_entries)?;
+
+        if visit_balances {
+            for _ in 0..2 {
+                visit_token_balance_mints(
+                    &mut cursor,
+                    limits.total_message_accounts,
+                    self.registry_entries,
+                    &mut on_balance,
+                )?;
+            }
+        } else {
+            skip_token_balances_fast(
+                &mut cursor,
+                limits.total_message_accounts,
+                self.registry_entries,
+            )?;
+            skip_token_balances_fast(
+                &mut cursor,
+                limits.total_message_accounts,
+                self.registry_entries,
+            )?;
+        }
+
+        if !need_loaded {
+            return Ok((true, false));
+        }
+
+        skip_rewards_fast(&mut cursor, self.registry_entries)?;
+
+        let mut dst = static_account_count;
+        for expected in [
+            limits.expected_loaded_writable,
+            limits.expected_loaded_readonly,
+        ] {
+            let max_loaded = expected.min(cursor.len());
+            let count = read_bounded_len_fast(
+                &mut cursor,
+                max_loaded,
+                "loaded address count exceeds the message lookup count or input bound",
+            )?;
+            if count != expected {
+                return Err(wincode::error::invalid_value(
+                    "loaded address count does not equal the projected message lookup count",
+                )
+                .into());
+            }
+            for _ in 0..count {
+                accounts_buf[dst] = read_compact_pubkey_fast(&mut cursor, self.registry_entries)?;
+                dst += 1;
+            }
+        }
+
+        Ok((true, true))
+    }
+
+    #[inline]
+    fn read_prefix_token_fast(
+        self,
+        cursor: &mut &[u8],
+        limits: CompactV2MetadataProjectionLimits,
+    ) -> ReadResult<bool> {
+        validate_limits(limits)?;
+        match read_u8_fast(cursor)? {
+            0 => {}
+            1 => {
+                // Validate the error tag cleanly, then signal failure immediately.
+                match self.schema {
+                    CompactV2MetadataSchema::CurrentTypedError => {
+                        read_current_transaction_error(cursor, limits)?;
+                    }
+                    CompactV2MetadataSchema::LegacyRawError => {
+                        let raw = read_bytes_bounded_fast(
+                            cursor,
+                            MAX_ERROR_BYTES,
+                            "legacy transaction-error length exceeds its safety limit",
+                        )?;
+                        parse_legacy_transaction_error(raw, limits)?;
+                    }
+                }
+                return Ok(false);
+            }
+            other => return Err(invalid_tag_encoding(other as usize)),
+        }
+        // Skip fee + pre_balances + post_balances with SWAR LEB128 skipping.
+        skip_leb128_u64_n(cursor, 1)?;
+        let pre = skip_balances_fast(cursor, MAX_COMPACT_V2_METADATA_ACCOUNTS)?;
+        let post = skip_balances_fast(cursor, MAX_COMPACT_V2_METADATA_ACCOUNTS)?;
+        if pre != post {
+            return Err(wincode::error::invalid_value(
+                "opaque historical pre- and post-balance counts differ",
+            ));
+        }
+        Ok(true)
+    }
+}
+
+#[cold]
+fn read_leb128_u32_cold(cursor: &mut &[u8]) -> ReadResult<u32> {
+    get::<u32>(cursor)
+}
+
+#[cold]
+fn read_leb128_u64_cold(cursor: &mut &[u8]) -> ReadResult<u64> {
+    get::<u64>(cursor)
+}
+
+#[inline(always)]
+fn read_u8_fast(cursor: &mut &[u8]) -> ReadResult<u8> {
+    if let Some((&b, rest)) = cursor.split_first() {
+        *cursor = rest;
+        Ok(b)
+    } else {
+        get::<u8>(cursor)
+    }
+}
+
+#[inline(always)]
+fn read_leb128_u32_fast(cursor: &mut &[u8]) -> ReadResult<u32> {
+    let s = *cursor;
+    if let Some(&b0) = s.first() {
+        if b0 < 0x80 {
+            *cursor = &s[1..];
+            return Ok(u32::from(b0));
+        }
+        if s.len() >= 4 {
+            let b1 = s[1];
+            let v = u32::from(b0 & 0x7f) | (u32::from(b1 & 0x7f) << 7);
+            if b1 < 0x80 {
+                *cursor = &s[2..];
+                return Ok(v);
+            }
+            let b2 = s[2];
+            let v = v | (u32::from(b2 & 0x7f) << 14);
+            if b2 < 0x80 {
+                *cursor = &s[3..];
+                return Ok(v);
+            }
+            let b3 = s[3];
+            let v = v | (u32::from(b3 & 0x7f) << 21);
+            if b3 < 0x80 {
+                *cursor = &s[4..];
+                return Ok(v);
+            }
+        }
+    }
+    read_leb128_u32_cold(cursor)
+}
+
+#[inline(always)]
+fn read_leb128_u64_fast(cursor: &mut &[u8]) -> ReadResult<u64> {
+    let s = *cursor;
+    if let Some(&b0) = s.first() {
+        if b0 < 0x80 {
+            *cursor = &s[1..];
+            return Ok(u64::from(b0));
+        }
+        if s.len() >= 2 {
+            let b1 = s[1];
+            if b1 < 0x80 {
+                *cursor = &s[2..];
+                return Ok(u64::from(b0 & 0x7f) | (u64::from(b1) << 7));
+            }
+        }
+    }
+    read_leb128_u64_cold(cursor)
+}
+
+#[inline(always)]
+fn read_bounded_len_fast(
+    cursor: &mut &[u8],
+    maximum: usize,
+    error: &'static str,
+) -> ReadResult<usize> {
+    let len = read_leb128_u64_fast(cursor)?;
+    let len = usize::try_from(len).map_err(|_| wincode::error::pointer_sized_decode_error())?;
+    if len > maximum {
+        return Err(wincode::error::invalid_value(error));
+    }
+    Ok(len)
+}
+
+#[inline(always)]
+fn read_bytes_bounded_fast<'de>(
+    cursor: &mut &'de [u8],
+    maximum: usize,
+    error: &'static str,
+) -> ReadResult<&'de [u8]> {
+    let len = read_bounded_len_fast(cursor, maximum.min(cursor.len()), error)?;
+    let (head, tail) = cursor.split_at(len);
+    *cursor = tail;
+    Ok(head)
+}
+
+#[inline(always)]
+fn read_compact_pubkey_fast(
+    cursor: &mut &[u8],
+    registry_entries: u32,
+) -> ReadResult<CompactPubkey> {
+    let id = read_leb128_u32_fast(cursor)?;
+    if id != 0 {
+        if id > registry_entries {
+            return Err(wincode::error::invalid_value(
+                "pubkey registry ID is outside the admitted registry",
+            ));
+        }
+        return Ok(CompactPubkey::Id(id));
+    }
+    Ok(CompactPubkey::Raw(cursor.take_array::<32>()?))
+}
+
+#[inline(always)]
+fn skip_compact_pubkey_fast(cursor: &mut &[u8], registry_entries: u32) -> ReadResult<()> {
+    let id = read_leb128_u32_fast(cursor)?;
+    if id != 0 {
+        if id > registry_entries {
+            return Err(wincode::error::invalid_value(
+                "pubkey registry ID is outside the admitted registry",
+            ));
+        }
+        return Ok(());
+    }
+    let _ = cursor.take_array::<32>()?;
+    Ok(())
+}
+
+#[inline(always)]
+fn read_optional_pubkey_fast(
+    cursor: &mut &[u8],
+    registry_entries: u32,
+) -> ReadResult<Option<CompactPubkey>> {
+    match read_u8_fast(cursor)? {
+        0 => Ok(None),
+        1 => Ok(Some(read_compact_pubkey_fast(cursor, registry_entries)?)),
+        other => Err(invalid_tag_encoding(other as usize)),
+    }
+}
+
+#[inline(always)]
+fn skip_optional_pubkey_fast(cursor: &mut &[u8], registry_entries: u32) -> ReadResult<()> {
+    match read_u8_fast(cursor)? {
+        0 => Ok(()),
+        1 => skip_compact_pubkey_fast(cursor, registry_entries),
+        other => Err(invalid_tag_encoding(other as usize)),
+    }
+}
+
+/// SWAR 8-bytes-at-a-time skipper for `count` historical-source LEB128 `u64`s.
+///
+/// Any LEB128 integer finishing within 1..=8 bytes carries at most 56 payload
+/// bits (cannot overflow `u64`), 9 bytes carries at most 63 bits, and a 10th
+/// byte must be `<= 1`. Truncated or overflowing inputs delegate to `get::<u64>`
+/// for exact error reporting.
+#[inline]
+fn skip_leb128_u64_n(cursor: &mut &[u8], mut remaining: usize) -> ReadResult<()> {
+    let mut s = *cursor;
+    while remaining > 0 {
+        if s.len() >= 8 {
+            let word = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            let mut term = (!word) & 0x8080_8080_8080_8080;
+            let k = term.count_ones() as usize;
+            if k > 0 {
+                if k <= remaining {
+                    let end = ((63 - term.leading_zeros()) >> 3) as usize + 1;
+                    s = &s[end..];
+                    remaining -= k;
+                    continue;
+                }
+                for _ in 1..remaining {
+                    term &= term - 1;
+                }
+                let end = (term.trailing_zeros() >> 3) as usize + 1;
+                s = &s[end..];
+                break;
+            }
+            // All 8 bytes have continuation bits set: integer is 9 or 10 bytes.
+            if s.len() >= 9 && s[8] < 0x80 {
+                s = &s[9..];
+                remaining -= 1;
+                continue;
+            }
+            if s.len() >= 10 && s[9] <= 1 {
+                s = &s[10..];
+                remaining -= 1;
+                continue;
+            }
+        }
+        *cursor = s;
+        read_leb128_u64_cold(cursor)?;
+        s = *cursor;
+        remaining -= 1;
+    }
+    *cursor = s;
+    Ok(())
+}
+
+#[inline]
+fn skip_balances_fast(cursor: &mut &[u8], maximum: usize) -> ReadResult<usize> {
+    let count = read_bounded_len_fast(
+        cursor,
+        maximum.min(cursor.len()),
+        "balance count exceeds total message account count",
+    )?;
+    skip_leb128_u64_n(cursor, count)?;
+    Ok(count)
+}
+
+#[inline]
+fn read_inner_instruction_fast<'de>(
+    cursor: &mut &'de [u8],
+    total_message_accounts: usize,
+) -> ReadResult<(u32, &'de [u8], &'de [u8])> {
+    let program_id_index = read_leb128_u32_fast(cursor)?;
+    if (program_id_index as usize) >= total_message_accounts {
+        return Err(wincode::error::invalid_value(
+            "CPI program index is outside resolved message accounts",
+        ));
+    }
+    let accounts = read_bytes_bounded_fast(
+        cursor,
+        MAX_COMPACT_V2_CPI_ACCOUNTS_PER_INSTRUCTION,
+        "CPI account-index count exceeds its safety or input bound",
+    )?;
+    if total_message_accounts < 256
+        && accounts
+            .iter()
+            .any(|index| usize::from(*index) >= total_message_accounts)
+    {
+        return Err(wincode::error::invalid_value(
+            "CPI account index is outside resolved message accounts",
+        ));
+    }
+    let data = read_bytes_bounded_fast(
+        cursor,
+        MAX_INNER_DATA_BYTES,
+        "CPI data length exceeds its safety limit",
+    )?;
+    match read_u8_fast(cursor)? {
+        0 => {}
+        1 => {
+            if read_leb128_u32_fast(cursor)? == 0 {
+                return Err(wincode::error::invalid_value(
+                    "CPI stack height cannot be zero",
+                ));
+            }
+        }
+        other => return Err(invalid_tag_encoding(other as usize)),
+    }
+    Ok((program_id_index, accounts, data))
+}
+
+fn skip_inner_instruction_groups_fast(
+    cursor: &mut &[u8],
+    limits: CompactV2MetadataProjectionLimits,
+) -> ReadResult<()> {
+    match read_u8_fast(cursor)? {
+        0 => Ok(()),
+        1 => {
+            let group_maximum = limits.top_level_instruction_count.min(cursor.len() / 2);
+            let group_count = read_bounded_len_fast(
+                cursor,
+                group_maximum,
+                "CPI group count exceeds its semantic or input bound",
+            )?;
+            let mut previous_index = None;
+            let mut total_instructions = 0usize;
+            for _ in 0..group_count {
+                let outer_instruction_index = read_leb128_u32_fast(cursor)?;
+                if (outer_instruction_index as usize) >= limits.top_level_instruction_count {
+                    return Err(wincode::error::invalid_value(
+                        "CPI group index is outside top-level instructions",
+                    ));
+                }
+                if previous_index.is_some_and(|previous| outer_instruction_index <= previous) {
+                    return Err(wincode::error::invalid_value(
+                        "CPI group indexes are not strictly increasing and unique",
+                    ));
+                }
+                previous_index = Some(outer_instruction_index);
+                let remaining_instruction_cap = MAX_COMPACT_V2_CPI_INSTRUCTIONS
+                    .saturating_sub(total_instructions)
+                    .min(cursor.len() / 4);
+                let instruction_count = read_bounded_len_fast(
+                    cursor,
+                    remaining_instruction_cap,
+                    "CPI instruction count exceeds its safety or input bound",
+                )?;
+                total_instructions += instruction_count;
+                for _ in 0..instruction_count {
+                    let _ = read_inner_instruction_fast(cursor, limits.total_message_accounts)?;
+                }
+            }
+            Ok(())
+        }
+        other => Err(invalid_tag_encoding(other as usize)),
+    }
+}
+
+fn visit_inner_instructions_borrowed<'de>(
+    cursor: &mut &'de [u8],
+    limits: CompactV2MetadataProjectionLimits,
+    on_inner: &mut impl FnMut(u16, u16, &'de [u8], &'de [u8]),
+) -> ReadResult<()> {
+    match read_u8_fast(cursor)? {
+        0 => Ok(()),
+        1 => {
+            let group_maximum = limits.top_level_instruction_count.min(cursor.len() / 2);
+            let group_count = read_bounded_len_fast(
+                cursor,
+                group_maximum,
+                "CPI group count exceeds its semantic or input bound",
+            )?;
+            let mut previous_index = None;
+            let mut total_instructions = 0usize;
+            for _ in 0..group_count {
+                let outer_instruction_index = read_leb128_u32_fast(cursor)?;
+                if (outer_instruction_index as usize) >= limits.top_level_instruction_count {
+                    return Err(wincode::error::invalid_value(
+                        "CPI group index is outside top-level instructions",
+                    ));
+                }
+                if previous_index.is_some_and(|previous| outer_instruction_index <= previous) {
+                    return Err(wincode::error::invalid_value(
+                        "CPI group indexes are not strictly increasing and unique",
+                    ));
+                }
+                previous_index = Some(outer_instruction_index);
+                let outer_u16 = u16::try_from(outer_instruction_index).map_err(|_| {
+                    wincode::error::invalid_value("CPI outer instruction index exceeds u16")
+                })?;
+
+                let remaining_instruction_cap = MAX_COMPACT_V2_CPI_INSTRUCTIONS
+                    .saturating_sub(total_instructions)
+                    .min(cursor.len() / 4);
+                let instruction_count = read_bounded_len_fast(
+                    cursor,
+                    remaining_instruction_cap,
+                    "CPI instruction count exceeds its safety or input bound",
+                )?;
+                total_instructions += instruction_count;
+                for _ in 0..instruction_count {
+                    let (program_id_index, accounts, data) =
+                        read_inner_instruction_fast(cursor, limits.total_message_accounts)?;
+                    let prog_u16 = u16::try_from(program_id_index).map_err(|_| {
+                        wincode::error::invalid_value("CPI program index exceeds u16")
+                    })?;
+                    on_inner(outer_u16, prog_u16, accounts, data);
+                }
+            }
+            Ok(())
+        }
+        other => Err(invalid_tag_encoding(other as usize)),
+    }
+}
+
+fn skip_token_balances_fast(
+    cursor: &mut &[u8],
+    maximum: usize,
+    registry_entries: u32,
+) -> ReadResult<()> {
+    let count = read_bounded_len_fast(
+        cursor,
+        maximum.min(cursor.len() / 6),
+        "token-balance count exceeds its semantic or input bound",
+    )?;
+    for _ in 0..count {
+        let account_index = read_leb128_u32_fast(cursor)?;
+        if (account_index as usize) >= maximum {
+            return Err(wincode::error::invalid_value(
+                "token-balance account index is outside resolved message accounts",
+            ));
+        }
+        skip_optional_pubkey_fast(cursor, registry_entries)?; // mint
+        skip_optional_pubkey_fast(cursor, registry_entries)?; // owner
+        skip_optional_pubkey_fast(cursor, registry_entries)?; // program
+        skip_leb128_u64_n(cursor, 1)?; // amount
+        read_u8_fast(cursor)?; // decimals
+    }
+    Ok(())
+}
+
+fn skip_rewards_fast(cursor: &mut &[u8], registry_entries: u32) -> ReadResult<()> {
+    let count = read_bounded_len_fast(
+        cursor,
+        MAX_LOG_TABLE_ITEMS.min(cursor.len() / 5),
+        "reward count exceeds its safety or input bound",
+    )?;
+    for _ in 0..count {
+        skip_compact_pubkey_fast(cursor, registry_entries)?;
+        skip_leb128_u64_n(cursor, 2)?; // lamports (i64 zigzag), post_balance (u64)
+        read_leb128_u32_fast(cursor)?; // reward_type (i32 zigzag)
+        match read_u8_fast(cursor)? {
+            0 => {}
+            1 => {
+                read_u8_fast(cursor)?;
+            }
+            other => return Err(invalid_tag_encoding(other as usize)),
+        }
+    }
+    Ok(())
+}
+
+fn visit_token_balance_mints(
+    cursor: &mut &[u8],
+    maximum: usize,
+    registry_entries: u32,
+    visit: &mut impl FnMut(u32, CompactPubkey),
+) -> ReadResult<()> {
+    let count = read_bounded_len_fast(
+        cursor,
+        maximum.min(cursor.len() / 6),
+        "token-balance count exceeds its semantic or input bound",
+    )?;
+    for _ in 0..count {
+        let account_index = read_leb128_u32_fast(cursor)?;
+        if (account_index as usize) >= maximum {
+            return Err(wincode::error::invalid_value(
+                "token-balance account index is outside resolved message accounts",
+            ));
+        }
+        let mint = read_optional_pubkey_fast(cursor, registry_entries)?;
+        skip_optional_pubkey_fast(cursor, registry_entries)?;
+        skip_optional_pubkey_fast(cursor, registry_entries)?;
+        skip_leb128_u64_n(cursor, 1)?;
+        read_u8_fast(cursor)?;
+        if let Some(mint) = mint {
+            visit(account_index, mint);
+        }
+    }
+    Ok(())
+}
+
+/// Bounds-checked fast log skipper that avoids the second pass + UTF-8 check
+/// over unused log strings when extracting non-log token metadata.
+fn skip_logs_fast(cursor: &mut &[u8], registry_entries: u32) -> ReadResult<()> {
+    match read_u8_fast(cursor)? {
+        0 => Ok(()),
+        1 => {
+            let mut references = LogReferences::default();
+            let event_count = read_bounded_len_fast(
+                cursor,
+                MAX_LOG_TABLE_ITEMS.min(cursor.len()),
+                "log event count exceeds its safety or input bound",
+            )?;
+            for _ in 0..event_count {
+                skip_log_event(cursor, registry_entries, &mut references)?;
+            }
+
+            let string_length_count = read_bounded_len_fast(
+                cursor,
+                MAX_LOG_TABLE_ITEMS.min(cursor.len()),
+                "log string-length count exceeds its safety or input bound",
+            )?;
+            let mut total_string_bytes = 0usize;
+            for _ in 0..string_length_count {
+                let length = read_leb128_u32_fast(cursor)? as usize;
+                total_string_bytes = total_string_bytes.checked_add(length).ok_or_else(|| {
+                    wincode::error::invalid_value("log string-table length overflow")
+                })?;
+            }
+            let string_bytes = read_bytes_bounded_fast(
+                cursor,
+                total_string_bytes,
+                "log string-table byte lane exceeds its declared lengths",
+            )?;
+            if string_bytes.len() != total_string_bytes {
+                return Err(wincode::error::invalid_value(
+                    "log string-table lengths do not cover its byte lane exactly",
+                ));
+            }
+
+            let data_array_count = read_bounded_len_fast(
+                cursor,
+                MAX_LOG_TABLE_ITEMS.min(cursor.len()),
+                "log data-array count exceeds its safety or input bound",
+            )?;
+            let mut total_chunks = 0usize;
+            for _ in 0..data_array_count {
+                let chunk_count = read_leb128_u32_fast(cursor)? as usize;
+                total_chunks = total_chunks.checked_add(chunk_count).ok_or_else(|| {
+                    wincode::error::invalid_value("log data-table chunk-count overflow")
+                })?;
+            }
+            if total_chunks > MAX_LOG_TABLE_ITEMS {
+                return Err(wincode::error::invalid_value(
+                    "log data-table chunk count exceeds its safety limit",
+                ));
+            }
+            let chunk_length_count = read_bounded_len_fast(
+                cursor,
+                MAX_LOG_TABLE_ITEMS.min(cursor.len()),
+                "log chunk-length count exceeds its safety or input bound",
+            )?;
+            if chunk_length_count != total_chunks {
+                return Err(wincode::error::invalid_value(
+                    "log data arrays do not cover the chunk-length lane exactly",
+                ));
+            }
+            let mut total_data_bytes = 0usize;
+            for _ in 0..chunk_length_count {
+                let length = read_leb128_u32_fast(cursor)? as usize;
+                total_data_bytes = total_data_bytes.checked_add(length).ok_or_else(|| {
+                    wincode::error::invalid_value("log data-table byte length overflow")
+                })?;
+            }
+            let data_bytes = read_bytes_bounded_fast(
+                cursor,
+                total_data_bytes,
+                "log data byte lane exceeds its declared chunk lengths",
+            )?;
+            if data_bytes.len() != total_data_bytes {
+                return Err(wincode::error::invalid_value(
+                    "log chunk lengths do not cover the data byte lane exactly",
+                ));
+            }
+            references.validate(string_length_count, data_array_count)
+        }
+        other => Err(invalid_tag_encoding(other as usize)),
+    }
 }
 
 fn require_split_plane_consumed(
@@ -1678,7 +2350,7 @@ fn skip_log_event(
     registry_entries: u32,
     references: &mut LogReferences,
 ) -> ReadResult<()> {
-    match get::<u32>(cursor)? {
+    match read_leb128_u32_fast(cursor)? {
         0 => validate_system_program_log(
             get::<SystemProgramLog>(cursor)?,
             registry_entries,
@@ -1686,45 +2358,45 @@ fn skip_log_event(
         )?,
         1 | 2 | 9..=13 | 38 | 39 | 43 => {}
         3 | 4 | 15 | 18 | 19 | 24..=27 | 40..=42 => {
-            get_pubkey(cursor, registry_entries)?;
+            skip_compact_pubkey_fast(cursor, registry_entries)?;
         }
         5 | 8 => skip_program_log(cursor, registry_entries, references)?,
-        6 | 28 | 36 | 37 | 44 | 45 => references.string(get::<u32>(cursor)?),
+        6 | 28 | 36 | 37 | 44 | 45 => references.string(read_leb128_u32_fast(cursor)?),
         29 | 32 | 33 => {
-            get::<u32>(cursor)?;
+            read_leb128_u32_fast(cursor)?;
         }
-        31 => references.data(get::<u32>(cursor)?),
+        31 => references.data(read_leb128_u32_fast(cursor)?),
         7 => {
-            get_pubkey(cursor, registry_entries)?;
+            skip_compact_pubkey_fast(cursor, registry_entries)?;
             skip_program_log(cursor, registry_entries, references)?;
         }
         14 => {
-            get_pubkey(cursor, registry_entries)?;
-            get::<u8>(cursor)?;
+            skip_compact_pubkey_fast(cursor, registry_entries)?;
+            read_u8_fast(cursor)?;
         }
         16 => {
-            get_pubkey(cursor, registry_entries)?;
-            get::<u32>(cursor)?;
-            get::<u32>(cursor)?;
+            skip_compact_pubkey_fast(cursor, registry_entries)?;
+            read_leb128_u32_fast(cursor)?;
+            read_leb128_u32_fast(cursor)?;
         }
         17 => {
-            get::<u32>(cursor)?;
-            get::<u32>(cursor)?;
+            read_leb128_u32_fast(cursor)?;
+            read_leb128_u32_fast(cursor)?;
         }
         20 | 21 => {
-            get_pubkey(cursor, registry_entries)?;
-            references.string(get::<u32>(cursor)?);
+            skip_compact_pubkey_fast(cursor, registry_entries)?;
+            references.string(read_leb128_u32_fast(cursor)?);
         }
         22 | 23 => {
-            get_pubkey(cursor, registry_entries)?;
-            get::<u32>(cursor)?;
+            skip_compact_pubkey_fast(cursor, registry_entries)?;
+            read_leb128_u32_fast(cursor)?;
         }
         30 => {
-            get_pubkey(cursor, registry_entries)?;
-            references.data(get::<u32>(cursor)?);
+            skip_compact_pubkey_fast(cursor, registry_entries)?;
+            references.data(read_leb128_u32_fast(cursor)?);
         }
         34 | 35 => {
-            get_optional_pubkey(cursor, registry_entries)?;
+            skip_optional_pubkey_fast(cursor, registry_entries)?;
         }
         other => return Err(invalid_tag_encoding(other as usize)),
     }
@@ -3134,5 +3806,60 @@ mod tests {
                 .project(&current, LIMITS)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn swar_skip_leb128_u64_matches_reference_decoder() {
+        let values: Vec<u64> = vec![
+            0,
+            1,
+            127,
+            128,
+            16_383,
+            16_384,
+            (1u64 << 28) - 1,
+            1u64 << 28,
+            (1u64 << 55) - 1,
+            (1u64 << 56) - 1, // 8 bytes
+            1u64 << 56,       // 9 bytes
+            (1u64 << 63) - 1, // 9 bytes
+            1u64 << 63,       // 10 bytes
+            u64::MAX,         // 10 bytes
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            42,
+            999_999_999_999,
+        ];
+        let mut buf = Vec::new();
+        for &v in &values {
+            let enc = wincode::config::serialize(&v, wincode_leb128_config()).unwrap();
+            buf.extend_from_slice(&enc);
+        }
+        // Also append padded historical LEB128 (0x81, 0x00 = 1) and trailing sentinel byte.
+        buf.extend_from_slice(&[0x81, 0x00, 0x80, 0x80, 0x00, 0xAB]);
+        let total = values.len() + 2;
+
+        for skip_n in 0..=total {
+            let mut fast = buf.as_slice();
+            let mut slow = buf.as_slice();
+            skip_leb128_u64_n(&mut fast, skip_n).unwrap();
+            for _ in 0..skip_n {
+                get::<u64>(&mut slow).unwrap();
+            }
+            assert_eq!(fast.len(), slow.len(), "mismatch at skip_n={skip_n}");
+            assert_eq!(fast, slow, "slice mismatch at skip_n={skip_n}");
+        }
+
+        // Verify overflow rejection on 10th byte > 1 and truncation rejection.
+        let mut overflow = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02].as_slice();
+        assert!(skip_leb128_u64_n(&mut overflow, 1).is_err());
+        let mut trunc = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80].as_slice();
+        assert!(skip_leb128_u64_n(&mut trunc, 1).is_err());
     }
 }

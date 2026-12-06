@@ -10,7 +10,7 @@ autobins = false
 description = "Archive V2 container: layout, indexes and generation manifest"
 
 [features]
-default = ["known-program-logs"]
+default = ["known-program-logs", "native-registry"]
 known-program-logs = [
     "blockzilla-program-logs/known-program-logs",
     "blockzilla-compact/known-program-logs",
@@ -18,6 +18,8 @@ known-program-logs = [
 ]
 # wire_rewrite gates test fixtures on this directly, so it must exist here too.
 known-drift = ["blockzilla-program-logs/known-drift"]
+native-registry = ["blockzilla-compact/native-registry"]
+portable-registry = ["blockzilla-compact/portable-registry"]
 
 [dependencies]
 blockzilla-primitives = { path = "../../blockzilla-primitives", version = "0.3.0" }
