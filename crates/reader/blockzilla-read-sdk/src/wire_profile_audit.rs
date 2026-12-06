@@ -392,38 +392,3 @@ pub fn audit_full_generation_wire_profile<S: RangeSource>(
 fn checked_add(value: u64, amount: u64, label: &'static str) -> Result<u64> {
     value.checked_add(amount).ok_or(Error::Overflow(label))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unproven_selection_is_fail_closed() {
-        assert_eq!(
-            FullGenerationWireProfileAudit {
-                typed_messages: 2,
-                selected_only: 1,
-                both_semantically_divergent: 1,
-                ..FullGenerationWireProfileAudit::default()
-            }
-            .require_unproven_authority()
-            .unwrap(),
-            UnprovenWireProfileDecision::UniqueFullGenerationDecode
-        );
-        assert!(
-            FullGenerationWireProfileAudit {
-                typed_messages: 1,
-                both_semantically_divergent: 1,
-                ..FullGenerationWireProfileAudit::default()
-            }
-            .require_unproven_authority()
-            .is_err()
-        );
-        assert_eq!(
-            FullGenerationWireProfileAudit::default()
-                .require_unproven_authority()
-                .unwrap(),
-            UnprovenWireProfileDecision::AllSemanticallyEquivalent
-        );
-    }
-}

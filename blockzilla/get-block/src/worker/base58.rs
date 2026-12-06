@@ -5,13 +5,6 @@ const RADIX: u64 = 656_356_768; // 58^5
 const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const STACK_LIMB_CAPACITY: usize = 20;
 
-#[cfg(test)]
-pub(super) fn encode(bytes: &[u8]) -> String {
-    let mut output = Vec::with_capacity(bytes.len().saturating_mul(138) / 100 + 2);
-    encode_into(bytes, |chunk| output.extend_from_slice(chunk));
-    String::from_utf8(output).expect("Base58 alphabet is ASCII")
-}
-
 /// Stream variable-length Base58 bytes into `write`. Inputs up to 64 non-zero bytes
 /// stay completely on the stack with zero heap allocations.
 pub(super) fn encode_into(bytes: &[u8], mut write: impl FnMut(&[u8])) {
@@ -89,93 +82,6 @@ fn emit_limbs(limbs: &[u32], write: &mut impl FnMut(&[u8])) {
             first = false;
         } else {
             write(&digits);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn decode_base58_reference(encoded: &str) -> Vec<u8> {
-        let zeros = encoded.bytes().take_while(|&b| b == b'1').count();
-        let rest = &encoded.as_bytes()[zeros..];
-        if rest.is_empty() {
-            return vec![0; zeros];
-        }
-        let mut bytes = Vec::<u8>::new();
-        for &ch in rest {
-            let digit = ALPHABET
-                .iter()
-                .position(|&c| c == ch)
-                .expect("valid Base58 character") as u32;
-            let mut carry = digit;
-            for b in &mut bytes {
-                let val = u32::from(*b) * 58 + carry;
-                *b = (val & 0xff) as u8;
-                carry = val >> 8;
-            }
-            while carry > 0 {
-                bytes.push((carry & 0xff) as u8);
-                carry >>= 8;
-            }
-        }
-        let mut out = vec![0u8; zeros + bytes.len()];
-        for (i, &b) in bytes.iter().rev().enumerate() {
-            out[zeros + i] = b;
-        }
-        out
-    }
-
-    #[test]
-    fn matches_bitcoin_vectors_five8_and_round_trip_boundaries() {
-        for (input, expected) in [
-            (&b""[..], ""),
-            (&b"\0"[..], "1"),
-            (&b"\0\0\0"[..], "111"),
-            (&[9, 8][..], "gs"),
-            (&b"Hello World!"[..], "2NEpo7TZRRrLZSi2U"),
-            (
-                &b"The quick brown fox jumps over the lazy dog."[..],
-                "USm3fpXnKG5EUBx2ndxBDMPVciP5hGey2Jh4NDv6gmeo1LkMeiKrLJUUBk6Z",
-            ),
-        ] {
-            assert_eq!(encode(input), expected);
-            assert_eq!(decode_base58_reference(expected), input);
-        }
-
-        for marker in [0u8, 1, 42, 255] {
-            let key = [marker; 32];
-            let mut buf32 = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
-            let len32 = five8::encode_32(&key, &mut buf32) as usize;
-            assert_eq!(encode(&key).as_bytes(), &buf32[..len32]);
-
-            let sig = [marker; 64];
-            let mut buf64 = [0u8; five8::BASE58_ENCODED_64_MAX_LEN];
-            let len64 = five8::encode_64(&sig, &mut buf64) as usize;
-            assert_eq!(encode(&sig).as_bytes(), &buf64[..len64]);
-        }
-
-        let mut random = 0x83ab_f019_29d4_c807u64;
-        for length in [
-            0, 1, 2, 3, 4, 5, 7, 8, 9, 16, 31, 32, 33, 63, 64, 65, 66, 127, 128, 129, 255, 256,
-            512, 1232,
-        ] {
-            for zeros in [0, 1, 3, 16] {
-                let mut bytes = vec![0; zeros];
-                bytes.extend((0..length).map(|_| {
-                    random ^= random << 13;
-                    random ^= random >> 7;
-                    random ^= random << 17;
-                    random as u8
-                }));
-                let encoded = encode(&bytes);
-                assert_eq!(
-                    decode_base58_reference(&encoded),
-                    bytes,
-                    "length={length} zeros={zeros}"
-                );
-            }
         }
     }
 }

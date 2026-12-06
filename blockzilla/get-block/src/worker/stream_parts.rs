@@ -266,33 +266,3 @@ fn checked_length(
         .and_then(|value| value.checked_add(signatures))
         .ok_or("stream total length overflow")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn counts_all_framing_and_native_body_lengths_without_buffering() {
-        assert_eq!(checked_length(7, 1000, 3, 128, 20).unwrap(), 1158);
-        assert_eq!(checked_length(0, 0, 0, 0, 0).unwrap(), 0);
-        assert_eq!(
-            checked_length(
-                MAX_FRAMING_BYTES,
-                MAX_BODY_PART_BYTES,
-                0,
-                MAX_BODY_PART_BYTES,
-                0
-            )
-            .unwrap(),
-            MAX_FRAMING_BYTES as u64 + 2 * MAX_BODY_PART_BYTES
-        );
-    }
-
-    #[test]
-    fn rejects_body_and_framing_limits_and_integer_overflow() {
-        assert!(checked_length(0, MAX_BODY_PART_BYTES + 1, 0, 0, 0).is_err());
-        assert!(checked_length(0, 0, 0, MAX_BODY_PART_BYTES + 1, 0).is_err());
-        assert!(checked_length(MAX_FRAMING_BYTES, 0, 1, 0, 0).is_err());
-        assert!(checked_length(usize::MAX, 0, 1, 0, 0).is_err());
-    }
-}

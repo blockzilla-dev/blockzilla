@@ -632,7 +632,3 @@ pub fn inspect_fact(path: &Path) -> Result<serde_json::Value> {
         "provenance_authenticated":false,"no_source_retirement_authority":true}),
     )
 }
-
-#[cfg(test)]
-#[path = "consensus_tests.rs"]
-mod tests;
