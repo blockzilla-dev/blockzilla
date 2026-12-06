@@ -4,17 +4,17 @@ use blockzilla_primitives::{
     PubkeyResolver, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
     VOTE_PROGRAM_ID, decode_pubkey_base58,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 use memmap2::MmapOptions;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 use ph::fmph;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", not(feature = "native-registry")))]
 use std::collections::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 use std::io::{Cursor, Seek, SeekFrom};
-#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[cfg(all(all(not(target_arch = "wasm32"), feature = "native-registry"), unix))]
 use std::os::unix::fs::FileExt as _;
-#[cfg(all(not(target_arch = "wasm32"), windows))]
+#[cfg(all(all(not(target_arch = "wasm32"), feature = "native-registry"), windows))]
 use std::os::windows::fs::FileExt as _;
 use std::{
     fs::File,
@@ -31,24 +31,24 @@ const REGISTRY_IO_BUFFER_SIZE: usize = 8 << 20;
 ///
 /// The epoch-900 tail is about 7.5 MB. This larger fixed guard keeps a remote
 /// object from causing an unbounded allocation before its MPHF is decoded.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 pub const MAX_RANGE_KEY_INDEX_MPHF_BYTES: u64 = 128 << 20;
 
 pub struct KeyIndex {
     /// Minimal perfect hash over all pubkeys
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     mphf: fmph::GOFunction,
 
     /// mphf_index -> 1-based id
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     values: Vec<u32>,
 
     /// mphf_index -> stable key tag, used to distinguish misses from arbitrary MPHF outputs.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     tags: Vec<u64>,
 
     /// Key -> 1-based id fallback for wasm builds, where the native MPHF dependency is unavailable.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", not(feature = "native-registry")))]
     ids: HashMap<[u8; 32], u32>,
 }
 
@@ -56,7 +56,7 @@ pub struct KeyIndex {
 /// file-backed. Only the compact [`fmph::GOFunction`] tail is decoded into
 /// owned memory; a member lookup performs one positioned read for its `u64`
 /// membership tag and one for its `u32` value.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 pub struct FileBackedKeyIndex {
     file: File,
     mphf: fmph::GOFunction,
@@ -69,7 +69,7 @@ pub struct FileBackedKeyIndex {
 ///
 /// The archive SDK can implement this trait over an authenticated HTTP range
 /// source without making `blockzilla-format` depend on one transport crate.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 pub trait KeyIndexRangeSource {
     /// Exact byte length of the bound `registry.mphf` object.
     fn object_len(&self) -> Result<u64>;
@@ -82,7 +82,7 @@ pub trait KeyIndexRangeSource {
 ///
 /// Only the compact MPHF tail is retained in memory. A member lookup reads one
 /// eight-byte tag and one four-byte registry ID from the source.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 pub struct RangeBackedKeyIndex<S> {
     source: S,
     mphf: fmph::GOFunction,
@@ -91,7 +91,7 @@ pub struct RangeBackedKeyIndex<S> {
     tags_offset: u64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 #[derive(Clone, Copy)]
 struct KeyIndexLayout {
     len: usize,
@@ -101,7 +101,7 @@ struct KeyIndexLayout {
     file_len: u64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct GoFunctionLayout {
     level_count: usize,
@@ -144,14 +144,14 @@ impl KeyIndex {
     ///
     /// All lookups are assumed to be members of the registry.
     pub fn build_from_slice(keys_in_file_order: &[[u8; 32]]) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
         {
             // MPHF build
             let mphf: fmph::GOFunction = keys_in_file_order.into();
             Self::from_mphf_and_keys(mphf, keys_in_file_order)
         }
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", not(feature = "native-registry")))]
         {
             let ids = keys_in_file_order
                 .iter()
@@ -168,20 +168,20 @@ impl KeyIndex {
     /// an 8-byte-per-key peak allocation and is intended for full-epoch
     /// registries that are already backed by immutable storage.
     pub fn build_from_slice_low_memory(keys_in_file_order: &[[u8; 32]]) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
         {
             let conf = fmph::GOBuildConf::with_ct(fmph::GOConf::default(), 0);
             let mphf = fmph::GOFunction::from_slice_with_conf(keys_in_file_order, conf);
             Self::from_mphf_and_keys(mphf, keys_in_file_order)
         }
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", not(feature = "native-registry")))]
         {
             Self::build_from_slice(keys_in_file_order)
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     fn from_mphf_and_keys(mphf: fmph::GOFunction, keys_in_file_order: &[[u8; 32]]) -> Self {
         let n = keys_in_file_order.len();
         let mut values = vec![0u32; n];
@@ -200,12 +200,12 @@ impl KeyIndex {
 
     #[inline]
     pub fn len(&self) -> usize {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
         {
             self.values.len()
         }
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", not(feature = "native-registry")))]
         {
             self.ids.len()
         }
@@ -216,7 +216,7 @@ impl KeyIndex {
         self.len() == 0
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     pub fn write(&self, path: &Path) -> Result<()> {
         let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
         let mut writer = BufWriter::with_capacity(REGISTRY_IO_BUFFER_SIZE, file);
@@ -239,14 +239,14 @@ impl KeyIndex {
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     pub fn load(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         Self::load_file(file, path)
     }
 
     /// Load and validate an index from one already pinned file descriptor.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     pub fn load_file(file: File, path: &Path) -> Result<Self> {
         let layout = key_index_layout(&file, path)?;
         let mphf = load_preflighted_go_function(&file, layout, path)?;
@@ -300,7 +300,7 @@ impl KeyIndex {
     /// Checked lookup. Returns None when `k` is not in the registry.
     #[inline(always)]
     pub fn lookup(&self, k: &[u8; 32]) -> Option<u32> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
         {
             let idx = self.mphf.get(k)? as usize;
             if self.tags.get(idx)? != &key_tag(k) {
@@ -310,7 +310,7 @@ impl KeyIndex {
             (id != 0 && id as usize <= self.values.len()).then_some(id)
         }
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", not(feature = "native-registry")))]
         {
             self.ids.get(k).copied()
         }
@@ -343,7 +343,7 @@ impl KeyIndex {
 
 /// Result of proving that every `registry.bin` row has its exact one-based ID
 /// in the retained `registry.mphf` generation.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegistryIndexMappingValidation {
     pub entries: u32,
@@ -351,7 +351,7 @@ pub struct RegistryIndexMappingValidation {
     pub registry_index_bytes: u64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 impl FileBackedKeyIndex {
     pub fn validate_registry_file_order(
         &self,
@@ -562,7 +562,7 @@ impl FileBackedKeyIndex {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 impl<S: KeyIndexRangeSource> RangeBackedKeyIndex<S> {
     /// Open and validate one immutable `registry.mphf` object.
     pub fn load(source: S) -> Result<Self> {
@@ -695,7 +695,7 @@ impl<S: KeyIndexRangeSource> RangeBackedKeyIndex<S> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 fn key_index_layout(file: &File, path: &Path) -> Result<KeyIndexLayout> {
     let file_len = file
         .metadata()
@@ -713,7 +713,7 @@ fn key_index_layout(file: &File, path: &Path) -> Result<KeyIndexLayout> {
     decode_key_index_layout(file_len, &header, &path.display().to_string())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 fn decode_key_index_layout(
     file_len: u64,
     header: &[u8],
@@ -773,7 +773,7 @@ fn decode_key_index_layout(
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 fn load_preflighted_go_function(
     file: &File,
     layout: KeyIndexLayout,
@@ -830,7 +830,7 @@ fn load_preflighted_go_function(
     Ok(mphf)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 /// Validates the exact default `ph` 0.11.0 `GOFunction` wire layout before its
 /// decoder sees any serialized allocation count or lookup geometry.
 fn preflight_go_function(
@@ -911,14 +911,14 @@ fn preflight_go_function(
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 struct TailReader<R> {
     input: R,
     remaining: u64,
     position: u64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 impl<R: Read> TailReader<R> {
     fn new(input: R, serialized_len: u64) -> Self {
         Self {
@@ -994,7 +994,7 @@ impl<R: Read> TailReader<R> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 fn vbyte_len(value: u64) -> usize {
     if value >= (1u64 << 56) {
         9
@@ -1004,12 +1004,12 @@ fn vbyte_len(value: u64) -> usize {
     }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), unix))]
+#[cfg(all(all(not(target_arch = "wasm32"), feature = "native-registry"), unix))]
 fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
     file.read_exact_at(buffer, offset)
 }
 
-#[cfg(all(not(target_arch = "wasm32"), windows))]
+#[cfg(all(all(not(target_arch = "wasm32"), feature = "native-registry"), windows))]
 fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> std::io::Result<()> {
     while !buffer.is_empty() {
         let read = file.seek_read(buffer, offset)?;
@@ -1024,7 +1024,10 @@ fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> std::io
     Ok(())
 }
 
-#[cfg(all(not(target_arch = "wasm32"), not(any(unix, windows))))]
+#[cfg(all(
+    all(not(target_arch = "wasm32"), feature = "native-registry"),
+    not(any(unix, windows))
+))]
 fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
     let mut cloned = file.try_clone()?;
     cloned.seek(SeekFrom::Start(offset))?;
@@ -1038,7 +1041,7 @@ impl PubkeyCompactor for KeyIndex {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 fn key_tag(key: &[u8; 32]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in key {
@@ -1148,18 +1151,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     #[derive(Clone)]
     struct MemoryRangeSource {
         bytes: Arc<Vec<u8>>,
         shorten_reads: bool,
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     impl MemoryRangeSource {
         fn exact(bytes: Vec<u8>) -> Self {
             Self {
@@ -1169,7 +1172,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     impl KeyIndexRangeSource for MemoryRangeSource {
         fn object_len(&self) -> Result<u64> {
             Ok(self.bytes.len() as u64)
@@ -1192,7 +1195,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     fn temporary_index_path(label: &str) -> std::path::PathBuf {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1204,7 +1207,7 @@ mod tests {
         ))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     fn assert_native_loaders_reject(path: &Path) {
         assert!(KeyIndex::load(path).is_err());
         assert!(FileBackedKeyIndex::load(path).is_err());
@@ -1224,7 +1227,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     fn key_index_round_trips_to_sidecar() {
         let first = [0u8; 32];
         let second = [1u8; 32];
@@ -1253,7 +1256,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     fn range_backed_key_index_reads_only_the_mphf_tail_and_lookup_rows() {
         let first = [4u8; 32];
         let second = [5u8; 32];
@@ -1276,7 +1279,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     fn range_backed_key_index_rejects_short_source_reads() {
         let path = temporary_index_path("range-short-read");
         KeyIndex::build(vec![[9u8; 32]]).write(&path).unwrap();
@@ -1291,7 +1294,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(not(target_arch = "wasm32"), unix))]
+    #[cfg(all(all(not(target_arch = "wasm32"), feature = "native-registry"), unix))]
     fn file_backed_loader_uses_the_supplied_retained_generation() {
         let first = [7u8; 32];
         let second = [8u8; 32];
@@ -1313,7 +1316,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     fn empty_key_index_round_trips_to_both_loaders() {
         let path = temporary_index_path("empty");
         KeyIndex::build(Vec::new()).write(&path).unwrap();
@@ -1329,7 +1332,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     fn loaders_reject_truncation_tail_corruption_and_trailing_bytes() {
         let keys = vec![[11u8; 32], [22u8; 32], [33u8; 32]];
         let index = KeyIndex::build(keys);
@@ -1397,7 +1400,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     fn invalid_value_ids_are_rejected_without_out_of_bounds_lookup() {
         let first = [41u8; 32];
         let keys = vec![first, [42u8; 32], [43u8; 32]];
@@ -1422,7 +1425,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     fn file_backed_lookup_reports_post_load_truncation() {
         let first = [51u8; 32];
         let index = KeyIndex::build(vec![first, [52u8; 32]]);
@@ -1443,7 +1446,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     fn low_memory_key_index_is_deterministic_and_format_compatible() {
         let keys = (0u64..10_000)
             .map(|value| {

@@ -9,6 +9,8 @@
 //! strict global ascending slot order.
 
 use std::{
+    cmp::Ordering as CmpOrdering,
+    collections::BinaryHeap,
     fmt,
     sync::{
         Arc, Condvar, Mutex,
@@ -388,11 +390,19 @@ fn build_plans(
     let mut segments = Vec::new();
     let mut s_start = 0usize;
     while s_start < subs.len() {
+        // Ramp up early segment sizes so ordered delivery starts immediately
+        // without waiting 10+ seconds on one 280 MiB head segment.
+        let target_seg_bytes = match segments.len() {
+            0..4 => segment_bytes.min(32 * 1024 * 1024),
+            4..8 => segment_bytes.min(64 * 1024 * 1024),
+            8..16 => segment_bytes.min(128 * 1024 * 1024),
+            _ => segment_bytes,
+        };
         let mut s_end = s_start;
         let mut seg_len = 0usize;
         while s_end < subs.len() {
             let next_len = seg_len + subs[s_end].len;
-            if s_end > s_start && next_len > segment_bytes {
+            if s_end > s_start && next_len > target_seg_bytes {
                 break;
             }
             seg_len = next_len;
@@ -465,7 +475,35 @@ impl CoordinatorState {
         if self.error.is_some() || self.completed_subs >= self.total_subs {
             return None;
         }
-        // 1. Claim any unclaimed segment first.
+        // 0. Prioritize hedging the exact segment blocking ordered delivery so
+        // head-of-line stalls never block ordered consumers or bloat RSS.
+        for (idx, seg) in self.segments.iter_mut().enumerate() {
+            if seg.claimed
+                && seg.next_sub <= ordered_frontier_sub
+                && ordered_frontier_sub < seg.sub_end
+                && seg.next_sub < seg.sub_end
+                && seg.hedges_on_current_sub < 6
+            {
+                let thresh = if seg.next_sub == seg.sub_start {
+                    550u64
+                } else {
+                    280u64
+                };
+                let elapsed_ms =
+                    now.saturating_duration_since(seg.last_progress).as_millis() as u64;
+                if elapsed_ms >= thresh {
+                    seg.owner_gen += 1;
+                    let stream_gen = seg.owner_gen;
+                    let flag = Arc::new(AtomicBool::new(false));
+                    seg.active_streams.push((stream_gen, Arc::clone(&flag)));
+                    seg.last_progress = now;
+                    seg.hedges_on_current_sub += 1;
+                    return Some((idx, seg.next_sub, seg.sub_end, stream_gen, flag, true));
+                }
+                break;
+            }
+        }
+        // 1. Claim any unclaimed segment next.
         while self.next_unclaimed < self.segments.len() {
             let idx = self.next_unclaimed;
             self.next_unclaimed += 1;
@@ -491,32 +529,6 @@ impl CoordinatorState {
                 seg.last_progress = now;
                 seg.hedges_on_current_sub = 0;
                 return Some((idx, seg.next_sub, seg.sub_end, stream_gen, flag, false));
-            }
-        }
-        // 2b. Prioritize hedging the exact segment blocking ordered delivery.
-        for (idx, seg) in self.segments.iter_mut().enumerate() {
-            if seg.next_sub <= ordered_frontier_sub
-                && ordered_frontier_sub < seg.sub_end
-                && seg.next_sub < seg.sub_end
-                && seg.hedges_on_current_sub < 6
-            {
-                let thresh = if seg.next_sub == seg.sub_start {
-                    900u64
-                } else {
-                    450u64
-                };
-                let elapsed_ms =
-                    now.saturating_duration_since(seg.last_progress).as_millis() as u64;
-                if elapsed_ms >= thresh {
-                    seg.owner_gen += 1;
-                    let stream_gen = seg.owner_gen;
-                    let flag = Arc::new(AtomicBool::new(false));
-                    seg.active_streams.push((stream_gen, Arc::clone(&flag)));
-                    seg.last_progress = now;
-                    seg.hedges_on_current_sub += 1;
-                    return Some((idx, seg.next_sub, seg.sub_end, stream_gen, flag, true));
-                }
-                break;
             }
         }
         // 3. Continuous work-stealing on the longest remaining segment.
@@ -608,6 +620,172 @@ impl CoordinatorState {
             }
         }
         None
+    }
+
+    /// Dedicated frontier hedge picker: checks ONLY the segment currently
+    /// blocking `ordered_frontier_sub` so slow early TCP connections are hedged
+    /// immediately even while all primary net workers are busy on later segments.
+    fn pick_frontier_hedge(
+        &mut self,
+        now: Instant,
+        ordered_frontier_sub: usize,
+    ) -> Option<(usize, usize, usize, u64, Arc<AtomicBool>, bool)> {
+        if self.error.is_some() || self.completed_subs >= self.total_subs {
+            return None;
+        }
+        for (idx, seg) in self.segments.iter_mut().enumerate() {
+            if seg.next_sub <= ordered_frontier_sub
+                && ordered_frontier_sub < seg.sub_end
+                && seg.next_sub < seg.sub_end
+            {
+                if !seg.claimed || seg.active_streams.is_empty() {
+                    seg.claimed = true;
+                    seg.owner_gen += 1;
+                    let stream_gen = seg.owner_gen;
+                    let flag = Arc::new(AtomicBool::new(false));
+                    seg.active_streams.push((stream_gen, Arc::clone(&flag)));
+                    seg.last_progress = now;
+                    seg.hedges_on_current_sub = 0;
+                    return Some((idx, seg.next_sub, seg.sub_end, stream_gen, flag, false));
+                }
+                if seg.hedges_on_current_sub < 8 {
+                    let thresh = if seg.next_sub == seg.sub_start {
+                        450u64
+                    } else {
+                        350u64
+                    };
+                    let elapsed_ms =
+                        now.saturating_duration_since(seg.last_progress).as_millis() as u64;
+                    if elapsed_ms >= thresh {
+                        seg.owner_gen += 1;
+                        let stream_gen = seg.owner_gen;
+                        let flag = Arc::new(AtomicBool::new(false));
+                        seg.active_streams.push((stream_gen, Arc::clone(&flag)));
+                        seg.last_progress = now;
+                        seg.hedges_on_current_sub += 1;
+                        return Some((idx, seg.next_sub, seg.sub_end, stream_gen, flag, true));
+                    }
+                }
+                break;
+            }
+        }
+        None
+    }
+}
+
+struct DecodeQueueItem {
+    sub_id: usize,
+    buf: Vec<u8>,
+}
+
+impl PartialEq for DecodeQueueItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.sub_id == other.sub_id
+    }
+}
+
+impl Eq for DecodeQueueItem {}
+
+impl PartialOrd for DecodeQueueItem {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DecodeQueueItem {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        // Reverse order so BinaryHeap pops the lowest sub_id first.
+        other.sub_id.cmp(&self.sub_id)
+    }
+}
+
+struct PriorityDecodeQueueInner {
+    heap: BinaryHeap<DecodeQueueItem>,
+    open_producers: usize,
+    closed: bool,
+}
+
+/// Bounded min-heap decode queue ordered by ascending `sub_id` so decode
+/// workers always prioritize chunks closest to the ordered consumer frontier.
+struct PriorityDecodeQueue {
+    inner: Mutex<PriorityDecodeQueueInner>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    cap: usize,
+}
+
+impl PriorityDecodeQueue {
+    fn new(cap: usize, open_producers: usize) -> Self {
+        Self {
+            inner: Mutex::new(PriorityDecodeQueueInner {
+                heap: BinaryHeap::with_capacity(cap.min(1024)),
+                open_producers,
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn push(
+        &self,
+        sub_id: usize,
+        buf: Vec<u8>,
+        frontier_sub: &AtomicUsize,
+        cancelled: &AtomicBool,
+    ) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        loop {
+            if g.closed || cancelled.load(Ordering::Acquire) {
+                return false;
+            }
+            let frontier = frontier_sub.load(Ordering::Relaxed);
+            let is_near_frontier = sub_id <= frontier.saturating_add(64);
+            let effective_cap = if is_near_frontier {
+                self.cap.saturating_add(128)
+            } else {
+                self.cap
+            };
+            if g.heap.len() < effective_cap {
+                g.heap.push(DecodeQueueItem { sub_id, buf });
+                self.not_empty.notify_one();
+                return true;
+            }
+            g = self.not_full.wait(g).unwrap();
+        }
+    }
+
+    fn pop(&self, cancelled: &AtomicBool) -> Option<(usize, Vec<u8>)> {
+        let mut g = self.inner.lock().unwrap();
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(item) = g.heap.pop() {
+                self.not_full.notify_one();
+                return Some((item.sub_id, item.buf));
+            }
+            if g.closed || g.open_producers == 0 {
+                return None;
+            }
+            g = self.not_empty.wait(g).unwrap();
+        }
+    }
+
+    fn finish_producer(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.open_producers = g.open_producers.saturating_sub(1);
+        if g.open_producers == 0 {
+            self.not_empty.notify_all();
+        }
+    }
+
+    fn close(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.closed = true;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
     }
 }
 
@@ -742,7 +920,7 @@ pub fn stream_epoch_firehose<T, FIndex, FProgress, FProject, FBlock>(
     mut on_index: FIndex,
     on_progress: FProgress,
     project_block: FProject,
-    mut on_block: FBlock,
+    on_block: FBlock,
 ) -> Result<FirehoseReport, SourceError>
 where
     T: Send,
@@ -752,6 +930,60 @@ where
         + Send
         + Sync,
     FBlock: FnMut(FirehoseProjectedBlock<T>) -> Result<(), SourceError>,
+{
+    stream_epoch_firehose_with_worker_state(
+        config,
+        |_http, _registry_entries, index| {
+            on_index(index);
+            Ok(())
+        },
+        on_progress,
+        |_worker_id, _setup| (),
+        |_state, _setup, borrowed| project_block(borrowed),
+        on_block,
+        |_http, _setup| Ok(()),
+    )
+}
+
+/// Stream a Compact V2 epoch over HTTPS with shared setup state (initialized
+/// with direct access to the pooled [`HttpRangeSource`] and `registry_entries`),
+/// reusable per-decode-worker scratch state `W`, ordered block delivery, and a
+/// post-stream `on_finish` hook on the same pooled [`HttpRangeSource`].
+#[allow(clippy::too_many_arguments)]
+pub fn stream_epoch_firehose_with_worker_state<
+    Setup,
+    W,
+    T,
+    FSetup,
+    FProgress,
+    FInitWorker,
+    FProject,
+    FBlock,
+    FFinish,
+>(
+    config: &FirehoseConfig,
+    mut on_setup: FSetup,
+    on_progress: FProgress,
+    init_worker: FInitWorker,
+    project_block: FProject,
+    mut on_block: FBlock,
+    mut on_finish: FFinish,
+) -> Result<FirehoseReport, SourceError>
+where
+    Setup: Send + Sync,
+    T: Send,
+    FSetup: FnMut(&HttpRangeSource, u32, &FirehoseIndexInfo) -> Result<Setup, SourceError>,
+    FProgress: Fn(&FirehoseProgress) + Send + Sync,
+    FInitWorker: Fn(usize, &Setup) -> W + Send + Sync,
+    FProject: Fn(
+            &mut W,
+            &Setup,
+            &FirehoseBorrowedBlock<'_>,
+        ) -> Result<FirehoseProjectedBlock<T>, SourceError>
+        + Send
+        + Sync,
+    FBlock: FnMut(FirehoseProjectedBlock<T>) -> Result<(), SourceError>,
+    FFinish: FnMut(&HttpRangeSource, &Setup) -> Result<(), SourceError>,
 {
     config.validate()?;
     let t0 = Instant::now();
@@ -836,9 +1068,10 @@ where
         compressed_bytes: total_compressed,
         elapsed: t0.elapsed(),
     };
-    on_index(&index_info);
+    let setup = on_setup(&http, registry_entries, &index_info)?;
 
     if selected_rows.is_empty() {
+        on_finish(&http, &setup)?;
         let total_elapsed = t0.elapsed();
         let io_final = http.stats();
         return Ok(FirehoseReport {
@@ -924,10 +1157,9 @@ where
         .max()
         .unwrap_or(config.sub_batch_bytes);
     let queue_cap = 512usize.min(total_subs.max(1));
-    let (decode_tx, decode_rx): (SyncSender<(usize, Vec<u8>)>, Receiver<(usize, Vec<u8>)>) =
-        sync_channel(queue_cap);
+    let frontier_hedgers = if active_net_workers >= 16 { 6usize } else { 0 };
+    let decode_queue = PriorityDecodeQueue::new(queue_cap, active_net_workers + frontier_hedgers);
     let (free_tx, free_rx): (SyncSender<Vec<u8>>, Receiver<Vec<u8>>) = sync_channel(queue_cap);
-    let decode_rx = Mutex::new(decode_rx);
     let free_rx = Mutex::new(free_rx);
 
     let stream_start = Instant::now();
@@ -936,10 +1168,13 @@ where
     let rows_ref = selected_rows;
     let subs_ref = &subs;
     let coord_ref = &coord;
+    let decode_queue_ref = &decode_queue;
     let ordered_ref = &ordered_slots;
     let http_ref = &http;
+    let setup_ref = &setup;
     let progress_interval = config.progress_interval;
     let on_progress_ref = &on_progress;
+    let init_worker_ref = &init_worker;
     let project_block_ref = &project_block;
 
     let run_result: Result<(Duration, Duration), SourceError> = thread::scope(|scope| {
@@ -993,10 +1228,9 @@ where
             })
         };
 
-        // 2. Decode and parallel projection worker pool.
+        // 2. Decode and parallel projection worker pool (min-heap priority by sub_id).
         let mut decode_handles = Vec::with_capacity(config.decode_workers);
         for w in 0..config.decode_workers {
-            let decode_rx = &decode_rx;
             let free_tx = free_tx.clone();
             let global_cancelled = &global_cancelled;
             let decoded_blocks = &decoded_blocks;
@@ -1009,14 +1243,10 @@ where
                         let mut decompressor = zstd::bulk::Decompressor::new()
                             .map_err(|e| SourceError::Protocol(format!("zstd decompressor: {e}")))?;
                         let mut decompressed: Vec<u8> = Vec::with_capacity(8 * 1024 * 1024);
-                        loop {
-                            let item = {
-                                let rx = decode_rx.lock().unwrap();
-                                rx.recv().ok()
-                            };
-                            let Some((sub_id, compressed_buf)) = item else {
-                                break;
-                            };
+                        let mut worker_state = init_worker_ref(w, setup_ref);
+                        while let Some((sub_id, compressed_buf)) =
+                            decode_queue_ref.pop(global_cancelled)
+                        {
                             if global_cancelled.load(Ordering::Acquire) {
                                 break;
                             }
@@ -1064,7 +1294,8 @@ where
                                     block,
                                     registry_entries,
                                 };
-                                let projected = project_block_ref(&borrowed)?;
+                                let projected =
+                                    project_block_ref(&mut worker_state, setup_ref, &borrowed)?;
                                 if projected.slot != row.slot {
                                     return Err(SourceError::Protocol(format!(
                                         "projected slot {} != index slot {}",
@@ -1094,18 +1325,23 @@ where
         }
         drop(free_tx);
 
-        // 3. Streaming HTTP range workers.
-        let mut net_handles = Vec::with_capacity(active_net_workers);
-        for w in 0..active_net_workers {
-            let decode_tx = decode_tx.clone();
+        // 3. Streaming HTTP range workers + dedicated frontier hedgers.
+        let mut net_handles = Vec::with_capacity(active_net_workers + frontier_hedgers);
+        for w in 0..(active_net_workers + frontier_hedgers) {
+            let is_frontier_hedger = w >= active_net_workers;
             let free_rx = &free_rx;
             let global_cancelled = &global_cancelled;
             let active_http_streams = &active_http_streams;
             let hedges_triggered = &hedges_triggered;
             let ordered_frontier_sub = &ordered_frontier_sub;
+            let thread_name = if is_frontier_hedger {
+                format!("firehose-hedge-{}", w - active_net_workers)
+            } else {
+                format!("firehose-net-{w}")
+            };
             net_handles.push(
                 thread::Builder::new()
-                    .name(format!("firehose-net-{w}"))
+                    .name(thread_name)
                     .spawn_scoped(scope, move || -> Result<(), String> {
                         loop {
                             if global_cancelled.load(Ordering::Acquire) {
@@ -1116,10 +1352,12 @@ where
                                 if c.error.is_some() || c.completed_subs >= c.total_subs {
                                     break;
                                 }
-                                c.pick_work(
-                                    Instant::now(),
-                                    ordered_frontier_sub.load(Ordering::Relaxed),
-                                )
+                                let frontier = ordered_frontier_sub.load(Ordering::Relaxed);
+                                if is_frontier_hedger {
+                                    c.pick_frontier_hedge(Instant::now(), frontier)
+                                } else {
+                                    c.pick_work(Instant::now(), frontier)
+                                }
                             };
                             let Some((
                                 seg_idx,
@@ -1130,7 +1368,11 @@ where
                                 is_hedge,
                             )) = work
                             else {
-                                thread::sleep(Duration::from_millis(15));
+                                thread::sleep(Duration::from_millis(if is_frontier_hedger {
+                                    40
+                                } else {
+                                    15
+                                }));
                                 continue;
                             };
                             if is_hedge {
@@ -1172,6 +1414,7 @@ where
                                         c.error = Some(err.to_string());
                                         c.cancel_all();
                                         global_cancelled.store(true, Ordering::Release);
+                                        decode_queue_ref.close();
                                         break;
                                     }
                                     continue;
@@ -1239,7 +1482,12 @@ where
                                 if !won {
                                     break;
                                 }
-                                if decode_tx.send((sub_id, buf)).is_err() {
+                                if !decode_queue_ref.push(
+                                    sub_id,
+                                    buf,
+                                    ordered_frontier_sub,
+                                    global_cancelled,
+                                ) {
                                     break;
                                 }
                                 if seg_done {
@@ -1255,12 +1503,12 @@ where
                             }
                             active_http_streams.fetch_sub(1, Ordering::Relaxed);
                         }
+                        decode_queue_ref.finish_producer();
                         Ok(())
                     })
                     .map_err(|e| SourceError::Protocol(format!("spawn net worker: {e}")))?,
             );
         }
-        drop(decode_tx);
 
         // 4. Strict global block-order consumer on current thread.
         let mut prev_slot: Option<u64> = None;
@@ -1285,6 +1533,7 @@ where
                     )));
                     global_cancelled.store(true, Ordering::Release);
                     coord_ref.lock().unwrap().cancel_all();
+                    decode_queue_ref.close();
                     break;
                 }
                 prev_slot = Some(b.slot);
@@ -1297,6 +1546,7 @@ where
                     consume_err = Some(err);
                     global_cancelled.store(true, Ordering::Release);
                     coord_ref.lock().unwrap().cancel_all();
+                    decode_queue_ref.close();
                     break;
                 }
             }
@@ -1315,6 +1565,7 @@ where
         let delivery_total_elapsed = t0.elapsed();
         let delivery_stream_elapsed = stream_start.elapsed();
         coord_ref.lock().unwrap().cancel_all();
+        decode_queue_ref.close();
         finished.store(true, Ordering::Release);
         let _ = progress_handle.join();
 
@@ -1367,6 +1618,7 @@ where
             final_txs, total_txs_expected
         )));
     }
+    on_finish(&http, &setup)?;
 
     let io_final = http.stats();
     let wire_bytes = io_final.returned_body_bytes;

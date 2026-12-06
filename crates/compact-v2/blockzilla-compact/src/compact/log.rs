@@ -258,6 +258,28 @@ impl DataTable {
             .collect::<Vec<_>>()
             .join(" ")
     }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let mut chunk_offset = 0usize;
+        for array in &self.arrays {
+            chunk_offset = chunk_offset
+                .checked_add(array.chunk_count as usize)
+                .ok_or("data_table_chunk_count_overflow")?;
+        }
+        if chunk_offset != self.chunk_lengths.len() {
+            return Err("data_table_chunk_count_mismatch");
+        }
+        let mut byte_offset = 0usize;
+        for &len in &self.chunk_lengths {
+            byte_offset = byte_offset
+                .checked_add(len as usize)
+                .ok_or("data_table_byte_length_overflow")?;
+        }
+        if byte_offset != self.bytes.len() {
+            return Err("data_table_byte_length_mismatch");
+        }
+        Ok(())
+    }
 }
 
 pub struct DataChunks<'a> {
@@ -1854,6 +1876,112 @@ pub fn render_logs<R: PubkeyResolver + ?Sized>(
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompactLogRenderError {
+    TooManyEvents { count: usize, limit: usize },
+    TableLimitExceeded { bytes: usize, limit: usize },
+    OutputLimitExceeded { bytes: usize, limit: usize },
+    InvalidTable(&'static str),
+    UnresolvedPubkey(CompactPubkey),
+    InvalidReference(&'static str),
+}
+
+impl std::fmt::Display for CompactLogRenderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooManyEvents { count, limit } => {
+                write!(f, "compact log stream has {count} events; limit is {limit}")
+            }
+            Self::TableLimitExceeded { bytes, limit } => {
+                write!(f, "compact log table has {bytes} bytes; limit is {limit}")
+            }
+            Self::OutputLimitExceeded { bytes, limit } => {
+                write!(f, "rendered logs require {bytes} bytes; limit is {limit}")
+            }
+            Self::InvalidTable(reason) | Self::InvalidReference(reason) => f.write_str(reason),
+            Self::UnresolvedPubkey(key) => write!(f, "unresolved compact log pubkey: {key:?}"),
+        }
+    }
+}
+
+impl std::error::Error for CompactLogRenderError {}
+
+/// Validate and render a [`CompactLogStream`] without panicking on corrupt tables, unresolved
+/// pubkeys, or out-of-range string/data references.
+pub fn try_render_logs<R: PubkeyResolver + ?Sized>(
+    cls: &CompactLogStream,
+    resolver: &R,
+    max_events: usize,
+    max_table_bytes: usize,
+    max_output_bytes: usize,
+) -> std::result::Result<Vec<String>, CompactLogRenderError> {
+    if cls.events.len() > max_events {
+        return Err(CompactLogRenderError::TooManyEvents {
+            count: cls.events.len(),
+            limit: max_events,
+        });
+    }
+    if cls.strings.bytes.len() > max_table_bytes {
+        return Err(CompactLogRenderError::TableLimitExceeded {
+            bytes: cls.strings.bytes.len(),
+            limit: max_table_bytes,
+        });
+    }
+    if cls.data.bytes.len() > max_table_bytes {
+        return Err(CompactLogRenderError::TableLimitExceeded {
+            bytes: cls.data.bytes.len(),
+            limit: max_table_bytes,
+        });
+    }
+    cls.strings
+        .validate()
+        .map_err(CompactLogRenderError::InvalidTable)?;
+    cls.data
+        .validate()
+        .map_err(CompactLogRenderError::InvalidTable)?;
+    cls.try_for_each_pubkey(|key| {
+        if key.resolve(resolver).is_none() {
+            Err(CompactLogRenderError::UnresolvedPubkey(key))
+        } else {
+            Ok(())
+        }
+    })?;
+    for ev in &cls.events {
+        match ev {
+            LogEvent::Return { data, .. } | LogEvent::Data { data }
+                if (*data as usize) >= cls.data.len() =>
+            {
+                return Err(CompactLogRenderError::InvalidReference(
+                    "log_data_id_out_of_bounds",
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let lines =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_logs(cls, resolver)))
+            .map_err(|_| {
+                CompactLogRenderError::InvalidReference("invalid_compact_log_reference")
+            })?;
+    let mut total_bytes = 0usize;
+    for line in &lines {
+        total_bytes = total_bytes.checked_add(line.len()).ok_or(
+            CompactLogRenderError::OutputLimitExceeded {
+                bytes: usize::MAX,
+                limit: max_output_bytes,
+            },
+        )?;
+        if total_bytes > max_output_bytes {
+            return Err(CompactLogRenderError::OutputLimitExceeded {
+                bytes: total_bytes,
+                limit: max_output_bytes,
+            });
+        }
+    }
+    Ok(lines)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2270,5 +2398,44 @@ mod tests {
             ]
         ));
         assert_eq!(render_logs(&logs, &store), lines);
+    }
+
+    #[test]
+    fn try_render_logs_validates_without_panicking() {
+        let pk = encode_pubkey_base58(&[9; 32]);
+        let index = key_index(&[pk.as_str(), CB_PK]);
+        let store = key_store(&[pk.as_str(), CB_PK]);
+        let lines = vec![
+            format!("Program {pk} invoke [1]"),
+            "Program log: hello".to_string(),
+            "Program data: AQID".to_string(),
+            format!("Program {pk} success"),
+        ];
+        let logs = parse_logs(&lines, &index);
+        let rendered = try_render_logs(&logs, &store, 64, 4096, 4096).expect("valid logs");
+        assert_eq!(rendered, lines);
+
+        let err_out = try_render_logs(&logs, &store, 64, 4096, 8).unwrap_err();
+        assert!(matches!(
+            err_out,
+            CompactLogRenderError::OutputLimitExceeded { .. }
+        ));
+
+        let empty_store = key_store(&[]);
+        let err_pk = try_render_logs(&logs, &empty_store, 64, 4096, 4096).unwrap_err();
+        assert!(matches!(err_pk, CompactLogRenderError::UnresolvedPubkey(_)));
+
+        let mut bad_data = parse_logs(&lines, &index);
+        bad_data.events.push(LogEvent::Data { data: u32::MAX });
+        let err_data = try_render_logs(&bad_data, &store, 64, 4096, 4096).unwrap_err();
+        assert!(matches!(
+            err_data,
+            CompactLogRenderError::InvalidReference(_)
+        ));
+
+        let mut bad_strings = logs;
+        bad_strings.strings.lengths = vec![9999];
+        let err_table = try_render_logs(&bad_strings, &store, 64, 4096, 4096).unwrap_err();
+        assert!(matches!(err_table, CompactLogRenderError::InvalidTable(_)));
     }
 }

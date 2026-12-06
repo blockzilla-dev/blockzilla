@@ -1,6 +1,6 @@
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 use gxhash::{HashMap as RegistryHashMap, HashMapExt};
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", not(feature = "native-registry")))]
 use std::collections::HashMap as RegistryHashMap;
 
 /// Blockhash registry for one epoch.

@@ -9,14 +9,19 @@ publish = ["crates-io"]
 autobins = false
 description = "Pubkey registry, MPHF key index and blockhash registry"
 
+[features]
+default = ["native-registry"]
+native-registry = ["dep:gxhash", "dep:ph"]
+portable-registry = []
+
 [dependencies]
 blockzilla-primitives = { path = "../../blockzilla-primitives", version = "0.3.0" }
 anyhow = "1.0.104"
 memmap2 = "0.9.11"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-gxhash = "3.5.0"
-ph = { version = "=0.11.0", default-features = false }
+gxhash = { version = "3.5.0", optional = true }
+ph = { version = "=0.11.0", default-features = false, optional = true }
 
 [lints]
 workspace = true

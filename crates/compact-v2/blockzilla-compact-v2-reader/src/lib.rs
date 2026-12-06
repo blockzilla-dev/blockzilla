@@ -18,6 +18,7 @@ mod error;
 mod finalized_block;
 #[cfg(feature = "http")]
 pub mod firehose;
+pub mod hot_block;
 #[cfg(feature = "http")]
 mod http;
 #[cfg(feature = "http")]
@@ -35,6 +36,7 @@ pub mod retained_poh;
 pub mod signed_message;
 mod source;
 pub mod source_decode;
+pub mod token_events;
 mod transaction_lookup;
 
 pub use account_references::CompactV2AccountReferences;
@@ -88,6 +90,7 @@ pub use message_projection::{
     CompactV2MessageProjectionError, CompactV2MessageProjectionResult, CompactV2MessageProjector,
     MAX_COMPACT_V2_MESSAGE_ACCOUNTS, ProjectedCompactV2AddressTableLookup,
     ProjectedCompactV2Instruction, ProjectedCompactV2Message, ProjectedCompactV2MessageVersion,
+    TokenMessageScan,
 };
 pub use message_schema::{
     COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_BYTES, COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE,
