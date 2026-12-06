@@ -10,7 +10,7 @@ autobins = false
 [dependencies]
 blockzilla-compact-v2-reader = { path = "../crates/compact-v2/blockzilla-compact-v2-reader", features = ["http"], version = "0.3.0" }
 five8 = "1.0.0"
-serde_json = "1.0.151"
+serde_json = "1.0.154"
 
 [[bin]]
 name = "token-dump"

@@ -8,17 +8,17 @@ publish = false
 description = "Bounded native Agave capture journal shared by Zillastream and Blockzilla"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 blockzilla-archive-v2 = { path = "../../crates/compact-v2/blockzilla-archive-v2", default-features = false }
 blockzilla-bank-stream-v2 = { path = "../../crates/blockzilla-bank-stream-v2" }
 crossbeam-channel = "0.5.15"
 five8 = "1.0.0"
-libc = "0.2.189"
-rusqlite = { version = "=0.40.2", features = ["bundled", "fallible_uint"] }
+libc = "0.2.191"
+rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.151", features = ["raw_value"] }
-sha2 = "0.11.0"
-zstd = "0.13.3"
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+sha2 = "0.11.3"
+zstd = "0.14.5"
 
 [dev-dependencies]
 tempfile = "3.27.0"

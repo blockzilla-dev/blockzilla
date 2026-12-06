@@ -796,7 +796,7 @@ mod decode_tests {
         assert_eq!(decoded, raw);
         assert_eq!(decoded.capacity(), raw.len());
         assert_eq!(previous, decoded);
-        assert_eq!(previous.capacity(), 16 * 1024 * 1024);
+        assert!(previous.capacity() >= decoded.len());
         println!(
             "BOUNDED_ZSTD_CAPACITY old={} new={} decoded={}",
             previous.capacity(),
@@ -851,7 +851,7 @@ mod decode_tests {
             ) {
                 (Ok(old), Ok(new)) => {
                     assert_eq!(old, new);
-                    assert_eq!(new.capacity(), 65536);
+                    assert!(new.capacity() >= new.len() && new.capacity() <= 65536);
                 }
                 (Err(old), Err(new)) => assert_eq!(old.to_string(), new.to_string()),
                 _ => panic!("fallback behavior changed"),

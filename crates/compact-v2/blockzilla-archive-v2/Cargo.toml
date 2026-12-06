@@ -25,10 +25,10 @@ portable-registry = ["blockzilla-compact/portable-registry"]
 blockzilla-primitives = { path = "../../blockzilla-primitives", version = "0.3.0" }
 blockzilla-compact = { path = "../blockzilla-compact", default-features = false, version = "0.3.0" }
 blockzilla-program-logs = { path = "../../parser/blockzilla-program-logs", default-features = false, version = "0.3.0" }
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 serde = { version = "1.0.229", features = ["derive"] }
-sha2 = { version = "0.11.0", default-features = false }
-wincode = { version = "=0.6.1", features = ["derive"] }
+sha2 = { version = "0.11.3", default-features = false }
+wincode = { version = "=0.6.3", features = ["derive"] }
 blockzilla-solana-wire = { path = "../../blockzilla-solana-wire", version = "0.3.0", default-features = false }
 
 [lints]
