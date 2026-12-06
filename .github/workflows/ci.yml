@@ -48,7 +48,6 @@ jobs:
   rust:
     runs-on: ubuntu-latest
     env:
-      RUSTFLAGS: -C target-cpu=native
       RUSTUP_TOOLCHAIN: 1.98.1
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -78,7 +77,6 @@ jobs:
     if: needs.changes.outputs.stream == 'true'
     runs-on: ubuntu-latest
     env:
-      RUSTFLAGS: -C target-cpu=native
       RUSTUP_TOOLCHAIN: 1.98.1
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/stream
       CARGO_INCREMENTAL: 0
