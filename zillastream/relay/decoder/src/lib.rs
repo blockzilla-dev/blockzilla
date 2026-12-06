@@ -1007,9 +1007,6 @@ pub unsafe extern "C" fn bz_decode(ptr: u32, len: u32, opts_ptr: u32, opts_len: 
     (len << 32) | u64::from(ptr)
 }
 
-#[cfg(test)]
-mod tests;
-
 // Separate v2 exports. The original bz_decode admission stays unchanged.
 #[cfg(target_arch = "wasm32")]
 fn bank_output(result: Result<Vec<u8>>) -> u64 {

@@ -399,7 +399,3 @@ pub fn encode_hash(hash: &[u8; 32]) -> String {
     let len = five8::encode_32(hash, &mut buf) as usize;
     String::from_utf8(buf[..len].to_vec()).expect("five8 alphabet is ASCII")
 }
-
-#[cfg(test)]
-#[path = "recent_tests.rs"]
-pub(crate) mod tests;

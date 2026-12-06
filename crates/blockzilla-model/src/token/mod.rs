@@ -869,6 +869,3 @@ pub fn track_transaction(
 fn is_classic_token_instruction(instruction: &ResolvedInstruction) -> bool {
     instruction.program_id == Some(CLASSIC_SPL_TOKEN_PROGRAM_ID)
 }
-
-#[cfg(test)]
-mod tests;

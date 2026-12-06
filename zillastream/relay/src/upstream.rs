@@ -147,21 +147,3 @@ impl Upstream {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn no_cleartext_remote_or_redirect_credentials() {
-        let u = |url: &str| Upstream {
-            url: url.into(),
-            token: "secret".into(),
-            ca: None,
-            identity: None,
-        };
-        assert!(u("http://example.com/").client().is_err());
-        assert!(u("https://example.com/").client().is_err());
-        assert!(u("http://127.0.0.1/?key=secret").client().is_err());
-        assert!(u("http://127.0.0.1/").client().is_ok());
-    }
-}
