@@ -39,6 +39,8 @@ const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 const PAYLOAD_SHA256: &str = "x-amz-content-sha256";
 const OBJECT_SHA256: &str = "x-amz-meta-blockzilla-sha256";
 const MAX_SMALL_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+/// Epoch-boundary chunks (slot 0 staking rewards) can produce compressed `chunk.counts.zst` > 32 MiB.
+const MAX_CHUNK_COUNTS_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 const ATTEMPTS: u32 = 4;
 
 #[derive(Clone, Debug)]
@@ -744,7 +746,7 @@ impl ChunkSource for R2ChunkSource {
 
     fn load_counts(&self, manifest: &ChunkManifestV1) -> Result<Vec<u8>> {
         let key = self.key(manifest, CHUNK_COUNTS_FILE);
-        self.client.get_bytes(&key, MAX_SMALL_RESPONSE_BYTES)
+        self.client.get_bytes(&key, MAX_CHUNK_COUNTS_RESPONSE_BYTES)
     }
 
     fn open_bundles(&self, manifest: &ChunkManifestV1) -> Result<Box<dyn Read + Send>> {
