@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use blockzilla_account_bridge_protocol::{
     ArchiveBlockEnvelope, ArchiveBlockPayloadV1, BridgeErrorCode,
-    MAX_ARCHIVE_PAYLOAD_UNCOMPRESSED_BYTES, MAX_SLOT_STATES_RANGE, SlotStateCode,
+    MAX_ARCHIVE_PAYLOAD_UNCOMPRESSED_BYTES, MAX_SLOT_STATES_RANGE, SlotInspection, SlotStateCode,
 };
 use blockzilla_account_client::{AccountClient, ClientOptions, Error as BridgeClientError, SourceIdentity};
 use blockzilla_finalized_chunks::{
@@ -451,23 +451,14 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
             )?;
             let gap_start = slot_cursor;
             let gap_end = resume_slot - 1;
-            let mut recovery_cfg = config.gap_recovery.clone();
-            if recovery_cfg.admin_ledger_dir.is_none() {
-                recovery_cfg.admin_ledger_dir =
-                    config.purge.as_ref().map(|p| p.ledger_dir.clone());
-            }
-            let handle = tokio::spawn(recover_restart_gap(
+            spawn_restart_gap_recovery(
                 gap_start,
                 gap_end,
-                config.output_dir.clone(),
-                config.chunk_slots,
-                config.zstd_level,
-                r2_settings.clone(),
-                catalog_writer.clone(),
-                config.evict_local_payloads,
-                recovery_cfg,
-            ));
-            recovery_tasks.push(handle);
+                &config,
+                &r2_settings,
+                &catalog_writer,
+                &mut recovery_tasks,
+            );
             summary.gap_recovery_triggered = true;
             next_slot = Some(resume_slot);
             resume_slot
@@ -552,7 +543,8 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
             Ok(sealed) => sealed,
             Err(err) => {
                 // In continuous mode, check whether Agave restarted mid-chunk (new
-                // instance_id or jumped lowest_slot) before treating the error as fatal.
+                // instance_id or jumped lowest_slot) or hit an internal Blockstore
+                // hole before treating the error as fatal.
                 if !config.once
                     && let Ok(rechecked) = query_status_with_reload(
                         &config,
@@ -562,16 +554,51 @@ async fn run_drain_inner(config: DrainConfig) -> Result<DrainSummary> {
                         &mut client,
                     )
                     .await
-                    && (rechecked.lowest_slot > current_slot
+                {
+                    if rechecked.lowest_slot > current_slot
                         || (config.snapshot_safety_margin > 0
                             && rechecked.lowest_slot > 0
-                            && rechecked.lowest_slot == current_slot))
-                {
-                    eprintln!(
-                        "WARN: validator jumped to lowest_slot={} mid-chunk ({current_slot}..={end_slot}): {err:#}; handing off to parallel gap recovery",
-                        rechecked.lowest_slot
-                    );
-                    continue;
+                            && rechecked.lowest_slot == current_slot)
+                    {
+                        eprintln!(
+                            "WARN: validator jumped to lowest_slot={} mid-chunk ({current_slot}..={end_slot}): {err:#}; handing off to parallel gap recovery",
+                            rechecked.lowest_slot
+                        );
+                        continue;
+                    }
+                    if is_blockstore_gap_error(&err) && rechecked.max_root > end_slot {
+                        if let Some(next_rooted) = find_next_rooted_slot_after_hole(
+                            &client,
+                            end_slot + 1,
+                            rechecked.max_root,
+                            config.chunk_slots,
+                        )
+                        .await?
+                        {
+                            let resume_slot = initial_canonical_start_slot(
+                                next_rooted,
+                                config.chunk_slots,
+                                config.snapshot_safety_margin,
+                            )?;
+                            if resume_slot > end_slot && resume_slot <= rechecked.max_root {
+                                let gap_end = resume_slot - 1;
+                                eprintln!(
+                                    "WARN: internal Blockstore gap detected in chunk {current_slot}..={end_slot} (next rooted slot={next_rooted}, resuming at {resume_slot}): {err:#}; handing off {current_slot}..={gap_end} to parallel gap recovery"
+                                );
+                                spawn_restart_gap_recovery(
+                                    current_slot,
+                                    gap_end,
+                                    &config,
+                                    &r2_settings,
+                                    &catalog_writer,
+                                    &mut recovery_tasks,
+                                );
+                                summary.gap_recovery_triggered = true;
+                                next_slot = Some(resume_slot);
+                                continue;
+                            }
+                        }
+                    }
                 }
                 return Err(err)
                     .with_context(|| format!("seal finalized chunk {current_slot}..={end_slot}"));
@@ -778,7 +805,7 @@ pub(crate) fn initial_canonical_start_slot(
 
 /// Discover closed epochs under `output_dir` that have a persisted
 /// `successor.json` anchor and have NOT yet written a `graduated.json` marker.
-fn pending_graduation_epochs(output_dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+pub(crate) fn pending_graduation_epochs(output_dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
     if !output_dir.is_dir() {
         return Ok(Vec::new());
     }
@@ -799,12 +826,28 @@ fn pending_graduation_epochs(output_dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
         };
         let successor_path = path.join(SUCCESSOR_FILE);
         let graduated_path = path.join(GRADUATED_MARKER_FILE);
-        if successor_path.is_file() && !graduated_path.is_file() {
+        if successor_path.is_file()
+            && !graduated_path.is_file()
+            && !epoch_has_gap_failure_receipt(&path)
+        {
             pending.push((epoch, successor_path));
         }
     }
     pending.sort_by_key(|(epoch, _)| *epoch);
     Ok(pending)
+}
+
+pub(crate) fn epoch_has_gap_failure_receipt(epoch_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(epoch_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        name.starts_with("gap-") && name.ends_with(".failed.json") && entry.path().is_file()
+    })
 }
 
 fn schedule_pending_graduations(
@@ -1269,6 +1312,75 @@ fn highest_local_chunk_end(root: &Path) -> Result<Option<u64>> {
     Ok(highest)
 }
 
+fn spawn_restart_gap_recovery(
+    gap_start: u64,
+    gap_end: u64,
+    config: &DrainConfig,
+    r2_settings: &Option<R2Settings>,
+    catalog_writer: &Option<Arc<Mutex<ChunkCatalogWriter>>>,
+    recovery_tasks: &mut Vec<JoinHandle<GapRecoveryOutcome>>,
+) {
+    let mut recovery_cfg = config.gap_recovery.clone();
+    if recovery_cfg.admin_ledger_dir.is_none() {
+        recovery_cfg.admin_ledger_dir = config.purge.as_ref().map(|p| p.ledger_dir.clone());
+    }
+    let handle = tokio::spawn(recover_restart_gap(
+        gap_start,
+        gap_end,
+        config.output_dir.clone(),
+        config.chunk_slots,
+        config.zstd_level,
+        r2_settings.clone(),
+        catalog_writer.clone(),
+        config.evict_local_payloads,
+        recovery_cfg,
+    ));
+    recovery_tasks.push(handle);
+}
+
+pub(crate) fn is_blockstore_gap_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(BridgeClientError::Remote(remote)) = cause.downcast_ref::<BridgeClientError>() {
+            if remote.code == BridgeErrorCode::BlockUnavailable {
+                return true;
+            }
+        }
+        let text = cause.to_string();
+        text.contains("was already pruned from validator Blockstore")
+            || text.contains("is rooted but incomplete in validator Blockstore")
+    })
+}
+
+async fn find_next_rooted_slot_after_hole(
+    client: &AccountClient,
+    search_start: u64,
+    max_root: u64,
+    chunk_slots: u64,
+) -> Result<Option<u64>> {
+    let step = chunk_slots.clamp(1, MAX_SLOT_STATES_RANGE);
+    let mut cursor = search_start;
+    while cursor <= max_root {
+        let window_end = cursor.saturating_add(step - 1).min(max_root);
+        let slot_states = retry_bridge_read(
+            &format!("scan_slot_states({cursor}..={window_end})"),
+            || client.get_slot_states(cursor, window_end),
+        )
+        .await?;
+        if let Some(offset) = slot_states
+            .states
+            .iter()
+            .position(|state| *state == SlotStateCode::RootedFull)
+        {
+            return Ok(Some(cursor + offset as u64));
+        }
+        if window_end == u64::MAX {
+            break;
+        }
+        cursor = window_end + 1;
+    }
+    Ok(None)
+}
+
 const BRIDGE_READ_MAX_RETRIES: usize = 5;
 const BRIDGE_READ_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 
@@ -1383,7 +1495,7 @@ async fn seal_chunk_from_bridge(
                         client.inspect_slot(carrier, true)
                     })
                     .await?;
-                let carrier_markers = decode_optional_markers(&carrier_info.markers_base64)?;
+                let carrier_markers = carrier_markers_for_inspection(&carrier_info)?;
                 let chain = if check::hole_uses_parent_chain(slot, carrier_markers.as_deref())? {
                     retry_bridge_read(&format!("inspect hole slot {slot}"), || {
                         client.inspect_slot(slot, false)
@@ -1412,7 +1524,7 @@ async fn seal_chunk_from_bridge(
                         client.inspect_slot(carrier, true)
                     })
                     .await?;
-                let carrier_markers = decode_optional_markers(&carrier_info.markers_base64)?;
+                let carrier_markers = carrier_markers_for_inspection(&carrier_info)?;
                 check::classify_abandoned_fork(slot, chain, carrier_markers.as_deref())?;
                 builder.add_abandoned_fork(slot)?;
             }
@@ -1465,6 +1577,17 @@ fn decode_archive_envelope(
         "decoded payload slot/parent disagrees with envelope for slot {expected_slot}"
     );
     Ok(payload)
+}
+
+fn carrier_markers_for_inspection(info: &SlotInspection) -> Result<Option<Vec<Vec<u8>>>> {
+    match info.state {
+        SlotStateCode::RootedFull => decode_optional_markers(&info.markers_base64),
+        // Match ledger-archive/src/ledger.rs:680-684: a rooted-but-incomplete
+        // carrier has no readable footer proof, whereas absent/non-root/pruned
+        // carriers return None so parent-chain jumps decide skip vs fork.
+        SlotStateCode::RootedIncomplete => Ok(Some(Vec::new())),
+        SlotStateCode::Absent | SlotStateCode::NonRoot | SlotStateCode::Pruned => Ok(None),
+    }
 }
 
 fn decode_optional_markers(encoded: &Option<Vec<String>>) -> Result<Option<Vec<Vec<u8>>>> {

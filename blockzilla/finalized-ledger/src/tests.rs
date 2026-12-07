@@ -1042,6 +1042,7 @@ async fn restart_gap_drains_live_immediately_and_wait_for_car_writes_receipt_and
             fallback_rpc_timeout: Duration::from_secs(5),
             max_local_recovery_slots: crate::recovery::DEFAULT_MAX_LOCAL_RECOVERY_SLOTS,
             max_rpc_fallback_slots: crate::recovery::DEFAULT_MAX_RPC_FALLBACK_SLOTS,
+            shred_archive_dir: None,
             telegram: TelegramConfig {
                 bot_token: secret_token.into(),
                 chat_id: "-100999".into(),
@@ -1296,6 +1297,7 @@ async fn restart_gap_rpc_fallback_seals_degraded_chunk_blocks_compaction_and_ale
             fallback_rpc_timeout: Duration::from_secs(5),
             max_local_recovery_slots: crate::recovery::DEFAULT_MAX_LOCAL_RECOVERY_SLOTS,
             max_rpc_fallback_slots: crate::recovery::DEFAULT_MAX_RPC_FALLBACK_SLOTS,
+            shred_archive_dir: None,
             telegram: TelegramConfig {
                 bot_token: "123:TESTTOKEN".into(),
                 chat_id: "-100123".into(),
@@ -1404,6 +1406,7 @@ async fn restart_gap_rpc_fallback_seals_degraded_chunk_blocks_compaction_and_ale
     bridge_stop.store(true, Ordering::Relaxed);
     bridge_handle.join().unwrap();
 }
+
 
 #[tokio::test]
 async fn catchup_stall_alerts_telegram_and_sends_recovery_when_max_root_advances() {
@@ -1576,6 +1579,7 @@ async fn catchup_stall_alerts_telegram_and_sends_recovery_when_max_root_advances
     bridge_stop.store(true, Ordering::Relaxed);
     bridge_handle.join().unwrap();
 }
+
 
 #[tokio::test]
 async fn mid_run_validator_restart_reloads_source_and_triggers_parallel_gap_recovery() {
@@ -1813,6 +1817,7 @@ async fn mid_run_validator_restart_reloads_source_and_triggers_parallel_gap_reco
     bridge_handle.join().unwrap();
 }
 
+
 #[tokio::test]
 async fn fatal_drain_error_sends_telegram_alert_before_exiting() {
     let root = tempfile::tempdir().unwrap();
@@ -2049,6 +2054,7 @@ async fn startup_crash_recovery_sweeps_stale_temps_and_publishes_unregistered_lo
     bridge_handle.join().unwrap();
 }
 
+
 #[tokio::test]
 async fn low_disk_space_guard_refuses_sealing_and_alerts_telegram() {
     let root = tempfile::Builder::new()
@@ -2105,6 +2111,7 @@ async fn low_disk_space_guard_refuses_sealing_and_alerts_telegram() {
     bridge_stop.store(true, Ordering::Relaxed);
     bridge_handle.join().unwrap();
 }
+
 
 #[test]
 fn r2_put_bytes_delete_prefix_and_catalog_admission_verification() {
@@ -2488,6 +2495,7 @@ async fn auto_graduate_retries_after_handoff_failure_and_persists_graduated_mark
     bridge_handle.join().unwrap();
 }
 
+
 #[tokio::test]
 async fn drain_retries_transient_budget_exceeded_per_slot() {
     use blockzilla_account_bridge_protocol::BridgeErrorCode;
@@ -2853,4 +2861,284 @@ async fn canary_auto_graduation_preserves_live_chunk_catalog_when_no_cleanup_or_
 
     bridge_stop.store(true, Ordering::Relaxed);
     bridge_handle.join().unwrap();
+}
+
+
+#[test]
+fn is_blockstore_gap_error_matches_unavailable_pruned_and_incomplete() {
+    use blockzilla_account_bridge_protocol::{BridgeError, BridgeErrorCode};
+    use blockzilla_account_client::Error as BridgeClientError;
+
+    let unavail: anyhow::Error = anyhow::Error::new(BridgeClientError::Remote(BridgeError::new(
+        BridgeErrorCode::BlockUnavailable,
+        "requested parent blockhash is unavailable",
+    )))
+    .context("inspect non-root slot 477044994");
+    assert!(crate::drain::is_blockstore_gap_error(&unavail));
+
+    let pruned = anyhow::anyhow!("slot 100 was already pruned from validator Blockstore before sealing");
+    assert!(crate::drain::is_blockstore_gap_error(&pruned));
+
+    let incomplete = anyhow::anyhow!("slot 100 is rooted but incomplete in validator Blockstore");
+    assert!(crate::drain::is_blockstore_gap_error(&incomplete));
+
+    let budget: anyhow::Error = anyhow::Error::new(BridgeClientError::Remote(BridgeError::new(
+        BridgeErrorCode::BudgetExceeded,
+        "native block read budget exceeded",
+    )));
+    assert!(!crate::drain::is_blockstore_gap_error(&budget));
+
+    let unrelated = anyhow::anyhow!("connection refused");
+    assert!(!crate::drain::is_blockstore_gap_error(&unrelated));
+}
+
+#[tokio::test]
+async fn drain_seals_abandoned_fork_and_hole_when_carrier_is_absent_or_non_root_with_empty_markers() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge_sock = dir.path().join("accounts.sock");
+    let output_dir = dir.path().join("chunks");
+
+    let s0 = SLOTS_PER_EPOCH + 100;
+    let s1 = s0 + 1;
+    let _s2 = s0 + 2;
+    let s3 = s0 + 3;
+    let parent_bh = [0x10; 32];
+    let bh0 = [0x21; 32];
+    let bh3 = [0x22; 32];
+    let envelopes: HashMap<u64, ArchiveBlockEnvelope> = HashMap::from([
+        (s0, make_envelope(s0, s0 - 1, bh0, parent_bh, [0x31; 64], parent_bh)),
+        (s3, make_envelope(s3, s0, bh3, bh0, [0x32; 64], bh0)),
+    ]);
+
+    let listener = UnixListener::bind(&bridge_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop.clone();
+    let handle = thread::spawn(move || {
+        while !stop_clone.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let req = read_request(&mut stream).unwrap();
+                    let data = match &req.operation {
+                        Operation::GetLedgerStatus => ResponseData::GetLedgerStatus {
+                            status: LedgerStatus {
+                                lowest_slot: s0,
+                                lowest_cleanup_slot: s0 - 10,
+                                max_root: s3 + 8,
+                                highest_slot: Some(s3 + 8),
+                            },
+                        },
+                        Operation::GetSlotStates {
+                            start_slot,
+                            end_slot,
+                        } => {
+                            let states = (*start_slot..=*end_slot)
+                                .map(|slot| {
+                                    if slot == s0 || slot == s3 {
+                                        SlotStateCode::RootedFull
+                                    } else if slot == s1 {
+                                        // Non-root fork slot whose carrier (s1 + 8) is absent (skipped),
+                                        // matching mainnet slot 477547275 -> carrier 477547283!
+                                        SlotStateCode::NonRoot
+                                    } else {
+                                        SlotStateCode::Absent
+                                    }
+                                })
+                                .collect();
+                            ResponseData::GetSlotStates {
+                                states: SlotStates {
+                                    start_slot: *start_slot,
+                                    end_slot: *end_slot,
+                                    states,
+                                },
+                            }
+                        }
+                        Operation::InspectSlot {
+                            slot,
+                            include_markers,
+                        } => {
+                            if *include_markers {
+                                // Simulate buggy Agave InspectSlot returning Some(vec![]) on Absent/NonRoot carrier!
+                                ResponseData::InspectSlot {
+                                    inspection: SlotInspection {
+                                        slot: *slot,
+                                        state: if *slot == s1 + 8 {
+                                            SlotStateCode::Absent
+                                        } else {
+                                            SlotStateCode::NonRoot
+                                        },
+                                        parent_slot: None,
+                                        blockhash: None,
+                                        chain_relation: None,
+                                        markers_base64: Some(vec![]),
+                                    },
+                                }
+                            } else {
+                                ResponseData::InspectSlot {
+                                    inspection: SlotInspection {
+                                        slot: *slot,
+                                        state: if *slot == s1 {
+                                            SlotStateCode::NonRoot
+                                        } else {
+                                            SlotStateCode::Absent
+                                        },
+                                        parent_slot: None,
+                                        blockhash: None,
+                                        chain_relation: Some(SlotChainRelation::JumpsOver {
+                                            next_root: s3,
+                                        }),
+                                        markers_base64: None,
+                                    },
+                                }
+                            }
+                        }
+                        Operation::GetArchiveBlock { slot, .. } => ResponseData::GetArchiveBlock {
+                            block: envelopes.get(slot).cloned().expect("block envelope"),
+                        },
+                        other => panic!("unexpected op {other:?}"),
+                    };
+                    let resp = Response::ok(&req, source_identity(), data);
+                    write_response(&mut stream, &resp).unwrap();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let summary = run_drain(DrainConfig {
+        native_socket: bridge_sock,
+        source: source_identity(),
+        source_json_path: None,
+        client_timeout: Duration::from_secs(5),
+        output_dir: output_dir.clone(),
+        chunk_slots: 4,
+        zstd_level: 1,
+        start_slot: Some(s0),
+        once: true,
+        poll_interval: Duration::from_millis(20),
+        r2: None,
+        catalog: None,
+        evict_local_payloads: false,
+        purge: None,
+        gap_recovery: GapRecoveryConfig::default(),
+        stall_alert_after: None,
+        stall_repeat_interval: Duration::from_secs(60),
+        min_free_disk_gib: 0,
+        slot_pace: Duration::ZERO,
+        snapshot_safety_margin: 0,
+        auto_graduate: None,
+        shutdown: None,
+    })
+    .await
+    .expect("drain should fall back to parent jump when carrier is absent/non-root");
+
+    assert_eq!(summary.chunks_sealed, 1);
+    assert_eq!(summary.blocks_sealed, 2);
+    assert_eq!(summary.skips_sealed, 1);
+    assert_eq!(summary.forks_sealed, 1);
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+}
+
+#[test]
+fn pending_graduation_skips_epochs_with_gap_failure_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let epoch_dir = dir.path().join("epoch-1104");
+    std::fs::create_dir_all(&epoch_dir).unwrap();
+    std::fs::write(epoch_dir.join("successor.json"), b"{}").unwrap();
+    let receipt_path = epoch_dir.join("gap-000477042688-000477359999.failed.json");
+    std::fs::write(&receipt_path, b"{}").unwrap();
+
+    assert!(crate::drain::epoch_has_gap_failure_receipt(&epoch_dir));
+    assert!(crate::drain::pending_graduation_epochs(dir.path()).unwrap().is_empty());
+
+    std::fs::remove_file(&receipt_path).unwrap();
+    assert!(!crate::drain::epoch_has_gap_failure_receipt(&epoch_dir));
+    let pending = crate::drain::pending_graduation_epochs(dir.path()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].0, 1104);
+}
+
+#[test]
+fn recovery_ignores_stale_terminal_status_until_requested_range_matches() {
+    let stale = HistoricalRecoveryStatus {
+        phase: HistoricalRecoveryPhase::Incomplete,
+        recovery_ledger_path: "/tmp/rec".into(),
+        preserved_snapshot_slot: Some(100),
+        requested_start_slot: Some(100),
+        requested_end_slot: Some(200),
+        ..HistoricalRecoveryStatus::default()
+    };
+    assert!(!crate::recovery::status_matches_requested_range(&stale, 300, 400));
+
+    let matched = HistoricalRecoveryStatus {
+        phase: HistoricalRecoveryPhase::Running,
+        requested_start_slot: Some(300),
+        requested_end_slot: Some(400),
+        ..stale
+    };
+    assert!(crate::recovery::status_matches_requested_range(&matched, 300, 400));
+}
+
+#[tokio::test]
+async fn direct_shred_archive_replay_runs_without_admin_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let shred_dir = dir.path().join("shred-ring");
+    let output_dir = dir.path().join("chunks");
+    std::fs::create_dir_all(&shred_dir).unwrap();
+
+    let s0 = SLOTS_PER_EPOCH + 100;
+    let s3 = s0 + 3;
+    let script_path = dir.path().join("fake-replay.sh");
+    // Build a valid canonical chunk inside fake-replay.sh? No — simpler: have fake-replay
+    // verify env vars were exported properly; if no chunks are written, recovery reports
+    // direct shred-archive replay error without needing admin_ledger.
+    std::fs::write(
+        &script_path,
+        format!(
+            "#!/bin/sh\ntest \"$BLOCKZILLA_SHRED_ARCHIVE_DIR\" = \"{}\"\ntest \"$BLOCKZILLA_GAP_START_SLOT\" = \"{}\"\ntest \"$BLOCKZILLA_GAP_END_SLOT\" = \"{}\"\n",
+            shred_dir.display(),
+            s0,
+            s3
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let outcome = crate::recovery::recover_restart_gap(
+        s0,
+        s3,
+        output_dir.clone(),
+        4,
+        1,
+        None,
+        None,
+        false,
+        GapRecoveryConfig {
+            admin_ledger_dir: None,
+            replay_command: Some(script_path.display().to_string()),
+            shred_archive_dir: Some(shred_dir),
+            ..GapRecoveryConfig::default()
+        },
+    )
+    .await;
+
+    match outcome {
+        crate::recovery::GapRecoveryOutcome::FailedWithFallback { receipt, .. } => {
+            assert!(
+                receipt.reason.contains("direct shred-archive replay"),
+                "unexpected failure reason: {}",
+                receipt.reason
+            );
+        }
+        other => panic!("expected direct shred-archive replay attempt, got {other:?}"),
+    }
 }

@@ -143,6 +143,9 @@ enum Command {
         /// Optional shell command invoked after Agave recovers gap shreds to replay from preserved snapshots and seal canonical chunks.
         #[arg(long)]
         replay_command: Option<String>,
+        /// Optional rolling gossip shred archive directory passed to --replay-command (`BLOCKZILLA_SHRED_ARCHIVE_DIR`) for offline replay without UDP repair.
+        #[arg(long)]
+        shred_archive_dir: Option<PathBuf>,
         /// Send a Telegram catchup/drain STALLED alert if no progress occurs for this many seconds (`0` disables).
         #[arg(long, default_value_t = DEFAULT_STALL_ALERT_SECS)]
         stall_alert_secs: u64,
@@ -295,6 +298,7 @@ fn main() -> Result<()> {
             max_local_recovery_slots,
             max_rpc_fallback_slots,
             replay_command,
+            shred_archive_dir,
             stall_alert_secs,
             stall_repeat_secs,
             min_free_disk_gib,
@@ -365,6 +369,7 @@ fn main() -> Result<()> {
                 poll_interval: DEFAULT_GAP_RECOVERY_POLL_INTERVAL,
                 recovery_timeout: Duration::from_secs(gap_recovery_timeout_secs.max(1)),
                 replay_command,
+                shred_archive_dir,
                 fallback_policy: gap_fallback_policy.into(),
                 fallback_rpc_url,
                 fallback_rpc_timeout: Duration::from_millis(fallback_rpc_timeout_ms.max(100)),

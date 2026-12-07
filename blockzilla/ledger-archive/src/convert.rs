@@ -48,7 +48,7 @@ use crate::source::{
 
 pub(crate) const ZSTD_LEVEL: i32 = 1;
 
-fn check_zstd_level(level: i32) -> Result<()> {
+pub(crate) fn check_zstd_level(level: i32) -> Result<()> {
     let range = zstd::compression_level_range();
     if range.contains(&level) {
         return Ok(());
@@ -74,8 +74,13 @@ pub(crate) struct SlotBundle {
 /// Recent transaction blockhashes stay inline, so this path needs no ancestor
 /// scan. The previous block is ID 0 and this block is ID 1 in this response.
 pub(crate) fn encode_slot_bundle(block: &SlotData) -> Result<SlotBundle> {
+    encode_slot_bundle_with_level(block, ZSTD_LEVEL)
+}
+
+pub(crate) fn encode_slot_bundle_with_level(block: &SlotData, zstd_level: i32) -> Result<SlotBundle> {
     use crate::slot_compact::{MAX_BUNDLE_BYTES, MAX_HOT_BYTES, MAX_TRANSACTIONS};
 
+    check_zstd_level(zstd_level)?;
     crate::check::accept_block_against(block, block.slot, block.slot, None)?;
     if block.transactions.len() > MAX_TRANSACTIONS {
         bail!("slot {} has too many transactions", block.slot);
@@ -91,7 +96,7 @@ pub(crate) fn encode_slot_bundle(block: &SlotData) -> Result<SlotBundle> {
     if uncompressed.len() > MAX_HOT_BYTES {
         bail!("slot {} hot block exceeds its byte limit", block.slot);
     }
-    let compressed = zstd::bulk::compress(&uncompressed, ZSTD_LEVEL)
+    let compressed = zstd::bulk::compress(&uncompressed, zstd_level)
         .with_context(|| format!("compress slot {}", block.slot))?;
     let uncompressed_len = u32::try_from(uncompressed.len()).context("hot block exceeds u32")?;
     drop(uncompressed);
@@ -732,9 +737,9 @@ fn rename_finished(from: &Path, to: &Path) -> Result<()> {
 }
 
 #[derive(Clone, Copy)]
-struct PreviousBlockhash {
-    hash: [u8; 32],
-    slot: u64,
+pub(crate) struct PreviousBlockhash {
+    pub(crate) hash: [u8; 32],
+    pub(crate) slot: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -859,7 +864,7 @@ fn copy32(bytes: &[u8]) -> Result<[u8; 32]> {
 /// Blockhashes of at most 300 rooted blocks before `first_slot`, oldest first.
 ///
 /// The parent of `first_slot` is required. An older missing block ends the walk.
-fn read_previous_tail(blockstore: &Blockstore, first_slot: u64) -> Result<Vec<PreviousBlockhash>> {
+pub(crate) fn read_previous_tail(blockstore: &Blockstore, first_slot: u64) -> Result<Vec<PreviousBlockhash>> {
     let meta = blockstore
         .meta(first_slot)
         .with_context(|| format!("read SlotMeta for slot {first_slot}"))?;
@@ -1006,7 +1011,7 @@ fn compute_budget_program_id() -> [u8; 32] {
         .expect("ComputeBudget program id is 32 bytes")
 }
 
-fn count_slot_pubkeys(block: &SlotData, counts: &mut PubkeyCounts) {
+pub(crate) fn count_slot_pubkeys(block: &SlotData, counts: &mut PubkeyCounts) {
     for tx in &block.transactions {
         match &tx.message {
             SourceMessage::Legacy(body) => count_keys(&body.account_keys, counts),
@@ -1377,7 +1382,7 @@ fn append_signatures(out: &mut impl Write, block: &SlotData) -> Result<u32> {
     Ok(count)
 }
 
-fn poh_record(block: &SlotData, block_id: u32) -> WincodeArchiveV2PohRecord {
+pub(crate) fn poh_record(block: &SlotData, block_id: u32) -> WincodeArchiveV2PohRecord {
     WincodeArchiveV2PohRecord {
         block_id,
         slot: block.slot,

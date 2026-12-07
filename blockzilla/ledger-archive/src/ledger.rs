@@ -394,6 +394,12 @@ where
 /// until the scan reaches it, so its shreds are not read a second time.
 /// `read_threads` above 1 reconstructs later rooted slots while the current
 /// slot is still checked. Results are accepted in slot order.
+pub(crate) enum ScannedSlot<'a> {
+    Block(&'a SlotData),
+    Skip(u64),
+    AbandonedFork(u64),
+}
+
 pub(crate) fn scan_range<F>(
     blockstore: &Blockstore,
     start_slot: u64,
@@ -403,6 +409,55 @@ pub(crate) fn scan_range<F>(
 ) -> Result<Inspected>
 where
     F: FnMut(&SlotData) -> Result<()>,
+{
+    let (inspected, boundary_hash) =
+        scan_range_inner(blockstore, start_slot, end_slot, read_threads, |event| {
+            if let ScannedSlot::Block(block) = event {
+                on_block(block)?;
+            }
+            Ok(())
+        })?;
+    let Some(boundary_hash) = boundary_hash else {
+        bail!("slots {start_slot} to {end_slot} have no block");
+    };
+    Ok(Inspected {
+        block_slots: inspected.block_slots,
+        skips: inspected.skips,
+        forks: inspected.forks,
+        boundary_hash,
+    })
+}
+
+pub(crate) fn scan_range_events<F>(
+    blockstore: &Blockstore,
+    start_slot: u64,
+    end_slot: u64,
+    read_threads: usize,
+    on_event: F,
+) -> Result<Option<[u8; 32]>>
+where
+    F: FnMut(ScannedSlot<'_>) -> Result<()>,
+{
+    let (_, boundary_hash) =
+        scan_range_inner(blockstore, start_slot, end_slot, read_threads, on_event)?;
+    Ok(boundary_hash)
+}
+
+struct ScannedSummary {
+    block_slots: Vec<u64>,
+    skips: Vec<u64>,
+    forks: Vec<u64>,
+}
+
+fn scan_range_inner<F>(
+    blockstore: &Blockstore,
+    start_slot: u64,
+    end_slot: u64,
+    read_threads: usize,
+    mut on_event: F,
+) -> Result<(ScannedSummary, Option<[u8; 32]>)>
+where
+    F: FnMut(ScannedSlot<'_>) -> Result<()>,
 {
     if !(1..=MAX_READ_THREADS).contains(&read_threads) {
         bail!("read threads {read_threads} is outside 1 to {MAX_READ_THREADS}");
@@ -421,7 +476,7 @@ where
             start_slot,
             end_slot,
             read_threads,
-            &mut on_block,
+            &mut on_event,
         )
     })
 }
@@ -432,10 +487,10 @@ fn scan_loaded<F>(
     start_slot: u64,
     end_slot: u64,
     read_threads: usize,
-    on_block: &mut F,
-) -> Result<Inspected>
+    on_event: &mut F,
+) -> Result<(ScannedSummary, Option<[u8; 32]>)>
 where
-    F: FnMut(&SlotData) -> Result<()>,
+    F: FnMut(ScannedSlot<'_>) -> Result<()>,
 {
     let mut ahead = std::collections::BTreeMap::<u64, SlotData>::new();
     let mut block_slots = Vec::new();
@@ -464,7 +519,7 @@ where
                 &mut previous,
                 &mut boundary_hash,
                 &mut block_slots,
-                on_block,
+                on_event,
             )?;
         } else if let Some(meta) = blockstore
             .meta(slot)
@@ -474,6 +529,7 @@ where
                 leave_out_abandoned_fork(
                     blockstore, loads, slot, end_slot, &mut ahead, &mut forks,
                 )?;
+                on_event(ScannedSlot::AbandonedFork(slot))?;
             } else if !meta.is_full() {
                 bail!("slot {slot} is rooted and is not full");
             } else {
@@ -485,7 +541,7 @@ where
                     &mut previous,
                     &mut boundary_hash,
                     &mut block_slots,
-                    on_block,
+                    on_event,
                 )?;
             }
         } else {
@@ -496,6 +552,7 @@ where
                 None
             };
             classify_hole(slot, markers.as_deref(), chain, &mut skips)?;
+            on_event(ScannedSlot::Skip(slot))?;
             // A jump is logged when N+8 has no footer, and when that footer
             // carries both a skip reward and a notarization reward. A
             // skip-only footer stays silent.
@@ -516,15 +573,14 @@ where
         "read finished: {scanned} slots scanned, {} blocks accepted",
         block_slots.len()
     ));
-    let Some(boundary_hash) = boundary_hash else {
-        bail!("slots {start_slot} to {end_slot} have no block");
-    };
-    Ok(Inspected {
-        block_slots,
-        skips,
-        forks,
+    Ok((
+        ScannedSummary {
+            block_slots,
+            skips,
+            forks,
+        },
         boundary_hash,
-    })
+    ))
 }
 
 fn prefetch_rooted_slots(
@@ -634,16 +690,16 @@ fn accept_one<F>(
     previous: &mut Option<PreviousBlock>,
     boundary_hash: &mut Option<[u8; 32]>,
     block_slots: &mut Vec<u64>,
-    on_block: &mut F,
+    on_event: &mut F,
 ) -> Result<()>
 where
-    F: FnMut(&SlotData) -> Result<()>,
+    F: FnMut(ScannedSlot<'_>) -> Result<()>,
 {
     accept_block_against(&data, start_slot, end_slot, previous.as_ref())?;
     if boundary_hash.is_none() {
         *boundary_hash = data.previous_blockhash;
     }
-    on_block(&data)?;
+    on_event(ScannedSlot::Block(&data))?;
     *previous = Some(PreviousBlock {
         slot: data.slot,
         blockhash: data.blockhash,

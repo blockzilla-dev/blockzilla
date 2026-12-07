@@ -67,6 +67,7 @@ pub struct GapRecoveryConfig {
     pub poll_interval: Duration,
     pub recovery_timeout: Duration,
     pub replay_command: Option<String>,
+    pub shred_archive_dir: Option<PathBuf>,
     pub fallback_policy: GapFallbackPolicy,
     pub fallback_rpc_url: Option<String>,
     pub fallback_rpc_timeout: Duration,
@@ -85,6 +86,7 @@ impl Default for GapRecoveryConfig {
             poll_interval: DEFAULT_GAP_RECOVERY_POLL_INTERVAL,
             recovery_timeout: DEFAULT_GAP_RECOVERY_TIMEOUT,
             replay_command: None,
+            shred_archive_dir: None,
             fallback_policy: GapFallbackPolicy::WaitForCar,
             fallback_rpc_url: None,
             fallback_rpc_timeout: DEFAULT_FALLBACK_RPC_TIMEOUT,
@@ -461,6 +463,63 @@ pub async fn recover_restart_gap(
     }
 }
 
+pub(crate) fn status_matches_requested_range(
+    status: &HistoricalRecoveryStatus,
+    gap_start: u64,
+    gap_end: u64,
+) -> bool {
+    status.requested_start_slot == Some(gap_start) && status.requested_end_slot == Some(gap_end)
+}
+
+async fn run_replay_command(
+    replay_cmd: &str,
+    gap_start: u64,
+    gap_end: u64,
+    output_dir: &Path,
+    chunk_slots: u64,
+    shred_archive_dir: Option<&Path>,
+    recovery_status: Option<&HistoricalRecoveryStatus>,
+) -> std::result::Result<(), String> {
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(replay_cmd)
+        .env("BLOCKZILLA_GAP_START_SLOT", gap_start.to_string())
+        .env("BLOCKZILLA_GAP_END_SLOT", gap_end.to_string())
+        .env(
+            "BLOCKZILLA_RECOVERY_LEDGER_DIR",
+            recovery_status
+                .map(|s| s.recovery_ledger_path.as_str())
+                .unwrap_or(""),
+        )
+        .env(
+            "BLOCKZILLA_PRESERVED_SNAPSHOT_SLOT",
+            recovery_status
+                .and_then(|s| s.preserved_snapshot_slot)
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+        )
+        .env("BLOCKZILLA_OUTPUT_DIR", output_dir)
+        .env("BLOCKZILLA_CHUNK_SLOTS", chunk_slots.to_string());
+    if let Some(dir) = shred_archive_dir {
+        command.env("BLOCKZILLA_SHRED_ARCHIVE_DIR", dir);
+    }
+
+    let output = command
+        .output()
+        .await
+        .map_err(|err| format!("failed to execute --replay-command: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "--replay-command exited with {}: {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_local_recovery(
     gap_start: u64,
@@ -473,6 +532,84 @@ async fn try_local_recovery(
     config: &GapRecoveryConfig,
 ) -> std::result::Result<(usize, HistoricalRecoveryStatus), (String, Option<HistoricalRecoveryStatus>)>
 {
+    let configured_replay_cmd = config
+        .replay_command
+        .as_deref()
+        .filter(|cmd| !cmd.trim().is_empty());
+
+    // Fast path: when a local gossip raw-shred ring (`--shred-archive-dir`) and
+    // `--replay-command` are configured, replay directly from the local shreds first
+    // before touching cluster UDP repair.
+    if let (Some(shred_dir), Some(replay_cmd)) =
+        (config.shred_archive_dir.as_deref(), configured_replay_cmd)
+    {
+        let probed_status = match config.admin_ledger_dir.as_deref() {
+            Some(admin_ledger) => {
+                admin_rpc::historical_recovery_status(admin_ledger, config.admin_rpc_timeout)
+                    .await
+                    .ok()
+            }
+            None => None,
+        };
+        match run_replay_command(
+            replay_cmd,
+            gap_start,
+            gap_end,
+            output_dir,
+            chunk_slots,
+            Some(shred_dir),
+            probed_status.as_ref(),
+        )
+        .await
+        {
+            Ok(()) => match load_canonical_gap_chunks(output_dir, gap_start, gap_end) {
+                Ok(canonical_chunks) => {
+                    let mut final_status = probed_status.unwrap_or_default();
+                    final_status.phase = HistoricalRecoveryPhase::Completed;
+                    final_status.requested_start_slot = Some(gap_start);
+                    final_status.requested_end_slot = Some(gap_end);
+                    final_status.chain_reached_start = true;
+                    for sealed in &canonical_chunks {
+                        if let Err(err) = publish_chunk(
+                            sealed,
+                            r2_settings.as_ref(),
+                            catalog_writer.as_ref(),
+                            evict_local_payloads,
+                        )
+                        .await
+                        {
+                            return Err((
+                                format!(
+                                    "failed to publish shredded-replay chunk {}..={}: {err:#}",
+                                    sealed.manifest.start_slot, sealed.manifest.end_slot
+                                ),
+                                Some(final_status),
+                            ));
+                        }
+                    }
+                    return Ok((canonical_chunks.len(), final_status));
+                }
+                Err(err) => {
+                    let reason = format!(
+                        "direct shred-archive replay did not produce verified canonical chunks for {gap_start}..={gap_end}: {err:#}"
+                    );
+                    if config.admin_ledger_dir.is_none() {
+                        return Err((reason, probed_status));
+                    }
+                    eprintln!("WARN: {reason}; falling back to Agave historical UDP repair");
+                }
+            },
+            Err(err) => {
+                if config.admin_ledger_dir.is_none() {
+                    return Err((err, probed_status));
+                }
+                eprintln!(
+                    "WARN: direct shred-archive replay failed for {gap_start}..={gap_end}: {err}; falling back to Agave historical UDP repair"
+                );
+            }
+        }
+    }
+
     let Some(admin_ledger) = config.admin_ledger_dir.as_deref() else {
         return Err((
             "no --admin-ledger / --purge-ledger configured to invoke Agave historical shred recovery"
@@ -492,6 +629,7 @@ async fn try_local_recovery(
     }
 
     let deadline = Instant::now() + config.recovery_timeout;
+    let ack_deadline = Instant::now() + Duration::from_secs(15);
     let final_status = loop {
         let status = match admin_rpc::historical_recovery_status(
             admin_ledger,
@@ -504,6 +642,20 @@ async fn try_local_recovery(
                 return Err((format!("historicalRecoveryStatus RPC failed: {err:#}"), None));
             }
         };
+
+        if !status_matches_requested_range(&status, gap_start, gap_end) {
+            if Instant::now() >= ack_deadline || Instant::now() >= deadline {
+                return Err((
+                    format!(
+                        "Agave historical recovery did not acknowledge requested range {gap_start}..={gap_end} (last status range={:?}..={:?})",
+                        status.requested_start_slot, status.requested_end_slot
+                    ),
+                    Some(status),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        }
 
         if status.phase.is_terminal() {
             break status;
@@ -535,11 +687,7 @@ async fn try_local_recovery(
         ));
     }
 
-    let Some(replay_cmd) = config
-        .replay_command
-        .as_deref()
-        .filter(|cmd| !cmd.trim().is_empty())
-    else {
+    let Some(replay_cmd) = configured_replay_cmd else {
         return Err((
             format!(
                 "Agave recovered all shreds into {} (preserved_snapshot_slot={:?}), but no --replay-command is configured to rebuild canonical chunks",
@@ -549,46 +697,17 @@ async fn try_local_recovery(
         ));
     };
 
-    let mut command = Command::new("/bin/sh");
-    command
-        .arg("-c")
-        .arg(replay_cmd)
-        .env("BLOCKZILLA_GAP_START_SLOT", gap_start.to_string())
-        .env("BLOCKZILLA_GAP_END_SLOT", gap_end.to_string())
-        .env(
-            "BLOCKZILLA_RECOVERY_LEDGER_DIR",
-            &final_status.recovery_ledger_path,
-        )
-        .env(
-            "BLOCKZILLA_PRESERVED_SNAPSHOT_SLOT",
-            final_status
-                .preserved_snapshot_slot
-                .map(|s| s.to_string())
-                .unwrap_or_default(),
-        )
-        .env("BLOCKZILLA_OUTPUT_DIR", output_dir)
-        .env("BLOCKZILLA_CHUNK_SLOTS", chunk_slots.to_string());
-
-    let output = match command.output().await {
-        Ok(out) => out,
-        Err(err) => {
-            return Err((
-                format!("failed to execute --replay-command: {err}"),
-                Some(final_status),
-            ));
-        }
-    };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err((
-            format!(
-                "--replay-command exited with {}: {}",
-                output.status,
-                stderr.trim()
-            ),
-            Some(final_status),
-        ));
-    }
+    run_replay_command(
+        replay_cmd,
+        gap_start,
+        gap_end,
+        output_dir,
+        chunk_slots,
+        config.shred_archive_dir.as_deref(),
+        Some(&final_status),
+    )
+    .await
+    .map_err(|err| (err, Some(final_status.clone())))?;
 
     // Verify canonical (non-degraded) chunks cover [gap_start..=gap_end] and publish them.
     let canonical_chunks = match load_canonical_gap_chunks(output_dir, gap_start, gap_end) {

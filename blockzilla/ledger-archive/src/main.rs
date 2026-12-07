@@ -5,6 +5,7 @@ mod markers;
 mod notify;
 mod publication;
 mod publish;
+mod seal_chunks;
 mod slot_compact;
 mod source;
 
@@ -88,6 +89,25 @@ enum Command {
         /// Require checked epoch coverage and a GetBlock readiness receipt.
         #[arg(long)]
         require_getblock_handoff: bool,
+    },
+    /// Seal one inclusive slot range from a read-only Blockstore into immutable
+    /// finalized-ledger chunks under OUTPUT/epoch-N/chunk-<start>-<end>/.
+    SealChunks {
+        #[arg(long)]
+        ledger: PathBuf,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long)]
+        start_slot: u64,
+        #[arg(long)]
+        end_slot: u64,
+        #[arg(long, default_value_t = blockzilla_finalized_chunks::DEFAULT_CHUNK_SLOTS)]
+        chunk_slots: u64,
+        #[arg(long, default_value_t = convert::ZSTD_LEVEL)]
+        zstd_level: i32,
+        /// Optional BZCB0001 overlay file restoring authentic mainnet consensus_block_id per slot.
+        #[arg(long)]
+        consensus_block_ids: Option<PathBuf>,
     },
 }
 
@@ -189,6 +209,35 @@ fn run() -> Result<()> {
             println!("Output: s3://{}/{folder}", settings.bucket);
             Ok(())
         }
+        Command::SealChunks {
+            ledger,
+            output_dir,
+            start_slot,
+            end_slot,
+            chunk_slots,
+            zstd_level,
+            consensus_block_ids,
+        } => {
+            let consensus_ids = consensus_block_ids
+                .as_deref()
+                .map(seal_chunks::load_consensus_block_ids)
+                .transpose()?;
+            let sealed = seal_chunks::seal_chunks_from_ledger(
+                &ledger,
+                &output_dir,
+                start_slot,
+                end_slot,
+                chunk_slots,
+                zstd_level,
+                consensus_ids.as_ref(),
+            )?;
+            println!(
+                "Sealed/verified {} chunk(s) for {start_slot}..={end_slot} in {}",
+                sealed.len(),
+                output_dir.display()
+            );
+            Ok(())
+        }
     }
 }
 
@@ -253,6 +302,43 @@ fn public_epoch_to_cf_accepts_the_epoch_directory() {
             assert_eq!(epoch, 1084);
             assert!(!require_getblock_handoff);
             assert_eq!(output, PathBuf::from("/home/sol/ledger-archive-out"));
+        }
+        _ => panic!("wrong command"),
+    }
+}
+
+#[test]
+fn seal_chunks_accepts_expected_arguments() {
+    let cli = Cli::try_parse_from([
+        "hivezilla-ledger-archive",
+        "seal-chunks",
+        "--ledger",
+        "/tmp/replay-ledger",
+        "--output-dir",
+        "/tmp/chunks",
+        "--start-slot",
+        "477042688",
+        "--end-slot",
+        "477359999",
+    ])
+    .unwrap();
+    match cli.command {
+        Command::SealChunks {
+            ledger,
+            output_dir,
+            start_slot,
+            end_slot,
+            chunk_slots,
+            zstd_level,
+            consensus_block_ids,
+        } => {
+            assert_eq!(ledger, PathBuf::from("/tmp/replay-ledger"));
+            assert_eq!(output_dir, PathBuf::from("/tmp/chunks"));
+            assert_eq!(start_slot, 477_042_688);
+            assert_eq!(end_slot, 477_359_999);
+            assert_eq!(chunk_slots, 4096);
+            assert_eq!(zstd_level, convert::ZSTD_LEVEL);
+            assert_eq!(consensus_block_ids, None);
         }
         _ => panic!("wrong command"),
     }
