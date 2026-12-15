@@ -3142,3 +3142,278 @@ async fn direct_shred_archive_replay_runs_without_admin_ledger() {
         other => panic!("expected direct shred-archive replay attempt, got {other:?}"),
     }
 }
+
+fn make_skip_footer_marker(skipped_slot: u64) -> Vec<u8> {
+    let mut certificates = vec![0u8]; // finalization = None
+    certificates.push(1u8); // skip_reward = Some
+    certificates.extend_from_slice(&skipped_slot.to_le_bytes());
+    certificates.extend(std::iter::repeat_n(0x42u8, 96)); // compressed BLS sig
+    certificates.push(2u8); // ShortU16 bitmap len = 2
+    certificates.extend_from_slice(&[0xaa, 0xbb]);
+    certificates.push(0u8); // notar_reward = None
+
+    let user_agent = b"agave/4.4.2";
+    let mut payload = vec![1u8]; // PAYLOAD_VERSION = 1
+    payload.extend_from_slice(&[0xab; 32]); // bank_hash
+    payload.extend_from_slice(&1_797_229_920_000_000_000u64.to_le_bytes());
+    payload.push(user_agent.len() as u8);
+    payload.extend_from_slice(user_agent);
+    payload.extend_from_slice(&certificates);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&1u16.to_le_bytes()); // MARKER_VERSION = 1
+    out.push(0u8); // VARIANT_FOOTER = 0
+    out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+fn make_envelope_with_markers(
+    slot: u64,
+    parent_slot: u64,
+    blockhash: [u8; 32],
+    previous_blockhash: [u8; 32],
+    tx_sig: [u8; 64],
+    recent_bh: [u8; 32],
+    markers: Vec<Vec<u8>>,
+) -> ArchiveBlockEnvelope {
+    let payload = ArchiveBlockPayloadV1 {
+        slot,
+        parent_slot,
+        blockhash,
+        previous_blockhash,
+        block_time: Some(1_700_000_000 + slot as i64),
+        block_height: Some(slot - SLOTS_PER_EPOCH + 100),
+        consensus_block_id: [0x99; 32],
+        markers,
+        rewards_proto: vec![],
+        entries: vec![ArchiveEntry {
+            num_hashes: 5,
+            hash: blockhash,
+            tx_count: 1,
+            signature_count: 1,
+        }],
+        shredding: vec![ArchiveShredGroup {
+            entry_end_idx: 1,
+            shred_end_idx: 2,
+        }],
+        transactions: vec![ArchiveTransaction {
+            wire_bytes: build_legacy_tx(tx_sig, &[[0x11; 32], [0x22; 32]], recent_bh),
+            status_proto: vec![],
+        }],
+    };
+    let raw = payload.encode().unwrap();
+    let sha = hex::encode(Sha256::digest(&raw));
+    let compressed = zstd::bulk::compress(&raw, 1).unwrap();
+    ArchiveBlockEnvelope {
+        slot,
+        parent_slot,
+        blockhash: encode_base58(&blockhash, &mut []),
+        previous_blockhash: encode_base58(&previous_blockhash, &mut []),
+        consensus_block_id: encode_base58(&[0x99; 32], &mut []),
+        payload_uncompressed_len: raw.len() as u32,
+        payload_sha256: sha,
+        payload_zstd_base64: STANDARD.encode(compressed),
+    }
+}
+
+#[tokio::test]
+async fn drain_falls_back_to_get_archive_block_when_carrier_inspect_slot_exceeds_budget() {
+    use blockzilla_account_bridge_protocol::BridgeErrorCode;
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bridge_sock = dir.path().join("accounts.sock");
+    let output_dir = dir.path().join("chunks");
+
+    let s0 = SLOTS_PER_EPOCH + 100;
+    let s1 = s0 + 1; // Absent hole -> carrier s1 + 8
+    let s2 = s0 + 2; // NonRoot fork -> carrier s2 + 8
+    let s3 = s0 + 3; // RootedFull
+    let c1 = s1 + 8;
+    let c2 = s2 + 8;
+
+    let parent_bh = [0x10; 32];
+    let bh0 = [0x21; 32];
+    let bh3 = [0x22; 32];
+    let bh_c1 = [0x23; 32];
+    let bh_c2 = [0x24; 32];
+
+    let envelopes: HashMap<u64, ArchiveBlockEnvelope> = HashMap::from([
+        (s0, make_envelope(s0, s0 - 1, bh0, parent_bh, [0x31; 64], parent_bh)),
+        (s3, make_envelope(s3, s0, bh3, bh0, [0x32; 64], bh0)),
+        (
+            c1,
+            make_envelope_with_markers(
+                c1,
+                c1 - 1,
+                bh_c1,
+                bh3,
+                [0x33; 64],
+                bh3,
+                vec![make_skip_footer_marker(s1)],
+            ),
+        ),
+        (
+            c2,
+            make_envelope_with_markers(
+                c2,
+                c2 - 1,
+                bh_c2,
+                bh_c1,
+                [0x34; 64],
+                bh_c1,
+                vec![make_skip_footer_marker(s2)],
+            ),
+        ),
+    ]);
+
+    let carrier_archive_reads = Arc::new(AtomicUsize::new(0));
+    let carrier_archive_reads_srv = Arc::clone(&carrier_archive_reads);
+
+    let listener = UnixListener::bind(&bridge_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop.clone();
+    let handle = thread::spawn(move || {
+        while !stop_clone.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let req = read_request(&mut stream).unwrap();
+                    let resp = match &req.operation {
+                        Operation::GetLedgerStatus => Response::ok(
+                            &req,
+                            source_identity(),
+                            ResponseData::GetLedgerStatus {
+                                status: LedgerStatus {
+                                    lowest_slot: s0 - 1,
+                                    lowest_cleanup_slot: 0,
+                                    max_root: c2 + 4,
+                                    highest_slot: Some(c2 + 4),
+                                },
+                            },
+                        ),
+                        Operation::GetSlotStates {
+                            start_slot,
+                            end_slot,
+                        } => Response::ok(
+                            &req,
+                            source_identity(),
+                            ResponseData::GetSlotStates {
+                                states: SlotStates {
+                                    start_slot: *start_slot,
+                                    end_slot: *end_slot,
+                                    states: vec![
+                                        SlotStateCode::RootedFull,
+                                        SlotStateCode::Absent,
+                                        SlotStateCode::NonRoot,
+                                        SlotStateCode::RootedFull,
+                                    ],
+                                },
+                            },
+                        ),
+                        Operation::InspectSlot {
+                            slot,
+                            include_markers,
+                        } if *include_markers && (*slot == c1 || *slot == c2) => Response::error(
+                            &req,
+                            source_identity(),
+                            BridgeErrorCode::BudgetExceeded,
+                            "native block read budget exceeded",
+                        ),
+                        Operation::InspectSlot {
+                            slot,
+                            include_markers,
+                        } if !*include_markers && (*slot == c1 || *slot == c2) => Response::ok(
+                            &req,
+                            source_identity(),
+                            ResponseData::InspectSlot {
+                                inspection: SlotInspection {
+                                    slot: *slot,
+                                    state: SlotStateCode::RootedFull,
+                                    parent_slot: Some(*slot - 1),
+                                    blockhash: Some(hash_b58(0x61)),
+                                    chain_relation: None,
+                                    markers_base64: None,
+                                },
+                            },
+                        ),
+                        Operation::InspectSlot {
+                            slot,
+                            include_markers,
+                        } if !*include_markers && *slot == s2 => Response::ok(
+                            &req,
+                            source_identity(),
+                            ResponseData::InspectSlot {
+                                inspection: SlotInspection {
+                                    slot: *slot,
+                                    state: SlotStateCode::NonRoot,
+                                    parent_slot: Some(s0),
+                                    blockhash: None,
+                                    chain_relation: Some(SlotChainRelation::JumpsOver {
+                                        next_root: s3,
+                                    }),
+                                    markers_base64: None,
+                                },
+                            },
+                        ),
+                        Operation::GetArchiveBlock { slot, .. } => {
+                            if *slot == c1 || *slot == c2 {
+                                carrier_archive_reads_srv.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Response::ok(
+                                &req,
+                                source_identity(),
+                                ResponseData::GetArchiveBlock {
+                                    block: envelopes.get(slot).cloned().expect("block envelope"),
+                                },
+                            )
+                        }
+                        other => panic!("unexpected op {other:?}"),
+                    };
+                    write_response(&mut stream, &resp).unwrap();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let summary = run_drain(DrainConfig {
+        native_socket: bridge_sock,
+        source: source_identity(),
+        source_json_path: None,
+        client_timeout: Duration::from_secs(5),
+        output_dir: output_dir.clone(),
+        chunk_slots: 4,
+        zstd_level: 1,
+        start_slot: Some(s0),
+        once: true,
+        poll_interval: Duration::from_millis(20),
+        r2: None,
+        catalog: None,
+        evict_local_payloads: false,
+        purge: None,
+        gap_recovery: GapRecoveryConfig::default(),
+        stall_alert_after: None,
+        stall_repeat_interval: Duration::from_secs(60),
+        min_free_disk_gib: 0,
+        slot_pace: Duration::ZERO,
+        snapshot_safety_margin: 0,
+        auto_graduate: None,
+        shutdown: None,
+    })
+    .await
+    .expect("drain should fall back to get_archive_block for large carrier markers");
+
+    assert_eq!(summary.chunks_sealed, 1);
+    assert_eq!(summary.blocks_sealed, 2);
+    assert_eq!(summary.skips_sealed, 1);
+    assert_eq!(summary.forks_sealed, 1);
+    assert_eq!(carrier_archive_reads.load(Ordering::Relaxed), 2);
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+}
