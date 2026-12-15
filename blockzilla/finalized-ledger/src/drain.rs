@@ -1426,6 +1426,64 @@ where
     unreachable!("retry loop always returns")
 }
 
+async fn inspect_carrier_markers(
+    client: &AccountClient,
+    carrier: u64,
+) -> Result<Option<Vec<Vec<u8>>>> {
+    let op_label = format!("inspect carrier slot {carrier}");
+    let mut backoff = BRIDGE_READ_INITIAL_BACKOFF;
+    for attempt in 0..=BRIDGE_READ_MAX_RETRIES {
+        match client.inspect_slot(carrier, true).await {
+            Ok(carrier_info) => return carrier_markers_for_inspection(&carrier_info),
+            Err(BridgeClientError::Remote(remote))
+                if remote.code == BridgeErrorCode::BudgetExceeded =>
+            {
+                // Large rooted blocks (>16 MiB raw shreds) can exceed InspectSlot's
+                // single-response byte/time budget when scanning shreds for markers.
+                // Check the slot state cheaply first (`include_markers = false`), and
+                // if the carrier is RootedFull, read its identical block markers from
+                // `GetArchiveBlock` (which uses the 4x archive input budget and 5s timeout).
+                let state_info = retry_bridge_read(
+                    &format!("inspect carrier slot state {carrier}"),
+                    || client.inspect_slot(carrier, false),
+                )
+                .await?;
+                return match state_info.state {
+                    SlotStateCode::RootedFull => {
+                        eprintln!(
+                            "WARN: inspect_slot({carrier}, include_markers=true) hit BudgetExceeded ({}); falling back to get_archive_block({carrier}) for carrier markers",
+                            remote.message
+                        );
+                        let envelope = retry_bridge_read(
+                            &format!("get_archive_block({carrier}) for carrier markers"),
+                            || client.get_archive_block(carrier, None),
+                        )
+                        .await?;
+                        let payload = decode_archive_envelope(carrier, &envelope)?;
+                        Ok(Some(payload.markers))
+                    }
+                    SlotStateCode::RootedIncomplete
+                    | SlotStateCode::Absent
+                    | SlotStateCode::NonRoot
+                    | SlotStateCode::Pruned => carrier_markers_for_inspection(&state_info),
+                };
+            }
+            Err(err) if attempt < BRIDGE_READ_MAX_RETRIES && is_transient_bridge_error(&err) => {
+                eprintln!(
+                    "WARN: transient bridge error during {op_label} (attempt {}/{}): {err}; retrying in {:?}",
+                    attempt + 1,
+                    BRIDGE_READ_MAX_RETRIES + 1,
+                    backoff
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff.saturating_mul(2)).min(Duration::from_secs(4));
+            }
+            Err(err) => return Err(err).with_context(|| op_label),
+        }
+    }
+    unreachable!("retry loop always returns")
+}
+
 async fn seal_chunk_from_bridge(
     client: &AccountClient,
     output_dir: &Path,
@@ -1490,12 +1548,7 @@ async fn seal_chunk_from_bridge(
                 let carrier = slot
                     .checked_add(REWARD_SLOT_DISTANCE)
                     .context("carrier slot overflow")?;
-                let carrier_info =
-                    retry_bridge_read(&format!("inspect carrier slot {carrier}"), || {
-                        client.inspect_slot(carrier, true)
-                    })
-                    .await?;
-                let carrier_markers = carrier_markers_for_inspection(&carrier_info)?;
+                let carrier_markers = inspect_carrier_markers(client, carrier).await?;
                 let chain = if check::hole_uses_parent_chain(slot, carrier_markers.as_deref())? {
                     retry_bridge_read(&format!("inspect hole slot {slot}"), || {
                         client.inspect_slot(slot, false)
@@ -1519,12 +1572,7 @@ async fn seal_chunk_from_bridge(
                 let carrier = slot
                     .checked_add(REWARD_SLOT_DISTANCE)
                     .context("carrier slot overflow")?;
-                let carrier_info =
-                    retry_bridge_read(&format!("inspect carrier slot {carrier}"), || {
-                        client.inspect_slot(carrier, true)
-                    })
-                    .await?;
-                let carrier_markers = carrier_markers_for_inspection(&carrier_info)?;
+                let carrier_markers = inspect_carrier_markers(client, carrier).await?;
                 check::classify_abandoned_fork(slot, chain, carrier_markers.as_deref())?;
                 builder.add_abandoned_fork(slot)?;
             }
