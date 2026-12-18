@@ -83,6 +83,44 @@ pub(crate) fn epoch_folder(prefix: &str, epoch: u64) -> String {
     format!("{prefix}/epoch-{epoch}")
 }
 
+#[derive(Debug)]
+pub(crate) struct ListPage {
+    pub(crate) keys: Vec<String>,
+    pub(crate) next: Option<String>,
+}
+
+pub(crate) fn parse_list_page(body: &str) -> Result<ListPage> {
+    let truncated = xml_elements(body, "IsTruncated");
+    let truncated = truncated
+        .first()
+        .copied()
+        .context("list response has no truncation flag")?;
+    let next = xml_elements(body, "NextContinuationToken")
+        .first()
+        .copied()
+        .map(xml_unescape);
+    let next = match truncated {
+        "true" => Some(next.context("truncated list response has no continuation token")?),
+        "false" => None,
+        other => bail!("list response truncation flag is {other}"),
+    };
+    if let Some(token) = &next {
+        if token.is_empty() {
+            bail!("list response continuation token is empty");
+        }
+    }
+    let keys = xml_elements(body, "Key")
+        .into_iter()
+        .map(xml_unescape)
+        .collect();
+    Ok(ListPage { keys, next })
+}
+
+pub(crate) fn list_prefix(settings: &PublishSettings, prefix: &str) -> Result<Vec<String>> {
+    let client = R2Client::new(settings)?;
+    client.list_prefix(prefix)
+}
+
 pub(crate) fn object_key(prefix: &str, epoch: u64, file_name: &str) -> String {
     format!("{}/{file_name}", epoch_folder(prefix, epoch))
 }
@@ -188,12 +226,50 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<()> {
 }
 
 pub(crate) fn xml_element<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
+    xml_elements(body, tag).into_iter().next()
+}
+
+fn xml_elements<'a>(body: &'a str, tag: &str) -> Vec<&'a str> {
     let open = format!("<{tag}");
-    let start_tag = body.find(&open)?;
-    let after = body[start_tag..].find('>')? + start_tag + 1;
     let close = format!("</{tag}>");
-    let end = body[after..].find(&close)? + after;
-    Some(body[after..end].trim())
+    let mut values = Vec::new();
+    let mut rest = body;
+    while let Some(start_tag) = rest.find(&open) {
+        let Some(end_of_open) = rest[start_tag..].find('>') else {
+            break;
+        };
+        let after = start_tag + end_of_open + 1;
+        let Some(end_rel) = rest[after..].find(&close) else {
+            break;
+        };
+        values.push(rest[after..after + end_rel].trim());
+        rest = &rest[after + end_rel + close.len()..];
+    }
+    values
+}
+
+fn xml_unescape(value: &str) -> String {
+    let mut text = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(index) = rest.find('&') {
+        text.push_str(&rest[..index]);
+        rest = &rest[index..];
+        let Some(end) = rest.find(';') else {
+            text.push_str(rest);
+            return text;
+        };
+        match &rest[..=end] {
+            "&amp;" => text.push('&'),
+            "&lt;" => text.push('<'),
+            "&gt;" => text.push('>'),
+            "&quot;" => text.push('"'),
+            "&apos;" => text.push('\''),
+            entity => text.push_str(entity),
+        }
+        rest = &rest[end + 1..];
+    }
+    text.push_str(rest);
+    text
 }
 
 fn ordered_part_etags(mut parts: Vec<(u32, String)>) -> Vec<(u32, String)> {
@@ -532,6 +608,33 @@ impl R2Client {
             .map(|(number, etag)| (*number, etag.as_str()))
             .collect::<Vec<_>>();
         self.complete_multipart(key, upload_id, &borrowed, verify)
+    }
+
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut keys = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..100 {
+            let mut params = BTreeMap::from([
+                ("list-type".to_string(), "2".to_string()),
+                ("max-keys".to_string(), "200".to_string()),
+                ("prefix".to_string(), prefix.to_string()),
+            ]);
+            if let Some(token) = &token {
+                params.insert("continuation-token".to_string(), token.clone());
+            }
+            let response = self.request(Method::GET, "", &params, &BTreeMap::new(), &[])?;
+            if response.status != 200 {
+                bail!("list {prefix} returned HTTP {}", response.status);
+            }
+            let body = String::from_utf8(response.body).context("list response is not UTF-8")?;
+            let page = parse_list_page(&body)?;
+            keys.extend(page.keys);
+            match page.next {
+                Some(next) => token = Some(next),
+                None => return Ok(keys),
+            }
+        }
+        bail!("list {prefix} did not finish within 100 pages");
     }
 
     fn head_len(&self, key: &str) -> Result<Option<u64>> {
@@ -931,4 +1034,27 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     outer.update(outer_pad);
     outer.update(inner_hash);
     outer.finalize().into()
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::parse_list_page;
+
+    #[test]
+    fn list_page_reads_keys_and_stops_when_complete() {
+        let page = parse_list_page(
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>compact/epoch-1/a &amp; b</Key></Contents></ListBucketResult>",
+        )
+        .unwrap();
+        assert_eq!(page.keys, vec!["compact/epoch-1/a & b".to_string()]);
+        assert!(page.next.is_none());
+    }
+
+    #[test]
+    fn list_page_requires_a_continuation_token_when_truncated() {
+        let error =
+            parse_list_page("<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>")
+                .unwrap_err();
+        assert!(error.to_string().contains("continuation token"));
+    }
 }

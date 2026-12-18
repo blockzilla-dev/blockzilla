@@ -7,6 +7,7 @@ ledger in read-only mode.
 hivezilla-ledger-archive check-ledger-range <LEDGER> --start-slot N --end-slot M
 hivezilla-ledger-archive build-epoch-archive <LEDGER> <OUTPUT-PARENT> --epoch N
 hivezilla-ledger-archive public-epoch-to-cf <OUTPUT-PARENT> --epoch N
+hivezilla-ledger-archive archive-next <LEDGER> <OUTPUT-PARENT> [--check]
 hivezilla-ledger-archive read-slot-compact --ledger <LEDGER> --slot N
 ```
 
@@ -14,8 +15,17 @@ hivezilla-ledger-archive read-slot-compact --ledger <LEDGER> --slot N
 `EPOCH_ARCHIVE_FILES` names. The bucket, prefix, endpoint, and keys come from
 `R2_BUCKET`, `R2_PREFIX`, `R2_ENDPOINT` or `R2_S3_ENDPOINT`, `R2_ACCESS_KEY_ID`,
 and `R2_SECRET_ACCESS_KEY`. An object that already has the same size stays in
-place. After the upload, one Telegram line is sent when `TELEGRAM_BOT_TOKEN`
-and `TELEGRAM_CHAT_ID` are set. A Telegram failure still exits 0.
+place.
+
+`archive-next` publishes the epoch after the newest complete epoch under
+`R2_PREFIX`. A complete epoch has every `EPOCH_ARCHIVE_FILES` object. An
+earlier missing epoch stays missing. When the prefix has no complete epoch,
+`LEDGER_ARCHIVE_FIRST_EPOCH` is that first epoch. `--check` only decides:
+exit 0 when the epoch is stored, exit 1 when its last slot is not rooted yet,
+and exit 255 when R2 or the ledger cannot be used. Without `--check`, the
+same decision builds a missing local archive, uploads it, and removes the
+local epoch directory. The compression defaults are level 3 and 32 read
+threads. The command does not send Telegram.
 
 ## GetBlock handoff
 
