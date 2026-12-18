@@ -4,11 +4,11 @@ This tool reads an Agave ledger and produces Compact V2 data. It opens the
 ledger in read-only mode.
 
 ```text
-hivezilla-ledger-archive check-ledger-range <LEDGER> --start-slot N --end-slot M
-hivezilla-ledger-archive build-epoch-archive <LEDGER> <OUTPUT-PARENT> --epoch N
-hivezilla-ledger-archive public-epoch-to-cf <OUTPUT-PARENT> --epoch N
-hivezilla-ledger-archive archive-next <LEDGER> <OUTPUT-PARENT> [--check]
-hivezilla-ledger-archive read-slot-compact --ledger <LEDGER> --slot N
+ledger-archive check-ledger-range <LEDGER> --start-slot N --end-slot M
+ledger-archive build-epoch-archive <LEDGER> <OUTPUT-PARENT> --epoch N
+ledger-archive public-epoch-to-cf <OUTPUT-PARENT> --epoch N
+ledger-archive archive-next <LEDGER> <OUTPUT-PARENT> [--check]
+ledger-archive read-slot-compact --ledger <LEDGER> --slot N
 ```
 
 `public-epoch-to-cf` uploads every file in the epoch directory that
@@ -33,8 +33,8 @@ For automatic archive admission, build the epoch with checked coverage and
 require that coverage at publication.
 
 ```text
-hivezilla-ledger-archive build-epoch-archive <LEDGER> <OUTPUT-PARENT> --epoch N --getblock-handoff
-hivezilla-ledger-archive public-epoch-to-cf <OUTPUT-PARENT> --epoch N --require-getblock-handoff
+ledger-archive build-epoch-archive <LEDGER> <OUTPUT-PARENT> --epoch N --getblock-handoff
+ledger-archive public-epoch-to-cf <OUTPUT-PARENT> --epoch N --require-getblock-handoff
 ```
 
 The checked build verifies each slot in the epoch. The rooted parent chain

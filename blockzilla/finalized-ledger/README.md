@@ -155,6 +155,6 @@ Passing `--auto-graduate-epochs --graduate-r2-prefix <PREFIX>` to `drain-chunks`
 triggers this pipeline automatically in the background whenever the first
 produced block of `epoch + 1` seals (disabled by default).
 
-Environment variables for R2 mode match `hivezilla-ledger-archive`:
+Environment variables for R2 mode match `ledger-archive`:
 `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT` (or `R2_S3_ENDPOINT`),
 `R2_BUCKET`, `R2_PREFIX`, and `R2_REGION` (`auto`).

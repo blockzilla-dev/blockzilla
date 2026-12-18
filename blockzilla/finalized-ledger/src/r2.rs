@@ -1,6 +1,6 @@
 //! Cloudflare R2 / S3 SigV4 uploader and streaming [`ChunkSource`].
 //!
-//! Uses the same environment conventions as `hivezilla-ledger-archive`:
+//! Uses the same environment conventions as `ledger-archive`:
 //! `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT` (or `R2_S3_ENDPOINT`),
 //! `R2_BUCKET`, `R2_PREFIX`, and `R2_REGION` (`auto`).
 

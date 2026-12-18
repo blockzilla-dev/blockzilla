@@ -20,7 +20,7 @@ use crate::ledger::{
 };
 
 #[derive(Parser)]
-#[command(name = "hivezilla-ledger-archive")]
+#[command(name = "ledger-archive")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -236,7 +236,7 @@ fn print_report(inspected: &check::Inspected) {
 #[test]
 fn read_slot_compact_accepts_only_explicit_ledger_and_slot() {
     let cli = Cli::try_parse_from([
-        "hivezilla-ledger-archive",
+        "ledger-archive",
         "read-slot-compact",
         "--ledger",
         "/read-only/ledger",
@@ -253,7 +253,7 @@ fn read_slot_compact_accepts_only_explicit_ledger_and_slot() {
     ));
     assert!(
         Cli::try_parse_from([
-            "hivezilla-ledger-archive",
+            "ledger-archive",
             "read-slot-compact",
             "--slot",
             "1"
@@ -265,7 +265,7 @@ fn read_slot_compact_accepts_only_explicit_ledger_and_slot() {
 #[test]
 fn public_epoch_to_cf_accepts_the_epoch_directory() {
     let cli = Cli::try_parse_from([
-        "hivezilla-ledger-archive",
+        "ledger-archive",
         "public-epoch-to-cf",
         "/home/sol/ledger-archive-out",
         "--epoch",
