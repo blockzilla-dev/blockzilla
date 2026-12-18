@@ -1,6 +1,6 @@
 //! Alpenglow N+8 skip/notarization certificate and abandoned-fork checks.
 //!
-//! Mirrors the exact coverage rules of `hivezilla-ledger-archive` so finalized
+//! Mirrors the exact coverage rules of `ledger-archive` so finalized
 //! chunks preserve identical skip/fork classification.
 
 use anyhow::{Context, Result, bail};

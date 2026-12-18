@@ -1,6 +1,6 @@
 //! Convert a native-bridge [`ArchiveBlockPayloadV1`] into a seekable
 //! `BlockzillaGetBlockBundleV1`, PoH/shredding sidecar, and registry-eligible
-//! pubkey counts matching `hivezilla-ledger-archive` identically.
+//! pubkey counts matching `ledger-archive` identically.
 
 use std::collections::HashMap;
 
@@ -75,7 +75,7 @@ pub(crate) struct OrderedRegistry {
     pub counts: Vec<u32>,
 }
 
-/// Deterministic frequency-sorted pubkey ordering matching `hivezilla-ledger-archive`.
+/// Deterministic frequency-sorted pubkey ordering matching `ledger-archive`.
 pub(crate) fn ordered_registry(counts: PubkeyCounts) -> OrderedRegistry {
     let mut items: Vec<([u8; 32], u32)> = counts.into_iter().collect();
     items.sort_unstable_by(|(left_key, left_count), (right_key, right_count)| {
