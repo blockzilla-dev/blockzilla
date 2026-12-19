@@ -22,8 +22,11 @@ use std::{
     path::Path,
 };
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 const KEY_INDEX_MAGIC: &[u8; 8] = b"BZKIDX1!";
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 const KEY_INDEX_VERSION: u16 = 2;
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 const KEY_INDEX_HEADER_LEN: usize = 8 + 2 + 2 + 8;
 const REGISTRY_IO_BUFFER_SIZE: usize = 8 << 20;
 
@@ -1051,12 +1054,14 @@ fn key_tag(key: &[u8; 32]) -> u64 {
     hash
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 fn read_u32_le(reader: &mut impl Read) -> Result<u32> {
     let mut buf = [0u8; 4];
     reader.read_exact(&mut buf)?;
     Ok(u32::from_le_bytes(buf))
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 fn read_u64_le(reader: &mut impl Read) -> Result<u64> {
     let mut buf = [0u8; 8];
     reader.read_exact(&mut buf)?;

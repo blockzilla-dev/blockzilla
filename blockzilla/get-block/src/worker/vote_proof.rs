@@ -13,11 +13,118 @@ use signed_message::{
     MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS, ResolvedAddressTableLookup, SelectedSignedMessage,
     SignedInstructionCandidates, SignedMessageCandidates, SignedMessageError, SignedMessageVersion,
     SignedTransactionConfig, VoteHashResolver, reconstruct_instruction_data_candidates,
-    select_signed_message_candidate_ed25519,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use signed_message::select_signed_message_candidate_ed25519;
+#[cfg(target_arch = "wasm32")]
+use signed_message::select_signed_message_candidate;
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
+let _nodeCrypto = null;
+let _nodeCryptoChecked = false;
+const ED25519_SPKI_PREFIX = new Uint8Array([
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+]);
+function getNodeCrypto() {
+    if (!_nodeCryptoChecked) {
+        _nodeCryptoChecked = true;
+        try {
+            const p = globalThis.process;
+            const c = p && typeof p.getBuiltinModule === 'function'
+                ? p.getBuiltinModule('node:crypto')
+                : null;
+            if (c && typeof c.createPublicKey === 'function' && typeof c.verify === 'function') {
+                _nodeCrypto = c;
+            }
+        } catch (_) {
+            _nodeCrypto = null;
+        }
+    }
+    return _nodeCrypto;
+}
+export function bzNativeEd25519Verify(pubkey32, sig64, message) {
+    const c = getNodeCrypto();
+    if (!pubkey32) return c !== null;
+    if (!c) return false;
+    try {
+        const der = new Uint8Array(44);
+        der.set(ED25519_SPKI_PREFIX, 0);
+        der.set(pubkey32, 12);
+        const keyObj = c.createPublicKey({ key: der, format: 'der', type: 'spki' });
+        return c.verify(null, message, keyObj, sig64) === true;
+    } catch (_) {
+        return false;
+    }
+}
+"#)]
+extern "C" {
+    fn bzNativeEd25519Verify(pubkey32: &JsValue, sig64: &JsValue, message: &JsValue) -> bool;
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn native_ed25519_available() -> bool {
+    bzNativeEd25519Verify(&JsValue::NULL, &JsValue::NULL, &JsValue::NULL)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn native_ed25519_available() -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+fn verify_ed25519_native(signer: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool {
+    // SAFETY: `bzNativeEd25519Verify` is a synchronous JS/BoringSSL call that
+    // never re-enters WASM or grows linear memory while views are alive.
+    unsafe {
+        let pk_view = js_sys::Uint8Array::view(signer);
+        let sig_view = js_sys::Uint8Array::view(signature);
+        let msg_view = js_sys::Uint8Array::view(message);
+        bzNativeEd25519Verify(pk_view.as_ref(), sig_view.as_ref(), msg_view.as_ref())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn select_signed_message_candidate_ed25519(
+    message: &SignedMessageCandidates<'_>,
+    max_combinations: usize,
+    signatures: &[[u8; 64]],
+) -> std::result::Result<SelectedSignedMessage, SignedMessageError> {
+    let required = usize::from(message.header.num_required_signatures);
+    if signatures.len() != required {
+        return Err(SignedMessageError::RequiredSignatureCountMismatch {
+            required,
+            signatures: signatures.len(),
+        });
+    }
+    let first_signature = signatures.first().ok_or(SignedMessageError::NoSignatures)?;
+    let signer_pubkeys = message.static_account_keys.get(..required).ok_or(
+        SignedMessageError::RequiredSignaturesExceedStaticKeys {
+            required: message.header.num_required_signatures,
+            static_keys: message.static_account_keys.len(),
+        },
+    )?;
+    let first_signer = signer_pubkeys
+        .first()
+        .ok_or(SignedMessageError::NoSignatures)?;
+    let selected = select_signed_message_candidate(message, max_combinations, |signed_message| {
+        verify_ed25519_native(first_signer, first_signature, signed_message)
+    })?;
+    for (signer_index, (signer, signature)) in signer_pubkeys
+        .iter()
+        .zip(signatures)
+        .enumerate()
+        .skip(1)
+    {
+        if !verify_ed25519_native(signer, signature, &selected.signed_message) {
+            return Err(SignedMessageError::SignatureVerificationFailed { signer_index });
+        }
+    }
+    Ok(selected)
+}
 
 /// Resolve a TowerSync message only when its erased wire form needs proof.
-pub(super) async fn resolve_message(
+pub(super) fn resolve_message(
     message: &mut ArchiveV2HotMessagePayload,
     resolver: &mut Resolver<'_>,
     signatures: &[u8],
@@ -53,13 +160,13 @@ pub(super) async fn resolve_message(
         }
         let mut resolved_keys = Vec::with_capacity(static_keys.len());
         for key in static_keys {
-            resolved_keys.push(resolver.resolve_pubkey_bytes(*key).await?);
+            resolved_keys.push(resolver.resolve_pubkey_bytes(*key)?);
         }
-        let recent_hash = resolver.resolve_recent_blockhash_bytes(recent_hash).await?;
+        let recent_hash = resolver.resolve_recent_blockhash_bytes(recent_hash)?;
         let mut resolved_lookups = Vec::with_capacity(lookups.len());
         for lookup in lookups {
             resolved_lookups.push(ResolvedAddressTableLookup {
-                account_key: resolver.resolve_pubkey_bytes(lookup.account_key).await?,
+                account_key: resolver.resolve_pubkey_bytes(lookup.account_key)?,
                 writable_indexes: &lookup.writable_indexes,
                 readonly_indexes: &lookup.readonly_indexes,
             });
@@ -79,7 +186,7 @@ pub(super) async fn resolve_message(
 /// Resolve an ambiguous `VoteTowerSync` message and return its already-verified
 /// serialized wire bytes directly so `block_base64` skips a second pass of key
 /// resolution and message serialization.
-pub(super) async fn resolve_message_wire(
+pub(super) fn resolve_message_wire(
     message: &ArchiveV2HotMessagePayload,
     resolver: &mut Resolver<'_>,
     signatures: &[u8],
@@ -118,13 +225,13 @@ pub(super) async fn resolve_message_wire(
     resolved_keys.clear();
     resolved_keys.reserve(static_keys.len());
     for key in static_keys {
-        resolved_keys.push(resolver.resolve_pubkey_bytes(*key).await?);
+        resolved_keys.push(resolver.resolve_pubkey_bytes(*key)?);
     }
-    let recent_hash = resolver.resolve_recent_blockhash_bytes(recent_hash).await?;
+    let recent_hash = resolver.resolve_recent_blockhash_bytes(recent_hash)?;
     lookup_keys.clear();
     lookup_keys.reserve(lookups.len());
     for lookup in lookups {
-        lookup_keys.push(resolver.resolve_pubkey_bytes(lookup.account_key).await?);
+        lookup_keys.push(resolver.resolve_pubkey_bytes(lookup.account_key)?);
     }
     let resolved_lookups: Vec<ResolvedAddressTableLookup<'_>> = lookups
         .iter()

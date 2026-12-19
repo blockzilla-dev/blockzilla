@@ -45,37 +45,45 @@ worker = [
     "dep:worker",
     "dep:ed25519-dalek",
     "dep:thiserror",
+    "dep:tx-locator-wire",
 ]
 
 [dependencies]
 blockzilla-bank-stream-v2 = { path = "../../crates/blockzilla-bank-stream-v2", optional = true }
-bytes = { version = "1.12.2", optional = true }
+bytes = { workspace = true, optional = true }
 # These features define stored log enum tags. Keep the full archive grammar
 # available in an isolated Worker build, as in the native Compact V2 reader.
 blockzilla-archive-v2 = { path = "../../crates/compact-v2/blockzilla-archive-v2", default-features = false, features = ["known-program-logs"] }
 blockzilla-compact = { path = "../../crates/compact-v2/blockzilla-compact", default-features = false, features = ["known-program-logs"] }
 blockzilla-primitives = { path = "../../crates/blockzilla-primitives", default-features = false }
 blockzilla-program-logs = { path = "../../crates/parser/blockzilla-program-logs", default-features = false, features = ["known-program-logs"] }
-blockzilla-registry = { path = "../../crates/compact-v2/blockzilla-registry", default-features = false }
-anyhow = { version = "1.0.105", optional = true }
-base64 = { version = "0.23.1", optional = true }
-clap = { version = "4.6.10", features = ["derive", "env"], optional = true }
-five8 = "1.0.0"
-futures-channel = { version = "0.3.34", default-features = false, features = ["alloc", "sink"], optional = true }
-futures-util = { version = "0.3.34", default-features = false, optional = true }
-itoa = "1.0.18"
-js-sys = { version = "0.3.105", optional = true }
-ruzstd = { version = "0.9.0", optional = true }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = { version = "0.11.3", default-features = false }
-wasm-bindgen = { version = "0.2.128", optional = true }
-wasm-bindgen-futures = { version = "0.4.78", optional = true }
-worker = { version = "0.8.5", features = ["http"], optional = true }
-ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"], optional = true }
-thiserror = { version = "2.0.21", optional = true }
-wincode = "=0.6.3"
-zstd = { version = "0.14.5", default-features = false, optional = true }
+anyhow = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+five8 = { workspace = true }
+futures-channel = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+itoa = { workspace = true }
+js-sys = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+worker = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tx-locator-wire = { path = "../../crates/tx-locator-wire", optional = true }
+wincode = { workspace = true }
+zstd = { workspace = true, optional = true }
+
+# On wasm32 (Cloudflare Workers with nodejs_compat), rare Epoch 0-2 TowerSync Ed25519
+# proofs use native BoringSSL `node:crypto.verify`, avoiding bundling ed25519-dalek/curve25519.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ed25519-dalek = { workspace = true, optional = true }
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-O3", "--converge"]
 
 [lints]
 workspace = true

@@ -1,0 +1,8 @@
+# Default WebAssembly target features tuned for Cloudflare Workers (V8 / workerd).
+# Ensures SIMD128 and modern Wasm features are always enabled even when invoking
+# `worker-build` directly without manually setting `RUSTFLAGS`.
+[target.wasm32-unknown-unknown]
+rustflags = [
+    "-C",
+    "target-feature=+simd128,+relaxed-simd,+bulk-memory,+mutable-globals,+nontrapping-fptoint,+sign-ext,+multivalue,+reference-types,+tail-call,+extended-const",
+]

@@ -228,16 +228,14 @@ fn hot_bytes(
         }
         return Ok(wire.slice_ref(bytes));
     }
-    let mut decoder = StreamingDecoder::new_with_max_window_size(bytes, MAX_HOT_BYTES as u64)
-        .map_err(|error| format!("native zstd header is invalid: {error}"))?;
-    let mut decoded = Vec::with_capacity((row.uncompressed_len as usize).min(1024 * 1024));
-    std::io::Read::by_ref(&mut decoder)
-        .take(u64::from(row.uncompressed_len) + 1)
-        .read_to_end(&mut decoded)
-        .map_err(|error| format!("native zstd decode failed: {error}"))?;
-    if decoded.len() != row.uncompressed_len as usize || !decoder.into_inner().is_empty() {
-        return Err("native zstd length or trailing bytes differ from its index".into());
-    }
+    let decoded = decode_zstd_frame_reusable(
+        bytes,
+        MAX_HOT_BYTES,
+        MAX_HOT_BYTES,
+        Some(row.uncompressed_len as usize),
+        true,
+    )
+    .map_err(|error| format!("native zstd decode failed: {error}"))?;
     Ok(Bytes::from(decoded))
 }
 

@@ -4,7 +4,7 @@ compatibility_date = "2026-11-21"
 workers_dev = false
 
 [build]
-command = "worker-build --release . --no-default-features --features worker"
+command = "RUSTFLAGS='-C target-feature=+simd128' worker-build --release . --no-default-features --features worker"
 
 [vars]
 BZ_ARCHIVE_SOURCE = "r2"
@@ -34,6 +34,10 @@ BZ_R2_BUCKET_BINDING = "BZ_ARCHIVE_BUCKET"
 # a matching chunk_archive entry in blockzilla-resolution-service's recent-config).
 # BZ_FOUNDATION_CHUNK_GENERATION = "bz2-chunks-v1"
 # BZ_FOUNDATION_CHUNK_PREFIX = "finalized-chunks-canary/bz2"
+
+# Optional tx-server origin for getTransactionStatus, address history, and
+# blockhash/signature lookup endpoints (set BZ_TX_INDEX_ORIGIN_TOKEN via secret).
+# BZ_TX_INDEX_ORIGIN_URL = "https://tx-index.example.com"
 
 [[r2_buckets]]
 binding = "BZ_ARCHIVE_BUCKET"

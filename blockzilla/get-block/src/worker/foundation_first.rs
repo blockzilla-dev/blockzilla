@@ -27,8 +27,8 @@ pub(super) const BUNDLE_TYPE: &str = "application/vnd.blockzilla.get-block-bundl
 pub(super) const RESOLUTION_TYPE: &str = "application/vnd.blockzilla.slot-resolution.wincode";
 pub(super) const RESOLVE_REQUEST_TYPE: &str = "application/vnd.blockzilla.resolve-ids+json";
 pub(super) const HOT_REQUEST_TYPE: &str = "application/vnd.blockzilla.compact-v2-hot.zstd";
-const MAX_RESOLVE_REQUEST_BYTES: usize = 4 * 1024 * 1024;
-const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESOLVE_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BUNDLE_BYTES: usize = 48 * 1024 * 1024;
 const MAX_UNAVAILABLE_BYTES: usize = 4096;
 const MAX_LOCATOR_HEADER_BYTES: usize = 4096;
 const DEFAULT_HEADER_TIMEOUT_MS: u32 = 500;
@@ -37,7 +37,7 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 #[derive(Clone)]
 pub(super) struct Config {
-    endpoint: worker::Url,
+    endpoint_origin: String,
     secret: String,
     prefix: String,
     generation: String,
@@ -216,7 +216,7 @@ impl Config {
 
     /// Source lookup cache scope. Credentials are deliberately excluded.
     pub(super) fn cache_identity(&self) -> String {
-        format!("{}|{}|{}", self.endpoint, self.prefix, self.generation)
+        format!("{}/v1/block/|{}|{}", self.endpoint_origin, self.prefix, self.generation)
     }
 
     pub(super) fn from_env(
@@ -266,27 +266,14 @@ impl Config {
         body_timeout: Option<&str>,
         allow_test_loopback: bool,
     ) -> std::result::Result<Self, String> {
-        let mut endpoint =
-            worker::Url::parse(endpoint).map_err(|_| "invalid Foundation lookup URL")?;
-        let loopback = cfg!(test)
-            && allow_test_loopback
-            && endpoint.scheme() == "http"
-            && matches!(
-                endpoint.host_str(),
-                Some("127.0.0.1" | "localhost" | "[::1]")
-            );
-        if (endpoint.scheme() != "https" && !loopback)
-            || endpoint.host_str().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-            || !matches!(endpoint.path(), "" | "/" | "/v1/block" | "/v1/block/")
-        {
-            return Err(
-                "Foundation lookup URL must be an HTTPS origin or /v1/block endpoint".into(),
-            );
-        }
+        let endpoint_origin = parse_ascii_endpoint_origin(
+            endpoint,
+            &["", "/", "/v1/block", "/v1/block/"],
+            allow_test_loopback,
+        )
+        .map_err(|()| {
+            "Foundation lookup URL must be an HTTPS origin or /v1/block endpoint".to_string()
+        })?;
         if !(32..=1024).contains(&secret.len()) || !secret.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(
                 "Foundation lookup secret must contain 32 to 1024 visible ASCII bytes".into(),
@@ -311,9 +298,8 @@ impl Config {
         {
             return Err("Foundation lookup generation is invalid".into());
         }
-        endpoint.set_path("/v1/block/");
         Ok(Self {
-            endpoint,
+            endpoint_origin,
             secret,
             prefix: prefix.into(),
             generation,
@@ -339,10 +325,9 @@ impl Config {
         if slot > MAX_SAFE_INTEGER {
             return Err("Foundation lookup slot exceeds its bound".into());
         }
-        let mut url = self.endpoint.clone();
-        url.set_path(&format!("/v1/block/{slot}"));
+        let url = format!("{}/v1/block/{slot}", self.endpoint_origin);
         Ok((
-            url.into(),
+            url,
             vec![
                 ("Authorization", format!("Bearer {}", self.secret)),
                 (
@@ -476,14 +461,13 @@ impl Config {
         request_digest: &str,
     ) -> std::result::Result<(String, Vec<(&'static str, String)>), String> {
         let (_, mut headers) = self.resolve_plan(slot, read_mode, request_digest)?;
-        let mut url = self.endpoint.clone();
-        url.set_path(&format!("/v1/resolve-block/{slot}"));
+        let url = format!("{}/v1/resolve-block/{slot}", self.endpoint_origin);
         headers
             .iter_mut()
             .find(|(name, _)| *name == "Content-Type")
             .expect("Foundation content type")
             .1 = HOT_REQUEST_TYPE.into();
-        Ok((url.into(), headers))
+        Ok((url, headers))
     }
 
     fn resolve_plan(
@@ -494,8 +478,7 @@ impl Config {
     ) -> std::result::Result<(String, Vec<(&'static str, String)>), String> {
         digest(request_digest)?;
         let (_, mut headers) = self.plan(slot, read_mode)?;
-        let mut url = self.endpoint.clone();
-        url.set_path("/v1/resolve");
+        let url = format!("{}/v1/resolve", self.endpoint_origin);
         let accept = headers
             .iter_mut()
             .find(|(name, _)| *name == "Accept")
@@ -503,7 +486,7 @@ impl Config {
         accept.1 = format!("{RESOLUTION_TYPE}, application/json");
         headers.push(("Content-Type", RESOLVE_REQUEST_TYPE.into()));
         headers.push(("X-BZ-Foundation-Request-SHA256", request_digest.into()));
-        Ok((url.into(), headers))
+        Ok((url, headers))
     }
 
     async fn execute(
@@ -1050,7 +1033,7 @@ fn bounded_response(
 // Only upstream read wait consumes the budget. Client backpressure does not.
 export function bzFoundationDeadlineBody(body, expected, budgetMs, abortController) {
     if (!body || typeof body.getReader !== 'function' || body.locked
-        || !Number.isSafeInteger(expected) || expected <= 0 || expected > 16 + 65536 + 16 * 1024 * 1024
+        || !Number.isSafeInteger(expected) || expected <= 0 || expected > 16 + 65536 + 48 * 1024 * 1024
         || !Number.isInteger(budgetMs) || budgetMs <= 0 || budgetMs > 10000) {
         throw new TypeError('BZ_FOUNDATION_BODY_CONFIG');
     }

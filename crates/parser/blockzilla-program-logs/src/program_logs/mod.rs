@@ -331,52 +331,73 @@ pub fn try_parse_program_log_with_table<C: PubkeyCompactor>(
 }
 
 #[inline]
-pub fn render_program_log<R: PubkeyResolver + ?Sized>(
+pub fn write_program_log<R: PubkeyResolver + ?Sized>(
     log: &ProgramLog,
     resolver: &R,
     st: &StringTable,
-) -> String {
+    out: &mut String,
+) {
+    use core::fmt::Write as _;
+
     match log {
-        ProgramLog::Empty => String::new(),
-        ProgramLog::Token(t) => t.as_str().to_string(),
-        ProgramLog::Token2022(t) => t.as_str(st, resolver),
-        ProgramLog::Ata(t) => t.as_str().to_string(),
-        ProgramLog::AddressLookupTable(x) => x.as_str(st),
-        ProgramLog::LoaderV3(x) => x.as_str(st),
-        ProgramLog::LoaderV4(x) => x.as_str(st),
-        ProgramLog::Memo(x) => x.as_str(st),
-        ProgramLog::Record(x) => x.as_str(st),
-        ProgramLog::TransferHook(x) => x.as_str(st),
-        ProgramLog::AccountCompression(x) => x.as_str(st),
-        ProgramLog::Stake(x) => x.as_str(st),
-        ProgramLog::ZkElgamalProof(x) => x.as_str(st),
+        ProgramLog::Empty => {}
+        ProgramLog::Token(t) => out.push_str(t.as_str()),
+        ProgramLog::Token2022(t) => out.push_str(&t.as_str(st, resolver)),
+        ProgramLog::Ata(t) => out.push_str(t.as_str()),
+        ProgramLog::AddressLookupTable(x) => out.push_str(&x.as_str(st)),
+        ProgramLog::LoaderV3(x) => out.push_str(&x.as_str(st)),
+        ProgramLog::LoaderV4(x) => out.push_str(&x.as_str(st)),
+        ProgramLog::Memo(x) => x.write_to(st, out),
+        ProgramLog::Record(x) => out.push_str(&x.as_str(st)),
+        ProgramLog::TransferHook(x) => out.push_str(&x.as_str(st)),
+        ProgramLog::AccountCompression(x) => out.push_str(&x.as_str(st)),
+        ProgramLog::Stake(x) => out.push_str(&x.as_str(st)),
+        ProgramLog::ZkElgamalProof(x) => out.push_str(&x.as_str(st)),
         #[cfg(feature = "known-program-logs")]
-        ProgramLog::Known(x) => known_programs::render(x),
+        ProgramLog::Known(x) => known_programs::write_to(x, out),
         ProgramLog::AnchorInstruction { name } => {
-            format!("Instruction: {}", st.resolve(*name))
+            out.push_str("Instruction: ");
+            out.push_str(st.resolve(*name));
         }
-        ProgramLog::AnchorErrorOccurred { code, number, msg } => format!(
-            "AnchorError occurred. Error Code: {}. Error Number: {}. Error Message: {}.",
-            st.resolve(*code),
-            number,
-            st.resolve(*msg)
-        ),
+        ProgramLog::AnchorErrorOccurred { code, number, msg } => {
+            let _ = write!(
+                out,
+                "AnchorError occurred. Error Code: {}. Error Number: {}. Error Message: {}.",
+                st.resolve(*code),
+                number,
+                st.resolve(*msg)
+            );
+        }
         ProgramLog::AnchorErrorThrown {
             file,
             line,
             code,
             number,
             msg,
-        } => format!(
-            "AnchorError thrown in {}:{}. Error Code: {}. Error Number: {}. Error Message: {}.",
-            st.resolve(*file),
-            line,
-            st.resolve(*code),
-            number,
-            st.resolve(*msg)
-        ),
-        ProgramLog::Unknown(id) => st.resolve(*id).to_string(),
+        } => {
+            let _ = write!(
+                out,
+                "AnchorError thrown in {}:{}. Error Code: {}. Error Number: {}. Error Message: {}.",
+                st.resolve(*file),
+                line,
+                st.resolve(*code),
+                number,
+                st.resolve(*msg)
+            );
+        }
+        ProgramLog::Unknown(id) => out.push_str(st.resolve(*id)),
     }
+}
+
+#[inline]
+pub fn render_program_log<R: PubkeyResolver + ?Sized>(
+    log: &ProgramLog,
+    resolver: &R,
+    st: &StringTable,
+) -> String {
+    let mut out = String::new();
+    write_program_log(log, resolver, st, &mut out);
+    out
 }
 
 #[inline]

@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Blockzilla · RPC Race</title>
+  <meta name="description" content="Live browser benchmark racing Solana JSON-RPC against Blockzilla Compact V2 .bin + WASM SIMD128." />
+
+  <!-- OpenGraph / X Card Metadata (rewritten dynamically on /race/r/:id) -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Blockzilla" />
+  <meta property="og:title" content="Blockzilla · RPC Race" />
+  <meta property="og:description" content="Race Solana getBlock, getTransaction, and Batch live in your browser." />
+  <meta property="og:url" content="https://stream.blockzilla.dev/race/" />
+  <meta property="og:image" content="https://stream.blockzilla.dev/race/og-default.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Blockzilla · RPC Race" />
+  <meta name="twitter:description" content="Race Solana getBlock, getTransaction, and Batch live in your browser." />
+  <meta name="twitter:image" content="https://stream.blockzilla.dev/race/og-default.png" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/race/style.css?v=9" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Minimal Header -->
+    <header class="topbar">
+      <div class="brand">
+        <a href="/race/" class="brand-mark" title="Blockzilla RPC Race">BZ</a>
+        <span class="brand-name">RPC Race</span>
+      </div>
+      <nav class="nav-links">
+        <a href="https://stream.blockzilla.dev/">Stream</a>
+        <a href="https://stream.blockzilla.dev/explorer/">Explorer</a>
+        <span class="nav-sep"></span>
+        <span id="status-chip" class="status-chip mono" title="Edge PoP and WASM decoder status">
+          <i id="wasm-dot" class="dot dot-warn"></i>
+          <span id="edge-pill-text">EDGE</span>
+          <span class="sep-dot">·</span>
+          <span id="wasm-pill-text">WASM…</span>
+        </span>
+      </nav>
+    </header>
+
+    <!-- Shared Permalink Notice (only on /race/r/:id) -->
+    <div id="shared-banner" class="shared-bar hidden">
+      <span id="shared-banner-text" class="mono">Shared run</span>
+      <div class="shared-bar-actions">
+        <button id="shared-run-own-btn" class="btn btn-primary btn-xs" type="button">Run yours</button>
+        <a href="/race/" class="link-quiet">Reset</a>
+      </div>
+    </div>
+
+    <!-- Primary Benchmark Surface -->
+    <main class="stage">
+      <!-- Row 1: Prominent "Your RPC vs Blockzilla" Command Bar -->
+      <div class="matchup-bar">
+        <div class="rpc-field" id="rpc-field">
+          <span class="vs-pill mono">VS</span>
+          <input
+            id="custom-rpc-input"
+            class="rpc-input mono"
+            type="url"
+            placeholder="Paste your Solana RPC URL to race vs Blockzilla (Helius, Triton, Quicknode…)"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button id="rpc-clear-btn" class="rpc-clear hidden" type="button" title="Clear custom RPC" aria-label="Clear">✕</button>
+          <span class="rpc-lock mono" title="Requests go directly from your browser. API keys are never sent to Blockzilla.">local only</span>
+        </div>
+        <button id="run-race-btn" class="btn btn-primary btn-run" type="button">▶ Run Full Report</button>
+        <button id="open-share-btn" class="btn btn-ghost hidden" type="button" title="Share X Card">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>
+          <span>Share</span>
+        </button>
+      </div>
+
+      <!-- Row 2: Method Tabs + Presets + Options -->
+      <div class="controls-bar">
+        <div class="method-tabs" id="method-seg" role="tablist" aria-label="RPC Method">
+          <button class="tab-btn active" data-method="suite" type="button" role="tab">All</button>
+          <button class="tab-btn" data-method="getBlock" type="button" role="tab">getBlock</button>
+          <button class="tab-btn" data-method="getTransaction" type="button" role="tab">getTransaction</button>
+          <button class="tab-btn" data-method="batch25" type="button" role="tab">Batch</button>
+        </div>
+
+        <div class="preset-pills" id="slot-presets" role="group" aria-label="Preset"></div>
+
+        <div class="controls-right">
+          <span id="race-status" class="race-status mono">5 tests · ready</span>
+          <button id="options-toggle-btn" class="btn btn-ghost btn-xs mono" type="button" aria-expanded="false">
+            <span id="options-summary">r2 · Warm</span>
+            <span class="chev">▾</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Collapsible Advanced Options (Backend, Cache, Pre-warm) -->
+      <div id="options-drawer" class="options-drawer hidden">
+        <div class="opt-item">
+          <span class="opt-label">Backend</span>
+          <div class="mini-seg" id="backend-seg">
+            <button class="mini-btn active" data-backend="https://r2.blockzilla.dev" type="button">r2.blockzilla.dev</button>
+            <button class="mini-btn" data-backend="https://archive.blockzilla.dev" type="button">archive.blockzilla.dev</button>
+          </div>
+        </div>
+        <div class="opt-item">
+          <span class="opt-label">Cache</span>
+          <div class="mini-seg" id="cache-seg">
+            <button class="mini-btn active" data-cache="warm" type="button">Warm</button>
+            <button class="mini-btn" data-cache="cold" type="button">Cold</button>
+          </div>
+        </div>
+        <label class="opt-check">
+          <input id="warm-first-cb" type="checkbox" checked />
+          <span>Pre-warm</span>
+        </label>
+      </div>
+
+      <!-- Hero KPI Strip (3 quiet numbers, generous breathing room) -->
+      <div class="kpi-strip" id="scoreboard">
+        <div class="kpi">
+          <div class="kpi-label" id="label-card-1">SPEEDUP</div>
+          <div class="kpi-val mono" id="score-full">--</div>
+          <div class="kpi-sub mono" id="score-full-sub">WASM .bin vs JSON-RPC</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label" id="label-card-3">WIRE SIZE</div>
+          <div class="kpi-val mono" id="score-wire">--</div>
+          <div class="kpi-sub mono" id="score-wire-sub">.bin vs gzipped JSON</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label" id="label-card-4">PARITY</div>
+          <div class="kpi-val mono" id="score-parity">--</div>
+          <div class="kpi-sub mono" id="score-parity-sub">SHA-256 verified</div>
+        </div>
+      </div>
+
+      <!-- Live Waterfall / Full Report -->
+      <div class="waterfall-box">
+        <div class="wf-head">
+          <span class="wf-title" id="wf-title">Full Benchmark Report</span>
+          <div class="legend" id="wf-legend">
+            <span><i class="sw sw-ttfb"></i>TTFB</span>
+            <span><i class="sw sw-dl"></i>Download</span>
+            <span><i class="sw sw-dec"></i>Binary</span>
+            <span><i class="sw sw-json"></i>JSON.parse</span>
+          </div>
+        </div>
+
+        <div id="race-lanes" class="lanes"></div>
+
+        <!-- Compact Inline Share Bar (appears after a race finishes) -->
+        <div id="share-strip" class="share-bar hidden">
+          <button id="share-thumb-btn" class="share-thumb" type="button" title="Preview 1200×630 X card">
+            <img id="share-thumb-img" alt="Race Card Preview" />
+          </button>
+          <div class="share-bar-meta">
+            <span id="share-url-preview" class="share-url mono">Saving permalink…</span>
+            <span id="share-log-state" class="share-state mono"></span>
+          </div>
+          <div class="share-bar-btns">
+            <button id="strip-post-x-btn" class="btn btn-x btn-xs" type="button">Post on 𝕏</button>
+            <button id="strip-copy-link-btn" class="btn btn-ghost btn-xs" type="button">Copy Link</button>
+            <button id="strip-copy-md-btn" class="btn btn-ghost btn-xs" type="button">Copy MD</button>
+            <button id="strip-copy-img-btn" class="btn btn-ghost btn-xs" type="button">Copy PNG</button>
+            <button id="strip-download-btn" class="btn btn-ghost btn-xs" type="button">↓ PNG</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="tip-line">
+        Tip: throttle to <strong>Fast 4G</strong> or <strong>Slow 4G</strong> in DevTools (<code>F12</code> → Network) and re-run to test real packet physics.
+      </div>
+    </main>
+
+    <!-- Secondary Progressive-Disclosure Tabs -->
+    <section class="secondary">
+      <div class="sec-tabs" id="sec-tabs" role="tablist">
+        <button class="sec-tab active" data-panel="panel-physics" type="button" role="tab">Network Simulator</button>
+        <button class="sec-tab" data-panel="panel-recent" type="button" role="tab">
+          Recent Races <span id="stat-total-runs" class="count-pill mono">0</span>
+        </button>
+        <button class="sec-tab" data-panel="panel-ref" type="button" role="tab">Frankfurt Reference</button>
+      </div>
+
+      <!-- Tab 1: Network Simulator -->
+      <div id="panel-physics" class="sec-panel">
+        <div class="sim-top">
+          <div class="mini-seg" id="net-presets">
+            <button class="mini-btn" data-mbps="10000" data-rtt="4" data-edgertt="4" type="button">10 Gbps DC</button>
+            <button class="mini-btn" data-mbps="50" data-rtt="25" data-edgertt="10" type="button">Wi-Fi · 50M</button>
+            <button class="mini-btn" data-mbps="15" data-rtt="45" data-edgertt="16" type="button">Café · 15M</button>
+            <button class="mini-btn active" data-mbps="8" data-rtt="90" data-edgertt="28" type="button">4G · 8M</button>
+            <button class="mini-btn" data-mbps="2" data-rtt="180" data-edgertt="45" type="button">Roaming · 2M</button>
+          </div>
+          <div class="sim-sliders">
+            <label class="sim-slider">
+              <span>Downlink <strong id="val-mbps" class="mono">8 Mbps</strong></span>
+              <input id="slider-mbps" type="range" min="1" max="100" step="1" value="8" />
+            </label>
+            <label class="sim-slider">
+              <span><em id="lbl-fast-ttfb">RPC TTFB</em><strong id="val-fast-ttfb" class="mono">13 ms</strong></span>
+              <input id="slider-fast-ttfb" type="range" min="1" max="120" step="1" value="13" />
+            </label>
+            <label class="sim-slider">
+              <span><em id="lbl-slow-ttfb">R2 TTFB</em><strong id="val-slow-ttfb" class="mono">60 ms</strong></span>
+              <input id="slider-slow-ttfb" type="range" min="5" max="250" step="5" value="60" />
+            </label>
+          </div>
+        </div>
+        <div id="physics-bars" class="lanes"></div>
+        <div id="physics-verdict" class="verdict-line"></div>
+      </div>
+
+      <!-- Tab 2: Recent Races -->
+      <div id="panel-recent" class="sec-panel hidden">
+        <div class="recent-head">
+          <span class="muted-sm mono"><strong id="stat-unique-colos">0</strong> edge PoPs · API keys stripped</span>
+          <button id="refresh-feed-btn" class="link-quiet mono" type="button">↻ Refresh</button>
+        </div>
+        <div id="recent-runs-list" class="recent-list">
+          <div class="recent-empty">Loading…</div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Frankfurt 10 Gbps Reference -->
+      <div id="panel-ref" class="sec-panel hidden">
+        <div class="table-wrap">
+          <table class="ref-table">
+            <thead>
+              <tr>
+                <th>Benchmark (10 Gbps FRA)</th>
+                <th class="num">Cold</th>
+                <th class="num">Warm p50</th>
+                <th class="num">Heavy / p99</th>
+                <th>Wire</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>getBlock</code> · JSON-RPC</td>
+                <td class="num mono">472 – 1,648 ms</td>
+                <td class="num mono">53.8 – 60.8 ms</td>
+                <td class="num mono">198 – 211 ms</td>
+                <td class="mono">440 KB – 1.83 MB gz</td>
+              </tr>
+              <tr class="row-hi">
+                <td><strong><code>getBlock</code> · Blockzilla <code>.bin</code> + WASM</strong></td>
+                <td class="num mono ok">300 – 875 ms</td>
+                <td class="num mono ok"><strong>14.0 – 22.4 ms</strong></td>
+                <td class="num mono ok"><strong>18.2 – 65.4 ms</strong></td>
+                <td class="mono"><strong>93 – 651 KB</strong></td>
+              </tr>
+              <tr>
+                <td><code>getTransaction</code> · <code>solana.com/data</code> FRA</td>
+                <td class="num mono">—</td>
+                <td class="num mono">0.7 – 8.9 ms <span class="muted">(Triton 100)</span></td>
+                <td class="num mono">4.5 – 14.6 ms <span class="muted">(Triton 4,675)</span></td>
+                <td class="mono">0.6 – 7.8 KB gz</td>
+              </tr>
+              <tr class="row-hi">
+                <td><strong><code>getTransaction</code> · Blockzilla Surgical R2</strong></td>
+                <td class="num mono ok"><strong>177 – 557 ms</strong></td>
+                <td class="num mono ok"><strong>23.9 – 28.4 ms</strong></td>
+                <td class="num mono ok"><strong>24.8 – 38.3 ms</strong></td>
+                <td class="mono"><strong>320 B – 7.8 KB</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="ref-note">
+          Frankfurt NVMe clusters win 1 KB single-tx server TTFB locally; Blockzilla wins on multi-MB blocks, wallet batches, cold Triton lookups, and global edge-cached mobile links.
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer mono">
+      <a href="https://r2.blockzilla.dev/info" target="_blank" rel="noopener">r2.blockzilla.dev</a>
+      <span>·</span>
+      <a href="https://archive.blockzilla.dev/info" target="_blank" rel="noopener">archive.blockzilla.dev</a>
+      <span>·</span>
+      <a href="https://data.blockzilla.dev/" target="_blank" rel="noopener">data.blockzilla.dev</a>
+    </footer>
+  </div>
+
+  <!-- Share on X Modal -->
+  <div id="share-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span id="share-modal-title" class="modal-title">Share Benchmark Card</span>
+        <button id="modal-close-btn" class="modal-close" type="button" aria-label="Close">✕</button>
+      </div>
+
+      <div class="modal-preview">
+        <img id="modal-card-img" alt="1200x630 Benchmark Card" />
+      </div>
+
+      <div class="modal-compose">
+        <textarea id="modal-tweet-text" class="tweet-textarea" rows="4" spellcheck="true"></textarea>
+        <div class="modal-meta mono">
+          <a id="modal-permalink" href="#" target="_blank" rel="noopener">--</a>
+          <span id="modal-char-count">0 / 280</span>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button id="modal-post-x-btn" class="btn btn-x" type="button">Post on 𝕏</button>
+        <button id="modal-copy-link-btn" class="btn btn-ghost btn-sm" type="button">Copy Link</button>
+        <button id="modal-copy-md-btn" class="btn btn-ghost btn-sm" type="button">Copy MD</button>
+        <button id="modal-copy-img-btn" class="btn btn-ghost btn-sm" type="button">Copy PNG</button>
+        <button id="modal-download-btn" class="btn btn-ghost btn-sm" type="button">↓ PNG</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/race/app.js?v=9"></script>
+</body>
+</html>

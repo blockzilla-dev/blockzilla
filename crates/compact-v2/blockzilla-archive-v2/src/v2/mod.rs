@@ -38,6 +38,8 @@ pub const ARCHIVE_V2_DECODE_PREALLOCATION_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 mod wire_rewrite;
 pub use wire_rewrite::*;
 
+pub mod wire_decode;
+
 pub const WINCODE_LOG_ARCHIVE_V2_VERSION: u16 = 2;
 pub const WINCODE_LOG_ARCHIVE_KEYS_FREQUENCY_SORTED: u32 = 1 << 0;
 pub const WINCODE_ARCHIVE_V2_VERSION: u16 = 2;

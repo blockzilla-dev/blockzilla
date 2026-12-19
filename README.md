@@ -34,8 +34,10 @@ Use `--help` to see the commands, or start with the [small examples](examples).
 | [CLI](blockzilla/cli) | Stream, inspect, dump tokens, wallets and programs, and build archives |
 | [Compact V2](crates/compact-v2) | Block format, archive layout and readers |
 | [Zillastream](zillastream) | Capture Agave blocks and deliver a live stream |
-| [getBlock](blockzilla/get-block) | Serve recent and archived blocks |
+| [getBlock Worker & block resolver](blockzilla/get-block) | Unified Cloudflare Worker (`getBlock`, `getTransaction`, `getTransactionStatus`, `getTransactionsForAddress`) and native block resolver |
+| [Transaction & address resolver](blockzilla/tx-server) | sRFC #19 `txid`, blockhash and wallet/PDA address index & resolver server |
 | [Reader SDK](crates/reader/blockzilla-read-sdk) | Read block data in your application |
+| [Demos](demos) | Live [RPC Race](demos/rpc-race) benchmark and 0-Worker Direct R2 [Epoch Explorer](demos/explorer) |
 | [Sample benchmark](bench/sample-block) | Reproduce format and performance checks |
 
 The [status page](https://status.blockzilla.dev) shows archive coverage. The public

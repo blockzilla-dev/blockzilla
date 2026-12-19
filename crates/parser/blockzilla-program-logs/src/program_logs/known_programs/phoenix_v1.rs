@@ -107,23 +107,35 @@ impl PhoenixLog {
         PhoenixStaticLog::parse(payload).map(Self::Static)
     }
 
-    pub fn as_str(&self) -> String {
+    #[inline]
+    pub fn write_to(&self, out: &mut String) {
+        use core::fmt::Write as _;
         match self {
             Self::Instruction(instruction) => {
-                format!("PhoenixInstruction::{}", instruction.as_str())
+                out.push_str("PhoenixInstruction::");
+                out.push_str(instruction.as_str());
             }
             Self::SendingBatch {
                 batch,
                 market_events,
                 total_events_sent,
-            } => format!(
-                "Sending batch {batch} with header and {market_events} market events, total events sent: {total_events_sent}"
-            ),
-            Self::Discriminant { type_name, value } => {
-                format!("Discriminant for {type_name} is {value}")
+            } => {
+                let _ = write!(
+                    out,
+                    "Sending batch {batch} with header and {market_events} market events, total events sent: {total_events_sent}"
+                );
             }
-            Self::Static(log) => log.as_str().to_string(),
+            Self::Discriminant { type_name, value } => {
+                let _ = write!(out, "Discriminant for {type_name} is {value}");
+            }
+            Self::Static(log) => out.push_str(log.as_str()),
         }
+    }
+
+    pub fn as_str(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out);
+        out
     }
 }
 
