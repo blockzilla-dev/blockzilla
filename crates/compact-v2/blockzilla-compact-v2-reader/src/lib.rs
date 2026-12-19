@@ -9,11 +9,15 @@ mod account_references;
 pub mod archive;
 pub mod archive_integrity;
 pub mod archive_signatures;
+pub mod blake3_batch;
 pub mod blockhash;
 mod compact_query;
 pub mod count_projection;
 mod cursor;
 pub mod descriptor;
+#[cfg(target_arch = "x86_64")]
+pub mod ed25519_avx2;
+pub mod ed25519_batch;
 mod error;
 mod finalized_block;
 #[cfg(feature = "http")]
@@ -29,11 +33,13 @@ mod message_schema;
 mod metadata_projection;
 mod metadata_schema;
 pub mod poh;
+pub mod pubkey_registry;
 pub mod query_keys;
 mod reader;
 mod registry_filter_cache;
 pub mod retained_poh;
 pub mod signed_message;
+pub mod signed_message_stream;
 mod source;
 pub mod source_decode;
 pub mod token_events;
@@ -43,6 +49,9 @@ pub use account_references::CompactV2AccountReferences;
 pub use archive_signatures::{
     ArchiveSignatureConfig, ArchiveSignatureError, ArchiveSignatureReport, SignatureResult,
     verify_archive_v2_signatures,
+};
+pub use blake3_batch::{
+    DomainBlake3Batcher, StageSlotSink, blake3_hash_portable, hash_8_short_blake3,
 };
 pub use blockhash::{
     BLOCKHASH_RECORD_LEN, BlockhashResolver, BlockhashResolverError, MAX_BLOCKHASH_REGISTRY_BYTES,
@@ -67,6 +76,11 @@ pub use cursor::{BlockCursor, BlockCursorIoStats, CursorBlock};
 pub use descriptor::{
     ArchiveDescriptor, ArchiveIdentity, ArchiveObject, ArchiveSourceBinding,
     COMPACT_V2_OPTIONAL_OBJECTS, COMPACT_V2_REQUIRED_OBJECTS, mainnet_identity_for_slot,
+};
+pub use ed25519_batch::{
+    Ed25519BatchItem, Ed25519BatchScratch, Ed25519BatchZMode, MAX_DENSE_CACHE_ENTRIES,
+    ValidatorPointCache, verify_ed25519_batch, verify_ed25519_batch_with_mode,
+    verify_ed25519_single_strict,
 };
 pub use error::{Error, Result, SourceError};
 pub use finalized_block::FinalizedArchiveBlock;
@@ -115,6 +129,9 @@ pub use metadata_schema::{
     detect_compact_v2_metadata_schema, select_compact_v2_metadata_schema,
     select_unpublished_compact_v2_metadata_schema,
 };
+pub use pubkey_registry::{
+    MmapPubkeyRegistry, PubkeySliceResolver, advise_file_dontneed_range, advise_file_sequential,
+};
 pub use reader::{
     ArchiveGenerationDescriptor, ArchiveReader, ArchiveReaderSourceKind, BlockIterator,
     BorrowedBlockStream, BorrowedBlockStreamIoStats, BorrowedDecodedBlock,
@@ -140,6 +157,11 @@ pub use signed_message::{
     reconstruct_instruction_data, reconstruct_instruction_data_candidates,
     select_signed_message_candidate, select_signed_message_candidate_ed25519,
     serialize_signed_message, serialize_signed_message_into, verify_ed25519_signatures,
+};
+pub use signed_message_stream::{
+    SignedMessageSink, SignedMessageStreamError, SignedMessageStreamMode,
+    SignedMessageStreamOutcome, SignedMessageStreamResult, SignedMessageStreamScratch,
+    stream_compact_v2_signed_message,
 };
 pub use source::{
     LocalRangeSource, OverlayRangeSource, PinnedLocalObjectIdentity, PinnedLocalRangeSource,

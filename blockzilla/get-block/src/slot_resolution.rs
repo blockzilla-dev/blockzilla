@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use wincode::{SchemaRead, SchemaWrite, config::Config, io::Reader, len::SeqLen};
 
 pub const HEADER_LEN: usize = 96;
-pub const MAX_RESOLUTION_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_RESOLUTION_BYTES: usize = 48 * 1024 * 1024;
 pub const VERSION: u16 = 1;
 pub const MESSAGE_CURRENT: u8 = 0;
 pub const MESSAGE_MAY24: u8 = 1;
@@ -132,9 +132,9 @@ impl LocatorV1 {
         }
         let row = &self.hot;
         if row.compressed_len == 0
-            || row.compressed_len > 16 * 1024 * 1024
+            || row.compressed_len > 48 * 1024 * 1024
             || row.uncompressed_len == 0
-            || row.uncompressed_len > 32 * 1024 * 1024
+            || row.uncompressed_len > 64 * 1024 * 1024
             || u64::from(row.block_id) > slot % 432_000
         {
             return Err("resolution hot row exceeds the block bounds".into());
@@ -191,6 +191,16 @@ impl LocatorV1 {
 }
 
 impl SourceObjectIdentity {
+    /// Wildcard ETag used when the resolver serves directly from a local
+    /// mirror directory without remote bucket ETags; the Worker still enforces
+    /// exact object byte length and range geometry.
+    pub const ANY_ETAG: &'static str = "\"*\"";
+
+    #[inline]
+    pub fn is_any_etag(&self) -> bool {
+        self.etag == Self::ANY_ETAG
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let bytes = self.etag.as_bytes();
         if bytes.len() < 3
@@ -289,13 +299,55 @@ impl CheckedResolution {
         hashes: &[i32],
         votes: &[(u32, bool, bool)],
     ) -> Result<(), String> {
+        self.validate_exact_membership_iter(pubkeys, hashes, votes.iter().copied())
+    }
+
+    pub fn validate_exact_membership_iter(
+        &self,
+        pubkeys: &[u32],
+        hashes: &[i32],
+        votes: impl ExactSizeIterator<Item = (u32, bool, bool)>,
+    ) -> Result<(), String> {
         if self.suffix.pubkeys.len() != pubkeys.len()
             || self.suffix.blockhashes.len() != hashes.len()
             || self.suffix.vote_hashes.len() != votes.len()
         {
             return Err("resolution dictionary IDs differ from the requested set".into());
         }
-        self.validate_membership(pubkeys, hashes, votes)
+        // Fast O(N) linear lockstep check (both sides are strictly sorted unique slices!).
+        if self
+            .suffix
+            .pubkeys
+            .iter()
+            .zip(pubkeys.iter())
+            .all(|(a, &b)| a.id == b)
+            && self
+                .suffix
+                .blockhashes
+                .iter()
+                .zip(hashes.iter())
+                .all(|(a, &b)| a.id == b)
+        {
+            for (entry, (id, bank, block)) in self.suffix.vote_hashes.iter().zip(votes) {
+                if entry.block_id != id {
+                    return Err(format!("resolution is missing vote-hash block {id}"));
+                }
+                if (bank && entry.bank_hash.is_none()) || (block && entry.block_id_hash.is_none()) {
+                    return Err(format!(
+                        "resolution vote-hash block {id} is missing a required column"
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        validate_resolved_table_membership(
+            &self.suffix.pubkeys,
+            &self.suffix.blockhashes,
+            &self.suffix.vote_hashes,
+            pubkeys,
+            hashes,
+            votes,
+        )
     }
 
     /// Bind checked table values to the decoded hot header and signature rows.
@@ -562,7 +614,10 @@ fn validate_suffix_slices(
     vote_hashes: &[ArchiveV2BlockAccessVoteHash],
     source_objects: &[NamedSourceObject],
 ) -> Result<(), String> {
-    if pubkeys.len() > 65_536 || blockhashes.len() > 65_536 || vote_hashes.len() > 65_536 {
+    if pubkeys.len() > crate::slot_references::MAX_FAMILY_IDS
+        || blockhashes.len() > crate::slot_references::MAX_FAMILY_IDS
+        || vote_hashes.len() > crate::slot_references::MAX_FAMILY_IDS
+    {
         return Err("resolution has too many dictionary entries".into());
     }
     if pubkeys.iter().any(|v| v.id == 0)
@@ -653,7 +708,10 @@ fn validate_suffix_bytes(bytes: &[u8], source_objects: &[NamedSourceObject]) -> 
             wincode::error::trailing_bytes()
         ));
     }
-    if pubkey_count > 65_536 || hash_count > 65_536 || vote_count > 65_536 {
+    if pubkey_count > crate::slot_references::MAX_FAMILY_IDS
+        || hash_count > crate::slot_references::MAX_FAMILY_IDS
+        || vote_count > crate::slot_references::MAX_FAMILY_IDS
+    {
         return Err("resolution has too many dictionary entries".into());
     }
     Ok(())
@@ -667,22 +725,70 @@ pub(crate) fn validate_resolved_table_membership(
     hashes: &[i32],
     votes: impl IntoIterator<Item = (u32, bool, bool)>,
 ) -> Result<(), String> {
-    for id in pubkeys {
-        if resolved_pubkeys.binary_search_by_key(id, |v| v.id).is_err() {
-            return Err(format!("resolution is missing pubkey ID {id}"));
+    // O(N + M) lockstep scan when requested IDs are ascending (always true for SlotReferences),
+    // with binary-search fallback if a caller passes unsorted IDs.
+    let mut r_idx = 0usize;
+    let mut prev_pk = None::<u32>;
+    for &id in pubkeys {
+        if prev_pk.is_some_and(|p| id <= p) {
+            if resolved_pubkeys
+                .binary_search_by_key(&id, |v| v.id)
+                .is_err()
+            {
+                return Err(format!("resolution is missing pubkey ID {id}"));
+            }
+        } else {
+            while r_idx < resolved_pubkeys.len() && resolved_pubkeys[r_idx].id < id {
+                r_idx += 1;
+            }
+            if r_idx >= resolved_pubkeys.len() || resolved_pubkeys[r_idx].id != id {
+                return Err(format!("resolution is missing pubkey ID {id}"));
+            }
+            r_idx += 1;
         }
+        prev_pk = Some(id);
     }
-    for id in hashes {
-        if resolved_hashes.binary_search_by_key(id, |v| v.id).is_err() {
-            return Err(format!("resolution is missing blockhash ID {id}"));
+
+    let mut h_idx = 0usize;
+    let mut prev_h = None::<i32>;
+    for &id in hashes {
+        if prev_h.is_some_and(|p| id <= p) {
+            if resolved_hashes.binary_search_by_key(&id, |v| v.id).is_err() {
+                return Err(format!("resolution is missing blockhash ID {id}"));
+            }
+        } else {
+            while h_idx < resolved_hashes.len() && resolved_hashes[h_idx].id < id {
+                h_idx += 1;
+            }
+            if h_idx >= resolved_hashes.len() || resolved_hashes[h_idx].id != id {
+                return Err(format!("resolution is missing blockhash ID {id}"));
+            }
+            h_idx += 1;
         }
+        prev_h = Some(id);
     }
+
+    let mut v_idx = 0usize;
+    let mut prev_v = None::<u32>;
     for (id, bank, block) in votes {
-        let entry = resolved_votes
-            .binary_search_by_key(&id, |v| v.block_id)
-            .ok()
-            .map(|n| &resolved_votes[n])
-            .ok_or_else(|| format!("resolution is missing vote-hash block {id}"))?;
+        let entry = if prev_v.is_some_and(|p| id <= p) {
+            resolved_votes
+                .binary_search_by_key(&id, |v| v.block_id)
+                .ok()
+                .map(|n| &resolved_votes[n])
+                .ok_or_else(|| format!("resolution is missing vote-hash block {id}"))?
+        } else {
+            while v_idx < resolved_votes.len() && resolved_votes[v_idx].block_id < id {
+                v_idx += 1;
+            }
+            if v_idx >= resolved_votes.len() || resolved_votes[v_idx].block_id != id {
+                return Err(format!("resolution is missing vote-hash block {id}"));
+            }
+            let e = &resolved_votes[v_idx];
+            v_idx += 1;
+            e
+        };
+        prev_v = Some(id);
         if (bank && entry.bank_hash.is_none()) || (block && entry.block_id_hash.is_none()) {
             return Err(format!(
                 "resolution vote-hash block {id} is missing a required column"

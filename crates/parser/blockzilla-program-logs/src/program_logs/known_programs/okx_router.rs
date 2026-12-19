@@ -166,7 +166,9 @@ impl OkxRouterLog {
         None
     }
 
-    pub fn as_str(&self) -> String {
+    #[inline]
+    pub fn write_to(&self, out: &mut String) {
+        use core::fmt::Write as _;
         match self {
             Self::DexAmountIn {
                 dex,
@@ -175,49 +177,77 @@ impl OkxRouterLog {
                 spelling,
             } => match spelling {
                 AmountInSpelling::Underscore => {
-                    format!("Dex::{dex} amount_in: {amount_in}, offset: {offset}")
+                    let _ = write!(out, "Dex::{dex} amount_in: {amount_in}, offset: {offset}");
                 }
                 AmountInSpelling::Space => {
-                    format!("Dex::{dex} amount in: {amount_in}, offset: {offset}")
+                    let _ = write!(out, "Dex::{dex} amount in: {amount_in}, offset: {offset}");
                 }
             },
-            Self::DexAbort { dex } => format!("Dex::{dex} ABORT"),
-            Self::DataLen(value) => format!("data.len: {value}"),
-            Self::Res(value) => format!("res: {value}"),
-            Self::CalculateSolAmountOut(value) => format!("calculate_sol_amount_out: {value}"),
-            Self::TokenAccountAlreadyInitialized => "Token account already initialized".to_string(),
+            Self::DexAbort { dex } => {
+                out.push_str("Dex::");
+                out.push_str(dex);
+                out.push_str(" ABORT");
+            }
+            Self::DataLen(value) => {
+                let _ = write!(out, "data.len: {value}");
+            }
+            Self::Res(value) => {
+                let _ = write!(out, "res: {value}");
+            }
+            Self::CalculateSolAmountOut(value) => {
+                let _ = write!(out, "calculate_sol_amount_out: {value}");
+            }
+            Self::TokenAccountAlreadyInitialized => {
+                out.push_str("Token account already initialized");
+            }
             Self::InsufficientSenderBalance {
                 sender_balance,
                 actual_transfer_amount,
             } => {
-                format!("Insufficient sender balance: {sender_balance} < {actual_transfer_amount}")
+                let _ = write!(
+                    out,
+                    "Insufficient sender balance: {sender_balance} < {actual_transfer_amount}"
+                );
             }
             Self::InvalidActualAmountIn {
                 actual_amount_in,
                 amount_in,
             } => {
-                format!(
+                let _ = write!(
+                    out,
                     "InvalidActualAmountIn: actual_amount_in={actual_amount_in}, amount_in={amount_in}"
-                )
+                );
             }
             Self::SolTransferredWithRentExemption {
                 actual_transfer_amount,
                 requested_amount,
                 to,
-            } => format!(
-                "SOL transferred with rent exemption: {actual_transfer_amount} lamports (requested: {requested_amount}) to {to}"
-            ),
+            } => {
+                let _ = write!(
+                    out,
+                    "SOL transferred with rent exemption: {actual_transfer_amount} lamports (requested: {requested_amount}) to {to}"
+                );
+            }
             Self::SwapEvent {
                 dex,
                 amount_in,
                 amount_out,
-            } => format!(
-                "SwapEvent {{ dex: {dex}, amount_in: {amount_in}, amount_out: {amount_out} }}"
-            ),
-            Self::RouteLabel(label) => label.as_str().to_string(),
-            Self::NoProfitableRoute => "No profitable route".to_string(),
-            Self::Marker(marker) => marker.as_str().to_string(),
+            } => {
+                let _ = write!(
+                    out,
+                    "SwapEvent {{ dex: {dex}, amount_in: {amount_in}, amount_out: {amount_out} }}"
+                );
+            }
+            Self::RouteLabel(label) => out.push_str(label.as_str()),
+            Self::NoProfitableRoute => out.push_str("No profitable route"),
+            Self::Marker(marker) => out.push_str(marker.as_str()),
         }
+    }
+
+    pub fn as_str(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out);
+        out
     }
 }
 

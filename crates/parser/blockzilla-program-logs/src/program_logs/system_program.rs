@@ -201,38 +201,47 @@ fn parse_u64_commas(s: &str) -> Option<u64> {
 }
 
 #[inline]
-fn pubkey_id_to_string<R: PubkeyResolver + ?Sized>(resolver: &R, id: PubkeyId) -> String {
-    id.to_base58(resolver)
-        .unwrap_or_else(|| panic!("SystemProgramLog: PubkeyId cannot be resolved: id={id:?}"))
-}
-
-#[inline]
-fn pubkey_or_string_to_string<R: PubkeyResolver + ?Sized>(
-    v: PubkeyOrString,
-    st: &StringTable,
-    resolver: &R,
-) -> String {
-    match v {
-        PubkeyOrString::Pubkey(id) => pubkey_id_to_string(resolver, id),
-        PubkeyOrString::Text(sid) => st.resolve(sid).to_string(),
+fn write_pubkey_id<R: PubkeyResolver + ?Sized>(resolver: &R, id: PubkeyId, out: &mut String) {
+    if !id.write_base58(resolver, out) {
+        panic!("SystemProgramLog: PubkeyId cannot be resolved: id={id:?}");
     }
 }
 
 #[inline]
-fn system_address_to_string<R: PubkeyResolver + ?Sized>(
+fn write_pubkey_or_string<R: PubkeyResolver + ?Sized>(
+    v: PubkeyOrString,
+    st: &StringTable,
+    resolver: &R,
+    out: &mut String,
+) {
+    match v {
+        PubkeyOrString::Pubkey(id) => write_pubkey_id(resolver, id, out),
+        PubkeyOrString::Text(sid) => out.push_str(st.resolve(sid)),
+    }
+}
+
+#[inline]
+fn write_system_address<R: PubkeyResolver + ?Sized>(
     v: SystemAddress,
     st: &StringTable,
     resolver: &R,
-) -> String {
+    out: &mut String,
+) {
     match v {
-        SystemAddress::Pubkey(value) => pubkey_or_string_to_string(value, st, resolver),
+        SystemAddress::Pubkey(value) => write_pubkey_or_string(value, st, resolver, out),
         SystemAddress::Debug { address, base } => {
-            let address = pubkey_or_string_to_string(address, st, resolver);
-            let base = match base {
-                Some(base) => format!("Some({})", pubkey_or_string_to_string(base, st, resolver)),
-                None => "None".to_string(),
-            };
-            format!("Address {{ address: {address}, base: {base} }}")
+            out.push_str("Address { address: ");
+            write_pubkey_or_string(address, st, resolver, out);
+            out.push_str(", base: ");
+            match base {
+                Some(base) => {
+                    out.push_str("Some(");
+                    write_pubkey_or_string(base, st, resolver, out);
+                    out.push(')');
+                }
+                None => out.push_str("None"),
+            }
+            out.push_str(" }");
         }
     }
 }
@@ -563,128 +572,153 @@ impl SystemProgramLog {
     }
 
     #[inline]
-    pub fn render<R: PubkeyResolver + ?Sized>(&self, st: &StringTable, resolver: &R) -> String {
+    pub fn write_to<R: PubkeyResolver + ?Sized>(
+        &self,
+        st: &StringTable,
+        resolver: &R,
+        out: &mut String,
+    ) {
+        use core::fmt::Write as _;
+
         match self {
-            Self::Instruction(ix) => ix.as_str().to_string(),
+            Self::Instruction(ix) => out.push_str(ix.as_str()),
 
             Self::CreateAddressMismatch {
                 provided_addr,
                 derived_addr,
-            } => format!(
-                "Create: address {} does not match derived address {}",
-                pubkey_id_to_string(resolver, *provided_addr),
-                pubkey_or_string_to_string(*derived_addr, st, resolver),
-            ),
+            } => {
+                out.push_str("Create: address ");
+                write_pubkey_id(resolver, *provided_addr, out);
+                out.push_str(" does not match derived address ");
+                write_pubkey_or_string(*derived_addr, st, resolver, out);
+            }
 
             Self::TransferFromAddressMismatch {
                 provided_addr,
                 derived_addr,
-            } => format!(
-                "Transfer: 'from' address {} does not match derived address {}",
-                pubkey_id_to_string(resolver, *provided_addr),
-                pubkey_or_string_to_string(*derived_addr, st, resolver),
-            ),
-
-            Self::CreateAccountAlreadyInUse { addr }
-            | Self::CreateAccountAccountAlreadyInUse { addr } => format!(
-                "Create Account: account {} already in use",
-                system_address_to_string(*addr, st, resolver),
-            ),
-
-            Self::AllocateAlreadyInUse { addr } | Self::AllocateAccountAlreadyInUse { addr } => {
-                format!(
-                    "Allocate: account {} already in use",
-                    system_address_to_string(*addr, st, resolver),
-                )
+            } => {
+                out.push_str("Transfer: 'from' address ");
+                write_pubkey_id(resolver, *provided_addr, out);
+                out.push_str(" does not match derived address ");
+                write_pubkey_or_string(*derived_addr, st, resolver, out);
             }
 
-            Self::AllocateToMustSign { addr } => format!(
-                "Allocate: 'to' account {} must sign",
-                system_address_to_string(*addr, st, resolver),
-            ),
+            Self::CreateAccountAlreadyInUse { addr }
+            | Self::CreateAccountAccountAlreadyInUse { addr } => {
+                out.push_str("Create Account: account ");
+                write_system_address(*addr, st, resolver, out);
+                out.push_str(" already in use");
+            }
 
-            Self::AssignAccountMustSign { addr } => format!(
-                "Assign: account {} must sign",
-                system_address_to_string(*addr, st, resolver),
-            ),
+            Self::AllocateAlreadyInUse { addr } | Self::AllocateAccountAlreadyInUse { addr } => {
+                out.push_str("Allocate: account ");
+                write_system_address(*addr, st, resolver, out);
+                out.push_str(" already in use");
+            }
+
+            Self::AllocateToMustSign { addr } => {
+                out.push_str("Allocate: 'to' account ");
+                write_system_address(*addr, st, resolver, out);
+                out.push_str(" must sign");
+            }
+
+            Self::AssignAccountMustSign { addr } => {
+                out.push_str("Assign: account ");
+                write_system_address(*addr, st, resolver, out);
+                out.push_str(" must sign");
+            }
 
             Self::AllocateRequestedTooLarge {
                 requested,
                 max_allowed,
-            } => format!(
-                "Allocate: requested {}, max allowed {}",
-                requested, max_allowed
-            ),
+            } => {
+                let _ = write!(
+                    out,
+                    "Allocate: requested {requested}, max allowed {max_allowed}"
+                );
+            }
 
             Self::TransferFromMustNotCarryData => {
-                "Transfer: `from` must not carry data".to_string()
+                out.push_str("Transfer: `from` must not carry data");
             }
 
             Self::CreateAccountDataSizeLimitedInInnerInstructions { limit } => {
-                format!(
-                    "SystemProgram::CreateAccount data size limited to {} in inner instructions",
-                    limit
-                )
+                let _ = write!(
+                    out,
+                    "SystemProgram::CreateAccount data size limited to {limit} in inner instructions"
+                );
             }
 
-            Self::TransferFromMustSign { from } => format!(
-                "Transfer: `from` account {} must sign",
-                pubkey_id_to_string(resolver, *from),
-            ),
+            Self::TransferFromMustSign { from } => {
+                out.push_str("Transfer: `from` account ");
+                write_pubkey_id(resolver, *from, out);
+                out.push_str(" must sign");
+            }
 
             Self::TransferInsufficient { have, need } => {
-                format!("Transfer: insufficient lamports {}, need {}", have, need)
+                let _ = write!(out, "Transfer: insufficient lamports {have}, need {need}");
             }
 
             Self::AdvanceNonceRecentBlockhashesEmpty => {
-                "Advance nonce account: recent blockhash list is empty".to_string()
+                out.push_str("Advance nonce account: recent blockhash list is empty");
             }
 
             Self::InitializeNonceRecentBlockhashesEmpty => {
-                "Initialize nonce account: recent blockhash list is empty".to_string()
+                out.push_str("Initialize nonce account: recent blockhash list is empty");
             }
 
             Self::AuthorizeNonceAccount { msg } => {
-                format!("Authorize nonce account: {}", st.resolve(*msg))
+                out.push_str("Authorize nonce account: ");
+                out.push_str(st.resolve(*msg));
             }
 
-            Self::NonceAccountMustBeWriteable { action, account } => format!(
-                "{} nonce account: Account {} must be writeable",
-                action.as_str(),
-                pubkey_or_string_to_string(*account, st, resolver),
-            ),
+            Self::NonceAccountMustBeWriteable { action, account } => {
+                out.push_str(action.as_str());
+                out.push_str(" nonce account: Account ");
+                write_pubkey_or_string(*account, st, resolver, out);
+                out.push_str(" must be writeable");
+            }
 
-            Self::NonceAccountMustBeSigner { action, account } => format!(
-                "{} nonce account: Account {} must be a signer",
-                action.as_str(),
-                pubkey_or_string_to_string(*account, st, resolver),
-            ),
+            Self::NonceAccountMustBeSigner { action, account } => {
+                out.push_str(action.as_str());
+                out.push_str(" nonce account: Account ");
+                write_pubkey_or_string(*account, st, resolver, out);
+                out.push_str(" must be a signer");
+            }
 
-            Self::NonceAccountMustSign { action, account } => format!(
-                "{} nonce account: Account {} must sign",
-                action.as_str(),
-                pubkey_or_string_to_string(*account, st, resolver),
-            ),
+            Self::NonceAccountMustSign { action, account } => {
+                out.push_str(action.as_str());
+                out.push_str(" nonce account: Account ");
+                write_pubkey_or_string(*account, st, resolver, out);
+                out.push_str(" must sign");
+            }
 
-            Self::NonceAccountStateInvalid { action, account } => format!(
-                "{} nonce account: Account {} state is invalid",
-                action.as_str(),
-                pubkey_or_string_to_string(*account, st, resolver),
-            ),
+            Self::NonceAccountStateInvalid { action, account } => {
+                out.push_str(action.as_str());
+                out.push_str(" nonce account: Account ");
+                write_pubkey_or_string(*account, st, resolver, out);
+                out.push_str(" state is invalid");
+            }
 
-            Self::NonceInsufficientLamports { action, have, need } => format!(
-                "{} nonce account: insufficient lamports {}, need {}",
-                action.as_str(),
-                have,
-                need,
-            ),
+            Self::NonceInsufficientLamports { action, have, need } => {
+                let _ = write!(
+                    out,
+                    "{} nonce account: insufficient lamports {have}, need {need}",
+                    action.as_str()
+                );
+            }
 
             Self::NonceCanOnlyAdvanceOncePerSlot { action } => {
-                format!(
-                    "{} nonce account: nonce can only advance once per slot",
-                    action.as_str()
-                )
+                out.push_str(action.as_str());
+                out.push_str(" nonce account: nonce can only advance once per slot");
             }
         }
+    }
+
+    #[inline]
+    pub fn render<R: PubkeyResolver + ?Sized>(&self, st: &StringTable, resolver: &R) -> String {
+        let mut out = String::new();
+        self.write_to(st, resolver, &mut out);
+        out
     }
 }

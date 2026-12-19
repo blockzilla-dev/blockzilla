@@ -17,9 +17,9 @@ use blockzilla_archive_v2::{
 use blockzilla_primitives::CompactPubkey;
 use serde::{Deserialize, Serialize};
 
-pub const MAX_FAMILY_IDS: usize = 65_536;
-pub const MAX_TRANSACTIONS: usize = 65_536;
-pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_FAMILY_IDS: usize = 1_048_576;
+pub const MAX_TRANSACTIONS: usize = 262_144;
+pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TABLE_WINDOW: usize = 64 * 1024;
 const MAX_RECORD_GAP_BYTES: u64 = 4096;
 
@@ -107,14 +107,13 @@ pub fn validate_resolution(
     references: &SlotReferences,
 ) -> Result<(), String> {
     references.validate(&value.locator_ref().hot.into())?;
-    value.validate_exact_membership(
+    value.validate_exact_membership_iter(
         &references.pubkeys,
         &references.blockhashes,
-        &references
+        references
             .votes
             .iter()
-            .map(|v| (v.block_id, v.bank_hash, v.block_id_hash))
-            .collect::<Vec<_>>(),
+            .map(|v| (v.block_id, v.bank_hash, v.block_id_hash)),
     )?;
     value.validate_reference_header(
         references.slot,
@@ -291,15 +290,42 @@ pub(crate) fn collect_from_parts_retaining(
         blockhashes: Vec::new(),
         votes: Vec::new(),
     };
-    let mut hashes = Vec::with_capacity(64);
+    let mut hashes = Vec::with_capacity(16);
     hashes.push(refs.current_hash_id()?);
     if let Some(id) = refs.parent_hash_id()? {
         hashes.push(id);
     }
-    let mut pubkeys = Vec::with_capacity(tx_rows_len.saturating_mul(8).min(MAX_FAMILY_IDS));
-    let mut votes = Vec::<(u32, u8)>::new();
-    let push_key = |value: CompactPubkey, out: &mut Vec<u32>| -> Result<(), String> {
+    let mut pubkeys = Vec::with_capacity(tx_rows_len.saturating_mul(2).min(65_536));
+    let mut votes = Vec::<(u32, u8)>::with_capacity(32);
+    // Direct-mapped stack filters avoid pushing repeated hot pubkey/blockhash/vote IDs
+    // thousands of times before final sort+dedup. Zero false negatives: collisions simply push.
+    const PK_FILTER_LEN: usize = 2048;
+    const PK_FILTER_MASK: usize = PK_FILTER_LEN - 1;
+    let mut pk_seen = [0u32; PK_FILTER_LEN];
+    let mut bh_seen = [i32::MIN; 32];
+    for &bh in &hashes {
+        if bh != i32::MIN {
+            let mut h = (bh as u32) ^ ((bh as u32) >> 16);
+            h = h.wrapping_mul(0x7feb_352d);
+            h ^= h >> 15;
+            bh_seen[(h as usize) & 31] = bh;
+        }
+    }
+    let mut vote_seen = [(u32::MAX, 0u8); 32];
+    let mut push_key = |value: CompactPubkey, out: &mut Vec<u32>| -> Result<(), String> {
         if let CompactPubkey::Id(id) = value {
+            if id == 0 {
+                out.push(0);
+                return Ok(());
+            }
+            let mut h = id ^ (id >> 16);
+            h = h.wrapping_mul(0x7feb_352d);
+            h ^= h >> 15;
+            let slot = (h as usize) & PK_FILTER_MASK;
+            if pk_seen[slot] == id {
+                return Ok(());
+            }
+            pk_seen[slot] = id;
             out.push(id);
             if out.len() >= MAX_FAMILY_IDS * 2 {
                 compact_sorted(out, "pubkey reference family")?;
@@ -311,6 +337,99 @@ pub(crate) fn collect_from_parts_retaining(
         for reward in &rewards.decoded {
             push_key(reward.pubkey, &mut pubkeys)?;
         }
+    }
+
+    // Zero-allocation fast path when collecting references on Current schemas without retaining decoded payloads!
+    if retained.is_none()
+        && message_schema == MessageSchema::Current
+        && metadata_schema == MetadataSchema::Current
+    {
+        let mut scan_scratch = crate::wire_decode::RefScanScratch::default();
+        for (index, row) in tx_rows.into_iter().enumerate() {
+            if row.tx_index as usize != index
+                || row.reserved != [0; 3]
+                || row.flags
+                    & (ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK
+                        | ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK)
+                    != 0
+            {
+                return Err(
+                    "raw fallback or invalid transaction row cannot supply complete references"
+                        .into(),
+                );
+            }
+            refs.signature_counts.push(row.signature_count);
+            let required = crate::wire_decode::scan_message_refs_current(
+                region(message_bytes, row.message_offset, row.message_len)?,
+                |k| push_key(k, &mut pubkeys),
+                |bh_id| {
+                    if bh_id != i32::MIN {
+                        let mut h = (bh_id as u32) ^ ((bh_id as u32) >> 16);
+                        h = h.wrapping_mul(0x7feb_352d);
+                        h ^= h >> 15;
+                        let slot = (h as usize) & 31;
+                        if bh_seen[slot] == bh_id {
+                            return Ok(());
+                        }
+                        bh_seen[slot] = bh_id;
+                    }
+                    hashes.push(bh_id);
+                    if hashes.len() >= MAX_FAMILY_IDS * 2 {
+                        compact_sorted(&mut hashes, "reference family")?;
+                    }
+                    Ok(())
+                },
+                |v, mask| {
+                    if let ArchiveV2VoteHashRef::Block(id) = v {
+                        if id != u32::MAX {
+                            let mut h = id ^ (id >> 16);
+                            h = h.wrapping_mul(0x7feb_352d);
+                            h ^= h >> 15;
+                            let slot = (h as usize) & 31;
+                            let entry = &mut vote_seen[slot];
+                            if entry.0 == id && (entry.1 & mask) == mask {
+                                return Ok(());
+                            }
+                            if entry.0 == id {
+                                entry.1 |= mask;
+                            } else {
+                                *entry = (id, mask);
+                            }
+                        }
+                        votes.push((id, mask));
+                        if votes.len() >= MAX_FAMILY_IDS * 2 {
+                            compact_votes(&mut votes)?;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            if required != row.signature_count {
+                return Err("message signature count differs from hot transaction row".into());
+            }
+            if row.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA != 0 {
+                crate::wire_decode::scan_metadata_refs_current(
+                    region(metadata_bytes, row.metadata_offset, row.metadata_len)?,
+                    &mut scan_scratch,
+                    |k| push_key(k, &mut pubkeys),
+                )?;
+            }
+        }
+        compact_sorted(&mut pubkeys, "pubkey reference family")?;
+        compact_sorted(&mut hashes, "reference family")?;
+        compact_votes(&mut votes)?;
+        refs.pubkeys = pubkeys;
+        refs.blockhashes = hashes;
+        refs.votes = votes
+            .into_iter()
+            .map(|(block_id, mask)| VoteReference {
+                block_id,
+                bank_hash: mask & 1 != 0,
+                block_id_hash: mask & 2 != 0,
+            })
+            .collect();
+        refs.validate(hot)?;
+        return Ok(refs);
     }
     for (index, row) in tx_rows.into_iter().enumerate() {
         if row.tx_index as usize != index
@@ -540,7 +659,7 @@ fn fixed_into<const N: usize, T>(
         crate::range_resolver::RangePlanConfig {
             request_overhead_bytes: MAX_RECORD_GAP_BYTES as usize,
             max_range_bytes: MAX_TABLE_WINDOW,
-            max_total_bytes: 16 * 1024 * 1024,
+            max_total_bytes: 512 * 1024 * 1024,
         },
     )
     .map_err(|err| format!("invalid {name} table length or ID range: {err}"))?;

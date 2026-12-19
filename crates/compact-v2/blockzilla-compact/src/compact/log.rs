@@ -1,18 +1,19 @@
 use std::collections::BTreeMap;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+#[cfg(feature = "log-parser")]
 use blockzilla_log_parser::{
     FailedReason, ParsedLogLine, classify_failed_reason, parse_custom_program_error_reason,
     parse_line, parse_program_log_error_payload,
 };
-use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
 use wincode::{SchemaRead, SchemaWrite};
 
-use blockzilla_primitives::{
-    CompactPubkey, DataId, ProgramId, PubkeyCompactor, PubkeyResolver, StrId, StringTable,
-    decode_pubkey_base58,
-};
+use blockzilla_primitives::{CompactPubkey, DataId, ProgramId, PubkeyResolver, StrId, StringTable};
+#[cfg(feature = "log-parser")]
+use blockzilla_primitives::{PubkeyCompactor, decode_pubkey_base58};
 use blockzilla_program_logs::{self as program_logs, ProgramLog, system_program};
+#[cfg(all(feature = "log-parser", feature = "registry"))]
 use blockzilla_registry::KeyIndex;
 
 const CB_PK: &str = "ComputeBudget111111111111111111111111111111";
@@ -117,6 +118,7 @@ impl CompactLogReuse {
             .saturating_add(reusable_vec_bytes(&self.decode_buf))
     }
 
+    #[cfg(feature = "log-parser")]
     #[inline]
     fn take_stream(&mut self, estimated_len: usize) -> CompactLogStream {
         let mut events = std::mem::take(&mut self.events);
@@ -139,6 +141,7 @@ impl CompactLogReuse {
         }
     }
 
+    #[cfg(feature = "log-parser")]
     #[inline]
     fn recycle_decode_buf(&mut self, decode_buf: Vec<u8>) {
         retain_reusable_vec(
@@ -190,19 +193,13 @@ impl DataTable {
         if !trimmed.is_empty() {
             for token in trimmed.split_whitespace() {
                 scratch.clear();
-                let capacity = BASE64.decode_len(token.len()).ok()?;
-                scratch.resize(capacity, 0);
-                let used = match BASE64.decode_mut(token.as_bytes(), scratch) {
-                    Ok(used) => used,
-                    Err(_) => {
-                        self.arrays.truncate(arrays_len);
-                        self.chunk_lengths.truncate(chunks_len);
-                        self.bytes.truncate(bytes_len);
-                        return None;
-                    }
-                };
-                scratch.truncate(used);
-                self.chunk_lengths.push(used as u32);
+                if BASE64.decode_vec(token.as_bytes(), scratch).is_err() {
+                    self.arrays.truncate(arrays_len);
+                    self.chunk_lengths.truncate(chunks_len);
+                    self.bytes.truncate(bytes_len);
+                    return None;
+                }
+                self.chunk_lengths.push(scratch.len() as u32);
                 self.bytes.extend_from_slice(scratch);
                 let Some(next_chunk_count) = chunk_count.checked_add(1) else {
                     self.arrays.truncate(arrays_len);
@@ -252,11 +249,20 @@ impl DataTable {
     }
 
     #[inline]
+    pub fn write_rendered(&self, id: DataId, out: &mut String) {
+        for (index, chunk) in self.chunks(id).enumerate() {
+            if index > 0 {
+                out.push(' ');
+            }
+            BASE64.encode_string(chunk, out);
+        }
+    }
+
+    #[inline]
     pub fn render(&self, id: DataId) -> String {
-        self.chunks(id)
-            .map(|chunk| BASE64.encode(chunk))
-            .collect::<Vec<_>>()
-            .join(" ")
+        let mut out = String::new();
+        self.write_rendered(id, &mut out);
+        out
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -782,26 +788,31 @@ pub struct CompactLogParseStats {
 }
 
 impl CompactLogParseStats {
+    #[cfg(feature = "log-parser")]
     #[inline]
     fn increment_shape(&mut self, label: &'static str) {
         increment_count(&mut self.shape_counts, label);
     }
 
+    #[cfg(feature = "log-parser")]
     #[inline]
     fn increment_program(&mut self, program: &str) {
         increment_count(&mut self.program_counts, program.to_owned());
     }
 
+    #[cfg(feature = "log-parser")]
     #[inline]
     fn increment_program_log_program(&mut self, program: &str) {
         increment_count(&mut self.program_log_program_counts, program.to_owned());
     }
 
+    #[cfg(feature = "log-parser")]
     #[inline]
     fn increment_program_log_variant(&mut self, label: &'static str) {
         increment_count(&mut self.program_log_variant_counts, label);
     }
 
+    #[cfg(feature = "log-parser")]
     #[inline]
     fn record_program_log(&mut self, program: Option<&str>, log: &ProgramLog) {
         if let Some(program) = program {
@@ -815,6 +826,7 @@ impl CompactLogParseStats {
         }
     }
 
+    #[cfg(feature = "log-parser")]
     #[inline]
     fn record_program_plain_log(&mut self, log: &ProgramLog) {
         self.increment_program_log_variant(program_log_variant_label(log));
@@ -825,6 +837,7 @@ impl CompactLogParseStats {
         }
     }
 
+    #[cfg(feature = "log-parser")]
     #[inline]
     fn record_pubkey_cache(&mut self, cache: &LogPubkeyCache<'_>) {
         self.pubkey_cache_hits = self.pubkey_cache_hits.saturating_add(cache.hits);
@@ -853,6 +866,7 @@ impl CompactLogParseStats {
     }
 }
 
+#[cfg(feature = "log-parser")]
 #[inline]
 fn increment_count<K>(counts: &mut BTreeMap<K, u64>, key: K)
 where
@@ -878,8 +892,10 @@ where
     values
 }
 
+#[cfg(feature = "log-parser")]
 const LOG_PUBKEY_CACHE_MAX: usize = 64;
 
+#[cfg(feature = "log-parser")]
 #[derive(Debug, Default)]
 struct LogPubkeyCache<'a> {
     entries: heapless::Vec<(&'a str, Option<CompactPubkey>), LOG_PUBKEY_CACHE_MAX>,
@@ -888,6 +904,7 @@ struct LogPubkeyCache<'a> {
     max_entries: usize,
 }
 
+#[cfg(feature = "log-parser")]
 impl<'a> LogPubkeyCache<'a> {
     #[inline]
     fn compact<C: PubkeyCompactor>(&mut self, index: &C, key: &'a str) -> Option<CompactPubkey> {
@@ -908,17 +925,20 @@ impl<'a> LogPubkeyCache<'a> {
     }
 }
 
+#[cfg(feature = "log-parser")]
 const PROGRAM_STACK_INLINE: usize = 16;
 
 /// Keeps the normal Solana invocation stack on the thread stack. The spill
 /// vector preserves the old unlimited behavior for malformed or synthetic
 /// logs with more nesting.
+#[cfg(feature = "log-parser")]
 #[derive(Debug, Default)]
 struct ProgramStack<'a> {
     inline: heapless::Vec<&'a str, PROGRAM_STACK_INLINE>,
     overflow: Vec<&'a str>,
 }
 
+#[cfg(feature = "log-parser")]
 impl<'a> ProgramStack<'a> {
     #[inline]
     fn last(&self) -> Option<&&'a str> {
@@ -972,6 +992,7 @@ pub fn strip_trailing_dot(s: &str) -> &str {
     s.strip_suffix('.').unwrap_or(s).trim()
 }
 
+#[cfg(feature = "log-parser")]
 #[inline]
 fn could_be_system_program_log(line: &str) -> bool {
     let line = match line.as_bytes().first().copied() {
@@ -1002,10 +1023,12 @@ fn pid_to_pubkey<R: PubkeyResolver + ?Sized>(resolver: &R, pid: ProgramId) -> St
         .unwrap_or_else(|| panic!("log.rs: ProgramId cannot be resolved: pid={pid:?}"))
 }
 
+#[cfg(all(feature = "log-parser", feature = "registry"))]
 pub fn parse_logs(lines: &[String], index: &KeyIndex) -> CompactLogStream {
     parse_logs_with_compactor(lines, index)
 }
 
+#[cfg(feature = "log-parser")]
 pub fn parse_logs_with_compactor<C: PubkeyCompactor>(
     lines: &[String],
     index: &C,
@@ -1014,6 +1037,7 @@ pub fn parse_logs_with_compactor<C: PubkeyCompactor>(
     parse_logs_with_compactor_reusing(lines, index, &mut reuse)
 }
 
+#[cfg(feature = "log-parser")]
 pub fn parse_logs_with_compactor_and_stats<C: PubkeyCompactor>(
     lines: &[String],
     index: &C,
@@ -1023,6 +1047,7 @@ pub fn parse_logs_with_compactor_and_stats<C: PubkeyCompactor>(
     parse_logs_with_compactor_and_stats_reusing(lines, index, stats, &mut reuse)
 }
 
+#[cfg(feature = "log-parser")]
 pub fn parse_logs_with_compactor_reusing<C: PubkeyCompactor>(
     lines: &[String],
     index: &C,
@@ -1037,6 +1062,7 @@ pub fn parse_logs_with_compactor_reusing<C: PubkeyCompactor>(
     )
 }
 
+#[cfg(feature = "log-parser")]
 pub fn parse_logs_with_compactor_and_stats_reusing<C: PubkeyCompactor>(
     lines: &[String],
     index: &C,
@@ -1052,6 +1078,7 @@ pub fn parse_logs_with_compactor_and_stats_reusing<C: PubkeyCompactor>(
     )
 }
 
+#[cfg(feature = "log-parser")]
 pub fn parse_log_strs_with_compactor<C: PubkeyCompactor>(
     lines: &[&str],
     index: &C,
@@ -1060,6 +1087,7 @@ pub fn parse_log_strs_with_compactor<C: PubkeyCompactor>(
     parse_log_strs_with_compactor_reusing(lines, index, &mut reuse)
 }
 
+#[cfg(feature = "log-parser")]
 pub fn parse_log_strs_with_compactor_and_stats<C: PubkeyCompactor>(
     lines: &[&str],
     index: &C,
@@ -1069,6 +1097,7 @@ pub fn parse_log_strs_with_compactor_and_stats<C: PubkeyCompactor>(
     parse_log_strs_with_compactor_and_stats_reusing(lines, index, stats, &mut reuse)
 }
 
+#[cfg(feature = "log-parser")]
 pub fn parse_log_strs_with_compactor_reusing<C: PubkeyCompactor>(
     lines: &[&str],
     index: &C,
@@ -1077,6 +1106,7 @@ pub fn parse_log_strs_with_compactor_reusing<C: PubkeyCompactor>(
     parse_log_iter_with_compactor_reusing(lines.iter().copied(), lines.len(), index, None, reuse)
 }
 
+#[cfg(feature = "log-parser")]
 pub fn parse_log_strs_with_compactor_and_stats_reusing<C: PubkeyCompactor>(
     lines: &[&str],
     index: &C,
@@ -1092,6 +1122,19 @@ pub fn parse_log_strs_with_compactor_and_stats_reusing<C: PubkeyCompactor>(
     )
 }
 
+#[cfg(feature = "log-parser")]
+#[inline]
+fn has_edge_whitespace(s: &str) -> bool {
+    s.trim() != s
+}
+
+#[cfg(feature = "log-parser")]
+#[inline]
+fn has_trailing_whitespace(s: &str) -> bool {
+    s.trim_end() != s
+}
+
+#[cfg(feature = "log-parser")]
 pub(crate) fn parse_log_iter_with_compactor_reusing<'a, I, C>(
     lines: I,
     estimated_len: usize,
@@ -1119,16 +1162,20 @@ where
             stats.lines = stats.lines.saturating_add(1);
         }
 
-        let line = line.trim_end();
         if line.is_empty() {
             if let Some(stats) = stats.as_deref_mut() {
                 stats.empty_lines = stats.empty_lines.saturating_add(1);
             }
+            events.push(LogEvent::Plain { text: st.push("") });
             continue;
         }
 
+        let trailing_ws = has_trailing_whitespace(line);
+
         // 1) First, let the SystemProgramLog try to parse any "system program-ish" lines.
-        if could_be_system_program_log(line) {
+        // Skip structured SystemProgramLog parsing when edge whitespace is present because
+        // `SystemProgramLog::parse` trims its input and would drop that whitespace.
+        if !has_edge_whitespace(line) && could_be_system_program_log(line) {
             if let Some(stats) = stats.as_deref_mut() {
                 stats.system_candidate_lines = stats.system_candidate_lines.saturating_add(1);
             }
@@ -1149,6 +1196,23 @@ where
             {
                 stats.increment_program(program);
             }
+        }
+
+        if trailing_ws
+            && !matches!(
+                parsed,
+                ParsedLogLine::ProgramLog { .. }
+                    | ParsedLogLine::ProgramIdLog { .. }
+                    | ParsedLogLine::FailedToComplete { .. }
+                    | ParsedLogLine::Failure { .. }
+                    | ParsedLogLine::Plain { .. }
+                    | ParsedLogLine::UnparsedProgram
+            )
+        {
+            events.push(LogEvent::Unparsed {
+                text: st.push(line),
+            });
+            continue;
         }
 
         match parsed {
@@ -1263,7 +1327,13 @@ where
                 });
             }
             ParsedLogLine::ProgramLog { text } => {
-                if let Some(code) = parse_custom_program_error_reason(text) {
+                if has_edge_whitespace(text) {
+                    let log = ProgramLog::Unknown(st.push(text));
+                    if let Some(stats) = stats.as_deref_mut() {
+                        stats.record_program_log(program_stack.last().copied(), &log);
+                    }
+                    events.push(LogEvent::ProgramLog(log));
+                } else if let Some(code) = parse_custom_program_error_reason(text) {
                     events.push(LogEvent::CustomProgramError { code });
                 } else if let Some(msg) = parse_program_log_error_payload(text) {
                     events.push(LogEvent::ProgramLogError { msg: st.push(msg) });
@@ -1290,7 +1360,13 @@ where
                     continue;
                 };
 
-                if let Some(code) = parse_custom_program_error_reason(text) {
+                if has_edge_whitespace(text) {
+                    let log = ProgramLog::Unknown(st.push(text));
+                    if let Some(stats) = stats.as_deref_mut() {
+                        stats.record_program_log(Some(pk_txt), &log);
+                    }
+                    events.push(LogEvent::ProgramIdLog { program, log });
+                } else if let Some(code) = parse_custom_program_error_reason(text) {
                     events.push(LogEvent::FailureCustomProgramError { program, code });
                 } else if let Some(msg) = parse_program_log_error_payload(text) {
                     events.push(LogEvent::ProgramLogError { msg: st.push(msg) });
@@ -1415,21 +1491,28 @@ where
                     continue;
                 };
 
-                match classify_failed_reason(reason) {
-                    FailedReason::Custom(code) => {
-                        events.push(LogEvent::FailureCustomProgramError { program, code });
-                    }
-                    FailedReason::InvalidAccountData => {
-                        events.push(LogEvent::FailureInvalidAccountData { program });
-                    }
-                    FailedReason::InvalidProgramArgument => {
-                        events.push(LogEvent::FailureInvalidProgramArgument { program });
-                    }
-                    FailedReason::Other(r) => {
-                        events.push(LogEvent::Failure {
-                            program,
-                            reason: st.push(r),
-                        });
+                if has_edge_whitespace(reason) {
+                    events.push(LogEvent::Failure {
+                        program,
+                        reason: st.push(reason),
+                    });
+                } else {
+                    match classify_failed_reason(reason) {
+                        FailedReason::Custom(code) => {
+                            events.push(LogEvent::FailureCustomProgramError { program, code });
+                        }
+                        FailedReason::InvalidAccountData => {
+                            events.push(LogEvent::FailureInvalidAccountData { program });
+                        }
+                        FailedReason::InvalidProgramArgument => {
+                            events.push(LogEvent::FailureInvalidProgramArgument { program });
+                        }
+                        FailedReason::Other(r) => {
+                            events.push(LogEvent::Failure {
+                                program,
+                                reason: st.push(r),
+                            });
+                        }
                     }
                 }
             }
@@ -1501,20 +1584,24 @@ where
                 });
             }
             ParsedLogLine::Plain { text } => {
-                let log = program_stack
-                    .last()
-                    .and_then(|program| {
-                        program_logs::try_parse_program_log_with_table(
-                            program, text, index, &mut st,
-                        )
-                    })
-                    .or_else(|| {
-                        if program_logs::program_log_has_known_binary_form(None, text) {
-                            Some(program_logs::parse_program_log_no_id(text, index, &mut st))
-                        } else {
-                            None
-                        }
-                    });
+                let log = if has_edge_whitespace(text) {
+                    None
+                } else {
+                    program_stack
+                        .last()
+                        .and_then(|program| {
+                            program_logs::try_parse_program_log_with_table(
+                                program, text, index, &mut st,
+                            )
+                        })
+                        .or_else(|| {
+                            if program_logs::program_log_has_known_binary_form(None, text) {
+                                Some(program_logs::parse_program_log_no_id(text, index, &mut st))
+                            } else {
+                                None
+                            }
+                        })
+                };
                 if let Some(log) = log {
                     if let Some(stats) = stats.as_deref_mut() {
                         stats.record_program_plain_log(&log);
@@ -1545,6 +1632,7 @@ where
 }
 
 #[inline]
+#[cfg(feature = "log-parser")]
 fn parsed_log_line_label(parsed: ParsedLogLine<'_>) -> &'static str {
     match parsed {
         ParsedLogLine::CustomProgramError { .. } => "CustomProgramError",
@@ -1605,6 +1693,7 @@ fn parsed_log_line_label(parsed: ParsedLogLine<'_>) -> &'static str {
 }
 
 #[inline]
+#[cfg(feature = "log-parser")]
 fn parsed_log_primary_program<'a>(
     parsed: ParsedLogLine<'a>,
     active_program: Option<&'a str>,
@@ -1630,6 +1719,7 @@ fn parsed_log_primary_program<'a>(
 }
 
 #[inline]
+#[cfg(feature = "log-parser")]
 fn program_log_variant_label(log: &ProgramLog) -> &'static str {
     match log {
         ProgramLog::Empty => "Empty",
@@ -1654,6 +1744,7 @@ fn program_log_variant_label(log: &ProgramLog) -> &'static str {
     }
 }
 
+#[cfg(feature = "log-parser")]
 fn update_program_stack<'a>(parsed: ParsedLogLine<'a>, stack: &mut ProgramStack<'a>) {
     match parsed {
         ParsedLogLine::Invoke { program, depth } => {
@@ -1777,24 +1868,30 @@ pub fn render_logs<R: PubkeyResolver + ?Sized>(
                 pid_to_pubkey(resolver, *account)
             )),
             LogEvent::ProgramLog(log) => {
-                let payload = program_logs::render_program_log(log, resolver, st);
-                if payload.is_empty() {
-                    out.push("Program log:".to_string());
-                } else {
-                    out.push(format!("Program log: {}", payload));
+                let mut line = String::from("Program log: ");
+                let start = line.len();
+                program_logs::write_program_log(log, resolver, st, &mut line);
+                if line.len() == start {
+                    line.pop();
                 }
+                out.push(line);
             }
             LogEvent::ProgramLogError { msg } => {
                 out.push(format!("Program log: Error: {}", st.resolve(*msg)));
             }
             LogEvent::ProgramIdLog { program, log } => {
-                let payload = program_logs::render_program_log(log, resolver, st);
-                let program = pid_to_pubkey(resolver, *program);
-                if payload.is_empty() {
-                    out.push(format!("Program {program} log:"));
-                } else {
-                    out.push(format!("Program {program} log: {payload}"));
+                let mut line = String::with_capacity(64);
+                line.push_str("Program ");
+                if !program.write_base58(resolver, &mut line) {
+                    panic!("LogEvent: ProgramId cannot be resolved: id={program:?}");
                 }
+                line.push_str(" log: ");
+                let start = line.len();
+                program_logs::write_program_log(log, resolver, st, &mut line);
+                if line.len() == start {
+                    line.pop();
+                }
+                out.push(line);
             }
             LogEvent::ProgramPlainLog(log) => {
                 out.push(program_logs::render_program_log(log, resolver, st));
@@ -1812,12 +1909,21 @@ pub fn render_logs<R: PubkeyResolver + ?Sized>(
             LogEvent::CustomProgramError { code } => {
                 out.push(format!("custom program error: 0x{:x}", code))
             }
-            LogEvent::Return { program, data } => out.push(format!(
-                "Program return: {} {}",
-                pid_to_pubkey(resolver, *program),
-                dt.render(*data),
-            )),
-            LogEvent::Data { data } => out.push(format!("Program data: {}", dt.render(*data))),
+            LogEvent::Return { program, data } => {
+                let mut line = String::with_capacity(80);
+                line.push_str("Program return: ");
+                if !program.write_base58(resolver, &mut line) {
+                    panic!("LogEvent: ProgramId cannot be resolved: id={program:?}");
+                }
+                line.push(' ');
+                dt.write_rendered(*data, &mut line);
+                out.push(line);
+            }
+            LogEvent::Data { data } => {
+                let mut line = String::from("Program data: ");
+                dt.write_rendered(*data, &mut line);
+                out.push(line);
+            }
             LogEvent::Consumption { units } => {
                 out.push(format!("Program consumption: {} units remaining", units))
             }
@@ -1982,7 +2088,7 @@ pub fn try_render_logs<R: PubkeyResolver + ?Sized>(
     Ok(lines)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "log-parser", feature = "registry"))]
 mod tests {
     use super::*;
     use blockzilla_primitives::encode_pubkey_base58;
@@ -2437,5 +2543,39 @@ mod tests {
         bad_strings.strings.lengths = vec![9999];
         let err_table = try_render_logs(&bad_strings, &store, 64, 4096, 4096).unwrap_err();
         assert!(matches!(err_table, CompactLogRenderError::InvalidTable(_)));
+    }
+
+    #[test]
+    fn trailing_and_edge_whitespace_in_logs_round_trips_verbatim() {
+        let program = CB_PK;
+        let token = program_logs::token::STR_ID;
+        let index = key_index(&[program, token]);
+        let store = key_store(&[program, token]);
+        let lines = vec![
+            format!("Program {token} invoke [1]"),
+            "Program log: process_deposit withdraw reward a: 0 ".to_string(),
+            "Program log: ".to_string(),
+            "Program log:   indented  ".to_string(),
+            "Program log: Error: insufficient funds ".to_string(),
+            "Program log: Instruction: Transfer ".to_string(),
+            "Program log: custom program error: 0x1 ".to_string(),
+            "Program log:no-space".to_string(),
+            format!("Program {program} log: trailing "),
+            format!("Program {program} log: "),
+            format!("Program {program} failed: custom reason "),
+            "Program failed to complete: trailing ".to_string(),
+            "Program data: AQID ".to_string(),
+            "Transfer: insufficient lamports 1, need 2 ".to_string(),
+            "   ".to_string(),
+            String::new(),
+            format!("Program {token} success"),
+        ];
+
+        let logs = parse_logs(&lines, &index);
+        assert!(matches!(
+            logs.events[1],
+            LogEvent::ProgramLog(ProgramLog::Unknown(_))
+        ));
+        assert_eq!(render_logs(&logs, &store), lines);
     }
 }

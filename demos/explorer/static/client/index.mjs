@@ -1,0 +1,912 @@
+const DEFAULT_WASM_URL = new URL('./dist/get_block_client.wasm', import.meta.url);
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+/**
+ * Error thrown by {@link createClient} when the Worker returns a non-2xx HTTP response.
+ */
+export class BlockzillaHttpError extends Error {
+  /**
+   * @param {string} message
+   * @param {{ status: number, url: string, body: string, headers: Headers }} details
+   */
+  constructor(message, { status, url, body, headers }) {
+    super(message);
+    this.name = 'BlockzillaHttpError';
+    this.status = status;
+    this.url = url;
+    this.body = body;
+    this.headers = headers;
+  }
+}
+
+/**
+ * Convert `ArrayBuffer | ArrayBufferView` to a `Uint8Array` view without copying.
+ * @param {ArrayBuffer | ArrayBufferView} input
+ * @returns {Uint8Array}
+ */
+function toUint8Array(input) {
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (ArrayBuffer.isView(input)) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  throw new TypeError('Expected Uint8Array, ArrayBuffer, or ArrayBufferView');
+}
+
+/**
+ * Read an unsigned LEB128 varint (up to u64) from `bytes` starting at `offset`.
+ * @param {Uint8Array} bytes
+ * @param {number} offset
+ * @returns {{ value: bigint, nextOffset: number }}
+ */
+function readLeb128U64(bytes, offset) {
+  let result = 0n;
+  let shift = 0n;
+  let pos = offset;
+  for (let i = 0; i < 10; i++) {
+    if (pos >= bytes.length) {
+      throw new RangeError('Unexpected EOF while reading LEB128 varint');
+    }
+    const byte = bytes[pos++];
+    if (i === 9 && byte > 1) {
+      throw new RangeError('LEB128 u64 overflow');
+    }
+    result |= BigInt(byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) {
+      return { value: result, nextOffset: pos };
+    }
+    shift += 7n;
+  }
+  throw new RangeError('LEB128 u64 overflow');
+}
+
+/**
+ * @param {number} tag
+ * @param {string} field
+ * @returns {'wincode' | 'zstd-wincode'}
+ */
+function decodePayloadEncoding(tag, field) {
+  if (tag === 0) return 'wincode';
+  if (tag === 1) return 'zstd-wincode';
+  throw new Error(`Unsupported ${field} encoding tag: ${tag}`);
+}
+
+/**
+ * Zero-copy parse of a `BlockzillaGetBlockBundleV1` (`GET /block/:slot.bin`) binary frame.
+ *
+ * @param {ArrayBuffer | ArrayBufferView} input
+ * @returns {{
+ *   version: number,
+ *   slot: number,
+ *   slotBigInt: bigint,
+ *   hotBlockEncoding: 'wincode' | 'zstd-wincode',
+ *   hotBlock: Uint8Array,
+ *   blockAccessEncoding: 'wincode' | 'zstd-wincode',
+ *   blockAccess: Uint8Array | null,
+ *   wireBytes: number
+ * }}
+ */
+export function parseBlockBundle(input) {
+  const bytes = toUint8Array(input);
+  let pos = 0;
+
+  const ver = readLeb128U64(bytes, pos);
+  pos = ver.nextOffset;
+  if (ver.value !== 1n) {
+    throw new Error(`Unsupported BlockzillaGetBlockBundle version: ${ver.value}`);
+  }
+
+  const slotVar = readLeb128U64(bytes, pos);
+  pos = slotVar.nextOffset;
+  const slotBigInt = slotVar.value;
+  const slot = slotBigInt <= MAX_SAFE_BIGINT ? Number(slotBigInt) : Number.NaN;
+
+  if (pos >= bytes.length) {
+    throw new RangeError('Unexpected EOF reading hot_block_encoding');
+  }
+  const hotBlockEncoding = decodePayloadEncoding(bytes[pos++], 'hot_block');
+
+  const hotLenVar = readLeb128U64(bytes, pos);
+  pos = hotLenVar.nextOffset;
+  const hotLen = Number(hotLenVar.value);
+  if (!Number.isSafeInteger(hotLen) || pos + hotLen > bytes.length) {
+    throw new RangeError(`Invalid hot_block length (${hotLenVar.value}) in bundle`);
+  }
+  const hotBlock = bytes.subarray(pos, pos + hotLen);
+  pos += hotLen;
+
+  if (pos >= bytes.length) {
+    throw new RangeError('Unexpected EOF reading block_access_encoding');
+  }
+  const blockAccessEncoding = decodePayloadEncoding(bytes[pos++], 'block_access');
+
+  if (pos >= bytes.length) {
+    throw new RangeError('Unexpected EOF reading block_access option tag');
+  }
+  const hasAccess = bytes[pos++];
+  let blockAccess = null;
+  if (hasAccess === 1) {
+    const accessLenVar = readLeb128U64(bytes, pos);
+    pos = accessLenVar.nextOffset;
+    const accessLen = Number(accessLenVar.value);
+    if (!Number.isSafeInteger(accessLen) || pos + accessLen > bytes.length) {
+      throw new RangeError(`Invalid block_access length (${accessLenVar.value}) in bundle`);
+    }
+    blockAccess = bytes.subarray(pos, pos + accessLen);
+    pos += accessLen;
+  } else if (hasAccess !== 0) {
+    throw new Error(`Invalid block_access option tag: ${hasAccess}`);
+  }
+
+  if (pos !== bytes.length) {
+    throw new Error(`Unexpected trailing bytes (${bytes.length - pos}) in BlockzillaGetBlockBundleV1`);
+  }
+
+  return {
+    version: 1,
+    slot,
+    slotBigInt,
+    hotBlockEncoding,
+    hotBlock,
+    blockAccessEncoding,
+    blockAccess,
+    wireBytes: bytes.byteLength,
+  };
+}
+
+/**
+ * Detect native `node:zlib` `zstdDecompressSync` if running on Node >= 22.15.
+ * @returns {Promise<((buf: Uint8Array) => Uint8Array) | null>}
+ */
+async function detectNodeZstd() {
+  if (typeof process === 'undefined' || !process.versions?.node) {
+    return null;
+  }
+  try {
+    const zlib = await import('node:zlib');
+    if (typeof zlib.zstdDecompressSync === 'function') {
+      return (buf) => {
+        const out = zlib.zstdDecompressSync(buf);
+        return out instanceof Uint8Array
+          ? out
+          : new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+      };
+    }
+  } catch {
+    // Fall back to WASM ruzstd.
+  }
+  return null;
+}
+
+/**
+ * Instantiate the WASM module from a URL, path, bytes, or precompiled `WebAssembly.Module`.
+ * @param {URL | string | Uint8Array | ArrayBuffer | WebAssembly.Module | Promise<unknown>} source
+ * @returns {Promise<WebAssembly.Instance>}
+ */
+async function instantiateWasm(source) {
+  const resolved = await source;
+  if (resolved instanceof WebAssembly.Module) {
+    return WebAssembly.instantiate(resolved, {});
+  }
+  if (resolved instanceof Uint8Array || resolved instanceof ArrayBuffer || ArrayBuffer.isView(resolved)) {
+    const bytes = toUint8Array(resolved);
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    return instance;
+  }
+
+  const url = resolved instanceof URL ? resolved : new URL(String(resolved), import.meta.url);
+  if (url.protocol === 'file:') {
+    const { readFile } = await import('node:fs/promises');
+    const bytes = await readFile(url);
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    return instance;
+  }
+
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Failed to fetch WASM decoder from ${url}: HTTP ${response.status}`);
+  }
+  if (typeof WebAssembly.instantiateStreaming === 'function') {
+    try {
+      const { instance } = await WebAssembly.instantiateStreaming(response.clone(), {});
+      return instance;
+    } catch {
+      // Fallback if server did not send `Content-Type: application/wasm`.
+    }
+  }
+  const bytes = await response.arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  return instance;
+}
+
+/**
+ * An opened block resident in WASM memory. Call `.close()` (or use `using`) when finished.
+ */
+export class BlockHandle {
+  /**
+   * @param {BlockDecoder} decoder
+   * @param {number} handleId
+   * @param {{
+   *   slot: number,
+   *   slotBigInt: bigint,
+   *   wireBytes: number,
+   *   timings: {
+   *     parseMs: number,
+   *     decompressMs: number,
+   *     openMs: number,
+   *     totalMs: number,
+   *     zstdBackend: 'node:zlib' | 'wasm:ruzstd' | 'none',
+   *     wireBytes: number,
+   *     hotWireBytes: number,
+   *     hotUncompressedBytes: number | null,
+   *     accessWireBytes: number
+   *   }
+   * }} meta
+   */
+  constructor(decoder, handleId, meta) {
+    this._decoder = decoder;
+    this._handleId = handleId;
+    this._closed = false;
+    this._headerCache = null;
+    this.slot = meta.slot;
+    this.slotBigInt = meta.slotBigInt;
+    this.wireBytes = meta.wireBytes;
+    this.timings = meta.timings;
+  }
+
+  _assertOpen() {
+    if (this._closed) {
+      throw new Error('BlockHandle is already closed');
+    }
+  }
+
+  /** @returns {boolean} */
+  get closed() {
+    return this._closed;
+  }
+
+  /**
+   * Instant block header JSON bytes (no transactions are decoded).
+   * @returns {Uint8Array}
+   */
+  headerJsonBytes() {
+    this._assertOpen();
+    return this._decoder._takePackedBytes(
+      this._decoder._exports.bz_block_header_json(this._handleId),
+      'bz_block_header_json',
+    );
+  }
+
+  /**
+   * Instant parsed block header metadata (cached on the handle).
+   * @returns {{
+   *   slot: number,
+   *   parentSlot: number,
+   *   blockhash: string,
+   *   previousBlockhash: string,
+   *   blockTime: number | null,
+   *   blockHeight: number | null,
+   *   transactionCount: number,
+   *   signatureCount: number,
+   *   rewardCount: number,
+   *   uncompressedBytes: number
+   * }}
+   */
+  header() {
+    this._assertOpen();
+    if (!this._headerCache) {
+      this._headerCache = JSON.parse(textDecoder.decode(this.headerJsonBytes()));
+    }
+    return this._headerCache;
+  }
+
+  /**
+   * Render full Solana `getBlock` (`encoding: "base64"`) UTF-8 JSON bytes.
+   * @param {{ rewards?: boolean, rpcEnvelope?: boolean }} [options]
+   * @returns {Uint8Array}
+   */
+  toRpcJsonBytes(options = {}) {
+    this._assertOpen();
+    const rewards = options.rewards !== false;
+    const rpcEnvelope = options.rpcEnvelope === true;
+    const flags = (rewards ? 1 : 0) | (rpcEnvelope ? 2 : 0);
+    return this._decoder._takePackedBytes(
+      this._decoder._exports.bz_render_rpc_json(this._handleId, flags),
+      'bz_render_rpc_json',
+    );
+  }
+
+  /**
+   * Render full Solana `getBlock` (`encoding: "base64"`) JSON string.
+   * @param {{ rewards?: boolean, rpcEnvelope?: boolean }} [options]
+   * @returns {string}
+   */
+  toRpcJson(options = {}) {
+    return textDecoder.decode(this.toRpcJsonBytes(options));
+  }
+
+  /**
+   * Render and parse full Solana `getBlock` (`encoding: "base64"`) object.
+   * @param {{ rewards?: boolean, rpcEnvelope?: boolean }} [options]
+   * @returns {any}
+   */
+  toRpcBlock(options = {}) {
+    return JSON.parse(this.toRpcJson(options));
+  }
+
+  /**
+   * Lazily decode a single transaction by index as UTF-8 JSON bytes.
+   * @param {number} txIndex
+   * @param {{ encoding?: 'json' | 'base64', rewards?: boolean }} [options]
+   * @returns {Uint8Array}
+   */
+  txJsonBytes(txIndex, options = {}) {
+    this._assertOpen();
+    if (!Number.isInteger(txIndex) || txIndex < 0) {
+      throw new RangeError(`txIndex must be a non-negative integer, got ${txIndex}`);
+    }
+    const encodingJson = (options.encoding ?? 'json') !== 'base64';
+    const includeRewards = options.rewards === true;
+    const flags = (encodingJson ? 1 : 0) | (includeRewards ? 2 : 0);
+    return this._decoder._takePackedBytes(
+      this._decoder._exports.bz_render_tx_json(this._handleId, txIndex >>> 0, flags),
+      'bz_render_tx_json',
+    );
+  }
+
+  /**
+   * Lazily decode a single transaction by index as a JSON string.
+   * @param {number} txIndex
+   * @param {{ encoding?: 'json' | 'base64', rewards?: boolean }} [options]
+   * @returns {string}
+   */
+  txJson(txIndex, options = {}) {
+    return textDecoder.decode(this.txJsonBytes(txIndex, options));
+  }
+
+  /**
+   * Lazily decode a single transaction by index into a JS object.
+   * @param {number} txIndex
+   * @param {{ encoding?: 'json' | 'base64', rewards?: boolean }} [options]
+   * @returns {any}
+   */
+  tx(txIndex, options = {}) {
+    return JSON.parse(this.txJson(txIndex, options));
+  }
+
+  /**
+   * Filter transactions inside WASM and return matching entries as UTF-8 JSON bytes.
+   * @param {{
+   *   programs?: string[],
+   *   accounts?: string[],
+   *   successfulOnly?: boolean,
+   *   includeMeta?: boolean,
+   *   includeRewards?: boolean,
+   *   encoding?: 'json' | 'base64'
+   * }} [options]
+   * @returns {Uint8Array}
+   */
+  filterTxsJsonBytes(options = {}) {
+    this._assertOpen();
+    const payload = textEncoder.encode(
+      JSON.stringify({
+        programs: options.programs ?? [],
+        accounts: options.accounts ?? [],
+        successfulOnly: options.successfulOnly === true,
+        includeMeta: options.includeMeta !== false,
+        includeRewards: options.includeRewards === true,
+        encoding: options.encoding ?? 'json',
+      }),
+    );
+    const { ptr, len } = this._decoder._writeBytes(payload);
+    try {
+      return this._decoder._takePackedBytes(
+        this._decoder._exports.bz_filter_txs_json(this._handleId, ptr, len),
+        'bz_filter_txs_json',
+      );
+    } finally {
+      this._decoder._exports.bz_free(ptr, len);
+    }
+  }
+
+  /**
+   * Filter transactions inside WASM and return matching entries as a JSON string.
+   * @param {{
+   *   programs?: string[],
+   *   accounts?: string[],
+   *   successfulOnly?: boolean,
+   *   includeMeta?: boolean,
+   *   includeRewards?: boolean,
+   *   encoding?: 'json' | 'base64'
+   * }} [options]
+   * @returns {string}
+   */
+  filterTxsJson(options = {}) {
+    return textDecoder.decode(this.filterTxsJsonBytes(options));
+  }
+
+  /**
+   * Filter transactions inside WASM and parse only the matching transactions.
+   * @param {{
+   *   programs?: string[],
+   *   accounts?: string[],
+   *   successfulOnly?: boolean,
+   *   includeMeta?: boolean,
+   *   includeRewards?: boolean,
+   *   encoding?: 'json' | 'base64'
+   * }} [options]
+   * @returns {any[]}
+   */
+  filterTxs(options = {}) {
+    return JSON.parse(this.filterTxsJson(options));
+  }
+
+  /** Release the in-WASM block memory. Idempotent. */
+  close() {
+    if (!this._closed) {
+      this._closed = true;
+      this._decoder._exports.bz_close_block(this._handleId);
+    }
+  }
+
+  [Symbol.dispose]() {
+    this.close();
+  }
+}
+
+/**
+ * Reusable WASM SIMD128 Compact V2 block decoder.
+ */
+export class BlockDecoder {
+  /**
+   * @param {WebAssembly.Instance} instance
+   * @param {((buf: Uint8Array) => Uint8Array) | null} nodeZstd
+   */
+  constructor(instance, nodeZstd) {
+    /** @type {any} */
+    this._exports = instance.exports;
+    this._nodeZstd = nodeZstd;
+    /** @type {'node:zlib' | 'wasm:ruzstd'} */
+    this.zstdBackend = nodeZstd ? 'node:zlib' : 'wasm:ruzstd';
+  }
+
+  _memoryBytes() {
+    return new Uint8Array(this._exports.memory.buffer);
+  }
+
+  /**
+   * @param {Uint8Array} bytes
+   * @returns {{ ptr: number, len: number }}
+   */
+  _writeBytes(bytes) {
+    const len = bytes.byteLength;
+    if (len === 0) return { ptr: 0, len: 0 };
+    const ptr = this._exports.bz_alloc(len) >>> 0;
+    this._memoryBytes().set(bytes, ptr);
+    return { ptr, len };
+  }
+
+  /**
+   * Read the last UTF-8 error message from WASM.
+   * @returns {string}
+   */
+  _lastError() {
+    const packed = BigInt(this._exports.bz_last_error());
+    const ptr = Number(packed & 0xffffffffn);
+    const len = Number(packed >> 32n);
+    if (len === 0) return 'unknown WASM decoder error';
+    return textDecoder.decode(this._memoryBytes().subarray(ptr, ptr + len));
+  }
+
+  /**
+   * Copy an owned `(ptr | (len << 32))` buffer out of WASM memory and free it.
+   * @param {bigint | number} packedRaw
+   * @param {string} op
+   * @returns {Uint8Array}
+   */
+  _takePackedBytes(packedRaw, op) {
+    const packed = BigInt(packedRaw);
+    if (packed === 0n) {
+      throw new Error(`${op} failed: ${this._lastError()}`);
+    }
+    const ptr = Number(packed & 0xffffffffn);
+    const len = Number(packed >> 32n);
+    try {
+      return this._memoryBytes().slice(ptr, ptr + len);
+    } finally {
+      this._exports.bz_free(ptr, len);
+    }
+  }
+
+  /**
+   * Decompress a Zstd frame using native `node:zlib` (when available) or WASM `ruzstd`.
+   * @param {ArrayBuffer | ArrayBufferView} input
+   * @returns {Uint8Array}
+   */
+  decompressZstd(input) {
+    const bytes = toUint8Array(input);
+    if (this._nodeZstd) {
+      return this._nodeZstd(bytes);
+    }
+    const { ptr, len } = this._writeBytes(bytes);
+    try {
+      return this._takePackedBytes(
+        this._exports.bz_decompress_zstd(ptr, len),
+        'bz_decompress_zstd',
+      );
+    } finally {
+      if (len > 0) this._exports.bz_free(ptr, len);
+    }
+  }
+
+  /**
+   * Open a `BlockzillaGetBlockBundleV1` binary payload into a reusable {@link BlockHandle}.
+   * Remember to call `handle.close()` (or use `using handle = decoder.openBlock(bytes)`).
+   *
+   * @param {ArrayBuffer | ArrayBufferView} bundleInput
+   * @returns {BlockHandle}
+   */
+  openBlock(bundleInput) {
+    const t0 = performance.now();
+    const bundle = parseBlockBundle(bundleInput);
+    if (!bundle.blockAccess) {
+      throw new Error('Block bundle does not contain block_access sidecar required for decoding');
+    }
+    const tParse = performance.now();
+
+    let hotBytes = bundle.hotBlock;
+    let accessBytes = bundle.blockAccess;
+    let wasmFlags = 0;
+    /** @type {'node:zlib' | 'wasm:ruzstd' | 'none'} */
+    let usedBackend = 'none';
+    let hotUncompressedBytes = bundle.hotBlockEncoding === 'wincode' ? hotBytes.byteLength : null;
+
+    if (bundle.hotBlockEncoding === 'zstd-wincode') {
+      if (this._nodeZstd) {
+        hotBytes = this._nodeZstd(hotBytes);
+        hotUncompressedBytes = hotBytes.byteLength;
+        usedBackend = 'node:zlib';
+      } else {
+        wasmFlags |= 1;
+        usedBackend = 'wasm:ruzstd';
+      }
+    }
+    if (bundle.blockAccessEncoding === 'zstd-wincode') {
+      if (this._nodeZstd) {
+        accessBytes = this._nodeZstd(accessBytes);
+        if (usedBackend === 'none') usedBackend = 'node:zlib';
+      } else {
+        wasmFlags |= 2;
+        if (usedBackend === 'none') usedBackend = 'wasm:ruzstd';
+      }
+    }
+    const tDecomp = performance.now();
+
+    const hotAlloc = this._writeBytes(hotBytes);
+    const accessAlloc = this._writeBytes(accessBytes);
+    let handleId = 0;
+    try {
+      handleId = this._exports.bz_open_block(
+        bundle.slotBigInt,
+        hotAlloc.ptr,
+        hotAlloc.len,
+        wasmFlags,
+        accessAlloc.ptr,
+        accessAlloc.len,
+      ) >>> 0;
+      if (handleId === 0) {
+        throw new Error(`bz_open_block failed: ${this._lastError()}`);
+      }
+    } finally {
+      if (hotAlloc.len > 0) this._exports.bz_free(hotAlloc.ptr, hotAlloc.len);
+      if (accessAlloc.len > 0) this._exports.bz_free(accessAlloc.ptr, accessAlloc.len);
+    }
+    const tOpen = performance.now();
+
+    return new BlockHandle(this, handleId, {
+      slot: bundle.slot,
+      slotBigInt: bundle.slotBigInt,
+      wireBytes: bundle.wireBytes,
+      timings: {
+        parseMs: tParse - t0,
+        decompressMs: tDecomp - tParse,
+        openMs: tOpen - tDecomp,
+        totalMs: tOpen - t0,
+        zstdBackend: usedBackend,
+        wireBytes: bundle.wireBytes,
+        hotWireBytes: bundle.hotBlock.byteLength,
+        hotUncompressedBytes,
+        accessWireBytes: bundle.blockAccess.byteLength,
+      },
+    });
+  }
+
+  /**
+   * One-shot header decode without decoding any transactions.
+   * @param {ArrayBuffer | ArrayBufferView} bundleInput
+   */
+  decodeBlockHeader(bundleInput) {
+    const handle = this.openBlock(bundleInput);
+    try {
+      return handle.header();
+    } finally {
+      handle.close();
+    }
+  }
+
+  /**
+   * One-shot full Solana `getBlock` (`encoding: "base64"`) JSON bytes.
+   * @param {ArrayBuffer | ArrayBufferView} bundleInput
+   * @param {{ rewards?: boolean, rpcEnvelope?: boolean }} [options]
+   * @returns {Uint8Array}
+   */
+  decodeBlockRpcJsonBytes(bundleInput, options = {}) {
+    const handle = this.openBlock(bundleInput);
+    try {
+      return handle.toRpcJsonBytes(options);
+    } finally {
+      handle.close();
+    }
+  }
+
+  /**
+   * One-shot full Solana `getBlock` (`encoding: "base64"`) JSON string.
+   * @param {ArrayBuffer | ArrayBufferView} bundleInput
+   * @param {{ rewards?: boolean, rpcEnvelope?: boolean }} [options]
+   * @returns {string}
+   */
+  decodeBlockRpcJson(bundleInput, options = {}) {
+    const handle = this.openBlock(bundleInput);
+    try {
+      return handle.toRpcJson(options);
+    } finally {
+      handle.close();
+    }
+  }
+
+  /**
+   * One-shot full Solana `getBlock` (`encoding: "base64"`) parsed JS object.
+   * @param {ArrayBuffer | ArrayBufferView} bundleInput
+   * @param {{ rewards?: boolean, rpcEnvelope?: boolean }} [options]
+   * @returns {any}
+   */
+  decodeBlockRpc(bundleInput, options = {}) {
+    const handle = this.openBlock(bundleInput);
+    try {
+      return handle.toRpcBlock(options);
+    } finally {
+      handle.close();
+    }
+  }
+
+  /**
+   * One-shot in-WASM transaction filtering (avoids JS parsing of non-matching transactions).
+   * @param {ArrayBuffer | ArrayBufferView} bundleInput
+   * @param {{
+   *   programs?: string[],
+   *   accounts?: string[],
+   *   successfulOnly?: boolean,
+   *   includeMeta?: boolean,
+   *   includeRewards?: boolean,
+   *   encoding?: 'json' | 'base64'
+   * }} [options]
+   * @returns {any[]}
+   */
+  filterBlockTxs(bundleInput, options = {}) {
+    const handle = this.openBlock(bundleInput);
+    try {
+      return handle.filterTxs(options);
+    } finally {
+      handle.close();
+    }
+  }
+}
+
+/**
+ * Load and instantiate the standalone WASM SIMD128 Compact V2 block decoder.
+ *
+ * @param {URL | string | Uint8Array | ArrayBuffer | WebAssembly.Module | Promise<unknown>} [wasm]
+ * @param {{ forceWasmZstd?: boolean }} [options]
+ * @returns {Promise<BlockDecoder>}
+ */
+export async function loadDecoder(wasm = DEFAULT_WASM_URL, options = {}) {
+  const [instance, nodeZstd] = await Promise.all([
+    instantiateWasm(wasm),
+    options.forceWasmZstd ? Promise.resolve(null) : detectNodeZstd(),
+  ]);
+  return new BlockDecoder(instance, nodeZstd);
+}
+
+/**
+ * Create a high-speed HTTP client that fetches `GET /block/:slot.bin` and decodes locally in WASM.
+ *
+ * @param {{
+ *   baseUrl: string,
+ *   apiKey?: string,
+ *   routePrefix?: string,
+ *   decoder?: BlockDecoder | Promise<BlockDecoder>,
+ *   wasm?: URL | string | Uint8Array | ArrayBuffer | WebAssembly.Module,
+ *   forceWasmZstd?: boolean,
+ *   fetch?: typeof globalThis.fetch,
+ *   headers?: Record<string, string>
+ * }} config
+ */
+export function createClient(config) {
+  if (!config || !config.baseUrl) {
+    throw new Error('createClient requires a non-empty baseUrl');
+  }
+  const baseUrl = config.baseUrl.replace(/\/+$/, '');
+  const routePrefix = (config.routePrefix ?? '/block').replace(/\/+$/, '');
+  const fetchImpl = config.fetch ?? globalThis.fetch;
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('No fetch implementation available');
+  }
+  const defaultHeaders = { ...(config.headers ?? {}) };
+  if (config.apiKey && !defaultHeaders.Authorization && !defaultHeaders.authorization) {
+    defaultHeaders.Authorization = `Bearer ${config.apiKey}`;
+  }
+
+  /** @type {Promise<BlockDecoder> | null} */
+  let decoderPromise = config.decoder ? Promise.resolve(config.decoder) : null;
+  function getDecoder() {
+    if (!decoderPromise) {
+      decoderPromise = loadDecoder(config.wasm ?? DEFAULT_WASM_URL, {
+        forceWasmZstd: config.forceWasmZstd === true,
+      });
+    }
+    return decoderPromise;
+  }
+
+  /**
+   * Fetch raw `BlockzillaGetBlockBundleV1` bytes for `slot`.
+   * @param {number | bigint} slot
+   * @param {{ signal?: AbortSignal, headers?: Record<string, string> }} [options]
+   */
+  async function fetchBundle(slot, options = {}) {
+    const url = `${baseUrl}${routePrefix}/${slot}.bin`;
+    const headers = { ...defaultHeaders, ...(options.headers ?? {}) };
+    const t0 = performance.now();
+    const response = await fetchImpl(url, {
+      method: 'GET',
+      headers,
+      signal: options.signal,
+    });
+    if (!response.ok) {
+      const body = await response.text().catch(() => '');
+      throw new BlockzillaHttpError(`GET ${url} failed with HTTP ${response.status}`, {
+        status: response.status,
+        url,
+        body,
+        headers: response.headers,
+      });
+    }
+    const buf = new Uint8Array(await response.arrayBuffer());
+    const fetchMs = performance.now() - t0;
+    return {
+      slot: typeof slot === 'bigint' ? slot : Number(slot),
+      bytes: buf,
+      status: response.status,
+      fetchMs,
+      headers: response.headers,
+    };
+  }
+
+  /**
+   * Fetch `GET /block/:slot.bin` and open a reusable {@link BlockHandle}.
+   * @param {number | bigint} slot
+   * @param {{ signal?: AbortSignal, headers?: Record<string, string> }} [options]
+   */
+  async function openBlock(slot, options = {}) {
+    const [decoder, fetched] = await Promise.all([getDecoder(), fetchBundle(slot, options)]);
+    const handle = decoder.openBlock(fetched.bytes);
+    const timings = {
+      ...handle.timings,
+      fetchMs: fetched.fetchMs,
+      endToEndMs: fetched.fetchMs + handle.timings.totalMs,
+    };
+    return { handle, timings, headers: fetched.headers };
+  }
+
+  /**
+   * Fetch `GET /block/:slot.bin` and return only the block header (zero tx decoding).
+   * @param {number | bigint} slot
+   * @param {{ signal?: AbortSignal, headers?: Record<string, string> }} [options]
+   */
+  async function getBlockHeader(slot, options = {}) {
+    const { handle, timings, headers } = await openBlock(slot, options);
+    try {
+      const t0 = performance.now();
+      const header = handle.header();
+      const renderMs = performance.now() - t0;
+      return {
+        header,
+        timings: { ...timings, renderMs, endToEndMs: timings.endToEndMs + renderMs },
+        headers,
+      };
+    } finally {
+      handle.close();
+    }
+  }
+
+  /**
+   * Fetch `GET /block/:slot.bin` and render the exact Solana `getBlock` (`encoding: "base64"`) JSON string.
+   * @param {number | bigint} slot
+   * @param {{ rewards?: boolean, rpcEnvelope?: boolean, signal?: AbortSignal, headers?: Record<string, string> }} [options]
+   */
+  async function getBlockJson(slot, options = {}) {
+    const { handle, timings, headers } = await openBlock(slot, options);
+    try {
+      const t0 = performance.now();
+      const json = handle.toRpcJson(options);
+      const renderMs = performance.now() - t0;
+      return {
+        json,
+        timings: { ...timings, renderMs, endToEndMs: timings.endToEndMs + renderMs },
+        headers,
+      };
+    } finally {
+      handle.close();
+    }
+  }
+
+  /**
+   * Drop-in `getBlock` client: fetches `.bin` and returns parsed Solana `getBlock` (`encoding: "base64"`).
+   * @param {number | bigint} slot
+   * @param {{ rewards?: boolean, rpcEnvelope?: boolean, signal?: AbortSignal, headers?: Record<string, string> }} [options]
+   */
+  async function getBlock(slot, options = {}) {
+    const { json, timings, headers } = await getBlockJson(slot, options);
+    const t0 = performance.now();
+    const block = JSON.parse(json);
+    const jsonParseMs = performance.now() - t0;
+    return {
+      block,
+      timings: { ...timings, jsonParseMs, endToEndMs: timings.endToEndMs + jsonParseMs },
+      headers,
+    };
+  }
+
+  /**
+   * Fetch `GET /block/:slot.bin` and filter matching transactions directly in WASM.
+   * @param {number | bigint} slot
+   * @param {{
+   *   programs?: string[],
+   *   accounts?: string[],
+   *   successfulOnly?: boolean,
+   *   includeMeta?: boolean,
+   *   includeRewards?: boolean,
+   *   encoding?: 'json' | 'base64',
+   *   signal?: AbortSignal,
+   *   headers?: Record<string, string>
+   * }} [options]
+   */
+  async function filterTransactions(slot, options = {}) {
+    const { handle, timings, headers } = await openBlock(slot, options);
+    try {
+      const t0 = performance.now();
+      const header = handle.header();
+      const transactions = handle.filterTxs(options);
+      const filterMs = performance.now() - t0;
+      return {
+        header,
+        transactions,
+        timings: { ...timings, filterMs, endToEndMs: timings.endToEndMs + filterMs },
+        headers,
+      };
+    } finally {
+      handle.close();
+    }
+  }
+
+  return {
+    getDecoder,
+    fetchBundle,
+    openBlock,
+    getBlockHeader,
+    getBlockJson,
+    getBlock,
+    filterTransactions,
+  };
+}

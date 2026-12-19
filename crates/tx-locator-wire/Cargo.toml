@@ -1,0 +1,26 @@
+[package]
+name = "tx-locator-wire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "wasm32-compatible canonical TxLocator, wincode LEB128 wire protocol, BZAX01/BZAX02/BZPD01 codecs, and Compact V2 single-tx slicer"
+
+[features]
+default = []
+compact-v2-slice = ["dep:blockzilla-archive-v2"]
+
+[dependencies]
+base64 = { workspace = true }
+blockzilla-archive-v2 = { path = "../compact-v2/blockzilla-archive-v2", default-features = false, features = ["known-program-logs"], optional = true }
+blockzilla-primitives = { path = "../blockzilla-primitives", default-features = false }
+five8 = { workspace = true }
+itoa = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wincode = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true

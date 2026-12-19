@@ -84,19 +84,26 @@ pub fn has_known_binary_form(program: &str, payload: &str) -> bool {
 }
 
 #[inline]
-pub fn render(log: &KnownProgramLog) -> String {
+pub fn write_to(log: &KnownProgramLog, out: &mut String) {
     match log {
         #[cfg(feature = "known-drift")]
-        KnownProgramLog::Drift(log) => log.as_str(),
+        KnownProgramLog::Drift(log) => log.write_to(out),
         #[cfg(feature = "known-okx-router")]
-        KnownProgramLog::OkxRouter(log) => log.as_str(),
+        KnownProgramLog::OkxRouter(log) => log.write_to(out),
         #[cfg(feature = "known-phoenix-perps")]
-        KnownProgramLog::PhoenixPerps(log) => log.as_str(),
+        KnownProgramLog::PhoenixPerps(log) => log.write_to(out),
         #[cfg(feature = "known-phoenix-v1")]
-        KnownProgramLog::PhoenixV1(log) => log.as_str(),
+        KnownProgramLog::PhoenixV1(log) => log.write_to(out),
         #[cfg(feature = "known-raydium-amm")]
-        KnownProgramLog::RaydiumAmm(log) => log.as_str(),
+        KnownProgramLog::RaydiumAmm(log) => log.write_to(out),
         #[cfg(feature = "known-static-programs")]
-        KnownProgramLog::Static(log) => log.as_str(),
+        KnownProgramLog::Static(log) => log.write_to(out),
     }
+}
+
+#[inline]
+pub fn render(log: &KnownProgramLog) -> String {
+    let mut out = String::new();
+    write_to(log, &mut out);
+    out
 }

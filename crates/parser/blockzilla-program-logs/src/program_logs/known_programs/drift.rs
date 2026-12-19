@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use wincode::{SchemaRead, SchemaWrite};
 
-use super::generic_base64::{parse_canonical_base64, render_base64};
+use super::generic_base64::{parse_canonical_base64, write_base64};
 
 pub const STR_ID: &str = "dRiftyHA39MWEi3m9aunc5MzRF1JYuBsbn6VPcn33UH";
 
@@ -120,66 +120,92 @@ impl DriftLog {
         }
     }
 
-    pub fn as_str(&self) -> String {
+    #[inline]
+    pub fn write_to(&self, out: &mut String) {
+        use core::fmt::Write as _;
         match self {
-            Self::Event(bytes) => render_base64(bytes),
-            Self::PriceUpdatedTo(price) => format!("Price updated to {price}"),
+            Self::Event(bytes) => write_base64(bytes, out),
+            Self::PriceUpdatedTo(price) => {
+                let _ = write!(out, "Price updated to {price}");
+            }
             Self::PostingNewLazerUpdate {
                 current_ts,
                 next_timestamp,
             } => {
-                format!(
+                let _ = write!(
+                    out,
                     "Posting new lazer update. current ts {current_ts} < next_timestamp {next_timestamp}"
-                )
+                );
             }
             Self::SkippingLazerPriceUpdateNextTimestampIsNone => {
-                "Skipping lazer price update. next_timestamp is None".to_string()
+                out.push_str("Skipping lazer price update. next_timestamp is None");
             }
             Self::PythLazerPriceIsZeroNotEnoughPublishers => {
-                "Pyth lazer price is zero, not enough publishers".to_string()
+                out.push_str("Pyth lazer price is zero, not enough publishers");
             }
             Self::PostingNewLazerUpdateNextTs {
                 current_ts,
                 next_ts,
             } => {
-                format!("Posting new lazer update. current ts {current_ts} < next ts {next_ts}")
+                let _ = write!(
+                    out,
+                    "Posting new lazer update. current ts {current_ts} < next ts {next_ts}"
+                );
             }
             Self::SkippingNewLazerUpdate {
                 current_ts,
                 next_ts,
             } => {
-                format!("Skipping new lazer update. current ts {current_ts} >= next ts {next_ts}")
+                let _ = write!(
+                    out,
+                    "Skipping new lazer update. current ts {current_ts} >= next ts {next_ts}"
+                );
             }
-            Self::NoFulfillmentMethodsFound => "no fulfillment methods found".to_string(),
-            Self::NoBaseFilledOnPhoenix => "No base filled on phoenix".to_string(),
-            Self::NoPartialFill => "no partial fill".to_string(),
+            Self::NoFulfillmentMethodsFound => out.push_str("no fulfillment methods found"),
+            Self::NoBaseFilledOnPhoenix => out.push_str("No base filled on phoenix"),
+            Self::NoPartialFill => out.push_str("no partial fill"),
             Self::ErrorRevertFillAtKeeper215 => {
-                "Error RevertFill thrown at programs/drift/src/instructions/keeper.rs:215"
-                    .to_string()
+                out.push_str(
+                    "Error RevertFill thrown at programs/drift/src/instructions/keeper.rs:215",
+                );
             }
             Self::ErrorPlaceAndTakeOrderSuccessConditionFailedAtUser2803 => {
-                "Error Place and take order success condition failed thrown at programs/drift/src/instructions/user.rs:2803".to_string()
+                out.push_str("Error Place and take order success condition failed thrown at programs/drift/src/instructions/user.rs:2803");
             }
             Self::FillerLastActiveSlotMismatch {
                 filler_last_active_slot,
                 current_slot,
             } => {
-                format!("filler last active slot ({filler_last_active_slot}) != current slot ({current_slot})")
+                let _ = write!(
+                    out,
+                    "filler last active slot ({filler_last_active_slot}) != current slot ({current_slot})"
+                );
             }
             Self::InvalidPerp0MmOracleStaleImmediate => {
-                "Invalid Perp 0 MM Oracle: Stale (oracle_delay=1), (stale_for_amm_immediate=true, stale_for_amm_low_risk=false, stale_for_margin=false)".to_string()
+                out.push_str("Invalid Perp 0 MM Oracle: Stale (oracle_delay=1), (stale_for_amm_immediate=true, stale_for_amm_low_risk=false, stale_for_margin=false)");
             }
             Self::InvalidPerp0SafeMmOracleStaleImmediate => {
-                "Invalid Perp 0 SafeMM Oracle: Stale (oracle_delay=1), (stale_for_amm_immediate=true, stale_for_amm_low_risk=false, stale_for_margin=false)".to_string()
+                out.push_str("Invalid Perp 0 SafeMM Oracle: Stale (oracle_delay=1), (stale_for_amm_immediate=true, stale_for_amm_low_risk=false, stale_for_margin=false)");
             }
             Self::AmmCannotFillOrderOracleNotValidForImmediateFills => {
-                "AMM cannot fill order: oracle not valid for immediate fills".to_string()
+                out.push_str("AMM cannot fill order: oracle not valid for immediate fills");
             }
             Self::TakerDoesNotCrossAmm {
                 taker_price,
                 amm_price,
-            } => format!("taker does not cross amm: taker price {taker_price} amm price {amm_price}"),
+            } => {
+                let _ = write!(
+                    out,
+                    "taker does not cross amm: taker price {taker_price} amm price {amm_price}"
+                );
+            }
         }
+    }
+
+    pub fn as_str(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out);
+        out
     }
 }
 

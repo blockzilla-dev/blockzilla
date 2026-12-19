@@ -53,20 +53,23 @@ impl RecentRequest {
                 .ok_or("invalid compact route")?,
         )?;
         let mut values = BTreeMap::new();
-        for (key, value) in req
-            .url()
-            .map_err(|_| "invalid compact query")?
-            .query_pairs()
-        {
-            if !matches!(
-                key.as_ref(),
-                "blockhash" | "commitment" | "cursor" | "source_session" | "bank_id" | "profile"
-            ) || value.len() > 512
-                || values
-                    .insert(key.into_owned(), value.into_owned())
-                    .is_some()
-            {
-                return Err("unknown, repeated or oversized compact query field".into());
+        if let Some(raw_q) = raw_request_query(req) {
+            for (key, value) in iter_query_pairs(&raw_q) {
+                if !matches!(
+                    key.as_ref(),
+                    "blockhash"
+                        | "commitment"
+                        | "cursor"
+                        | "source_session"
+                        | "bank_id"
+                        | "profile"
+                ) || value.len() > 512
+                    || values
+                        .insert(key.into_owned(), value.into_owned())
+                        .is_some()
+                {
+                    return Err("unknown, repeated or oversized compact query field".into());
+                }
             }
         }
         let blockhash = values
@@ -206,22 +209,17 @@ impl Config {
             return Err("requested recent source differs from the configured source".into());
         }
         let (_, plan) = self.plan(request.slot, read_mode(source))?;
-        let mut url = self.endpoint.clone();
-        url.set_path(&format!("/v1/recent/{}", request.slot));
-        {
-            let mut query = url.query_pairs_mut();
-            query
-                .append_pair("blockhash", &request.blockhash)
-                .append_pair("commitment", &request.commitment);
-            if let Some(cursor) = &request.cursor {
-                query.append_pair("cursor", cursor);
-            }
-            if let Some(session) = &request.source_session {
-                query.append_pair("source_session", session);
-            }
-            if let Some(bank) = request.bank_id {
-                query.append_pair("bank_id", &bank.to_string());
-            }
+        let mut url = format!("{}/v1/recent/{}", self.endpoint_origin, request.slot);
+        append_query_param(&mut url, true, "blockhash", &request.blockhash);
+        append_query_param(&mut url, false, "commitment", &request.commitment);
+        if let Some(cursor) = &request.cursor {
+            append_query_param(&mut url, false, "cursor", cursor);
+        }
+        if let Some(session) = &request.source_session {
+            append_query_param(&mut url, false, "source_session", session);
+        }
+        if let Some(bank) = request.bank_id {
+            append_query_param(&mut url, false, "bank_id", &bank.to_string());
         }
         let headers = Headers::new();
         for (name, value) in plan {

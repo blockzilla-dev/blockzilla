@@ -10,6 +10,7 @@ mod block_base64;
 mod bundle_object;
 #[cfg(feature = "cli")]
 pub mod client;
+mod fast_base64;
 mod foundation_archive;
 mod foundation_first;
 mod native_block;
@@ -20,9 +21,10 @@ mod resolution;
 mod response_fill;
 mod stored;
 mod stream_parts;
+mod tx_render;
+mod unified_rpc;
 mod vote_proof;
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use blockzilla_archive_v2::{
     ARCHIVE_V2_BLOCK_ACCESS_FILE, ARCHIVE_V2_BLOCKS_FILE, ARCHIVE_V2_GET_BLOCK_INDEX_FILE,
     ARCHIVE_V2_GET_BLOCK_INDEX_ROW_LEN, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
@@ -30,8 +32,7 @@ use blockzilla_archive_v2::{
     ArchiveV2BlockAccessBlob, ArchiveV2BlockAccessBlockhash, ArchiveV2BlockAccessPubkey,
     ArchiveV2GetBlockIndexRow, ArchiveV2HotBlockBlob, ArchiveV2HotBlockIndexRow,
     ArchiveV2HotInstructionData, ArchiveV2HotMessagePayload, ArchiveV2HotTxRow,
-    ArchiveV2VoteHashRef, ArchiveV2VoteStateUpdate, ArchiveV2VoteTowerSync,
-    BlockzillaGetBlockBlobEncoding, BlockzillaGetBlockBundleV1,
+    ArchiveV2VoteHashRef, BlockzillaGetBlockBlobEncoding, BlockzillaGetBlockBundleV1,
     WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION, WINCODE_BLOCKZILLA_GET_BLOCK_BUNDLE_VERSION,
     deserialize_archive_v2_hot_block_blob,
 };
@@ -41,9 +42,10 @@ use blockzilla_compact::{
     CompactTransactionError as StoredTransactionError, LogEvent, OwnedCompactAddressTableLookup,
     OwnedCompactRecentBlockhash,
 };
-use blockzilla_primitives::{CompactPubkey, WincodeLeb128Config, wincode_leb128_config};
+use blockzilla_primitives::{
+    CompactPubkey, PubkeyResolver, WincodeLeb128Config, wincode_leb128_config,
+};
 use blockzilla_program_logs::{program_logs, program_logs::ProgramLog};
-use blockzilla_registry::KeyStore;
 use futures_channel::mpsc;
 use futures_util::{SinkExt, StreamExt, future};
 use ruzstd::decoding::StreamingDecoder;
@@ -62,8 +64,7 @@ use wasm_bindgen::JsValue;
 use wincode::{SchemaRead, io::Reader};
 use worker::{
     AnalyticsEngineDataPointBuilder, AnalyticsEngineDataset, Bucket, Cache, Fetch, Headers, Method,
-    Range as R2Range, Request, RequestInit, Response, Result, RouteContext, Router, console_error,
-    event,
+    Range as R2Range, Request, RequestInit, Response, Result, console_error, event,
 };
 
 const SIGNATURE_BYTES: u64 = 64;
@@ -72,11 +73,10 @@ const SLOTS_PER_EPOCH: u64 = 432_000;
 const BLOCK_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const INFO_CACHE_CONTROL: &str = "public, max-age=30";
 const ERROR_CACHE_CONTROL: &str = "no-store";
-const LOG_MESSAGES_BYTES_LIMIT: usize = 10 * 1000;
 const RPC_API_KEYS_BINDING: &str = "BZ_RPC_API_KEYS";
 const RPC_METRICS_BINDING: &str = "BZ_RPC_METRICS";
-const MAX_ARCHIVE_RANGE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DECODED_BLOCK_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ARCHIVE_RANGE_BYTES: usize = 48 * 1024 * 1024;
+const MAX_DECODED_BLOCK_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHED_RANGE_BYTES: usize = 1024 * 1024;
 
 // Only immutable archive bytes enter this cache. Keys include the complete
@@ -136,6 +136,8 @@ enum JsonByteOutput {
     },
 }
 
+const JSON_STREAM_CHUNK_HEADROOM: usize = 16 * 1024;
+
 impl JsonByteWriter {
     fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -149,14 +151,15 @@ impl JsonByteWriter {
         sender: mpsc::Sender<std::result::Result<Vec<u8>, worker::Error>>,
     ) -> Self {
         let threshold = threshold.max(1024);
+        let initial_cap = threshold.saturating_add(JSON_STREAM_CHUNK_HEADROOM);
         Self {
             output: JsonByteOutput::Channel {
                 sender,
-                current: Vec::with_capacity(threshold),
+                current: Vec::with_capacity(initial_cap),
                 threshold,
                 len: 0,
                 sent_bytes: 0,
-                max_capacity: threshold,
+                max_capacity: initial_cap,
                 failed: false,
             },
             encoded_keys: Vec::new(),
@@ -167,6 +170,21 @@ impl JsonByteWriter {
         match self.output {
             JsonByteOutput::Buffered(out) => out,
             JsonByteOutput::Channel { .. } => Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn clear_buffer(&mut self) {
+        if let JsonByteOutput::Buffered(out) = &mut self.output {
+            out.clear();
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match &self.output {
+            JsonByteOutput::Buffered(out) => out.as_slice(),
+            JsonByteOutput::Channel { .. } => &[],
         }
     }
 
@@ -192,41 +210,97 @@ impl JsonByteWriter {
         }
     }
 
+    #[inline]
+    fn mark(&self) -> (usize, usize) {
+        match &self.output {
+            JsonByteOutput::Buffered(out) => (out.len(), out.len()),
+            JsonByteOutput::Channel { current, len, .. } => (current.len(), *len),
+        }
+    }
+
+    #[inline]
+    fn rollback(&mut self, (buf_len, total_len): (usize, usize)) {
+        match &mut self.output {
+            JsonByteOutput::Buffered(out) => out.truncate(buf_len),
+            JsonByteOutput::Channel { current, len, .. } => {
+                current.truncate(buf_len);
+                *len = total_len;
+            }
+        }
+    }
+
+    #[inline]
     fn raw(&mut self, bytes: &[u8]) {
         self.write_raw(bytes);
     }
 
-    fn string(&mut self, value: &str) -> std::result::Result<(), String> {
-        serde_json::to_writer(&mut *self, value).map_err(|err| err.to_string())
-    }
-
-    fn fast_json_str(&mut self, value: &str) -> std::result::Result<(), String> {
+    #[inline]
+    fn write_json_escaped_inner(&mut self, value: &str) {
         let bytes = value.as_bytes();
-        if bytes
-            .iter()
-            .all(|&b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
-        {
-            self.raw(b"\"");
-            self.raw(bytes);
-            self.raw(b"\"");
-            Ok(())
-        } else {
-            self.string(value)
+        let mut start = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b >= 0x20 && b != b'"' && b != b'\\' {
+                continue;
+            }
+            if i > start {
+                self.raw(&bytes[start..i]);
+            }
+            match b {
+                b'"' => self.raw(b"\\\""),
+                b'\\' => self.raw(b"\\\\"),
+                0x08 => self.raw(b"\\b"),
+                0x0c => self.raw(b"\\f"),
+                b'\n' => self.raw(b"\\n"),
+                b'\r' => self.raw(b"\\r"),
+                b'\t' => self.raw(b"\\t"),
+                other => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    let esc = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(other >> 4) as usize],
+                        HEX[(other & 0x0f) as usize],
+                    ];
+                    self.raw(&esc);
+                }
+            }
+            start = i + 1;
+        }
+        if start < bytes.len() {
+            self.raw(&bytes[start..]);
         }
     }
 
+    #[inline]
+    fn fast_json_str(&mut self, value: &str) {
+        self.raw(b"\"");
+        self.write_json_escaped_inner(value);
+        self.raw(b"\"");
+    }
+
+    #[inline]
+    fn hex_u32(&mut self, mut value: u32) {
+        if value == 0 {
+            self.raw(b"0");
+            return;
+        }
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut buf = [0u8; 8];
+        let mut pos = 8usize;
+        while value != 0 {
+            pos -= 1;
+            buf[pos] = HEX[(value & 0x0f) as usize];
+            value >>= 4;
+        }
+        self.raw(&buf[pos..]);
+    }
+
     fn base64_bytes(&mut self, input: &[u8]) -> std::result::Result<(), String> {
-        use base64::Engine as _;
-        let encoded_len = base64::encoded_len(input.len(), true)
-            .ok_or_else(|| "Base64 output length overflow".to_string())?;
         match &mut self.output {
             JsonByteOutput::Buffered(out) => {
-                let start = out.len();
-                out.resize(start + encoded_len, 0);
-                let written = BASE64
-                    .encode_slice(input, &mut out[start..])
-                    .map_err(|err| format!("encode Base64: {err}"))?;
-                out.truncate(start + written);
+                fast_base64::encode_into_vec(input, out)?;
             }
             JsonByteOutput::Channel {
                 current,
@@ -234,12 +308,7 @@ impl JsonByteWriter {
                 max_capacity,
                 ..
             } => {
-                let start = current.len();
-                current.resize(start + encoded_len, 0);
-                let written = BASE64
-                    .encode_slice(input, &mut current[start..])
-                    .map_err(|err| format!("encode Base64: {err}"))?;
-                current.truncate(start + written);
+                let written = fast_base64::encode_into_vec(input, current)?;
                 *len = len.saturating_add(written);
                 *max_capacity = (*max_capacity).max(current.capacity());
             }
@@ -251,20 +320,38 @@ impl JsonByteWriter {
         serde_json::to_writer(&mut *self, value).map_err(|err| err.to_string())
     }
 
+    #[inline(always)]
+    fn with_buf(&mut self, f: impl FnOnce(&mut Vec<u8>)) {
+        match &mut self.output {
+            JsonByteOutput::Buffered(out) => f(out),
+            JsonByteOutput::Channel {
+                current,
+                len,
+                max_capacity,
+                ..
+            } => {
+                let before = current.len();
+                f(current);
+                let added = current.len().saturating_sub(before);
+                *len = len.saturating_add(added);
+                *max_capacity = (*max_capacity).max(current.capacity());
+            }
+        }
+    }
+
+    #[inline(always)]
     fn u64(&mut self, value: u64) {
         let mut buffer = itoa::Buffer::new();
         self.raw(buffer.format(value).as_bytes());
     }
 
+    #[inline(always)]
     fn i64(&mut self, value: i64) {
         let mut buffer = itoa::Buffer::new();
         self.raw(buffer.format(value).as_bytes());
     }
 
-    fn json_bool(&mut self, value: bool) {
-        self.raw(if value { b"true" } else { b"false" });
-    }
-
+    #[inline(always)]
     fn option_i64(&mut self, value: Option<i64>) {
         if let Some(value) = value {
             self.i64(value);
@@ -273,6 +360,7 @@ impl JsonByteWriter {
         }
     }
 
+    #[inline(always)]
     fn option_u64(&mut self, value: Option<u64>) {
         if let Some(value) = value {
             self.u64(value);
@@ -281,6 +369,7 @@ impl JsonByteWriter {
         }
     }
 
+    #[inline(always)]
     fn option_u8(&mut self, value: Option<u8>) {
         if let Some(value) = value {
             self.u64(u64::from(value));
@@ -327,73 +416,136 @@ impl JsonByteWriter {
     }
 
     fn quoted_base58_bytes(&mut self, bytes: &[u8]) {
-        match bytes.len() {
+        let n = bytes.len();
+        match n {
+            0 => self.raw(b"\"\""),
+            1..=31 => {
+                let pad = 32 - n;
+                let mut padded = [0u8; 32];
+                padded[pad..].copy_from_slice(bytes);
+                let mut quoted = [b'"'; five8::BASE58_ENCODED_32_MAX_LEN + 2];
+                let output: &mut [u8; five8::BASE58_ENCODED_32_MAX_LEN] = (&mut quoted
+                    [1..five8::BASE58_ENCODED_32_MAX_LEN + 1])
+                    .try_into()
+                    .expect("fixed Base58 buffer");
+                let len = five8::encode_32(&padded, output) as usize;
+                quoted[pad] = b'"';
+                quoted[len + 1] = b'"';
+                self.raw(&quoted[pad..len + 2]);
+            }
             32 => self.base58_32(bytes.try_into().expect("checked 32-byte base58 input")),
+            33..=63 => {
+                let pad = 64 - n;
+                let mut padded = [0u8; 64];
+                padded[pad..].copy_from_slice(bytes);
+                let mut quoted = [b'"'; five8::BASE58_ENCODED_64_MAX_LEN + 2];
+                let output: &mut [u8; five8::BASE58_ENCODED_64_MAX_LEN] = (&mut quoted
+                    [1..five8::BASE58_ENCODED_64_MAX_LEN + 1])
+                    .try_into()
+                    .expect("fixed Base58 buffer");
+                let len = five8::encode_64(&padded, output) as usize;
+                quoted[pad] = b'"';
+                quoted[len + 1] = b'"';
+                self.raw(&quoted[pad..len + 2]);
+            }
             64 => self.base58_64(bytes.try_into().expect("checked 64-byte base58 input")),
             _ => {
-                self.raw(b"\"");
-                base58::encode_into(bytes, |chunk| self.raw(chunk));
-                self.raw(b"\"");
+                self.with_buf(|buf| {
+                    buf.push(b'"');
+                    base58::encode_into(bytes, |chunk| buf.extend_from_slice(chunk));
+                    buf.push(b'"');
+                });
             }
         }
     }
 
     fn quoted_ui_amount(&mut self, digits: &[u8], decimals: u8) {
-        self.raw(b"\"");
-        if decimals == 0 || digits == b"0" {
-            self.raw(digits);
-        } else if digits.len() > usize::from(decimals) {
-            let split = digits.len() - usize::from(decimals);
-            self.raw(&digits[..split]);
-            let mut end = digits.len();
-            while end > split && digits[end - 1] == b'0' {
-                end -= 1;
+        self.with_buf(|buf| {
+            buf.push(b'"');
+            if decimals == 0 || digits == b"0" {
+                buf.extend_from_slice(digits);
+            } else if digits.len() > usize::from(decimals) {
+                let split = digits.len() - usize::from(decimals);
+                buf.extend_from_slice(&digits[..split]);
+                let mut end = digits.len();
+                while end > split && digits[end - 1] == b'0' {
+                    end -= 1;
+                }
+                if end > split {
+                    buf.push(b'.');
+                    buf.extend_from_slice(&digits[split..end]);
+                }
+            } else {
+                // u8 decimals cap the fractional field at 255 digits.
+                let mut output = [b'0'; 257];
+                output[1] = b'.';
+                let start = 2 + usize::from(decimals) - digits.len();
+                output[start..start + digits.len()].copy_from_slice(digits);
+                let mut end = start + digits.len();
+                while output[end - 1] == b'0' {
+                    end -= 1;
+                }
+                buf.extend_from_slice(&output[..end]);
             }
-            if end > split {
-                self.raw(b".");
-                self.raw(&digits[split..end]);
-            }
-        } else {
-            // u8 decimals cap the fractional field at 255 digits.
-            let mut output = [b'0'; 257];
-            output[1] = b'.';
-            let start = 2 + usize::from(decimals) - digits.len();
-            output[start..start + digits.len()].copy_from_slice(digits);
-            let mut end = start + digits.len();
-            while output[end - 1] == b'0' {
-                end -= 1;
-            }
-            self.raw(&output[..end]);
-        }
-        self.raw(b"\"");
+            buf.push(b'"');
+        });
     }
 
+    #[inline]
     fn u8_array(&mut self, values: &[u8]) {
-        self.raw(b"[");
-        for (index, value) in values.iter().enumerate() {
-            if index > 0 {
-                self.raw(b",");
-            }
-            self.u64(u64::from(*value));
+        if values.is_empty() {
+            self.raw(b"[]");
+            return;
         }
-        self.raw(b"]");
+        self.with_buf(|buf| {
+            buf.reserve(values.len() * 4 + 2);
+            buf.push(b'[');
+            for (index, &v) in values.iter().enumerate() {
+                if index > 0 {
+                    buf.push(b',');
+                }
+                if v >= 100 {
+                    buf.push(b'0' + v / 100);
+                    let rem = v % 100;
+                    buf.push(b'0' + rem / 10);
+                    buf.push(b'0' + rem % 10);
+                } else if v >= 10 {
+                    buf.push(b'0' + v / 10);
+                    buf.push(b'0' + v % 10);
+                } else {
+                    buf.push(b'0' + v);
+                }
+            }
+            buf.push(b']');
+        });
     }
 
+    #[inline]
     fn u64_array(&mut self, values: &[u64]) {
-        self.raw(b"[");
-        for (index, value) in values.iter().enumerate() {
-            if index > 0 {
-                self.raw(b",");
-            }
-            self.u64(*value);
+        if values.is_empty() {
+            self.raw(b"[]");
+            return;
         }
-        self.raw(b"]");
+        self.with_buf(|buf| {
+            buf.reserve(values.len() * 21 + 2);
+            buf.push(b'[');
+            let mut it = itoa::Buffer::new();
+            for (index, &value) in values.iter().enumerate() {
+                if index > 0 {
+                    buf.push(b',');
+                }
+                buf.extend_from_slice(it.format(value).as_bytes());
+            }
+            buf.push(b']');
+        });
     }
 
+    #[inline(always)]
     fn write_raw(&mut self, bytes: &[u8]) {
         Self::append_output(&mut self.output, bytes);
     }
 
+    #[inline(always)]
     fn append_output(output: &mut JsonByteOutput, bytes: &[u8]) {
         match output {
             JsonByteOutput::Buffered(out) => out.extend_from_slice(bytes),
@@ -428,7 +580,7 @@ impl JsonByteWriter {
                 return Ok(());
             }
             let chunk = std::mem::take(current);
-            *current = Vec::with_capacity(*threshold);
+            *current = Vec::with_capacity(threshold.saturating_add(JSON_STREAM_CHUNK_HEADROOM));
             *max_capacity = (*max_capacity).max(current.capacity());
             let chunk_len = chunk.len();
             if sender.send(Ok(chunk)).await.is_err() {
@@ -482,170 +634,164 @@ fn stream_stored_transaction_error(
     w: &mut JsonByteWriter,
     err: &StoredTransactionError,
 ) -> std::result::Result<(), String> {
-    match err {
-        StoredTransactionError::AccountInUse => w.string("AccountInUse"),
-        StoredTransactionError::AccountLoadedTwice => w.string("AccountLoadedTwice"),
-        StoredTransactionError::AccountNotFound => w.string("AccountNotFound"),
-        StoredTransactionError::ProgramAccountNotFound => w.string("ProgramAccountNotFound"),
-        StoredTransactionError::InsufficientFundsForFee => w.string("InsufficientFundsForFee"),
-        StoredTransactionError::InvalidAccountForFee => w.string("InvalidAccountForFee"),
-        StoredTransactionError::AlreadyProcessed => w.string("AlreadyProcessed"),
-        StoredTransactionError::BlockhashNotFound => w.string("BlockhashNotFound"),
+    let raw: &[u8] = match err {
+        StoredTransactionError::AccountInUse => br#""AccountInUse""#,
+        StoredTransactionError::AccountLoadedTwice => br#""AccountLoadedTwice""#,
+        StoredTransactionError::AccountNotFound => br#""AccountNotFound""#,
+        StoredTransactionError::ProgramAccountNotFound => br#""ProgramAccountNotFound""#,
+        StoredTransactionError::InsufficientFundsForFee => br#""InsufficientFundsForFee""#,
+        StoredTransactionError::InvalidAccountForFee => br#""InvalidAccountForFee""#,
+        StoredTransactionError::AlreadyProcessed => br#""AlreadyProcessed""#,
+        StoredTransactionError::BlockhashNotFound => br#""BlockhashNotFound""#,
         StoredTransactionError::InstructionError(index, err) => {
             w.raw(b"{\"InstructionError\":[");
             w.u64(u64::from(*index));
             w.raw(b",");
             stream_instruction_error(w, err)?;
             w.raw(b"]}");
-            Ok(())
+            return Ok(());
         }
-        StoredTransactionError::CallChainTooDeep => w.string("CallChainTooDeep"),
-        StoredTransactionError::MissingSignatureForFee => w.string("MissingSignatureForFee"),
-        StoredTransactionError::InvalidAccountIndex => w.string("InvalidAccountIndex"),
-        StoredTransactionError::SignatureFailure => w.string("SignatureFailure"),
-        StoredTransactionError::InvalidProgramForExecution => {
-            w.string("InvalidProgramForExecution")
-        }
-        StoredTransactionError::SanitizeFailure => w.string("SanitizeFailure"),
-        StoredTransactionError::ClusterMaintenance => w.string("ClusterMaintenance"),
-        StoredTransactionError::AccountBorrowOutstanding => w.string("AccountBorrowOutstanding"),
+        StoredTransactionError::CallChainTooDeep => br#""CallChainTooDeep""#,
+        StoredTransactionError::MissingSignatureForFee => br#""MissingSignatureForFee""#,
+        StoredTransactionError::InvalidAccountIndex => br#""InvalidAccountIndex""#,
+        StoredTransactionError::SignatureFailure => br#""SignatureFailure""#,
+        StoredTransactionError::InvalidProgramForExecution => br#""InvalidProgramForExecution""#,
+        StoredTransactionError::SanitizeFailure => br#""SanitizeFailure""#,
+        StoredTransactionError::ClusterMaintenance => br#""ClusterMaintenance""#,
+        StoredTransactionError::AccountBorrowOutstanding => br#""AccountBorrowOutstanding""#,
         StoredTransactionError::WouldExceedMaxBlockCostLimit => {
-            w.string("WouldExceedMaxBlockCostLimit")
+            br#""WouldExceedMaxBlockCostLimit""#
         }
-        StoredTransactionError::UnsupportedVersion => w.string("UnsupportedVersion"),
-        StoredTransactionError::InvalidWritableAccount => w.string("InvalidWritableAccount"),
+        StoredTransactionError::UnsupportedVersion => br#""UnsupportedVersion""#,
+        StoredTransactionError::InvalidWritableAccount => br#""InvalidWritableAccount""#,
         StoredTransactionError::WouldExceedMaxAccountCostLimit => {
-            w.string("WouldExceedMaxAccountCostLimit")
+            br#""WouldExceedMaxAccountCostLimit""#
         }
         StoredTransactionError::WouldExceedAccountDataBlockLimit => {
-            w.string("WouldExceedAccountDataBlockLimit")
+            br#""WouldExceedAccountDataBlockLimit""#
         }
-        StoredTransactionError::TooManyAccountLocks => w.string("TooManyAccountLocks"),
-        StoredTransactionError::AddressLookupTableNotFound => {
-            w.string("AddressLookupTableNotFound")
-        }
+        StoredTransactionError::TooManyAccountLocks => br#""TooManyAccountLocks""#,
+        StoredTransactionError::AddressLookupTableNotFound => br#""AddressLookupTableNotFound""#,
         StoredTransactionError::InvalidAddressLookupTableOwner => {
-            w.string("InvalidAddressLookupTableOwner")
+            br#""InvalidAddressLookupTableOwner""#
         }
         StoredTransactionError::InvalidAddressLookupTableData => {
-            w.string("InvalidAddressLookupTableData")
+            br#""InvalidAddressLookupTableData""#
         }
         StoredTransactionError::InvalidAddressLookupTableIndex => {
-            w.string("InvalidAddressLookupTableIndex")
+            br#""InvalidAddressLookupTableIndex""#
         }
-        StoredTransactionError::InvalidRentPayingAccount => w.string("InvalidRentPayingAccount"),
-        StoredTransactionError::WouldExceedMaxVoteCostLimit => {
-            w.string("WouldExceedMaxVoteCostLimit")
-        }
+        StoredTransactionError::InvalidRentPayingAccount => br#""InvalidRentPayingAccount""#,
+        StoredTransactionError::WouldExceedMaxVoteCostLimit => br#""WouldExceedMaxVoteCostLimit""#,
         StoredTransactionError::WouldExceedAccountDataTotalLimit => {
-            w.string("WouldExceedAccountDataTotalLimit")
+            br#""WouldExceedAccountDataTotalLimit""#
         }
         StoredTransactionError::DuplicateInstruction(index) => {
             w.raw(b"{\"DuplicateInstruction\":");
             w.u64(u64::from(*index));
             w.raw(b"}");
-            Ok(())
+            return Ok(());
         }
         StoredTransactionError::InsufficientFundsForRent { account_index } => {
             w.raw(b"{\"InsufficientFundsForRent\":{\"account_index\":");
             w.u64(u64::from(*account_index));
             w.raw(b"}}");
-            Ok(())
+            return Ok(());
         }
         StoredTransactionError::MaxLoadedAccountsDataSizeExceeded => {
-            w.string("MaxLoadedAccountsDataSizeExceeded")
+            br#""MaxLoadedAccountsDataSizeExceeded""#
         }
         StoredTransactionError::InvalidLoadedAccountsDataSizeLimit => {
-            w.string("InvalidLoadedAccountsDataSizeLimit")
+            br#""InvalidLoadedAccountsDataSizeLimit""#
         }
-        StoredTransactionError::ResanitizationNeeded => w.string("ResanitizationNeeded"),
+        StoredTransactionError::ResanitizationNeeded => br#""ResanitizationNeeded""#,
         StoredTransactionError::ProgramExecutionTemporarilyRestricted { account_index } => {
             w.raw(b"{\"ProgramExecutionTemporarilyRestricted\":{\"account_index\":");
             w.u64(u64::from(*account_index));
             w.raw(b"}}");
-            Ok(())
+            return Ok(());
         }
-        StoredTransactionError::UnbalancedTransaction => w.string("UnbalancedTransaction"),
-        StoredTransactionError::ProgramCacheHitMaxLimit => w.string("ProgramCacheHitMaxLimit"),
-        StoredTransactionError::CommitCancelled => w.string("CommitCancelled"),
-    }
+        StoredTransactionError::UnbalancedTransaction => br#""UnbalancedTransaction""#,
+        StoredTransactionError::ProgramCacheHitMaxLimit => br#""ProgramCacheHitMaxLimit""#,
+        StoredTransactionError::CommitCancelled => br#""CommitCancelled""#,
+    };
+    w.raw(raw);
+    Ok(())
 }
 
 fn stream_instruction_error(
     w: &mut JsonByteWriter,
     err: &InstructionError,
 ) -> std::result::Result<(), String> {
-    match err {
-        InstructionError::GenericError => w.string("GenericError"),
-        InstructionError::InvalidArgument => w.string("InvalidArgument"),
-        InstructionError::InvalidInstructionData => w.string("InvalidInstructionData"),
-        InstructionError::InvalidAccountData => w.string("InvalidAccountData"),
-        InstructionError::AccountDataTooSmall => w.string("AccountDataTooSmall"),
-        InstructionError::InsufficientFunds => w.string("InsufficientFunds"),
-        InstructionError::IncorrectProgramId => w.string("IncorrectProgramId"),
-        InstructionError::MissingRequiredSignature => w.string("MissingRequiredSignature"),
-        InstructionError::AccountAlreadyInitialized => w.string("AccountAlreadyInitialized"),
-        InstructionError::UninitializedAccount => w.string("UninitializedAccount"),
-        InstructionError::UnbalancedInstruction => w.string("UnbalancedInstruction"),
-        InstructionError::ModifiedProgramId => w.string("ModifiedProgramId"),
-        InstructionError::ExternalAccountLamportSpend => w.string("ExternalAccountLamportSpend"),
-        InstructionError::ExternalAccountDataModified => w.string("ExternalAccountDataModified"),
-        InstructionError::ReadonlyLamportChange => w.string("ReadonlyLamportChange"),
-        InstructionError::ReadonlyDataModified => w.string("ReadonlyDataModified"),
-        InstructionError::DuplicateAccountIndex => w.string("DuplicateAccountIndex"),
-        InstructionError::ExecutableModified => w.string("ExecutableModified"),
-        InstructionError::RentEpochModified => w.string("RentEpochModified"),
-        InstructionError::NotEnoughAccountKeys => w.string("NotEnoughAccountKeys"),
-        InstructionError::AccountDataSizeChanged => w.string("AccountDataSizeChanged"),
-        InstructionError::AccountNotExecutable => w.string("AccountNotExecutable"),
-        InstructionError::AccountBorrowFailed => w.string("AccountBorrowFailed"),
-        InstructionError::AccountBorrowOutstanding => w.string("AccountBorrowOutstanding"),
-        InstructionError::DuplicateAccountOutOfSync => w.string("DuplicateAccountOutOfSync"),
+    let raw: &[u8] = match err {
+        InstructionError::GenericError => br#""GenericError""#,
+        InstructionError::InvalidArgument => br#""InvalidArgument""#,
+        InstructionError::InvalidInstructionData => br#""InvalidInstructionData""#,
+        InstructionError::InvalidAccountData => br#""InvalidAccountData""#,
+        InstructionError::AccountDataTooSmall => br#""AccountDataTooSmall""#,
+        InstructionError::InsufficientFunds => br#""InsufficientFunds""#,
+        InstructionError::IncorrectProgramId => br#""IncorrectProgramId""#,
+        InstructionError::MissingRequiredSignature => br#""MissingRequiredSignature""#,
+        InstructionError::AccountAlreadyInitialized => br#""AccountAlreadyInitialized""#,
+        InstructionError::UninitializedAccount => br#""UninitializedAccount""#,
+        InstructionError::UnbalancedInstruction => br#""UnbalancedInstruction""#,
+        InstructionError::ModifiedProgramId => br#""ModifiedProgramId""#,
+        InstructionError::ExternalAccountLamportSpend => br#""ExternalAccountLamportSpend""#,
+        InstructionError::ExternalAccountDataModified => br#""ExternalAccountDataModified""#,
+        InstructionError::ReadonlyLamportChange => br#""ReadonlyLamportChange""#,
+        InstructionError::ReadonlyDataModified => br#""ReadonlyDataModified""#,
+        InstructionError::DuplicateAccountIndex => br#""DuplicateAccountIndex""#,
+        InstructionError::ExecutableModified => br#""ExecutableModified""#,
+        InstructionError::RentEpochModified => br#""RentEpochModified""#,
+        InstructionError::NotEnoughAccountKeys => br#""NotEnoughAccountKeys""#,
+        InstructionError::AccountDataSizeChanged => br#""AccountDataSizeChanged""#,
+        InstructionError::AccountNotExecutable => br#""AccountNotExecutable""#,
+        InstructionError::AccountBorrowFailed => br#""AccountBorrowFailed""#,
+        InstructionError::AccountBorrowOutstanding => br#""AccountBorrowOutstanding""#,
+        InstructionError::DuplicateAccountOutOfSync => br#""DuplicateAccountOutOfSync""#,
         InstructionError::Custom(code) => {
             w.raw(b"{\"Custom\":");
             w.u64(u64::from(*code));
             w.raw(b"}");
-            Ok(())
+            return Ok(());
         }
-        InstructionError::InvalidError => w.string("InvalidError"),
-        InstructionError::ExecutableDataModified => w.string("ExecutableDataModified"),
-        InstructionError::ExecutableLamportChange => w.string("ExecutableLamportChange"),
-        InstructionError::ExecutableAccountNotRentExempt => {
-            w.string("ExecutableAccountNotRentExempt")
-        }
-        InstructionError::UnsupportedProgramId => w.string("UnsupportedProgramId"),
-        InstructionError::CallDepth => w.string("CallDepth"),
-        InstructionError::MissingAccount => w.string("MissingAccount"),
-        InstructionError::ReentrancyNotAllowed => w.string("ReentrancyNotAllowed"),
-        InstructionError::MaxSeedLengthExceeded => w.string("MaxSeedLengthExceeded"),
-        InstructionError::InvalidSeeds => w.string("InvalidSeeds"),
-        InstructionError::InvalidRealloc => w.string("InvalidRealloc"),
-        InstructionError::ComputationalBudgetExceeded => w.string("ComputationalBudgetExceeded"),
-        InstructionError::PrivilegeEscalation => w.string("PrivilegeEscalation"),
-        InstructionError::ProgramEnvironmentSetupFailure => {
-            w.string("ProgramEnvironmentSetupFailure")
-        }
-        InstructionError::ProgramFailedToComplete => w.string("ProgramFailedToComplete"),
-        InstructionError::ProgramFailedToCompile => w.string("ProgramFailedToCompile"),
-        InstructionError::Immutable => w.string("Immutable"),
-        InstructionError::IncorrectAuthority => w.string("IncorrectAuthority"),
-        InstructionError::BorshIoError(_) => w.string("BorshIoError"),
-        InstructionError::AccountNotRentExempt => w.string("AccountNotRentExempt"),
-        InstructionError::InvalidAccountOwner => w.string("InvalidAccountOwner"),
-        InstructionError::ArithmeticOverflow => w.string("ArithmeticOverflow"),
-        InstructionError::UnsupportedSysvar => w.string("UnsupportedSysvar"),
-        InstructionError::IllegalOwner => w.string("IllegalOwner"),
+        InstructionError::InvalidError => br#""InvalidError""#,
+        InstructionError::ExecutableDataModified => br#""ExecutableDataModified""#,
+        InstructionError::ExecutableLamportChange => br#""ExecutableLamportChange""#,
+        InstructionError::ExecutableAccountNotRentExempt => br#""ExecutableAccountNotRentExempt""#,
+        InstructionError::UnsupportedProgramId => br#""UnsupportedProgramId""#,
+        InstructionError::CallDepth => br#""CallDepth""#,
+        InstructionError::MissingAccount => br#""MissingAccount""#,
+        InstructionError::ReentrancyNotAllowed => br#""ReentrancyNotAllowed""#,
+        InstructionError::MaxSeedLengthExceeded => br#""MaxSeedLengthExceeded""#,
+        InstructionError::InvalidSeeds => br#""InvalidSeeds""#,
+        InstructionError::InvalidRealloc => br#""InvalidRealloc""#,
+        InstructionError::ComputationalBudgetExceeded => br#""ComputationalBudgetExceeded""#,
+        InstructionError::PrivilegeEscalation => br#""PrivilegeEscalation""#,
+        InstructionError::ProgramEnvironmentSetupFailure => br#""ProgramEnvironmentSetupFailure""#,
+        InstructionError::ProgramFailedToComplete => br#""ProgramFailedToComplete""#,
+        InstructionError::ProgramFailedToCompile => br#""ProgramFailedToCompile""#,
+        InstructionError::Immutable => br#""Immutable""#,
+        InstructionError::IncorrectAuthority => br#""IncorrectAuthority""#,
+        InstructionError::BorshIoError(_) => br#""BorshIoError""#,
+        InstructionError::AccountNotRentExempt => br#""AccountNotRentExempt""#,
+        InstructionError::InvalidAccountOwner => br#""InvalidAccountOwner""#,
+        InstructionError::ArithmeticOverflow => br#""ArithmeticOverflow""#,
+        InstructionError::UnsupportedSysvar => br#""UnsupportedSysvar""#,
+        InstructionError::IllegalOwner => br#""IllegalOwner""#,
         InstructionError::MaxAccountsDataAllocationsExceeded => {
-            w.string("MaxAccountsDataAllocationsExceeded")
+            br#""MaxAccountsDataAllocationsExceeded""#
         }
-        InstructionError::MaxAccountsExceeded => w.string("MaxAccountsExceeded"),
+        InstructionError::MaxAccountsExceeded => br#""MaxAccountsExceeded""#,
         InstructionError::MaxInstructionTraceLengthExceeded => {
-            w.string("MaxInstructionTraceLengthExceeded")
+            br#""MaxInstructionTraceLengthExceeded""#
         }
         InstructionError::BuiltinProgramsMustConsumeComputeUnits => {
-            w.string("BuiltinProgramsMustConsumeComputeUnits")
+            br#""BuiltinProgramsMustConsumeComputeUnits""#
         }
-    }
+    };
+    w.raw(raw);
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -761,19 +907,220 @@ impl ProfileHandle {
     }
 }
 
-fn request_profile(req: &Request) -> Option<ProfileHandle> {
-    let url = req.url().ok()?;
-    let enabled = url.query_pairs().any(|(key, value)| {
-        matches!(key.as_ref(), "debug" | "profile")
-            && matches!(value.as_ref(), "1" | "true" | "yes" | "on")
-    });
-    if enabled {
-        Some(ProfileHandle::new())
-    } else {
-        url.query_pairs()
-            .any(|(key, value)| key == "profile" && value == "source")
-            .then(|| ProfileHandle::with_source_ranges_only(true))
+/// Canonical zone hostname used for Cache API keys so `archive.blockzilla.dev`,
+/// `getblock.blockzilla.dev`, and `gettransaction.blockzilla.dev` share one edge cache.
+pub(super) const CANONICAL_CACHE_ORIGIN: &str = "https://archive.blockzilla.dev";
+
+/// Extract the raw query string (without leading `?` or trailing `#fragment`) directly from
+/// `web_sys::Request::url()`, avoiding `url::Url` / IDNA / ICU parsing on hot paths.
+pub(super) fn raw_request_query(req: &Request) -> Option<String> {
+    let raw_url = req.inner().url();
+    let (_, after_q) = raw_url.split_once('?')?;
+    let query = after_q.split_once('#').map_or(after_q, |(q, _)| q);
+    (!query.is_empty()).then(|| query.to_owned())
+}
+
+pub(super) fn percent_decode_query_component(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+        return std::borrow::Cow::Borrowed(raw);
     }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+pub(super) fn iter_query_pairs(
+    query: &str,
+) -> impl Iterator<Item = (std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> {
+    query.split('&').filter(|s| !s.is_empty()).map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (
+            percent_decode_query_component(k),
+            percent_decode_query_component(v),
+        )
+    })
+}
+
+pub(super) fn push_form_urlencoded(out: &mut String, input: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'*' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+    }
+}
+
+pub(super) fn append_query_param(url: &mut String, first: bool, key: &str, value: &str) {
+    url.push(if first { '?' } else { '&' });
+    push_form_urlencoded(url, key);
+    url.push('=');
+    push_form_urlencoded(url, value);
+}
+
+fn split_authority_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority
+            .bytes()
+            .any(|b| !b.is_ascii_graphic() || matches!(b, b'/' | b'?' | b'#' | b'\\'))
+    {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &authority[..=close + 1];
+        if close == 0
+            || !rest[..close]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return None;
+        }
+        let after = &rest[close + 1..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            let p = after.strip_prefix(':')?;
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(p.parse::<u16>().ok()?)
+        };
+        return Some((host, port));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (h, Some(p.parse::<u16>().ok()?))
+        }
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    Some((host, port))
+}
+
+pub(super) fn parse_ascii_endpoint_origin(
+    endpoint: &str,
+    allowed_paths: &[&str],
+    allow_test_loopback: bool,
+) -> std::result::Result<String, ()> {
+    if endpoint.contains('?') || endpoint.contains('#') {
+        return Err(());
+    }
+    let (scheme, rest, default_port) = if let Some(rest) = endpoint.strip_prefix("https://") {
+        ("https", rest, 443u16)
+    } else if let Some(rest) = endpoint.strip_prefix("http://") {
+        ("http", rest, 80u16)
+    } else {
+        return Err(());
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if !allowed_paths.contains(&path) {
+        return Err(());
+    }
+    let (host, port) = split_authority_host_port(authority).ok_or(())?;
+    let host_lower = host.to_ascii_lowercase();
+    let is_loopback = cfg!(test)
+        && allow_test_loopback
+        && scheme == "http"
+        && matches!(host_lower.as_str(), "127.0.0.1" | "localhost" | "[::1]");
+    if scheme != "https" && !is_loopback {
+        return Err(());
+    }
+    let mut origin = String::with_capacity(scheme.len() + 3 + host_lower.len() + 6);
+    origin.push_str(scheme);
+    origin.push_str("://");
+    origin.push_str(&host_lower);
+    if let Some(p) = port
+        && p != default_port
+    {
+        origin.push(':');
+        origin.push_str(&p.to_string());
+    }
+    Ok(origin)
+}
+
+fn is_valid_ascii_origin(origin: &str) -> bool {
+    let (default_port, authority) = if let Some(rest) = origin.strip_prefix("https://") {
+        (443u16, rest)
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        (80u16, rest)
+    } else {
+        return false;
+    };
+    let Some((host, port)) = split_authority_host_port(authority) else {
+        return false;
+    };
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        return false;
+    }
+    if let Some(p) = port
+        && (p == default_port || p == 0)
+    {
+        return false;
+    }
+    true
+}
+
+fn request_profile(req: &Request) -> Option<ProfileHandle> {
+    let query = raw_request_query(req)?;
+    let mut source_only = false;
+    for (key, value) in iter_query_pairs(&query) {
+        if matches!(key.as_ref(), "debug" | "profile")
+            && matches!(value.as_ref(), "1" | "true" | "yes" | "on")
+        {
+            return Some(ProfileHandle::new());
+        }
+        if key == "profile" && value == "source" {
+            source_only = true;
+        }
+    }
+    source_only.then(|| ProfileHandle::with_source_ranges_only(true))
 }
 
 fn allow_index_and_auth_cache(profile: Option<&ProfileHandle>) -> bool {
@@ -831,31 +1178,41 @@ async fn main(req: Request, env: worker::Env, ctx: worker::Context) -> Result<Re
 }
 
 async fn route_request(req: Request, env: worker::Env, ctx: worker::Context) -> Result<Response> {
+    if req.method() == Method::Options {
+        return unified_rpc::cors_preflight_response();
+    }
+    if req.method() == Method::Post {
+        return Box::pin(unified_rpc::handle_post(req, env, ctx)).await;
+    }
     if req.method() != Method::Get {
-        let mut response = json_error(405, "method_not_allowed", "Use HTTP GET")?;
-        response.headers_mut().set("Allow", "GET")?;
+        let mut response = json_error(405, "method_not_allowed", "Use HTTP GET or POST")?;
+        response.headers_mut().set("Allow", "GET, POST, OPTIONS")?;
         return Ok(response);
     }
-    if full_block_route_path(&req.path()).is_some_and(|path| path.ends_with(".resolution")) {
-        return resolution::handle_index(req, env, ctx).await;
+    let path = req.path();
+    if full_block_route_path(&path)
+        .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".resolution"))
+    {
+        return Box::pin(resolution::handle_index(req, env, ctx)).await;
     }
-    if req.method() == Method::Get && direct_block_route(&req.path()).is_some() {
-        let path = req.path();
+    if direct_block_route(&path).is_some() {
         let json = direct_block_route(&path)
             .is_some_and(|(_, slot)| direct_transport(slot) == "http_json");
-        let response = handle_direct_block(req, env, ctx).await?;
+        let response = Box::pin(handle_direct_block(req, env, ctx)).await?;
         return if json && response.status_code() >= 400 {
-            direct_json_rpc_error(response).await
+            Box::pin(direct_json_rpc_error(response)).await
         } else {
             Ok(response)
         };
     }
+    if path != "/" && path != "/info" {
+        if let Some(response) = Box::pin(unified_rpc::try_handle_get(req, env, ctx)).await? {
+            return Ok(response);
+        }
+        return json_error(404, "not_found", "Not found");
+    }
 
-    Router::new()
-        .get_async("/", handle_info)
-        .get_async("/info", handle_info)
-        .run(req, env)
-        .await
+    Box::pin(handle_info(env)).await
 }
 
 async fn direct_json_rpc_error(mut response: Response) -> Result<Response> {
@@ -886,10 +1243,17 @@ async fn handle_direct_block(
     env: worker::Env,
     ctx: worker::Context,
 ) -> Result<Response> {
-    let ctx = Rc::new(ctx);
+    handle_direct_block_rc(req, &env, Rc::new(ctx)).await
+}
+
+pub(super) async fn handle_direct_block_rc(
+    req: Request,
+    env: &worker::Env,
+    ctx: Rc<worker::Context>,
+) -> Result<Response> {
     let request_started = now_ms();
     let profile = request_profile(&req);
-    let public = public_get_block_enabled(optional_var(&env, "BZ_GET_BLOCK_PUBLIC").as_deref());
+    let public = public_get_block_enabled(optional_var(env, "BZ_GET_BLOCK_PUBLIC").as_deref());
     let auth_started = now_ms();
     let auth = if public {
         AuthenticatedApiKey {
@@ -900,7 +1264,7 @@ async fn handle_direct_block(
     } else {
         match authenticate_api_key_with_cache_policy(
             &req,
-            &env,
+            env,
             allow_index_and_auth_cache(profile.as_ref()),
         )
         .await
@@ -931,8 +1295,8 @@ async fn handle_direct_block(
     }
     let auth_cache_status = auth.cache_status;
     let auth_cache_tier = auth.cache_tier;
-    let archive_backend = archive_backend_label(&env);
-    let archive_layout = if optional_var(&env, "BZ_SLOT_BUNDLE_PREFIX").is_some() {
+    let archive_backend = archive_backend_label(env);
+    let archive_layout = if optional_var(env, "BZ_SLOT_BUNDLE_PREFIX").is_some() {
         "bundle-v1"
     } else {
         "compact-v2"
@@ -1007,7 +1371,7 @@ fn add_auth_cache_headers(
 
 async fn handle_authenticated_direct_block(
     req: Request,
-    env: worker::Env,
+    env: &worker::Env,
     ctx: Rc<worker::Context>,
     profile: Option<ProfileHandle>,
     api_key: RpcApiKeyRecord,
@@ -1017,7 +1381,7 @@ async fn handle_authenticated_direct_block(
     let metrics = if public {
         None
     } else {
-        match rpc_metrics(&env, profile.as_ref()) {
+        match rpc_metrics(env, profile.as_ref()) {
             Ok(metrics) => metrics,
             Err(response) => return Ok(response),
         }
@@ -1079,10 +1443,10 @@ async fn handle_authenticated_direct_block(
     }
     let access_mode = block_bin_access_mode(&req);
     let client_locator = resolution::query_locator(&req);
-    let client_binary = req
-        .url()?
-        .query_pairs()
-        .any(|(key, value)| key == "access" && value == "client");
+    let raw_query = raw_request_query(&req);
+    let client_binary = raw_query.as_deref().is_some_and(|q| {
+        iter_query_pairs(q).any(|(key, value)| key == "access" && value == "client")
+    });
     let json_hint = request.format == BlockResponseFormat::Json
         && mode == RouteBlockMode::Full
         && client_locator.is_some();
@@ -1112,7 +1476,7 @@ async fn handle_authenticated_direct_block(
             request,
             mode,
             access_mode,
-            &archive_cache_generation(&env),
+            &archive_cache_generation(env),
         )?;
         if client_binary || json_hint {
             key.push_str("&client=");
@@ -1212,12 +1576,12 @@ async fn handle_authenticated_direct_block(
             response_fill::Admission::Untracked => {}
         }
     }
-    let source = match WorkerSource::from_env(&env, profile.clone()) {
+    let source = match WorkerSource::from_env(env, profile.clone()) {
         Ok(mut source) => {
             if allow_index_and_auth_cache(profile.as_ref()) {
                 source.cache = Some(ArchiveCache {
-                    origin: req.url()?.origin().ascii_serialization(),
-                    generation: archive_cache_generation(&env),
+                    origin: CANONICAL_CACHE_ORIGIN.to_owned(),
+                    generation: archive_cache_generation(env),
                     context: ctx.clone(),
                 });
             }
@@ -1612,10 +1976,10 @@ async fn handle_authenticated_direct_block(
     let (mut response, mut outcome) = match request.format {
         BlockResponseFormat::Json => {
             let buffered_profile = profile.is_some()
-                && req
-                    .url()?
-                    .query_pairs()
-                    .any(|(key, value)| key == "profile_body" && value == "buffered");
+                && raw_query.as_deref().is_some_and(|q| {
+                    iter_query_pairs(q)
+                        .any(|(key, value)| key == "profile_body" && value == "buffered")
+                });
             let rendered = if buffered_profile {
                 render_route_block_bytes(&source, request, mode, json_locator)
                     .await
@@ -2033,8 +2397,8 @@ fn rpc_metrics(
 }
 
 fn full_block_route_path(path: &str) -> Option<&str> {
-    path.strip_prefix("/block/")
-        .or_else(|| path.strip_prefix("/archive/block/"))
+    path.strip_prefix("/v1/block/")
+        .or_else(|| path.strip_prefix("/block/"))
 }
 
 fn direct_block_route(path: &str) -> Option<(RouteBlockMode, &str)> {
@@ -2109,15 +2473,27 @@ fn archive_cache_generation(env: &worker::Env) -> String {
     api_key_digest(&format!("direct-render-v4-base64\0{identity}"))
 }
 
+pub(super) fn canonical_block_bin_cache_key(generation: &str, slot: u64) -> String {
+    let identity = direct_cache_identity(
+        generation,
+        slot,
+        DirectCacheVariant::Binary {
+            include_access: true,
+        },
+    );
+    format!(
+        "{CANONICAL_CACHE_ORIGIN}{}?{}={}",
+        identity.path, identity.query_name, identity.query_value
+    )
+}
+
 fn canonical_block_cache_key(
-    req: &Request,
+    _req: &Request,
     request: BlockRequest,
     mode: RouteBlockMode,
     access_mode: BlockBinAccessMode,
     generation: &str,
 ) -> Result<String> {
-    let mut url = req.url()?;
-    url.set_query(None);
     let variant = match request.format {
         BlockResponseFormat::Json => DirectCacheVariant::Json {
             lite: mode == RouteBlockMode::Lite,
@@ -2128,19 +2504,19 @@ fn canonical_block_cache_key(
         },
     };
     let identity = direct_cache_identity(generation, request.slot, variant);
-    url.set_path(&identity.path);
-    url.query_pairs_mut()
-        .append_pair(identity.query_name, identity.query_value);
-    Ok(url.to_string())
+    Ok(format!(
+        "{CANONICAL_CACHE_ORIGIN}{}?{}={}",
+        identity.path, identity.query_name, identity.query_value
+    ))
 }
 
-async fn handle_info(_req: Request, ctx: RouteContext<()>) -> Result<Response> {
+async fn handle_info(env: worker::Env) -> Result<Response> {
     let mut info = json!({
         "ok": true,
         "name": "blockzilla-get-block",
         "authentication": "Authorization: Bearer <api-key>",
         "auth_check_cache": {
-            "enabled": optional_var(&ctx.env, "BZ_AUTH_CACHE_SCOPE").is_some_and(|scope| auth_check_cache_key(&scope, "").is_some()),
+            "enabled": optional_var(&env, "BZ_AUTH_CACHE_SCOPE").is_some_and(|scope| auth_check_cache_key(&scope, "").is_some()),
             "max_added_staleness_ms": AUTH_CHECK_TTL_MS,
             "kv_consistency": "KV propagation delay is additional",
         },
@@ -2148,31 +2524,71 @@ async fn handle_info(_req: Request, ctx: RouteContext<()>) -> Result<Response> {
             "1": "bypass response, index, source-range and auth caches",
             "source": "bypass response and source-range caches; retain index and auth caches",
         },
-        "recommended": "GET /block/:slot.bin",
-        "json_compatibility": ["GET /block/:slot.json", "GET /block-lite/:slot.json"],
-        "methods": ["GET"],
-        "json_rpc": { "route": "GET /block/:slot.json", "id": 1, "method": "getBlock", "transaction_encoding": "base64", "supported_transaction_encodings": ["base64"] },
-        "binary_formats": { ".bin": "Blockzilla getBlock Wincode bundle", ".proto.bin": "not implemented" },
+        "recommended": "GET /v1/block/:slot.bin",
+        "json_compatibility": ["GET /v1/block/:slot.json", "GET /block/:slot.json", "GET /block-lite/:slot.json"],
+        "methods": ["GET", "POST", "OPTIONS"],
+        "json_rpc": {
+            "route": "GET /v1/block/:slot.json",
+            "id": 1,
+            "method": "getBlock",
+            "transaction_encoding": "base64",
+            "supported_transaction_encodings": ["base64"],
+            "post_route": "POST /",
+            "post_methods": [
+                "getBlock",
+                "getTransaction",
+                "getTransactions",
+                "getTransactionStatus",
+                "getTransactionStatuses",
+                "getTransactionsForAddress",
+                "getBlockhashStatus",
+                "getSignature",
+                "getSignatures"
+            ]
+        },
+        "v1": {
+            "spec": "sRFC #19 (txid = BLAKE3('solana-tx-message-v1' || message_bytes))",
+            "block": "GET /v1/block/:slot[.bin|.json]",
+            "transaction": "GET /v1/block/:slot/:txIndex[.bin|.json]?encoding=json|base64&maxSupportedTransactionVersion=2",
+            "transaction_alias": "GET /v1/tx/:slot/:txIndex[.bin|.json]?encoding=json|base64&maxSupportedTransactionVersion=2",
+            "transactions_batch": "POST /v1/txs",
+            "tx_status": "GET /v1/tx-status/:txid[.bin|.json]?scope=archive|recent&recentBlockhash=<bh>&includeSignature=true",
+            "tx_statuses_batch": "POST /v1/tx-statuses",
+            "recent_blockhashes": "GET /v1/recent-blockhashes[.bin|.json]",
+            "blockhash_status": "GET /v1/blockhash/:blockhash",
+            "address_txs": "GET /v1/address/:pubkey/txs[.bin|.json]",
+            "stats": "GET /v1/stats"
+        },
+        "binary_formats": {
+            ".bin": "First-class Blockzilla Wincode LEB128 (BlockzillaGetBlockBundleV1 / SingleTxBundleV1 / GetTransactionStatusResponseV1 / AddressTxPageV1 / RecentBlockhashesV1)",
+            ".proto.bin": "not implemented"
+        },
         "archive_source": "compact-v2",
         "archive_backends": ["r2", "s3"],
+        "zstd_decoder": if native_zstd_available() { "node:zlib (native libzstd)" } else { "ruzstd (wasm)" },
+        "ed25519_verifier": if vote_proof::native_ed25519_available() { "node:crypto (BoringSSL)" } else { "ed25519-dalek (native)" },
     });
-    if public_get_block_enabled(optional_var(&ctx.env, "BZ_GET_BLOCK_PUBLIC").as_deref()) {
+    if public_get_block_enabled(optional_var(&env, "BZ_GET_BLOCK_PUBLIC").as_deref()) {
         info["authentication"] = json!(
             "Public and free for GET /block/:slot and GET /block-lite/:slot; resolution routes require an API key"
         );
         info["public_get_block"] = json!({ "enabled": true, "free": true });
     }
-    if let Some(generation) = optional_var(&ctx.env, "BZ_RESOLUTION_GENERATION") {
+    if let Some(generation) = optional_var(&env, "BZ_RESOLUTION_GENERATION") {
         info["slot_resolution"] = json!({
             "route": "GET /block/:slot.resolution",
             "generation": generation,
-            "admitted_slots": optional_var(&ctx.env, "BZ_RESOLUTION_SLOTS").unwrap_or_default(),
+            "admitted_slots": optional_var(&env, "BZ_RESOLUTION_SLOTS").unwrap_or_default(),
             "client_binary": "GET /block/:slot.bin?access=client&locator=<X-Blockzilla-Locator>",
             "client_binary_format": "BZPART2! header, compressed hot block, original signatures",
             "required_parent_fields": ["parent_slot", "blockhash", "previous_blockhash"],
         });
     }
-    cached_json_response(&info, INFO_CACHE_CONTROL)
+    let mut resp = cached_json_response(&info, INFO_CACHE_CONTROL)?;
+    resp.headers_mut().set("Access-Control-Allow-Origin", "*")?;
+    resp.headers_mut()
+        .set("Access-Control-Expose-Headers", "*")?;
+    Ok(resp)
 }
 
 #[derive(Clone, Copy)]
@@ -2224,12 +2640,11 @@ fn parse_block_request(
 ) -> std::result::Result<BlockRequest, Response> {
     let (slot_text, format) = parse_slot_and_format(raw_slot)?;
     let slot = slot_text.parse().map_err(|_| invalid_slot_response())?;
+    let raw_query = raw_request_query(req);
     if format == BlockResponseFormat::Json
-        && req
-            .url()
-            .map_err(|_| invalid_slot_response())?
-            .query_pairs()
-            .any(|(key, value)| key == "encoding" && value != "base64")
+        && raw_query.as_deref().is_some_and(|q| {
+            iter_query_pairs(q).any(|(key, value)| key == "encoding" && value != "base64")
+        })
     {
         return Err(json_error(
             400,
@@ -2239,7 +2654,7 @@ fn parse_block_request(
         .unwrap_or_else(|_| Response::error("Unsupported encoding", 400).unwrap()));
     }
     let include_rewards = if format == BlockResponseFormat::Json {
-        parse_include_rewards(req)?
+        parse_include_rewards(raw_query.as_deref())?
     } else {
         true
     };
@@ -2288,8 +2703,8 @@ fn parse_slot_and_format(
 }
 
 fn block_bin_access_mode(req: &Request) -> BlockBinAccessMode {
-    let skip_access = req.url().ok().is_some_and(|url| {
-        url.query_pairs().any(|(key, value)| {
+    let skip_access = raw_request_query(req).as_deref().is_some_and(|q| {
+        iter_query_pairs(q).any(|(key, value)| {
             let key = key.as_ref();
             let value = value.as_ref();
             (matches!(key, "access" | "includeAccess")
@@ -2305,12 +2720,12 @@ fn block_bin_access_mode(req: &Request) -> BlockBinAccessMode {
     }
 }
 
-fn parse_include_rewards(req: &Request) -> std::result::Result<bool, Response> {
-    let url = req
-        .url()
-        .map_err(|_| Response::error("Invalid request URL", 400).unwrap())?;
+fn parse_include_rewards(raw_query: Option<&str>) -> std::result::Result<bool, Response> {
+    let Some(query) = raw_query else {
+        return Ok(true);
+    };
     let mut include_rewards = true;
-    for (key, value) in url.query_pairs() {
+    for (key, value) in iter_query_pairs(query) {
         if key == "rewards" || key == "includeRewards" || key == "include_rewards" {
             include_rewards = parse_bool_query_value(&value).ok_or_else(|| {
                 json_error(
@@ -2512,11 +2927,7 @@ fn auth_digest_is_valid(value: &str) -> bool {
 }
 
 fn auth_edge_cache_key(origin: &str, scope_digest: &str) -> Option<String> {
-    if origin.len() > 512 || !auth_digest_is_valid(scope_digest) {
-        return None;
-    }
-    let url = worker::Url::parse(origin).ok()?;
-    if !matches!(url.scheme(), "http" | "https") || url.origin().ascii_serialization() != origin {
+    if origin.len() > 512 || !auth_digest_is_valid(scope_digest) || !is_valid_ascii_origin(origin) {
         return None;
     }
     Some(format!(
@@ -2750,7 +3161,7 @@ async fn authenticate_api_key_with_cache_policy(
         }
     }
     let edge = cache_key.as_ref().and_then(|scope_digest| {
-        let origin = req.url().ok()?.origin().ascii_serialization();
+        let origin = CANONICAL_CACHE_ORIGIN.to_owned();
         Some((auth_edge_cache_key(&origin, scope_digest)?, origin))
     });
     if let (Some(scope_digest), Some((cache_url, origin))) = (&cache_key, &edge) {
@@ -3082,7 +3493,20 @@ enum AccessFetchMode {
     None,
     BlockhashOnly,
     Signatures,
+    FullNoRewards,
     Full,
+}
+
+impl AccessFetchMode {
+    #[inline]
+    fn is_full(self) -> bool {
+        matches!(self, Self::Full | Self::FullNoRewards)
+    }
+
+    #[inline]
+    fn include_rewards(self) -> bool {
+        matches!(self, Self::Full)
+    }
 }
 
 async fn render_route_block_bytes(
@@ -3091,7 +3515,9 @@ async fn render_route_block_bytes(
     mode: RouteBlockMode,
     locator: Option<&str>,
 ) -> std::result::Result<Option<Vec<u8>>, String> {
-    let Some(block) = fetch_direct_json_block(source, request.slot, locator).await? else {
+    let Some(block) =
+        fetch_direct_json_block(source, request.slot, locator, request.include_rewards).await?
+    else {
         return Ok(None);
     };
     let config = GetBlockConfig {
@@ -3130,7 +3556,9 @@ async fn render_route_block_response(
     mode: RouteBlockMode,
     locator: Option<&str>,
 ) -> std::result::Result<Option<Response>, String> {
-    let Some(block) = fetch_direct_json_block(source, request.slot, locator).await? else {
+    let Some(block) =
+        fetch_direct_json_block(source, request.slot, locator, request.include_rewards).await?
+    else {
         return Ok(None);
     };
     let config = GetBlockConfig {
@@ -3152,6 +3580,7 @@ async fn fetch_direct_json_block(
     source: &WorkerSource,
     slot: u64,
     locator: Option<&str>,
+    include_rewards: bool,
 ) -> std::result::Result<Option<FetchedHotBlock>, String> {
     let prepared = source.foundation_prepared.borrow_mut().take();
     if let Some(prepared) = prepared {
@@ -3242,7 +3671,12 @@ async fn fetch_direct_json_block(
     if let Some(token) = locator {
         resolution::fetch_block_with_hint(source, slot, token).await
     } else {
-        fetch_block(source, slot, AccessFetchMode::Full).await
+        let access_mode = if include_rewards {
+            AccessFetchMode::Full
+        } else {
+            AccessFetchMode::FullNoRewards
+        };
+        fetch_block(source, slot, access_mode).await
     }
 }
 
@@ -3461,6 +3895,20 @@ impl HotTxRows {
     }
 
     #[inline]
+    pub(crate) fn get(&self, index: usize) -> Option<ArchiveV2HotTxRow> {
+        match self {
+            Self::Wire(bytes) => {
+                const ROW_LEN: usize = blockzilla_archive_v2::ARCHIVE_V2_HOT_TX_ROW_LEN;
+                let start = index.checked_mul(ROW_LEN)?;
+                let end = start.checked_add(ROW_LEN)?;
+                let slice: &[u8; ROW_LEN] = bytes.get(start..end)?.try_into().ok()?;
+                Some(tx_row_from_wire_bytes(slice))
+            }
+            Self::Owned(rows) => rows.get(index).copied(),
+        }
+    }
+
+    #[inline]
     pub(crate) fn iter(&self) -> HotTxRowIter<'_> {
         match self {
             Self::Wire(bytes) => {
@@ -3627,11 +4075,17 @@ impl HotBlockData {
         message_schema: u8,
         metadata_schema: u8,
     ) -> std::result::Result<crate::slot_references::SlotReferences, String> {
-        let should_retain = self
-            .message_bytes
-            .len()
-            .saturating_add(self.metadata_bytes.len())
-            <= 4 * 1024 * 1024;
+        // Current schemas use zero-alloc streaming scanners (`wire_decode::scan_*`) and
+        // reusable scratch decoders during render, which is both faster and uses ~10x less
+        // peak Worker RAM than retaining owned decoded per-transaction structs.
+        let is_current = message_schema == crate::slot_resolution::MESSAGE_CURRENT
+            && metadata_schema == crate::slot_resolution::METADATA_CURRENT;
+        let should_retain = !is_current
+            && self
+                .message_bytes
+                .len()
+                .saturating_add(self.metadata_bytes.len())
+                <= 4 * 1024 * 1024;
         if should_retain {
             let mut txs = Vec::with_capacity(self.tx_rows.len());
             let refs = crate::slot_references::collect_from_parts_retaining(
@@ -4119,32 +4573,201 @@ async fn fetch_compressed_block(
     Ok(compressed)
 }
 
+// Retain the reusable ruzstd ringbuffer/table scratch across warm requests only
+// for typical blocks so an unusually large epoch-boundary reward block does not
+// pin multi-megabyte decoder buffers in the isolate.
+const MAX_RETAINED_ZSTD_BLOCK_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
+let _zlibMod = null;
+let _zlibChecked = false;
+function getNodeZlib() {
+    if (!_zlibChecked) {
+        _zlibChecked = true;
+        try {
+            const p = globalThis.process;
+            _zlibMod = p && typeof p.getBuiltinModule === 'function'
+                ? p.getBuiltinModule('node:zlib')
+                : null;
+        } catch (_) {
+            _zlibMod = null;
+        }
+    }
+    return _zlibMod;
+}
+export function bzTryNativeZstdDecompress(input, maxBytes) {
+    const z = getNodeZlib();
+    if (maxBytes === -1) return Boolean(z && typeof z.zstdDecompressSync === 'function');
+    if (maxBytes === -2) {
+        if (!z || typeof z.zstdCompressSync !== 'function') return null;
+        try {
+            const out = z.zstdCompressSync(input);
+            if (!out) return null;
+            return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+        } catch (_) {
+            return null;
+        }
+    }
+    if (!z || typeof z.zstdDecompressSync !== 'function') return null;
+    try {
+        // +1 avoids workerd #6286 off-by-one RangeError at exact maxOutputLength.
+        const out = z.zstdDecompressSync(input, { maxOutputLength: maxBytes + 1 });
+        if (!out) return null;
+        return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+    } catch (_) {
+        // Transparently fall back to pure-Rust ruzstd on workerd #7923
+        // (40960*N frame size edge case) or invalid frames.
+        return null;
+    }
+}
+"#)]
+extern "C" {
+    fn bzTryNativeZstdDecompress(input: &JsValue, max_bytes: f64) -> JsValue;
+}
+
+#[cfg(target_arch = "wasm32")]
+fn native_zstd_available() -> bool {
+    bzTryNativeZstdDecompress(&JsValue::NULL, -1.0)
+        .as_bool()
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn native_zstd_available() -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn try_compress_zstd_native(input: &[u8]) -> Option<Vec<u8>> {
+    // SAFETY: `bzTryNativeZstdDecompress` is synchronous and never grows WASM memory.
+    let raw = {
+        let view = unsafe { js_sys::Uint8Array::view(input) };
+        bzTryNativeZstdDecompress(view.as_ref(), -2.0)
+    };
+    if raw.is_null() || raw.is_undefined() {
+        return None;
+    }
+    let out_arr: js_sys::Uint8Array = raw.dyn_into().ok()?;
+    Some(out_arr.to_vec())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn try_compress_zstd_native(_input: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+fn try_decode_zstd_native(
+    compressed: &[u8],
+    max_decoded_bytes: usize,
+    expected_len: Option<usize>,
+) -> Option<std::result::Result<Vec<u8>, String>> {
+    // Only invoke native zstd for standard single-frame zstd magic (0xFD2FB528).
+    if compressed.len() < 4 || compressed[..4] != [0x28, 0xb5, 0x2f, 0xfd] {
+        return None;
+    }
+    let limit = expected_len.map_or(max_decoded_bytes, |len| len.min(max_decoded_bytes));
+    // SAFETY: `bzTryNativeZstdDecompress` is a synchronous pure-JS/C++ call that
+    // never re-enters WASM or grows linear memory while `view` is alive.
+    let raw = {
+        let view = unsafe { js_sys::Uint8Array::view(compressed) };
+        bzTryNativeZstdDecompress(view.as_ref(), limit as f64)
+    };
+    if raw.is_null() || raw.is_undefined() {
+        return None;
+    }
+    let out_arr: js_sys::Uint8Array = raw.dyn_into().ok()?;
+    let len = out_arr.length() as usize;
+    if len > max_decoded_bytes {
+        return Some(Err(format!(
+            "decoded block exceeds {max_decoded_bytes} bytes"
+        )));
+    }
+    if let Some(expected) = expected_len
+        && len != expected
+    {
+        // Fall back to ruzstd to double-check length mismatch / trailing frame edge cases.
+        return None;
+    }
+    Some(Ok(out_arr.to_vec()))
+}
+
+thread_local! {
+    static REUSABLE_ZSTD_DECODER: std::cell::RefCell<Option<ruzstd::decoding::FrameDecoder>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn decode_zstd_frame_reusable(
+    compressed: &[u8],
+    max_window_bytes: usize,
+    max_decoded_bytes: usize,
+    expected_len: Option<usize>,
+    reject_trailing: bool,
+) -> std::result::Result<Vec<u8>, String> {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(res) = try_decode_zstd_native(compressed, max_decoded_bytes, expected_len) {
+        return res;
+    }
+    let mut frame_decoder = REUSABLE_ZSTD_DECODER
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_else(ruzstd::decoding::FrameDecoder::new);
+    frame_decoder.set_max_window_size(max_window_bytes as u64);
+
+    let decoded = {
+        let mut decoder = StreamingDecoder::new_with_decoder(compressed, &mut frame_decoder)
+            .map_err(|err| format!("zstd-decode init: {err}"))?;
+        let content_size = usize::try_from(decoder.decoder.content_size()).unwrap_or(0);
+        if content_size > max_decoded_bytes {
+            return Err(format!("decoded block exceeds {max_decoded_bytes} bytes"));
+        }
+        let limit = expected_len.map_or(max_decoded_bytes, |len| len.min(max_decoded_bytes));
+        // Leave headroom above the expected length so `read_to_end`'s final EOF
+        // probe does not trigger a 2x Vec reallocation after the last byte.
+        let hint = expected_len.unwrap_or(content_size).min(limit);
+        let initial_cap = if hint > 0 { hint.saturating_add(64) } else { 0 };
+        let mut out = Vec::with_capacity(initial_cap);
+        decoder
+            .by_ref()
+            .take((limit + 1) as u64)
+            .read_to_end(&mut out)
+            .map_err(|err| format!("zstd-decode read: {err}"))?;
+        if let Some(expected) = expected_len {
+            if out.len() != expected {
+                return Err("decoded length differs from its index".into());
+            }
+        } else if out.len() > max_decoded_bytes {
+            return Err(format!("decoded block exceeds {max_decoded_bytes} bytes"));
+        }
+        if reject_trailing && !decoder.into_inner().is_empty() {
+            return Err("compressed range contains bytes after its zstd frame".into());
+        }
+        out
+    };
+
+    if decoded.len() <= MAX_RETAINED_ZSTD_BLOCK_BYTES {
+        REUSABLE_ZSTD_DECODER.with(|cell| {
+            *cell.borrow_mut() = Some(frame_decoder);
+        });
+    }
+
+    Ok(decoded)
+}
+
 fn decode_zstd_block_bytes(
     source: &WorkerSource,
     slot: u64,
     compressed: &[u8],
 ) -> std::result::Result<Vec<u8>, String> {
     let started = now_ms();
-    let mut decoder =
-        StreamingDecoder::new_with_max_window_size(compressed, MAX_DECODED_BLOCK_BYTES as u64)
-            .map_err(|err| format!("zstd-decode init slot {slot}: {err}"))?;
-    let content_size = usize::try_from(decoder.decoder.content_size()).unwrap_or(0);
-    if content_size > MAX_DECODED_BLOCK_BYTES {
-        return Err(format!(
-            "slot {slot} decoded block exceeds {MAX_DECODED_BLOCK_BYTES} bytes"
-        ));
-    }
-    let mut block_bytes = Vec::with_capacity(content_size);
-    decoder
-        .by_ref()
-        .take((MAX_DECODED_BLOCK_BYTES + 1) as u64)
-        .read_to_end(&mut block_bytes)
-        .map_err(|err| format!("zstd-decode read slot {slot}: {err}"))?;
-    if block_bytes.len() > MAX_DECODED_BLOCK_BYTES {
-        return Err(format!(
-            "slot {slot} decoded block exceeds {MAX_DECODED_BLOCK_BYTES} bytes"
-        ));
-    }
+    let block_bytes = decode_zstd_frame_reusable(
+        compressed,
+        MAX_DECODED_BLOCK_BYTES,
+        MAX_DECODED_BLOCK_BYTES,
+        None,
+        false,
+    )
+    .map_err(|err| format!("slot {slot} {err}"))?;
     source.record_elapsed(
         "zstd_decode",
         started,
@@ -4163,7 +4786,7 @@ fn decode_block_access_bytes(
 ) -> std::result::Result<Option<FetchedAccess>, String> {
     let started = now_ms();
     let access = match mode {
-        AccessFetchMode::Full => {
+        AccessFetchMode::Full | AccessFetchMode::FullNoRewards => {
             let access: FullAccessData = decode_full_access_blob(bytes, hot_row.slot)?.into();
             validate_access_blob(&access, hot_row)?;
             FetchedAccess::Full(access)
@@ -4415,15 +5038,23 @@ fn stream_route_block_success_body(
     receiver
 }
 
-async fn stream_resolved_pubkey_value(
+#[inline]
+fn stream_resolved_pubkey_value(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
     key: CompactPubkey,
 ) -> std::result::Result<(), String> {
     match key {
         CompactPubkey::Id(id) => {
-            let quoted = resolver.resolve_pubkey_id_quoted(id)?;
-            w.raw(quoted);
+            if resolver.uses_quoted_cache() {
+                let quoted = resolver.resolve_pubkey_id_quoted(id)?;
+                w.raw(quoted);
+            } else {
+                let bytes = resolver.access_pubkey(id).ok_or_else(|| {
+                    format!("block access is missing pubkey id {id}; registry fallback is disabled")
+                })?;
+                w.base58_32(&bytes);
+            }
             Ok(())
         }
         CompactPubkey::Raw(bytes) => {
@@ -4433,12 +5064,13 @@ async fn stream_resolved_pubkey_value(
     }
 }
 
-async fn stream_resolved_recent_blockhash_value(
+#[inline]
+fn stream_resolved_recent_blockhash_value(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
     value: &OwnedCompactRecentBlockhash,
 ) -> std::result::Result<(), String> {
-    let bytes = resolver.resolve_recent_blockhash_bytes(value).await?;
+    let bytes = resolver.resolve_recent_blockhash_bytes(value)?;
     w.base58_32(&bytes);
     Ok(())
 }
@@ -4479,13 +5111,64 @@ async fn stream_get_block_lite_value_into(
     }
     w.raw(b",\"transactions\":[");
 
+    let use_zero_alloc_msg = fetched.message_schema == MessageSchema::Current;
+    let mut msg_scratch = crate::wire_decode::MessageScratch::default();
+    let mut ix_scratch = Vec::with_capacity(128);
     let mut signature_index = 0usize;
     for (index, row) in fetched.block.tx_rows.iter().enumerate() {
         if index > 0 {
             w.raw(b",");
         }
-        stream_lite_transaction_entry(w, &mut resolver, fetched, &row, &mut signature_index)
-            .await?;
+        if use_zero_alloc_msg {
+            if row.flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK != 0 {
+                return Err(format!(
+                    "tx_index {} has an unsupported raw transaction",
+                    row.tx_index
+                ));
+            }
+            let msg_slice = region_slice(
+                &fetched.block.message_bytes,
+                row.message_offset,
+                row.message_len,
+                "message",
+                row.tx_index,
+            )?;
+            msg_scratch
+                .decode_current(msg_slice)
+                .map_err(|err| format!("decode message tx_index {}: {err}", row.tx_index))?;
+            if msg_scratch.has_ambiguous_tower_sync {
+                stream_lite_transaction_entry(
+                    w,
+                    &mut resolver,
+                    fetched,
+                    &row,
+                    &mut signature_index,
+                    &mut ix_scratch,
+                )?;
+            } else {
+                w.raw(b"{\"transaction\":{\"signatures\":");
+                stream_transaction_signatures(w, fetched, &row, &mut signature_index)?;
+                w.raw(b",\"message\":");
+                stream_message_scratch_value(
+                    w,
+                    &mut resolver,
+                    &msg_scratch,
+                    true,
+                    false,
+                    &mut ix_scratch,
+                )?;
+                w.raw(b"}}");
+            }
+        } else {
+            stream_lite_transaction_entry(
+                w,
+                &mut resolver,
+                fetched,
+                &row,
+                &mut signature_index,
+                &mut ix_scratch,
+            )?;
+        }
         if index & 0x3f == 0x3f || w.pending_bytes() >= JSON_STREAM_CHUNK_BYTES {
             w.flush_chunk_async().await?;
         }
@@ -4519,25 +5202,25 @@ fn write_block_header_fields(
     w.option_u64(fetched.block.header.block_height);
 }
 
-async fn stream_lite_transaction_entry(
+fn stream_lite_transaction_entry(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
     fetched: &FetchedHotBlock,
     row: &ArchiveV2HotTxRow,
     signature_index: &mut usize,
+    ix_scratch: &mut Vec<u8>,
 ) -> std::result::Result<(), String> {
     let mut message = decode_message(&fetched.block, row, fetched.message_schema)?;
     vote_proof::resolve_message(
         &mut message,
         resolver,
         transaction_signature_bytes(fetched, row, *signature_index)?,
-    )
-    .await?;
+    )?;
 
     w.raw(b"{\"transaction\":{\"signatures\":");
     stream_transaction_signatures(w, fetched, row, signature_index)?;
     w.raw(b",\"message\":");
-    stream_message_value(w, resolver, &message, true).await?;
+    stream_message_value(w, resolver, &message, true, false, ix_scratch)?;
     w.raw(b"}}");
     Ok(())
 }
@@ -4605,7 +5288,7 @@ fn stream_transaction_signatures(
     Ok(())
 }
 
-async fn stream_account_key_objects_value(
+fn stream_account_key_objects_value(
     resolver: &mut Resolver<'_>,
     w: &mut JsonByteWriter,
     header: blockzilla_compact::CompactMessageHeader,
@@ -4630,63 +5313,76 @@ async fn stream_account_key_objects_value(
             index < unsigned_writable_end
         };
         let writable = header_writable
-            && u8::try_from(index)
-                .ok()
-                .is_none_or(|index| !program_id_indices.contains(&index));
-        stream_account_key_object(
-            w,
-            resolver,
-            *key,
-            signer,
-            "transaction",
-            writable,
-            &mut first,
-        )
-        .await?;
+            && (program_id_indices.is_empty()
+                || u8::try_from(index)
+                    .ok()
+                    .is_none_or(|index| !program_id_indices.contains(&index)));
+        stream_account_key_object(w, resolver, *key, signer, true, writable, &mut first)?;
     }
     for key in loaded_writable_addresses {
-        stream_account_key_object(w, resolver, *key, false, "lookupTable", true, &mut first)
-            .await?;
+        stream_account_key_object(w, resolver, *key, false, false, true, &mut first)?;
     }
     for key in loaded_readonly_addresses {
-        stream_account_key_object(w, resolver, *key, false, "lookupTable", false, &mut first)
-            .await?;
+        stream_account_key_object(w, resolver, *key, false, false, false, &mut first)?;
     }
     w.raw(b"]");
     Ok(())
 }
 
-async fn stream_account_key_object(
+#[inline]
+fn stream_account_key_object(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
     key: CompactPubkey,
     signer: bool,
-    source: &str,
+    is_transaction: bool,
     writable: bool,
     first: &mut bool,
 ) -> std::result::Result<(), String> {
-    if !*first {
-        w.raw(b",");
-    }
+    let was_first = *first;
     *first = false;
-    let pubkey = resolver.resolve_pubkey(key).await?;
-    let writable = writable && !is_reserved_readonly_account(&pubkey);
-    w.raw(b"{\"pubkey\":");
-    w.string(&pubkey)?;
-    w.raw(b",\"signer\":");
-    w.json_bool(signer);
-    w.raw(b",\"source\":");
-    w.string(source)?;
-    w.raw(b",\"writable\":");
-    w.json_bool(writable);
-    w.raw(b"}");
+    let mut raw_buf = [0u8; five8::BASE58_ENCODED_32_MAX_LEN + 2];
+    let quoted = resolver.resolve_pubkey_quoted(key, &mut raw_buf)?;
+    let writable = writable && !is_reserved_readonly_account_bytes(&quoted[1..quoted.len() - 1]);
+    let suffix: &[u8] = match (signer, is_transaction, writable) {
+        (true, true, true) => br#","signer":true,"source":"transaction","writable":true}"#,
+        (true, true, false) => br#","signer":true,"source":"transaction","writable":false}"#,
+        (false, true, true) => br#","signer":false,"source":"transaction","writable":true}"#,
+        (false, true, false) => br#","signer":false,"source":"transaction","writable":false}"#,
+        (false, false, true) => br#","signer":false,"source":"lookupTable","writable":true}"#,
+        (false, false, false) => br#","signer":false,"source":"lookupTable","writable":false}"#,
+        (true, false, true) => br#","signer":true,"source":"lookupTable","writable":true}"#,
+        (true, false, false) => br#","signer":true,"source":"lookupTable","writable":false}"#,
+    };
+    w.with_buf(|buf| {
+        buf.reserve(quoted.len() + suffix.len() + 12);
+        if !was_first {
+            buf.push(b',');
+        }
+        buf.extend_from_slice(b"{\"pubkey\":");
+        buf.extend_from_slice(quoted);
+        buf.extend_from_slice(suffix);
+    });
     Ok(())
 }
 
+#[cfg(test)]
 fn transaction_config_value(config: &CompactTransactionConfig) -> Value {
     json!({ "computeUnitLimit": config.compute_unit_limit, "heapSize": config.heap_size,
         "loadedAccountsDataSizeLimit": config.loaded_accounts_data_size_limit,
         "priorityFee": config.priority_fee })
+}
+
+fn stream_transaction_config_value(w: &mut JsonByteWriter, config: &CompactTransactionConfig) {
+    w.raw(b"{\"computeUnitLimit\":");
+    w.option_u64(config.compute_unit_limit.map(u64::from));
+    w.raw(b",\"heapSize\":");
+    w.option_u64(config.heap_size.map(u64::from));
+    w.raw(b",\"loadedAccountsDataSizeLimit\":");
+    w.option_u64(config.loaded_accounts_data_size_limit.map(u64::from));
+    w.raw(b",\"priorityFee\":");
+    w.option_u64(config.priority_fee);
+    w.raw(b"}");
 }
 
 fn stream_reward_partitions(
@@ -4697,59 +5393,59 @@ fn stream_reward_partitions(
     w.option_u64(rewards.and_then(|rewards| rewards.num_partitions));
 }
 
-async fn stream_message_value(
+fn stream_message_value(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
     message: &ArchiveV2HotMessagePayload,
     account_objects: bool,
+    top_level_stack_height_null: bool,
+    ix_scratch: &mut Vec<u8>,
 ) -> std::result::Result<(), String> {
     match message {
-        ArchiveV2HotMessagePayload::Legacy(message) => {
-            stream_message_fields_value(
-                w,
-                resolver,
-                message.header,
-                &message.account_keys,
-                &message.recent_blockhash,
-                &message.instructions,
-                None,
-                account_objects,
-                None,
-            )
-            .await
-        }
-        ArchiveV2HotMessagePayload::V0(message) => {
-            stream_message_fields_value(
-                w,
-                resolver,
-                message.header,
-                &message.account_keys,
-                &message.recent_blockhash,
-                &message.instructions,
-                Some(&message.address_table_lookups),
-                account_objects,
-                None,
-            )
-            .await
-        }
-        ArchiveV2HotMessagePayload::V1(message) => {
-            stream_message_fields_value(
-                w,
-                resolver,
-                message.header,
-                &message.account_keys,
-                &message.recent_blockhash,
-                &message.instructions,
-                None,
-                account_objects,
-                Some(&message.config),
-            )
-            .await
-        }
+        ArchiveV2HotMessagePayload::Legacy(message) => stream_message_fields_value(
+            w,
+            resolver,
+            message.header,
+            &message.account_keys,
+            &message.recent_blockhash,
+            &message.instructions,
+            None,
+            account_objects,
+            top_level_stack_height_null,
+            None,
+            ix_scratch,
+        ),
+        ArchiveV2HotMessagePayload::V0(message) => stream_message_fields_value(
+            w,
+            resolver,
+            message.header,
+            &message.account_keys,
+            &message.recent_blockhash,
+            &message.instructions,
+            Some(&message.address_table_lookups),
+            account_objects,
+            top_level_stack_height_null,
+            None,
+            ix_scratch,
+        ),
+        ArchiveV2HotMessagePayload::V1(message) => stream_message_fields_value(
+            w,
+            resolver,
+            message.header,
+            &message.account_keys,
+            &message.recent_blockhash,
+            &message.instructions,
+            None,
+            account_objects,
+            top_level_stack_height_null,
+            Some(&message.config),
+            ix_scratch,
+        ),
     }
 }
 
-async fn stream_message_fields_value(
+#[allow(clippy::too_many_arguments)]
+fn stream_message_fields_value(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
     header: blockzilla_compact::CompactMessageHeader,
@@ -4758,18 +5454,26 @@ async fn stream_message_fields_value(
     instructions: &[blockzilla_archive_v2::ArchiveV2HotInstruction],
     address_table_lookups: Option<&[OwnedCompactAddressTableLookup]>,
     account_objects: bool,
+    top_level_stack_height_null: bool,
     transaction_config: Option<&CompactTransactionConfig>,
+    ix_scratch: &mut Vec<u8>,
 ) -> std::result::Result<(), String> {
     w.raw(b"{\"accountKeys\":");
     if account_objects {
-        stream_account_key_objects_value(resolver, w, header, account_keys, &[], &[], &[]).await?;
+        stream_account_key_objects_value(resolver, w, header, account_keys, &[], &[], &[])?;
     } else {
-        stream_compact_pubkey_array_value(w, resolver, account_keys).await?;
+        stream_compact_pubkey_array_value(w, resolver, account_keys)?;
     }
     w.raw(b",\"instructions\":");
-    stream_instruction_array_value(w, resolver, instructions).await?;
+    stream_instruction_array_value(
+        w,
+        resolver,
+        instructions,
+        top_level_stack_height_null,
+        ix_scratch,
+    )?;
     w.raw(b",\"recentBlockhash\":");
-    stream_resolved_recent_blockhash_value(w, resolver, recent_blockhash).await?;
+    stream_resolved_recent_blockhash_value(w, resolver, recent_blockhash)?;
     w.raw(b",\"header\":{\"numRequiredSignatures\":");
     w.u64(u64::from(header.num_required_signatures));
     w.raw(b",\"numReadonlySignedAccounts\":");
@@ -4779,17 +5483,95 @@ async fn stream_message_fields_value(
     w.raw(b"}");
     if let Some(lookups) = address_table_lookups {
         w.raw(b",\"addressTableLookups\":");
-        stream_address_table_lookups_value(w, resolver, lookups).await?;
+        stream_address_table_lookups_value(w, resolver, lookups)?;
     }
     if let Some(config) = transaction_config {
         w.raw(b",\"transactionConfig\":");
-        w.json(&transaction_config_value(config))?;
+        stream_transaction_config_value(w, config);
     }
     w.raw(b"}");
     Ok(())
 }
 
-async fn stream_compact_pubkey_array_value(
+fn stream_message_scratch_value(
+    w: &mut JsonByteWriter,
+    resolver: &mut Resolver<'_>,
+    msg: &crate::wire_decode::MessageScratch<'_>,
+    account_objects: bool,
+    top_level_stack_height_null: bool,
+    ix_scratch: &mut Vec<u8>,
+) -> std::result::Result<(), String> {
+    w.raw(b"{\"accountKeys\":");
+    if account_objects {
+        stream_account_key_objects_value(
+            resolver,
+            w,
+            msg.header,
+            &msg.account_keys,
+            &[],
+            &[],
+            &[],
+        )?;
+    } else {
+        stream_compact_pubkey_array_value(w, resolver, &msg.account_keys)?;
+    }
+    w.raw(b",\"instructions\":[");
+    for (index, instruction) in msg.instructions.iter().enumerate() {
+        if index > 0 {
+            w.raw(b",");
+        }
+        w.raw(b"{\"programIdIndex\":");
+        w.u64(u64::from(instruction.program_id_index));
+        w.raw(b",\"accounts\":");
+        w.u8_array(instruction.accounts);
+        w.raw(b",\"data\":");
+        stream_scratch_instruction_data_base58(
+            w,
+            &instruction.data,
+            &msg.lockouts,
+            resolver,
+            ix_scratch,
+        )?;
+        if top_level_stack_height_null {
+            w.raw(b",\"stackHeight\":null}");
+        } else {
+            w.raw(b",\"stackHeight\":1}");
+        }
+    }
+    w.raw(b"],\"recentBlockhash\":");
+    stream_resolved_recent_blockhash_value(w, resolver, &msg.recent_blockhash)?;
+    w.raw(b",\"header\":{\"numRequiredSignatures\":");
+    w.u64(u64::from(msg.header.num_required_signatures));
+    w.raw(b",\"numReadonlySignedAccounts\":");
+    w.u64(u64::from(msg.header.num_readonly_signed_accounts));
+    w.raw(b",\"numReadonlyUnsignedAccounts\":");
+    w.u64(u64::from(msg.header.num_readonly_unsigned_accounts));
+    w.raw(b"}");
+    if msg.kind == crate::wire_decode::MessageKind::V0 {
+        w.raw(b",\"addressTableLookups\":[");
+        for (index, lookup) in msg.lookups.iter().enumerate() {
+            if index > 0 {
+                w.raw(b",");
+            }
+            w.raw(b"{\"accountKey\":");
+            stream_resolved_pubkey_value(w, resolver, lookup.account_key)?;
+            w.raw(b",\"writableIndexes\":");
+            w.u8_array(lookup.writable_indexes);
+            w.raw(b",\"readonlyIndexes\":");
+            w.u8_array(lookup.readonly_indexes);
+            w.raw(b"}");
+        }
+        w.raw(b"]");
+    }
+    if let Some(config) = &msg.config {
+        w.raw(b",\"transactionConfig\":");
+        stream_transaction_config_value(w, config);
+    }
+    w.raw(b"}");
+    Ok(())
+}
+
+fn stream_compact_pubkey_array_value(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
     keys: &[CompactPubkey],
@@ -4799,13 +5581,13 @@ async fn stream_compact_pubkey_array_value(
         if index > 0 {
             w.raw(b",");
         }
-        stream_resolved_pubkey_value(w, resolver, *key).await?;
+        stream_resolved_pubkey_value(w, resolver, *key)?;
     }
     w.raw(b"]");
     Ok(())
 }
 
-async fn stream_address_table_lookups_value(
+fn stream_address_table_lookups_value(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
     lookups: &[OwnedCompactAddressTableLookup],
@@ -4816,7 +5598,7 @@ async fn stream_address_table_lookups_value(
             w.raw(b",");
         }
         w.raw(b"{\"accountKey\":");
-        stream_resolved_pubkey_value(w, resolver, lookup.account_key).await?;
+        stream_resolved_pubkey_value(w, resolver, lookup.account_key)?;
         w.raw(b",\"writableIndexes\":");
         w.u8_array(&lookup.writable_indexes);
         w.raw(b",\"readonlyIndexes\":");
@@ -4827,10 +5609,12 @@ async fn stream_address_table_lookups_value(
     Ok(())
 }
 
-async fn stream_instruction_array_value(
+fn stream_instruction_array_value(
     w: &mut JsonByteWriter,
     resolver: &Resolver<'_>,
     instructions: &[blockzilla_archive_v2::ArchiveV2HotInstruction],
+    top_level_stack_height_null: bool,
+    ix_scratch: &mut Vec<u8>,
 ) -> std::result::Result<(), String> {
     w.raw(b"[");
     for (index, instruction) in instructions.iter().enumerate() {
@@ -4842,14 +5626,18 @@ async fn stream_instruction_array_value(
         w.raw(b",\"accounts\":");
         w.u8_array(&instruction.accounts);
         w.raw(b",\"data\":");
-        stream_instruction_data_base58(w, &instruction.data, Some(resolver))?;
-        w.raw(b",\"stackHeight\":1}");
+        stream_instruction_data_base58(w, &instruction.data, Some(resolver), ix_scratch)?;
+        if top_level_stack_height_null {
+            w.raw(b",\"stackHeight\":null}");
+        } else {
+            w.raw(b",\"stackHeight\":1}");
+        }
     }
     w.raw(b"]");
     Ok(())
 }
 
-async fn stream_metadata_value(
+fn stream_metadata_value(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
     meta: Option<&CompactMetaV1>,
@@ -4873,25 +5661,25 @@ async fn stream_metadata_value(
     w.raw(b",\"postBalances\":");
     w.u64_array(&meta.post_balances);
     w.raw(b",\"preTokenBalances\":");
-    stream_token_balances_value(w, resolver, &meta.pre_token_balances, false).await?;
+    stream_token_balances_value(w, resolver, &meta.pre_token_balances, false)?;
     w.raw(b",\"postTokenBalances\":");
-    stream_token_balances_value(w, resolver, &meta.post_token_balances, false).await?;
+    stream_token_balances_value(w, resolver, &meta.post_token_balances, false)?;
     w.raw(b",\"logMessages\":");
-    stream_log_messages_value(w, resolver, meta.logs.as_ref()).await?;
+    stream_log_messages_value(w, resolver, meta.logs.as_ref())?;
     w.raw(b",\"innerInstructions\":");
     stream_inner_instructions_value(w, meta.inner_instructions.as_deref());
     w.raw(b",\"loadedAddresses\":{\"writable\":");
-    stream_compact_pubkey_array_value(w, resolver, &meta.loaded_writable_addresses).await?;
+    stream_compact_pubkey_array_value(w, resolver, &meta.loaded_writable_addresses)?;
     w.raw(b",\"readonly\":");
-    stream_compact_pubkey_array_value(w, resolver, &meta.loaded_readonly_addresses).await?;
+    stream_compact_pubkey_array_value(w, resolver, &meta.loaded_readonly_addresses)?;
     w.raw(b"}");
     if let Some(return_data) = &meta.return_data {
         w.raw(b",\"returnData\":");
-        stream_return_data_value(w, resolver, return_data).await?;
+        stream_return_data_value(w, resolver, return_data.program_id, &return_data.data)?;
     }
     w.raw(b",\"rewards\":");
     if include_rewards {
-        stream_compact_rewards_value(w, resolver, &meta.rewards).await?;
+        stream_compact_rewards_value(w, resolver, &meta.rewards)?;
     } else {
         w.raw(b"null");
     }
@@ -4907,21 +5695,105 @@ async fn stream_metadata_value(
     Ok(())
 }
 
-async fn stream_return_data_value(
+fn stream_metadata_scratch_value(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
-    return_data: &CompactReturnData,
+    meta: &crate::wire_decode::MetaScratch<'_>,
+    include_rewards: bool,
+) -> std::result::Result<(), String> {
+    let decoded_err = meta.err.as_ref();
+
+    w.raw(b"{\"err\":");
+    stream_optional_transaction_error(w, decoded_err)?;
+    w.raw(b",\"status\":");
+    stream_transaction_status(w, decoded_err)?;
+    w.raw(b",\"fee\":");
+    w.u64(meta.fee);
+    w.raw(b",\"preBalances\":");
+    w.u64_array(&meta.pre_balances);
+    w.raw(b",\"postBalances\":");
+    w.u64_array(&meta.post_balances);
+    w.raw(b",\"preTokenBalances\":");
+    stream_token_balances_value(w, resolver, &meta.pre_token_balances, false)?;
+    w.raw(b",\"postTokenBalances\":");
+    stream_token_balances_value(w, resolver, &meta.post_token_balances, false)?;
+    w.raw(b",\"logMessages\":");
+    stream_log_messages_value(w, resolver, meta.has_logs.then_some(&meta.logs))?;
+    w.raw(b",\"innerInstructions\":");
+    if !meta.has_inner_instructions {
+        w.raw(b"null");
+    } else {
+        w.raw(b"[");
+        for (index, group) in meta.inner_groups.iter().enumerate() {
+            if index > 0 {
+                w.raw(b",");
+            }
+            w.raw(b"{\"index\":");
+            w.u64(u64::from(group.index));
+            w.raw(b",\"instructions\":[");
+            let start = group.ix_start as usize;
+            let end = start + group.ix_len as usize;
+            for (ix_idx, ix) in meta.inner_ixs[start..end].iter().enumerate() {
+                if ix_idx > 0 {
+                    w.raw(b",");
+                }
+                w.raw(b"{\"programIdIndex\":");
+                w.u64(u64::from(ix.program_id_index));
+                w.raw(b",\"accounts\":");
+                w.u8_array(ix.accounts);
+                w.raw(b",\"data\":");
+                w.quoted_base58_bytes(ix.data);
+                w.raw(b",\"stackHeight\":");
+                w.option_u64(ix.stack_height.map(u64::from));
+                w.raw(b"}");
+            }
+            w.raw(b"]}");
+        }
+        w.raw(b"]");
+    }
+    w.raw(b",\"loadedAddresses\":{\"writable\":");
+    stream_compact_pubkey_array_value(w, resolver, &meta.loaded_writable_addresses)?;
+    w.raw(b",\"readonly\":");
+    stream_compact_pubkey_array_value(w, resolver, &meta.loaded_readonly_addresses)?;
+    w.raw(b"}");
+    if let Some((program_id, data)) = meta.return_data {
+        w.raw(b",\"returnData\":");
+        stream_return_data_value(w, resolver, program_id, data)?;
+    }
+    w.raw(b",\"rewards\":");
+    if include_rewards {
+        stream_compact_rewards_value(w, resolver, &meta.rewards)?;
+    } else {
+        w.raw(b"null");
+    }
+    if let Some(value) = meta.compute_units_consumed {
+        w.raw(b",\"computeUnitsConsumed\":");
+        w.u64(value);
+    }
+    if let Some(value) = meta.cost_units {
+        w.raw(b",\"costUnits\":");
+        w.u64(value);
+    }
+    w.raw(b"}");
+    Ok(())
+}
+
+fn stream_return_data_value(
+    w: &mut JsonByteWriter,
+    resolver: &mut Resolver<'_>,
+    program_id: CompactPubkey,
+    data: &[u8],
 ) -> std::result::Result<(), String> {
     w.raw(b"{\"programId\":");
-    stream_resolved_pubkey_value(w, resolver, return_data.program_id).await?;
+    stream_resolved_pubkey_value(w, resolver, program_id)?;
     w.raw(b",\"data\":[\"");
-    w.base64_bytes(&return_data.data)
+    w.base64_bytes(data)
         .map_err(|err| format!("encode returnData base64: {err}"))?;
     w.raw(br#"","base64"]}"#);
     Ok(())
 }
 
-async fn stream_token_balances_value(
+fn stream_token_balances_value(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
     balances: &[blockzilla_compact::CompactTokenBalance],
@@ -4932,13 +5804,13 @@ async fn stream_token_balances_value(
         if index > 0 {
             w.raw(b",");
         }
-        stream_token_balance_value(w, resolver, balance, ui_amount_null).await?;
+        stream_token_balance_value(w, resolver, balance, ui_amount_null)?;
     }
     w.raw(b"]");
     Ok(())
 }
 
-async fn stream_token_balance_value(
+fn stream_token_balance_value(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
     balance: &blockzilla_compact::CompactTokenBalance,
@@ -4948,15 +5820,15 @@ async fn stream_token_balance_value(
     w.u64(u64::from(balance.account_index));
     if let Some(mint) = balance.mint {
         w.raw(b",\"mint\":");
-        stream_resolved_pubkey_value(w, resolver, mint).await?;
+        stream_resolved_pubkey_value(w, resolver, mint)?;
     }
     if let Some(owner) = balance.owner {
         w.raw(b",\"owner\":");
-        stream_resolved_pubkey_value(w, resolver, owner).await?;
+        stream_resolved_pubkey_value(w, resolver, owner)?;
     }
     if let Some(program_id) = balance.program_id {
         w.raw(b",\"programId\":");
-        stream_resolved_pubkey_value(w, resolver, program_id).await?;
+        stream_resolved_pubkey_value(w, resolver, program_id)?;
     }
     w.raw(b",\"uiTokenAmount\":");
     stream_ui_token_amount_value(w, balance.amount, balance.decimals, ui_amount_null)?;
@@ -4988,7 +5860,7 @@ fn stream_ui_token_amount_value(
     Ok(())
 }
 
-async fn stream_log_messages_value(
+fn stream_log_messages_value(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
     logs: Option<&CompactLogStream>,
@@ -5001,422 +5873,485 @@ async fn stream_log_messages_value(
         w.raw(b"[]");
         return Ok(());
     }
-    if fill_logs_scratch_with_resolver(resolver, logs) {
-        w.raw(b"[");
-        for (index, &(start, end)) in resolver.log_spans.iter().enumerate() {
-            if index > 0 {
-                w.raw(b",");
-            }
-            w.fast_json_str(&resolver.log_buf[start as usize..end as usize])?;
-        }
-        w.raw(b"]");
-    } else {
-        w.raw(b"[]");
-    }
-    Ok(())
-}
-
-fn fill_logs_scratch_with_resolver(resolver: &mut Resolver<'_>, logs: &CompactLogStream) -> bool {
-    use std::fmt::Write as _;
-
-    resolver.log_buf.clear();
-    resolver.log_spans.clear();
+    let mark = w.mark();
+    w.raw(b"[");
     let st = &logs.strings;
     let dt = &logs.data;
-    let empty_store = KeyStore { keys: Vec::new() };
-    let mut bytes_written = 0usize;
-    let mut limit_warning = false;
     let mut raw_b58 = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+    let mut checked_nested_pubkeys = false;
 
-    for event in &logs.events {
-        let start = resolver.log_buf.len();
+    macro_rules! resolve_pk {
+        ($key:expr) => {
+            match resolver.resolve_log_pubkey_bytes($key, &mut raw_b58) {
+                Ok(pk) => pk,
+                Err(()) => {
+                    w.rollback(mark);
+                    w.raw(b"[]");
+                    return Ok(());
+                }
+            }
+        };
+    }
+
+    macro_rules! ensure_nested_pubkeys {
+        () => {
+            if !checked_nested_pubkeys {
+                if logs
+                    .try_for_each_pubkey(|key| key.resolve(&*resolver).ok_or(()).map(|_| ()))
+                    .is_err()
+                {
+                    w.rollback(mark);
+                    w.raw(b"[]");
+                    return Ok(());
+                }
+                checked_nested_pubkeys = true;
+            }
+        };
+    }
+
+    for (index, event) in logs.events.iter().enumerate() {
+        if index > 0 {
+            w.raw(b",");
+        }
         match event {
             LogEvent::Invoke { program, depth } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(&mut resolver.log_buf, "Program {pk} invoke [{depth}]");
+                let pk = resolve_pk!(*program);
+                let depth = *depth;
+                w.with_buf(|buf| {
+                    buf.reserve(pk.len() + 24);
+                    buf.extend_from_slice(b"\"Program ");
+                    buf.extend_from_slice(pk);
+                    buf.extend_from_slice(b" invoke [");
+                    if depth < 10 {
+                        buf.push(b'0' + depth);
+                    } else {
+                        let mut it = itoa::Buffer::new();
+                        buf.extend_from_slice(it.format(depth).as_bytes());
+                    }
+                    buf.extend_from_slice(b"]\"");
+                });
             }
             LogEvent::BpfInvoke { program } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(&mut resolver.log_buf, "Call BPF program {pk}");
+                let pk = resolve_pk!(*program);
+                w.raw(b"\"Call BPF program ");
+                w.raw(pk);
+                w.raw(b"\"");
             }
             LogEvent::Consumed {
                 program,
                 used,
                 limit,
             } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "Program {pk} consumed {used} of {limit} compute units"
-                );
+                let pk = resolve_pk!(*program);
+                let used = *used;
+                let limit = *limit;
+                w.with_buf(|buf| {
+                    buf.reserve(pk.len() + 64);
+                    let mut it = itoa::Buffer::new();
+                    buf.extend_from_slice(b"\"Program ");
+                    buf.extend_from_slice(pk);
+                    buf.extend_from_slice(b" consumed ");
+                    buf.extend_from_slice(it.format(used).as_bytes());
+                    buf.extend_from_slice(b" of ");
+                    buf.extend_from_slice(it.format(limit).as_bytes());
+                    buf.extend_from_slice(b" compute units\"");
+                });
             }
             LogEvent::BpfConsumed { used, limit } => {
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "BPF program consumed {used} of {limit} units"
-                );
+                w.raw(b"\"BPF program consumed ");
+                w.u64(u64::from(*used));
+                w.raw(b" of ");
+                w.u64(u64::from(*limit));
+                w.raw(b" units\"");
             }
             LogEvent::Success { program } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(&mut resolver.log_buf, "Program {pk} success");
+                let pk = resolve_pk!(*program);
+                w.with_buf(|buf| {
+                    buf.reserve(pk.len() + 20);
+                    buf.extend_from_slice(b"\"Program ");
+                    buf.extend_from_slice(pk);
+                    buf.extend_from_slice(b" success\"");
+                });
             }
             LogEvent::BpfSuccess { program } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(&mut resolver.log_buf, "BPF program {pk} success");
+                let pk = resolve_pk!(*program);
+                w.raw(b"\"BPF program ");
+                w.raw(pk);
+                w.raw(b" success\"");
             }
             LogEvent::Failure { program, reason } => {
-                let reason = st.resolve(*reason);
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(&mut resolver.log_buf, "Program {pk} failed: {reason}");
+                let pk = resolve_pk!(*program);
+                w.raw(b"\"Program ");
+                w.raw(pk);
+                w.raw(b" failed: ");
+                w.write_json_escaped_inner(st.resolve(*reason));
+                w.raw(b"\"");
             }
             LogEvent::BpfFailure { program, reason } => {
-                let reason = st.resolve(*reason);
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(&mut resolver.log_buf, "BPF program {pk} failed {reason}");
+                let pk = resolve_pk!(*program);
+                w.raw(b"\"BPF program ");
+                w.raw(pk);
+                w.raw(b" failed ");
+                w.write_json_escaped_inner(st.resolve(*reason));
+                w.raw(b"\"");
             }
             LogEvent::FailureCustomProgramError { program, code } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "Program {pk} failed: custom program error: 0x{code:x}"
-                );
+                let pk = resolve_pk!(*program);
+                w.raw(b"\"Program ");
+                w.raw(pk);
+                w.raw(b" failed: custom program error: 0x");
+                w.hex_u32(*code);
+                w.raw(b"\"");
             }
             LogEvent::BpfFailureCustomProgramError { program, code } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "BPF program {pk} failed custom program error: 0x{code:x}"
-                );
+                let pk = resolve_pk!(*program);
+                w.raw(b"\"BPF program ");
+                w.raw(pk);
+                w.raw(b" failed custom program error: 0x");
+                w.hex_u32(*code);
+                w.raw(b"\"");
             }
             LogEvent::FailureInvalidAccountData { program } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "Program {pk} failed: invalid account data for instruction"
-                );
+                let pk = resolve_pk!(*program);
+                w.raw(b"\"Program ");
+                w.raw(pk);
+                w.raw(b" failed: invalid account data for instruction\"");
             }
             LogEvent::BpfFailureInvalidAccountData { program } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "BPF program {pk} failed invalid account data for instruction"
-                );
+                let pk = resolve_pk!(*program);
+                w.raw(b"\"BPF program ");
+                w.raw(pk);
+                w.raw(b" failed invalid account data for instruction\"");
             }
             LogEvent::FailureInvalidProgramArgument { program } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "Program {pk} failed: invalid program argument"
-                );
+                let pk = resolve_pk!(*program);
+                w.raw(b"\"Program ");
+                w.raw(pk);
+                w.raw(b" failed: invalid program argument\"");
             }
             LogEvent::BpfFailureInvalidProgramArgument { program } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "BPF program {pk} failed invalid program argument"
-                );
+                let pk = resolve_pk!(*program);
+                w.raw(b"\"BPF program ");
+                w.raw(pk);
+                w.raw(b" failed invalid program argument\"");
             }
             LogEvent::FailedToComplete { reason } => {
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "Program failed to complete: {}",
-                    st.resolve(*reason)
-                );
+                w.raw(b"\"Program failed to complete: ");
+                w.write_json_escaped_inner(st.resolve(*reason));
+                w.raw(b"\"");
             }
-            LogEvent::LogTruncated => resolver.log_buf.push_str("Log truncated"),
-            LogEvent::StakeMergingAccounts => resolver.log_buf.push_str("Merging stake accounts"),
+            LogEvent::LogTruncated => w.raw(br#""Log truncated""#),
+            LogEvent::StakeMergingAccounts => w.raw(br#""Merging stake accounts""#),
             LogEvent::LoaderUpgradedProgram { program } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(&mut resolver.log_buf, "Upgraded program {pk}");
+                let pk = resolve_pk!(*program);
+                w.raw(b"\"Upgraded program ");
+                w.raw(pk);
+                w.raw(b"\"");
             }
             LogEvent::LoaderFinalizedAccount { account } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*account, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(&mut resolver.log_buf, "Finalized account {pk}");
+                let pk = resolve_pk!(*account);
+                w.raw(b"\"Finalized account ");
+                w.raw(pk);
+                w.raw(b"\"");
             }
-            LogEvent::ProgramLog(log) => {
-                let Some(payload) = render_program_log_without_pubkey_store(log, &empty_store, st)
-                else {
-                    return false;
-                };
-                if payload.is_empty() {
-                    resolver.log_buf.push_str("Program log:");
-                } else {
-                    let _ = write!(&mut resolver.log_buf, "Program log: {payload}");
+            LogEvent::ProgramLog(log) => match log {
+                ProgramLog::Empty => w.raw(br#""Program log:""#),
+                ProgramLog::Token(t) => {
+                    let s = t.as_str();
+                    if s.is_empty() {
+                        w.raw(br#""Program log:""#);
+                    } else {
+                        w.raw(b"\"Program log: ");
+                        w.write_json_escaped_inner(s);
+                        w.raw(b"\"");
+                    }
                 }
-            }
+                ProgramLog::Ata(t) => {
+                    let s = t.as_str();
+                    if s.is_empty() {
+                        w.raw(br#""Program log:""#);
+                    } else {
+                        w.raw(b"\"Program log: ");
+                        w.write_json_escaped_inner(s);
+                        w.raw(b"\"");
+                    }
+                }
+                ProgramLog::AnchorInstruction { name } => {
+                    w.raw(b"\"Program log: Instruction: ");
+                    w.write_json_escaped_inner(st.resolve(*name));
+                    w.raw(b"\"");
+                }
+                ProgramLog::Unknown(id) => {
+                    let s = st.resolve(*id);
+                    if s.is_empty() {
+                        w.raw(br#""Program log:""#);
+                    } else {
+                        w.raw(b"\"Program log: ");
+                        w.write_json_escaped_inner(s);
+                        w.raw(b"\"");
+                    }
+                }
+                other => {
+                    ensure_nested_pubkeys!();
+                    let mut scratch = std::mem::take(&mut resolver.log_buf);
+                    scratch.clear();
+                    write_program_log_with_resolver(other, &*resolver, st, &mut scratch);
+                    if scratch.is_empty() {
+                        w.raw(br#""Program log:""#);
+                    } else {
+                        w.raw(b"\"Program log: ");
+                        w.write_json_escaped_inner(&scratch);
+                        w.raw(b"\"");
+                    }
+                    resolver.log_buf = scratch;
+                }
+            },
             LogEvent::ProgramLogError { msg } => {
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "Program log: Error: {}",
-                    st.resolve(*msg)
-                );
+                w.raw(b"\"Program log: Error: ");
+                w.write_json_escaped_inner(st.resolve(*msg));
+                w.raw(b"\"");
             }
-            LogEvent::ProgramIdLog { program, log } => {
-                let Some(payload) = render_program_log_without_pubkey_store(log, &empty_store, st)
-                else {
-                    return false;
-                };
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                if payload.is_empty() {
-                    let _ = write!(&mut resolver.log_buf, "Program {pk} log:");
-                } else {
-                    let _ = write!(&mut resolver.log_buf, "Program {pk} log: {payload}");
+            LogEvent::ProgramIdLog { program, log } => match log {
+                ProgramLog::Empty => {
+                    let pk = resolve_pk!(*program);
+                    w.raw(b"\"Program ");
+                    w.raw(pk);
+                    w.raw(b" log:\"");
                 }
+                ProgramLog::Token(t) => {
+                    let pk = resolve_pk!(*program);
+                    let s = t.as_str();
+                    w.raw(b"\"Program ");
+                    w.raw(pk);
+                    if s.is_empty() {
+                        w.raw(b" log:\"");
+                    } else {
+                        w.raw(b" log: ");
+                        w.write_json_escaped_inner(s);
+                        w.raw(b"\"");
+                    }
+                }
+                ProgramLog::Ata(t) => {
+                    let pk = resolve_pk!(*program);
+                    let s = t.as_str();
+                    w.raw(b"\"Program ");
+                    w.raw(pk);
+                    if s.is_empty() {
+                        w.raw(b" log:\"");
+                    } else {
+                        w.raw(b" log: ");
+                        w.write_json_escaped_inner(s);
+                        w.raw(b"\"");
+                    }
+                }
+                ProgramLog::AnchorInstruction { name } => {
+                    let pk = resolve_pk!(*program);
+                    w.raw(b"\"Program ");
+                    w.raw(pk);
+                    w.raw(b" log: Instruction: ");
+                    w.write_json_escaped_inner(st.resolve(*name));
+                    w.raw(b"\"");
+                }
+                ProgramLog::Unknown(id) => {
+                    let pk = resolve_pk!(*program);
+                    let s = st.resolve(*id);
+                    w.raw(b"\"Program ");
+                    w.raw(pk);
+                    if s.is_empty() {
+                        w.raw(b" log:\"");
+                    } else {
+                        w.raw(b" log: ");
+                        w.write_json_escaped_inner(s);
+                        w.raw(b"\"");
+                    }
+                }
+                other => {
+                    ensure_nested_pubkeys!();
+                    let mut scratch = std::mem::take(&mut resolver.log_buf);
+                    scratch.clear();
+                    write_program_log_with_resolver(other, &*resolver, st, &mut scratch);
+                    let pk = match resolver.resolve_log_pubkey_bytes(*program, &mut raw_b58) {
+                        Ok(pk) => pk,
+                        Err(()) => {
+                            resolver.log_buf = scratch;
+                            w.rollback(mark);
+                            w.raw(b"[]");
+                            return Ok(());
+                        }
+                    };
+                    w.raw(b"\"Program ");
+                    w.raw(pk);
+                    if scratch.is_empty() {
+                        w.raw(b" log:\"");
+                    } else {
+                        w.raw(b" log: ");
+                        w.write_json_escaped_inner(&scratch);
+                        w.raw(b"\"");
+                    }
+                    resolver.log_buf = scratch;
+                }
+            },
+            LogEvent::ProgramPlainLog(log) => match log {
+                ProgramLog::Empty => w.raw(b"\"\""),
+                ProgramLog::Token(t) => w.fast_json_str(t.as_str()),
+                ProgramLog::Ata(t) => w.fast_json_str(t.as_str()),
+                ProgramLog::AnchorInstruction { name } => {
+                    w.raw(b"\"Instruction: ");
+                    w.write_json_escaped_inner(st.resolve(*name));
+                    w.raw(b"\"");
+                }
+                ProgramLog::Unknown(id) => w.fast_json_str(st.resolve(*id)),
+                other => {
+                    ensure_nested_pubkeys!();
+                    let mut scratch = std::mem::take(&mut resolver.log_buf);
+                    scratch.clear();
+                    write_program_log_with_resolver(other, &*resolver, st, &mut scratch);
+                    w.fast_json_str(&scratch);
+                    resolver.log_buf = scratch;
+                }
+            },
+            LogEvent::ProgramAccountNotWritable => w.raw(br#""Program account not writeable""#),
+            LogEvent::ProgramNotUpgradeable => w.raw(br#""Program not upgradeable""#),
+            LogEvent::ProgramAndProgramDataAccountMismatch => {
+                w.raw(br#""Program and ProgramData account mismatch""#)
             }
-            LogEvent::ProgramPlainLog(log) => {
-                let Some(payload) = render_program_log_without_pubkey_store(log, &empty_store, st)
-                else {
-                    return false;
-                };
-                resolver.log_buf.push_str(&payload);
+            LogEvent::ProgramWasExtendedInThisBlockAlready => {
+                w.raw(br#""Program was extended in this block already""#)
             }
-            LogEvent::ProgramAccountNotWritable => {
-                resolver.log_buf.push_str("Program account not writeable")
-            }
-            LogEvent::ProgramNotUpgradeable => resolver.log_buf.push_str("Program not upgradeable"),
-            LogEvent::ProgramAndProgramDataAccountMismatch => resolver
-                .log_buf
-                .push_str("Program and ProgramData account mismatch"),
-            LogEvent::ProgramWasExtendedInThisBlockAlready => resolver
-                .log_buf
-                .push_str("Program was extended in this block already"),
             LogEvent::CustomProgramError { code } => {
-                let _ = write!(&mut resolver.log_buf, "custom program error: 0x{code:x}");
+                w.raw(b"\"custom program error: 0x");
+                w.hex_u32(*code);
+                w.raw(b"\"");
             }
             LogEvent::Return { program, data } => {
-                let rendered_data = dt.render(*data);
-                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "Program return: {pk} {rendered_data}"
-                );
+                let pk = resolve_pk!(*program);
+                w.raw(b"\"Program return: ");
+                w.raw(pk);
+                w.raw(b" ");
+                for (ci, chunk) in dt.chunks(*data).enumerate() {
+                    if ci > 0 {
+                        w.raw(b" ");
+                    }
+                    w.base64_bytes(chunk)?;
+                }
+                w.raw(b"\"");
             }
             LogEvent::Data { data } => {
-                let _ = write!(&mut resolver.log_buf, "Program data: {}", dt.render(*data));
+                w.raw(b"\"Program data: ");
+                for (ci, chunk) in dt.chunks(*data).enumerate() {
+                    if ci > 0 {
+                        w.raw(b" ");
+                    }
+                    w.base64_bytes(chunk)?;
+                }
+                w.raw(b"\"");
             }
             LogEvent::Consumption { units } => {
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "Program consumption: {units} units remaining"
-                );
+                w.raw(b"\"Program consumption: ");
+                w.u64(u64::from(*units));
+                w.raw(b" units remaining\"");
             }
             LogEvent::CbRequestUnits { units } => {
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "Program ComputeBudget111111111111111111111111111111 request units {units}"
-                );
+                w.raw(b"\"Program ComputeBudget111111111111111111111111111111 request units ");
+                w.u64(u64::from(*units));
+                w.raw(b"\"");
             }
             LogEvent::ProgramNotDeployed { program } => {
                 if let Some(program) = program {
-                    let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                        return false;
-                    };
-                    let _ = write!(&mut resolver.log_buf, "Program {pk} is not deployed");
+                    let pk = resolve_pk!(*program);
+                    w.raw(b"\"Program ");
+                    w.raw(pk);
+                    w.raw(b" is not deployed\"");
                 } else {
-                    resolver.log_buf.push_str("Program is not deployed");
+                    w.raw(br#""Program is not deployed""#);
                 }
             }
             LogEvent::ProgramNotCached { program } => {
                 if let Some(program) = program {
-                    let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
-                        return false;
-                    };
-                    let _ = write!(&mut resolver.log_buf, "Program {pk} is not cached");
+                    let pk = resolve_pk!(*program);
+                    w.raw(b"\"Program ");
+                    w.raw(pk);
+                    w.raw(b" is not cached\"");
                 } else {
-                    resolver.log_buf.push_str("Program is not cached");
+                    w.raw(br#""Program is not cached""#);
                 }
             }
             LogEvent::UnknownProgram { program } => {
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "Unknown program {}",
-                    st.resolve(*program)
-                );
+                w.raw(b"\"Unknown program ");
+                w.write_json_escaped_inner(st.resolve(*program));
+                w.raw(b"\"");
             }
             LogEvent::UnknownAccount { account } => {
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "Instruction references an unknown account {}",
-                    st.resolve(*account)
-                );
+                w.raw(b"\"Instruction references an unknown account ");
+                w.write_json_escaped_inner(st.resolve(*account));
+                w.raw(b"\"");
             }
-            LogEvent::VerifyEd25519 => resolver.log_buf.push_str("VerifyEd25519"),
-            LogEvent::VerifySecp256k1 => resolver.log_buf.push_str("VerifySecp256k1"),
+            LogEvent::VerifyEd25519 => w.raw(br#""VerifyEd25519""#),
+            LogEvent::VerifySecp256k1 => w.raw(br#""VerifySecp256k1""#),
             LogEvent::RuntimeWritablePrivilegeEscalated { account } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*account, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(&mut resolver.log_buf, "{pk}'s writable privilege escalated");
+                let pk = resolve_pk!(*account);
+                w.raw(b"\"");
+                w.raw(pk);
+                w.raw(b"'s writable privilege escalated\"");
             }
             LogEvent::RuntimeSignerPrivilegeEscalated { account } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*account, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(&mut resolver.log_buf, "{pk}'s signer privilege escalated");
+                let pk = resolve_pk!(*account);
+                w.raw(b"\"");
+                w.raw(pk);
+                w.raw(b"'s signer privilege escalated\"");
             }
             LogEvent::RuntimeAccountOwnerBalanceVerificationFailed { account } => {
-                let Ok(pk) = resolver.resolve_pubkey_str(*account, &mut raw_b58) else {
-                    return false;
-                };
-                let _ = write!(
-                    &mut resolver.log_buf,
-                    "failed to verify account {pk} instruction spent from the balance of an account it does not own"
-                );
+                let pk = resolve_pk!(*account);
+                w.raw(b"\"failed to verify account ");
+                w.raw(pk);
+                w.raw(b" instruction spent from the balance of an account it does not own\"");
             }
-            LogEvent::CloseContextState => resolver.log_buf.push_str("CloseContextState"),
+            LogEvent::CloseContextState => w.raw(br#""CloseContextState""#),
             LogEvent::Plain { text } | LogEvent::Unparsed { text } => {
-                resolver.log_buf.push_str(st.resolve(*text))
+                w.fast_json_str(st.resolve(*text));
             }
-            LogEvent::ProgramIdMismatch => resolver.log_buf.push_str("Program id mismatch"),
+            LogEvent::ProgramIdMismatch => w.raw(br#""Program id mismatch""#),
             LogEvent::System(system_log) => {
-                let Some(rendered) = render_system_log_without_pubkey_store(system_log, st) else {
-                    return false;
-                };
-                resolver.log_buf.push_str(&rendered);
+                ensure_nested_pubkeys!();
+                let mut scratch = std::mem::take(&mut resolver.log_buf);
+                scratch.clear();
+                system_log.write_to(st, &*resolver, &mut scratch);
+                w.fast_json_str(&scratch);
+                resolver.log_buf = scratch;
             }
         }
-        let line_len = resolver.log_buf.len() - start;
-        let next_bytes_written = bytes_written.saturating_add(line_len);
-        if next_bytes_written >= LOG_MESSAGES_BYTES_LIMIT {
-            resolver.log_buf.truncate(start);
-            if !limit_warning {
-                limit_warning = true;
-                let trunc_start = resolver.log_buf.len() as u32;
-                resolver.log_buf.push_str("Log truncated");
-                resolver
-                    .log_spans
-                    .push((trunc_start, resolver.log_buf.len() as u32));
-            }
-        } else {
-            bytes_written = next_bytes_written;
-            resolver
-                .log_spans
-                .push((start as u32, resolver.log_buf.len() as u32));
-        }
+        // Archived logs already carry the exact runtime `Log truncated` marker.
+        // Re-applying Solana's 10 KB limit here counts `"Log truncated"`'s 13
+        // bytes and replaces trailing lines with a second `"Log truncated"`.
     }
-    true
+    w.raw(b"]");
+    Ok(())
 }
 
-fn render_program_log_without_pubkey_store(
+fn write_program_log_with_resolver<R: PubkeyResolver + ?Sized>(
     log: &ProgramLog,
-    empty_store: &KeyStore,
+    resolver: &R,
     strings: &blockzilla_primitives::StringTable,
-) -> Option<String> {
+    out: &mut String,
+) {
+    use std::fmt::Write as _;
+
     if let ProgramLog::Memo(
         blockzilla_program_logs::program_logs::memo::MemoLog::MemoLenAndDebug { len, memo },
     ) = log
     {
         let memo = strings.resolve(*memo);
-        let memo = if memo.starts_with('"') && memo.ends_with('"') {
-            memo.to_string()
+        out.push_str("Memo (len ");
+        out.push_str(strings.resolve(*len));
+        out.push_str("): ");
+        if memo.starts_with('"') && memo.ends_with('"') {
+            out.push_str(memo);
         } else {
-            format!("{memo:?}")
-        };
-        return Some(format!("Memo (len {}): {}", strings.resolve(*len), memo));
+            let _ = write!(out, "{memo:?}");
+        }
+        return;
     }
-    Some(program_logs::render_program_log(log, empty_store, strings))
-}
-
-fn render_system_log_without_pubkey_store(
-    log: &blockzilla_program_logs::program_logs::system_program::SystemProgramLog,
-    strings: &blockzilla_primitives::StringTable,
-) -> Option<String> {
-    use blockzilla_program_logs::{
-        program_logs::system_program::SystemInstructionLog,
-        program_logs::system_program::SystemProgramLog,
-    };
-
-    Some(match log {
-        SystemProgramLog::Instruction(instruction) => match instruction {
-            SystemInstructionLog::RevokePendingActivation => {
-                "Instruction: RevokePendingActivation".to_string()
-            }
-        },
-        SystemProgramLog::AllocateRequestedTooLarge {
-            requested,
-            max_allowed,
-        } => format!(
-            "Allocate: requested {}, max allowed {}",
-            requested, max_allowed
-        ),
-        SystemProgramLog::TransferFromMustNotCarryData => {
-            "Transfer: `from` must not carry data".to_string()
-        }
-        SystemProgramLog::CreateAccountDataSizeLimitedInInnerInstructions { limit } => format!(
-            "SystemProgram::CreateAccount data size limited to {} in inner instructions",
-            limit
-        ),
-        SystemProgramLog::TransferInsufficient { have, need } => {
-            format!("Transfer: insufficient lamports {}, need {}", have, need)
-        }
-        SystemProgramLog::AdvanceNonceRecentBlockhashesEmpty => {
-            "Advance nonce account: recent blockhash list is empty".to_string()
-        }
-        SystemProgramLog::InitializeNonceRecentBlockhashesEmpty => {
-            "Initialize nonce account: recent blockhash list is empty".to_string()
-        }
-        SystemProgramLog::AuthorizeNonceAccount { msg } => {
-            format!("Authorize nonce account: {}", strings.resolve(*msg))
-        }
-        SystemProgramLog::NonceInsufficientLamports { action, have, need } => format!(
-            "{} nonce account: insufficient lamports {}, need {}",
-            nonce_action_name(*action),
-            have,
-            need
-        ),
-        SystemProgramLog::NonceCanOnlyAdvanceOncePerSlot { action } => format!(
-            "{} nonce account: nonce can only advance once per slot",
-            nonce_action_name(*action)
-        ),
-        _ => return None,
-    })
-}
-
-fn nonce_action_name(
-    action: blockzilla_program_logs::program_logs::system_program::NonceAction,
-) -> &'static str {
-    use blockzilla_program_logs::program_logs::system_program::NonceAction;
-
-    match action {
-        NonceAction::Advance => "Advance",
-        NonceAction::Withdraw => "Withdraw",
-        NonceAction::Initialize => "Initialize",
-        NonceAction::Authorize => "Authorize",
-    }
+    program_logs::write_program_log(log, resolver, strings, out);
 }
 
 fn stream_inner_instructions_value(
@@ -5454,7 +6389,7 @@ fn stream_inner_instructions_value(
     w.raw(b"]");
 }
 
-async fn stream_compact_rewards_value(
+fn stream_compact_rewards_value(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
     rewards: &[CompactReward],
@@ -5468,19 +6403,19 @@ async fn stream_compact_rewards_value(
         if index > 0 {
             w.raw(b",");
         }
-        stream_compact_reward_value(w, resolver, reward).await?;
+        stream_compact_reward_value(w, resolver, reward)?;
     }
     w.raw(b"]");
     Ok(())
 }
 
-async fn stream_compact_reward_value(
+fn stream_compact_reward_value(
     w: &mut JsonByteWriter,
     resolver: &mut Resolver<'_>,
     reward: &CompactReward,
 ) -> std::result::Result<(), String> {
     w.raw(b"{\"pubkey\":");
-    stream_resolved_pubkey_value(w, resolver, reward.pubkey).await?;
+    stream_resolved_pubkey_value(w, resolver, reward.pubkey)?;
     w.raw(b",\"lamports\":");
     w.i64(reward.lamports);
     w.raw(b",\"postBalance\":");
@@ -5507,7 +6442,10 @@ async fn stream_rewards_value(
     rewards: Option<&blockzilla_archive_v2::ArchiveV2HotRewards>,
 ) -> std::result::Result<(), String> {
     let Some(rewards) = rewards else {
-        w.raw(b"null");
+        // Compact archives represent empty blocks (zero rewards, no reward
+        // partitions) as `None`; Solana getBlock RPC returns `[]` whenever
+        // `rewards` is requested.
+        w.raw(b"[]");
         return Ok(());
     };
 
@@ -5517,7 +6455,7 @@ async fn stream_rewards_value(
             w.raw(b",");
         }
         w.raw(b"{\"pubkey\":");
-        stream_resolved_pubkey_value(w, resolver, reward.pubkey).await?;
+        stream_resolved_pubkey_value(w, resolver, reward.pubkey)?;
         w.raw(b",\"lamports\":");
         w.i64(reward.lamports);
         w.raw(b",\"postBalance\":");
@@ -5543,6 +6481,7 @@ async fn stream_rewards_value(
     Ok(())
 }
 
+#[cfg(test)]
 fn stream_message_version_value(w: &mut JsonByteWriter, message: &ArchiveV2HotMessagePayload) {
     match message {
         ArchiveV2HotMessagePayload::Legacy(_) => w.raw(br#""legacy""#),
@@ -5622,28 +6561,290 @@ where
     T::get(reader.by_ref()).map_err(|err| err.to_string())
 }
 
-fn is_reserved_readonly_account(pubkey: &str) -> bool {
+#[inline]
+fn is_reserved_readonly_account_bytes(pubkey: &[u8]) -> bool {
     matches!(
         pubkey,
-        "11111111111111111111111111111111"
-            | "SysvarC1ock11111111111111111111111111111111"
-            | "SysvarEpochSchedu1e111111111111111111111111"
-            | "SysvarFees111111111111111111111111111111111"
-            | "SysvarRecentB1ockHashes11111111111111111111"
-            | "SysvarRent111111111111111111111111111111111"
-            | "SysvarRewards111111111111111111111111111111"
-            | "SysvarS1otHashes111111111111111111111111111"
-            | "SysvarS1otHistory11111111111111111111111111"
-            | "SysvarStakeHistory1111111111111111111111111"
-            | "Sysvar1nstructions1111111111111111111111111"
-            | "SysvarLastRestartS1ot1111111111111111111111"
+        b"11111111111111111111111111111111"
+            | b"SysvarC1ock11111111111111111111111111111111"
+            | b"SysvarEpochSchedu1e111111111111111111111111"
+            | b"SysvarFees111111111111111111111111111111111"
+            | b"SysvarRecentB1ockHashes11111111111111111111"
+            | b"SysvarRent111111111111111111111111111111111"
+            | b"SysvarRewards111111111111111111111111111111"
+            | b"SysvarS1otHashes111111111111111111111111111"
+            | b"SysvarS1otHistory11111111111111111111111111"
+            | b"SysvarStakeHistory1111111111111111111111111"
+            | b"Sysvar1nstructions1111111111111111111111111"
+            | b"SysvarLastRestartS1ot1111111111111111111111"
     )
+}
+
+#[inline]
+fn compute_budget_instruction_stack<'a>(
+    value: &blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData,
+    buf: &'a mut [u8; 9],
+) -> &'a [u8] {
+    match value {
+        blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::Unused => {
+            buf[0] = 0;
+            &buf[..1]
+        }
+        blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::RequestHeapFrame(bytes) => {
+            buf[0] = 1;
+            buf[1..5].copy_from_slice(&bytes.to_le_bytes());
+            &buf[..5]
+        }
+        blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::SetComputeUnitLimit(
+            units,
+        ) => {
+            buf[0] = 2;
+            buf[1..5].copy_from_slice(&units.to_le_bytes());
+            &buf[..5]
+        }
+        blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(
+            price,
+        ) => {
+            buf[0] = 3;
+            buf[1..9].copy_from_slice(&price.to_le_bytes());
+            &buf[..9]
+        }
+        blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::SetLoadedAccountsDataSizeLimit(
+            bytes,
+        ) => {
+            buf[0] = 4;
+            buf[1..5].copy_from_slice(&bytes.to_le_bytes());
+            &buf[..5]
+        }
+    }
+}
+
+fn reconstruct_owned_ix_data_into(
+    data: &ArchiveV2HotInstructionData,
+    resolver: &Resolver<'_>,
+    out: &mut Vec<u8>,
+) -> std::result::Result<(), String> {
+    match data {
+        ArchiveV2HotInstructionData::Raw(bytes)
+        | ArchiveV2HotInstructionData::UnknownSystem(bytes)
+        | ArchiveV2HotInstructionData::UnknownVote(bytes) => {
+            out.extend_from_slice(bytes);
+            Ok(())
+        }
+        ArchiveV2HotInstructionData::ComputeBudget(value) => {
+            let mut buf = [0u8; 9];
+            out.extend_from_slice(compute_budget_instruction_stack(value, &mut buf));
+            Ok(())
+        }
+        ArchiveV2HotInstructionData::System(value) => {
+            system_instruction_bytes_into(value, out);
+            Ok(())
+        }
+        ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(update) => vote_update_parts_into(
+            12,
+            update.root,
+            &update.lockout_offsets,
+            update.hash,
+            update.timestamp,
+            resolver,
+            out,
+        ),
+        ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch {
+            update,
+            switch_proof_hash,
+        } => {
+            vote_update_parts_into(
+                13,
+                update.root,
+                &update.lockout_offsets,
+                update.hash,
+                update.timestamp,
+                resolver,
+                out,
+            )?;
+            out.extend_from_slice(
+                &resolver.resolve_vote_hash_ref(*switch_proof_hash, VoteHashKind::Aux)?,
+            );
+            Ok(())
+        }
+        ArchiveV2HotInstructionData::VoteTowerSync(tower) => {
+            vote_update_parts_into(
+                14,
+                tower.update.root,
+                &tower.update.lockout_offsets,
+                tower.update.hash,
+                tower.update.timestamp,
+                resolver,
+                out,
+            )?;
+            out.extend_from_slice(
+                &resolver.resolve_vote_hash_ref(tower.block_id_hash, VoteHashKind::BlockId)?,
+            );
+            Ok(())
+        }
+        ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
+            tower,
+            switch_proof_hash,
+        } => {
+            vote_update_parts_into(
+                15,
+                tower.update.root,
+                &tower.update.lockout_offsets,
+                tower.update.hash,
+                tower.update.timestamp,
+                resolver,
+                out,
+            )?;
+            out.extend_from_slice(
+                &resolver.resolve_vote_hash_ref(tower.block_id_hash, VoteHashKind::BlockId)?,
+            );
+            out.extend_from_slice(
+                &resolver.resolve_vote_hash_ref(*switch_proof_hash, VoteHashKind::Aux)?,
+            );
+            Ok(())
+        }
+    }
+}
+
+fn reconstruct_scratch_ix_data_into(
+    data: &crate::wire_decode::ScratchIxData<'_>,
+    all_lockouts: &[blockzilla_archive_v2::ArchiveV2VoteLockoutOffset],
+    resolver: &Resolver<'_>,
+    out: &mut Vec<u8>,
+) -> std::result::Result<(), String> {
+    use crate::wire_decode::ScratchIxData;
+
+    match data {
+        ScratchIxData::Raw(bytes)
+        | ScratchIxData::UnknownSystem(bytes)
+        | ScratchIxData::UnknownVote(bytes) => {
+            out.extend_from_slice(bytes);
+            Ok(())
+        }
+        ScratchIxData::ComputeBudget(value) => {
+            let mut buf = [0u8; 9];
+            out.extend_from_slice(compute_budget_instruction_stack(value, &mut buf));
+            Ok(())
+        }
+        ScratchIxData::System(value) => {
+            system_instruction_bytes_into(value, out);
+            Ok(())
+        }
+        ScratchIxData::VoteCompactUpdateVoteState(update) => {
+            let start = update.lockout_start as usize;
+            let end = start + update.lockout_len as usize;
+            vote_update_parts_into(
+                12,
+                update.root,
+                &all_lockouts[start..end],
+                update.hash,
+                update.timestamp,
+                resolver,
+                out,
+            )
+        }
+        ScratchIxData::VoteCompactUpdateVoteStateSwitch {
+            update,
+            switch_proof_hash,
+        } => {
+            let start = update.lockout_start as usize;
+            let end = start + update.lockout_len as usize;
+            vote_update_parts_into(
+                13,
+                update.root,
+                &all_lockouts[start..end],
+                update.hash,
+                update.timestamp,
+                resolver,
+                out,
+            )?;
+            out.extend_from_slice(
+                &resolver.resolve_vote_hash_ref(*switch_proof_hash, VoteHashKind::Aux)?,
+            );
+            Ok(())
+        }
+        ScratchIxData::VoteTowerSync {
+            update,
+            block_id_hash,
+        } => {
+            let start = update.lockout_start as usize;
+            let end = start + update.lockout_len as usize;
+            vote_update_parts_into(
+                14,
+                update.root,
+                &all_lockouts[start..end],
+                update.hash,
+                update.timestamp,
+                resolver,
+                out,
+            )?;
+            out.extend_from_slice(
+                &resolver.resolve_vote_hash_ref(*block_id_hash, VoteHashKind::BlockId)?,
+            );
+            Ok(())
+        }
+        ScratchIxData::VoteTowerSyncSwitch {
+            update,
+            block_id_hash,
+            switch_proof_hash,
+        } => {
+            let start = update.lockout_start as usize;
+            let end = start + update.lockout_len as usize;
+            vote_update_parts_into(
+                15,
+                update.root,
+                &all_lockouts[start..end],
+                update.hash,
+                update.timestamp,
+                resolver,
+                out,
+            )?;
+            out.extend_from_slice(
+                &resolver.resolve_vote_hash_ref(*block_id_hash, VoteHashKind::BlockId)?,
+            );
+            out.extend_from_slice(
+                &resolver.resolve_vote_hash_ref(*switch_proof_hash, VoteHashKind::Aux)?,
+            );
+            Ok(())
+        }
+    }
+}
+
+fn stream_scratch_instruction_data_base58(
+    w: &mut JsonByteWriter,
+    data: &crate::wire_decode::ScratchIxData<'_>,
+    all_lockouts: &[blockzilla_archive_v2::ArchiveV2VoteLockoutOffset],
+    resolver: &Resolver<'_>,
+    ix_scratch: &mut Vec<u8>,
+) -> std::result::Result<(), String> {
+    use crate::wire_decode::ScratchIxData;
+
+    match data {
+        ScratchIxData::Raw(bytes)
+        | ScratchIxData::UnknownSystem(bytes)
+        | ScratchIxData::UnknownVote(bytes) => {
+            w.quoted_base58_bytes(bytes);
+            Ok(())
+        }
+        ScratchIxData::ComputeBudget(value) => {
+            let mut buf = [0u8; 9];
+            w.quoted_base58_bytes(compute_budget_instruction_stack(value, &mut buf));
+            Ok(())
+        }
+        other => {
+            ix_scratch.clear();
+            reconstruct_scratch_ix_data_into(other, all_lockouts, resolver, ix_scratch)?;
+            w.quoted_base58_bytes(ix_scratch);
+            Ok(())
+        }
+    }
 }
 
 fn stream_instruction_data_base58(
     w: &mut JsonByteWriter,
     data: &ArchiveV2HotInstructionData,
     resolver: Option<&Resolver<'_>>,
+    ix_scratch: &mut Vec<u8>,
 ) -> std::result::Result<(), String> {
     match data {
         ArchiveV2HotInstructionData::Raw(bytes)
@@ -5654,87 +6855,22 @@ fn stream_instruction_data_base58(
         }
         ArchiveV2HotInstructionData::ComputeBudget(value) => {
             let mut buf = [0u8; 9];
-            let len = match value {
-                blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::Unused => {
-                    buf[0] = 0;
-                    1
-                }
-                blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::RequestHeapFrame(
-                    bytes,
-                ) => {
-                    buf[0] = 1;
-                    buf[1..5].copy_from_slice(&bytes.to_le_bytes());
-                    5
-                }
-                blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::SetComputeUnitLimit(
-                    units,
-                ) => {
-                    buf[0] = 2;
-                    buf[1..5].copy_from_slice(&units.to_le_bytes());
-                    5
-                }
-                blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(
-                    price,
-                ) => {
-                    buf[0] = 3;
-                    buf[1..9].copy_from_slice(&price.to_le_bytes());
-                    9
-                }
-                blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData::SetLoadedAccountsDataSizeLimit(
-                    bytes,
-                ) => {
-                    buf[0] = 4;
-                    buf[1..5].copy_from_slice(&bytes.to_le_bytes());
-                    5
-                }
-            };
-            w.quoted_base58_bytes(&buf[..len]);
+            w.quoted_base58_bytes(compute_budget_instruction_stack(value, &mut buf));
             Ok(())
         }
         ArchiveV2HotInstructionData::System(value) => {
-            w.quoted_base58_bytes(&system_instruction_bytes(value));
+            ix_scratch.clear();
+            system_instruction_bytes_into(value, ix_scratch);
+            w.quoted_base58_bytes(ix_scratch);
             Ok(())
         }
-        ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(update) => {
+        other => {
             let resolver = resolver.ok_or_else(|| {
                 "compact vote instruction data requires block access vote hashes".to_string()
             })?;
-            w.quoted_base58_bytes(&vote_update_instruction_bytes(12, update, resolver)?);
-            Ok(())
-        }
-        ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch {
-            update,
-            switch_proof_hash,
-        } => {
-            let resolver = resolver.ok_or_else(|| {
-                "compact vote instruction data requires block access vote hashes".to_string()
-            })?;
-            let mut out = vote_update_instruction_bytes(13, update, resolver)?;
-            out.extend_from_slice(
-                &resolver.resolve_vote_hash_ref(*switch_proof_hash, VoteHashKind::Aux)?,
-            );
-            w.quoted_base58_bytes(&out);
-            Ok(())
-        }
-        ArchiveV2HotInstructionData::VoteTowerSync(tower) => {
-            let resolver = resolver.ok_or_else(|| {
-                "compact vote instruction data requires block access vote hashes".to_string()
-            })?;
-            w.quoted_base58_bytes(&vote_tower_sync_instruction_bytes(14, tower, resolver)?);
-            Ok(())
-        }
-        ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
-            tower,
-            switch_proof_hash,
-        } => {
-            let resolver = resolver.ok_or_else(|| {
-                "compact vote instruction data requires block access vote hashes".to_string()
-            })?;
-            let mut out = vote_tower_sync_instruction_bytes(15, tower, resolver)?;
-            out.extend_from_slice(
-                &resolver.resolve_vote_hash_ref(*switch_proof_hash, VoteHashKind::Aux)?,
-            );
-            w.quoted_base58_bytes(&out);
+            ix_scratch.clear();
+            reconstruct_owned_ix_data_into(other, resolver, ix_scratch)?;
+            w.quoted_base58_bytes(ix_scratch);
             Ok(())
         }
     }
@@ -5747,34 +6883,25 @@ enum VoteHashKind {
     Aux,
 }
 
-fn vote_update_instruction_bytes(
+fn vote_update_parts_into(
     variant: u32,
-    update: &ArchiveV2VoteStateUpdate,
+    root: Option<u64>,
+    lockout_offsets: &[blockzilla_archive_v2::ArchiveV2VoteLockoutOffset],
+    hash: ArchiveV2VoteHashRef,
+    timestamp: Option<i64>,
     resolver: &Resolver<'_>,
-) -> std::result::Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(128);
-    push_u32_le(&mut out, variant);
-    push_u64_le(&mut out, update.root.unwrap_or(u64::MAX));
-    push_short_vec_len(&mut out, update.lockout_offsets.len())?;
-    for lockout in &update.lockout_offsets {
-        push_var_u64(&mut out, lockout.offset);
+    out: &mut Vec<u8>,
+) -> std::result::Result<(), String> {
+    push_u32_le(out, variant);
+    push_u64_le(out, root.unwrap_or(u64::MAX));
+    push_short_vec_len(out, lockout_offsets.len())?;
+    for lockout in lockout_offsets {
+        push_var_u64(out, lockout.offset);
         out.push(lockout.confirmation_count);
     }
-    out.extend_from_slice(&resolver.resolve_vote_hash_ref(update.hash, VoteHashKind::Bank)?);
-    push_option_i64(&mut out, update.timestamp);
-    Ok(out)
-}
-
-fn vote_tower_sync_instruction_bytes(
-    variant: u32,
-    tower: &ArchiveV2VoteTowerSync,
-    resolver: &Resolver<'_>,
-) -> std::result::Result<Vec<u8>, String> {
-    let mut out = vote_update_instruction_bytes(variant, &tower.update, resolver)?;
-    out.extend_from_slice(
-        &resolver.resolve_vote_hash_ref(tower.block_id_hash, VoteHashKind::BlockId)?,
-    );
-    Ok(out)
+    out.extend_from_slice(&resolver.resolve_vote_hash_ref(hash, VoteHashKind::Bank)?);
+    push_option_i64(out, timestamp);
+    Ok(())
 }
 
 fn push_short_vec_len(out: &mut Vec<u8>, mut len: usize) -> std::result::Result<(), String> {
@@ -5818,30 +6945,30 @@ fn push_option_i64(out: &mut Vec<u8>, value: Option<i64>) {
     }
 }
 
-fn system_instruction_bytes(
+fn system_instruction_bytes_into(
     data: &blockzilla_archive_v2::ArchiveV2SystemInstructionData,
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) {
     use blockzilla_archive_v2::ArchiveV2SystemInstructionData as SystemIx;
 
-    let mut out = Vec::with_capacity(96);
     match data {
         SystemIx::CreateAccount {
             lamports,
             space,
             owner,
         } => {
-            push_u32_le(&mut out, 0);
-            push_u64_le(&mut out, *lamports);
-            push_u64_le(&mut out, *space);
+            push_u32_le(out, 0);
+            push_u64_le(out, *lamports);
+            push_u64_le(out, *space);
             out.extend_from_slice(owner);
         }
         SystemIx::Assign { owner } => {
-            push_u32_le(&mut out, 1);
+            push_u32_le(out, 1);
             out.extend_from_slice(owner);
         }
         SystemIx::Transfer { lamports } => {
-            push_u32_le(&mut out, 2);
-            push_u64_le(&mut out, *lamports);
+            push_u32_le(out, 2);
+            push_u64_le(out, *lamports);
         }
         SystemIx::CreateAccountWithSeed {
             base,
@@ -5850,31 +6977,31 @@ fn system_instruction_bytes(
             space,
             owner,
         } => {
-            push_u32_le(&mut out, 3);
+            push_u32_le(out, 3);
             out.extend_from_slice(base);
-            push_system_seed(&mut out, seed);
-            push_u64_le(&mut out, *lamports);
-            push_u64_le(&mut out, *space);
+            push_system_seed(out, seed);
+            push_u64_le(out, *lamports);
+            push_u64_le(out, *space);
             out.extend_from_slice(owner);
         }
         SystemIx::AdvanceNonceAccount => {
-            push_u32_le(&mut out, 4);
+            push_u32_le(out, 4);
         }
         SystemIx::WithdrawNonceAccount { lamports } => {
-            push_u32_le(&mut out, 5);
-            push_u64_le(&mut out, *lamports);
+            push_u32_le(out, 5);
+            push_u64_le(out, *lamports);
         }
         SystemIx::InitializeNonceAccount { authority } => {
-            push_u32_le(&mut out, 6);
+            push_u32_le(out, 6);
             out.extend_from_slice(authority);
         }
         SystemIx::AuthorizeNonceAccount { authority } => {
-            push_u32_le(&mut out, 7);
+            push_u32_le(out, 7);
             out.extend_from_slice(authority);
         }
         SystemIx::Allocate { space } => {
-            push_u32_le(&mut out, 8);
-            push_u64_le(&mut out, *space);
+            push_u32_le(out, 8);
+            push_u64_le(out, *space);
         }
         SystemIx::AllocateWithSeed {
             base,
@@ -5882,16 +7009,16 @@ fn system_instruction_bytes(
             space,
             owner,
         } => {
-            push_u32_le(&mut out, 9);
+            push_u32_le(out, 9);
             out.extend_from_slice(base);
-            push_system_seed(&mut out, seed);
-            push_u64_le(&mut out, *space);
+            push_system_seed(out, seed);
+            push_u64_le(out, *space);
             out.extend_from_slice(owner);
         }
         SystemIx::AssignWithSeed { base, seed, owner } => {
-            push_u32_le(&mut out, 10);
+            push_u32_le(out, 10);
             out.extend_from_slice(base);
-            push_system_seed(&mut out, seed);
+            push_system_seed(out, seed);
             out.extend_from_slice(owner);
         }
         SystemIx::TransferWithSeed {
@@ -5899,26 +7026,25 @@ fn system_instruction_bytes(
             from_seed,
             from_owner,
         } => {
-            push_u32_le(&mut out, 11);
-            push_u64_le(&mut out, *lamports);
-            push_system_seed(&mut out, from_seed);
+            push_u32_le(out, 11);
+            push_u64_le(out, *lamports);
+            push_system_seed(out, from_seed);
             out.extend_from_slice(from_owner);
         }
         SystemIx::UpgradeNonceAccount => {
-            push_u32_le(&mut out, 12);
+            push_u32_le(out, 12);
         }
         SystemIx::CreateAccountAllowPrefund {
             lamports,
             space,
             owner,
         } => {
-            push_u32_le(&mut out, 13);
-            push_u64_le(&mut out, *lamports);
-            push_u64_le(&mut out, *space);
+            push_u32_le(out, 13);
+            push_u64_le(out, *lamports);
+            push_u64_le(out, *space);
             out.extend_from_slice(owner);
         }
     }
-    out
 }
 
 fn push_u32_le(out: &mut Vec<u8>, value: u32) {
@@ -5934,27 +7060,64 @@ fn push_system_seed(out: &mut Vec<u8>, seed: &str) {
     out.extend_from_slice(seed.as_bytes());
 }
 
+#[inline]
 fn ui_amount_number(amount: u64, decimals: u8) -> f64 {
-    (amount as f64) / 10f64.powi(i32::from(decimals))
+    const POW10: [f64; 20] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19,
+    ];
+    let scale = if let Some(&p) = POW10.get(usize::from(decimals)) {
+        p
+    } else {
+        10f64.powi(i32::from(decimals))
+    };
+    (amount as f64) / scale
 }
 
 const PUBKEY_QUOTED_STRIDE: usize = five8::BASE58_ENCODED_32_MAX_LEN + 3;
+// Epoch-0 staking-reward blocks can contain 500k+ unique stake pubkeys that are
+// each rendered once. Keep the open-addressed lookup and quoted-Base58 caches
+// bounded to normal blocks so huge reward blocks stay well inside Worker RAM.
+const MAX_CACHED_RESOLVER_PUBKEYS: usize = 16_384;
 
 struct Resolver<'a> {
     access: Option<&'a FullAccessData>,
     pubkey_hash: Vec<(u32, u32)>,
     pubkey_hash_mask: usize,
     pubkey_quoted_b58: Vec<u8>,
+    allow_quoted_cache: bool,
     log_buf: String,
-    log_spans: Vec<(u32, u32)>,
+}
+
+#[inline(always)]
+fn mix_pubkey_id(id: u32) -> usize {
+    let mut x = id ^ (id >> 16);
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x as usize
 }
 
 impl<'a> Resolver<'a> {
+    /// Zero-allocation resolver for single-transaction or small-batch rendering: skips building
+    /// the 32 KiB open-addressed hash table and 112 KiB quoted-Base58 cache, using binary search
+    /// directly on the sorted `access.pubkeys` slice (`~10 ns/lookup`, `0 B` heap).
+    fn new_lightweight(access: Option<&'a FullAccessData>) -> Self {
+        Self {
+            access,
+            pubkey_hash: Vec::new(),
+            pubkey_hash_mask: 0,
+            pubkey_quoted_b58: Vec::new(),
+            allow_quoted_cache: false,
+            log_buf: String::new(),
+        }
+    }
+
     fn new(_source: &'a WorkerSource, access: Option<&'a FullAccessData>) -> Self {
         let mut pubkey_hash = Vec::new();
         let mut pubkey_hash_mask = 0usize;
         if let Some(full) = access
             && full.pubkeys.len() > 16
+            && full.pubkeys.len() <= MAX_CACHED_RESOLVER_PUBKEYS
         {
             let cap = (full.pubkeys.len() * 2).next_power_of_two();
             pubkey_hash_mask = cap - 1;
@@ -5963,7 +7126,7 @@ impl<'a> Resolver<'a> {
                 if entry.id == u32::MAX {
                     continue;
                 }
-                let mut pos = (entry.id.wrapping_mul(0x9e37_79b1) as usize) & pubkey_hash_mask;
+                let mut pos = mix_pubkey_id(entry.id) & pubkey_hash_mask;
                 while pubkey_hash[pos].0 != u32::MAX {
                     pos = (pos + 1) & pubkey_hash_mask;
                 }
@@ -5975,16 +7138,23 @@ impl<'a> Resolver<'a> {
             pubkey_hash,
             pubkey_hash_mask,
             pubkey_quoted_b58: Vec::new(),
-            log_buf: String::with_capacity(512),
-            log_spans: Vec::with_capacity(16),
+            allow_quoted_cache: true,
+            log_buf: String::new(),
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    fn uses_quoted_cache(&self) -> bool {
+        self.allow_quoted_cache
+            && self
+                .access
+                .is_some_and(|access| access.pubkeys.len() <= MAX_CACHED_RESOLVER_PUBKEYS)
+    }
+
+    #[inline(always)]
     fn find_pubkey_slot(&self, id: u32) -> Option<usize> {
-        let pubkeys = &self.access?.pubkeys;
         if !self.pubkey_hash.is_empty() && id != u32::MAX {
-            let mut pos = (id.wrapping_mul(0x9e37_79b1) as usize) & self.pubkey_hash_mask;
+            let mut pos = mix_pubkey_id(id) & self.pubkey_hash_mask;
             loop {
                 let (cand_id, slot) = self.pubkey_hash[pos];
                 if cand_id == id {
@@ -5996,24 +7166,40 @@ impl<'a> Resolver<'a> {
                 pos = (pos + 1) & self.pubkey_hash_mask;
             }
         }
+        self.find_pubkey_slot_slow(id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_pubkey_slot_slow(&self, id: u32) -> Option<usize> {
+        let pubkeys = &self.access?.pubkeys;
         if let Ok(index) = pubkeys.binary_search_by_key(&id, |entry| entry.id) {
             return Some(index);
         }
         pubkeys.iter().position(|entry| entry.id == id)
     }
 
-    #[inline]
+    #[inline(always)]
     fn ensure_quoted_slot(&mut self, slot: usize) -> &[u8] {
+        let base = slot * PUBKEY_QUOTED_STRIDE;
+        if base < self.pubkey_quoted_b58.len() {
+            let len = self.pubkey_quoted_b58[base] as usize;
+            if len != 0 {
+                return &self.pubkey_quoted_b58[base + 1..base + 1 + len];
+            }
+        }
+        self.populate_quoted_slot(slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn populate_quoted_slot(&mut self, slot: usize) -> &[u8] {
         let pubkeys = &self.access.expect("checked access").pubkeys;
         if self.pubkey_quoted_b58.is_empty() {
             self.pubkey_quoted_b58
                 .resize(pubkeys.len() * PUBKEY_QUOTED_STRIDE, 0);
         }
         let base = slot * PUBKEY_QUOTED_STRIDE;
-        let len = self.pubkey_quoted_b58[base] as usize;
-        if len != 0 {
-            return &self.pubkey_quoted_b58[base + 1..base + 1 + len];
-        }
         let key_bytes = &pubkeys[slot].pubkey;
         let cell = &mut self.pubkey_quoted_b58[base..base + PUBKEY_QUOTED_STRIDE];
         cell[1] = b'"';
@@ -6028,7 +7214,7 @@ impl<'a> Resolver<'a> {
         &cell[1..1 + quoted_len]
     }
 
-    #[inline]
+    #[inline(always)]
     fn resolve_pubkey_id_quoted(&mut self, id: u32) -> std::result::Result<&[u8], String> {
         let Some(slot) = self.find_pubkey_slot(id) else {
             return Err(format!(
@@ -6039,31 +7225,71 @@ impl<'a> Resolver<'a> {
     }
 
     #[inline]
-    fn resolve_pubkey_str<'b>(
-        &mut self,
+    fn resolve_pubkey_quoted<'b>(
+        &'b mut self,
         key: CompactPubkey,
-        raw_buf: &'b mut [u8; five8::BASE58_ENCODED_32_MAX_LEN],
-    ) -> std::result::Result<&'b str, String> {
+        raw_buf: &'b mut [u8; five8::BASE58_ENCODED_32_MAX_LEN + 2],
+    ) -> std::result::Result<&'b [u8], String> {
         match key {
             CompactPubkey::Id(id) => {
-                let quoted = self.resolve_pubkey_id_quoted(id)?;
-                let inner = &quoted[1..quoted.len() - 1];
-                raw_buf[..inner.len()].copy_from_slice(inner);
-                Ok(std::str::from_utf8(&raw_buf[..inner.len()]).expect("ASCII Base58"))
+                if self.uses_quoted_cache() {
+                    self.resolve_pubkey_id_quoted(id)
+                } else {
+                    let bytes = self.access_pubkey(id).ok_or_else(|| {
+                        format!(
+                            "block access is missing pubkey id {id}; registry fallback is disabled"
+                        )
+                    })?;
+                    raw_buf[0] = b'"';
+                    let out: &mut [u8; five8::BASE58_ENCODED_32_MAX_LEN] = (&mut raw_buf
+                        [1..1 + five8::BASE58_ENCODED_32_MAX_LEN])
+                        .try_into()
+                        .expect("fixed b58 slice");
+                    let len = five8::encode_32(&bytes, out) as usize;
+                    raw_buf[1 + len] = b'"';
+                    Ok(&raw_buf[..len + 2])
+                }
             }
             CompactPubkey::Raw(bytes) => {
-                let len = five8::encode_32(&bytes, raw_buf) as usize;
-                Ok(std::str::from_utf8(&raw_buf[..len]).expect("ASCII Base58"))
+                raw_buf[0] = b'"';
+                let out: &mut [u8; five8::BASE58_ENCODED_32_MAX_LEN] = (&mut raw_buf
+                    [1..1 + five8::BASE58_ENCODED_32_MAX_LEN])
+                    .try_into()
+                    .expect("fixed b58 slice");
+                let len = five8::encode_32(&bytes, out) as usize;
+                raw_buf[1 + len] = b'"';
+                Ok(&raw_buf[..len + 2])
             }
         }
     }
 
-    async fn resolve_pubkey(&mut self, key: CompactPubkey) -> std::result::Result<String, String> {
-        let mut raw_buf = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
-        Ok(self.resolve_pubkey_str(key, &mut raw_buf)?.to_string())
+    #[inline]
+    fn resolve_log_pubkey_bytes<'b>(
+        &'b mut self,
+        key: CompactPubkey,
+        raw_buf: &'b mut [u8; five8::BASE58_ENCODED_32_MAX_LEN],
+    ) -> std::result::Result<&'b [u8], ()> {
+        match key {
+            CompactPubkey::Id(0) => Err(()),
+            CompactPubkey::Id(id) => {
+                if self.uses_quoted_cache() {
+                    let quoted = self.resolve_pubkey_id_quoted(id).map_err(|_| ())?;
+                    Ok(&quoted[1..quoted.len() - 1])
+                } else {
+                    let bytes = self.access_pubkey(id).ok_or(())?;
+                    let len = five8::encode_32(&bytes, raw_buf) as usize;
+                    Ok(&raw_buf[..len])
+                }
+            }
+            CompactPubkey::Raw(bytes) => {
+                let len = five8::encode_32(&bytes, raw_buf) as usize;
+                Ok(&raw_buf[..len])
+            }
+        }
     }
 
-    async fn resolve_pubkey_bytes(
+    #[inline]
+    fn resolve_pubkey_bytes(
         &mut self,
         key: CompactPubkey,
     ) -> std::result::Result<[u8; 32], String> {
@@ -6086,21 +7312,32 @@ impl<'a> Resolver<'a> {
         let slot = self.find_pubkey_slot(id)?;
         Some(self.access?.pubkeys[slot].pubkey)
     }
+}
 
-    async fn resolve_recent_blockhash_bytes(
+impl PubkeyResolver for Resolver<'_> {
+    #[inline]
+    fn resolve_pubkey(&self, id: u32) -> Option<[u8; 32]> {
+        if id == 0 {
+            return None;
+        }
+        self.access_pubkey(id)
+    }
+}
+
+impl<'a> Resolver<'a> {
+    #[inline]
+    fn resolve_recent_blockhash_bytes(
         &mut self,
         value: &OwnedCompactRecentBlockhash,
     ) -> std::result::Result<[u8; 32], String> {
         match value {
-            OwnedCompactRecentBlockhash::Id(id) => self.resolve_blockhash_id_bytes(*id).await,
+            OwnedCompactRecentBlockhash::Id(id) => self.resolve_blockhash_id_bytes(*id),
             OwnedCompactRecentBlockhash::Nonce(bytes) => Ok(*bytes),
         }
     }
 
-    async fn resolve_blockhash_id_bytes(
-        &mut self,
-        id: i32,
-    ) -> std::result::Result<[u8; 32], String> {
+    #[inline]
+    fn resolve_blockhash_id_bytes(&mut self, id: i32) -> std::result::Result<[u8; 32], String> {
         if let Some(bytes) = self.access_blockhash(id) {
             return Ok(bytes);
         }
@@ -6831,6 +8068,7 @@ impl WorkerSource {
                     let full_detail =
                         s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
                     self.record_elapsed("s3_other", started, 0, full_detail, Some(404));
+                    discard_response_body(&response);
                     return Ok(None);
                 }
                 if status == 416 {
@@ -6839,12 +8077,14 @@ impl WorkerSource {
                     let full_detail =
                         s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
                     self.record_elapsed("s3_other", started, 0, full_detail, Some(416));
+                    discard_response_body(&response);
                     return Ok(Some((0, Vec::new())));
                 }
                 if status != 206 {
                     let full_detail =
                         s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
                     self.record_elapsed("s3_other", started, 0, full_detail, Some(status));
+                    discard_response_body(&response);
                     return Err(format!(
                         "S3 GET {path} returned HTTP {status} for {range}; an exact partial response is required"
                     ));
@@ -7077,6 +8317,7 @@ impl WorkerSource {
         if status != 206 {
             let full_detail = s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
             self.record_elapsed(&profile_name, started, 0, full_detail, Some(status));
+            discard_response_body(&response);
             return Err(format!(
                 "S3 GET {path} returned HTTP {status} for {range}; an exact partial response is required"
             ));
@@ -7314,6 +8555,15 @@ fn optional_var(env: &worker::Env, name: &str) -> Option<String> {
 
 fn r2_binding_name(env: &worker::Env) -> String {
     optional_var(env, "BZ_R2_BUCKET_BINDING").unwrap_or_else(|| "BZ_ARCHIVE_BUCKET".to_string())
+}
+
+fn discard_response_body(response: &Response) {
+    #[cfg(target_arch = "wasm32")]
+    if let worker::ResponseBody::Stream(stream) = response.body() {
+        let _ = stream.cancel();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = response;
 }
 
 fn s3_range_header(offset: u64, len: usize) -> std::result::Result<String, String> {
@@ -7848,5 +9098,197 @@ pub mod bench_support {
                 sha256,
             },
         ))
+    }
+
+    pub fn render_lite_json_streamed(
+        hot_bytes: bytes::Bytes,
+        row: ArchiveV2HotBlockIndexRow,
+        access: ArchiveV2BlockAccessBlob,
+    ) -> std::result::Result<StreamRenderStats, String> {
+        let source = client::offline_source();
+        let decoded_len = hot_bytes.len();
+        let block = HotBlockData::decode_bytes(hot_bytes)?;
+        let full_access = FullAccessData::from(access);
+        let fetched = FetchedHotBlock {
+            epoch: row.slot / SLOTS_PER_EPOCH,
+            index_row: ArchiveV2GetBlockIndexRow {
+                block_offset: row.compressed_offset,
+                block_len: row.compressed_len,
+                access_offset: 0,
+                access_len: 0,
+            },
+            row,
+            decoded_len,
+            block,
+            access: Some(FetchedAccess::Full(full_access)),
+            message_schema: MessageSchema::Current,
+            metadata_schema: MetadataSchema::Current,
+        };
+        let (sender, mut receiver) = mpsc::channel(1);
+        let produce = async {
+            let mut writer = JsonByteWriter::channel(JSON_STREAM_CHUNK_BYTES, sender);
+            stream_json_rpc_success_prefix(&mut writer);
+            stream_get_block_lite_value_into(
+                &source,
+                &fetched,
+                GetBlockConfig {
+                    transaction_details: TransactionDetails::Full,
+                    rewards: true,
+                },
+                &mut writer,
+            )
+            .await?;
+            stream_json_rpc_success_suffix(&mut writer, &Value::from(1))?;
+            writer.flush_chunk_async().await?;
+            Ok::<usize, String>(writer.capacity())
+        };
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut hasher = Sha256::new();
+        let mut total_bytes = 0usize;
+        let mut chunk_count = 0usize;
+        let peak_chunk_capacity = {
+            let mut produce = std::pin::pin!(produce);
+            loop {
+                let poll = produce.as_mut().poll(&mut cx);
+                while let Ok(chunk) = receiver.try_recv() {
+                    let chunk = chunk.map_err(|e| e.to_string())?;
+                    total_bytes += chunk.len();
+                    chunk_count += 1;
+                    hasher.update(&chunk);
+                }
+                if let std::task::Poll::Ready(res) = poll {
+                    break res?;
+                }
+            }
+        };
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(&hasher.finalize());
+        Ok(StreamRenderStats {
+            total_bytes,
+            chunk_count,
+            peak_chunk_capacity,
+            sha256,
+        })
+    }
+
+    pub fn decode_block_access_full(
+        bytes: &[u8],
+        row: &ArchiveV2HotBlockIndexRow,
+    ) -> std::result::Result<usize, String> {
+        let source = client::offline_source();
+        let access = decode_block_access_bytes(&source, row, bytes, AccessFetchMode::Full)?;
+        let len = access
+            .as_ref()
+            .and_then(FetchedAccess::full)
+            .map(|a| a.pubkeys.len())
+            .unwrap_or(0);
+        std::hint::black_box(&access);
+        Ok(len)
+    }
+
+    pub fn decode_zstd_hot_block(
+        slot: u64,
+        compressed: &[u8],
+    ) -> std::result::Result<usize, String> {
+        let source = client::offline_source();
+        let raw = decode_zstd_block_bytes(&source, slot, compressed)?;
+        let len = raw.len();
+        std::hint::black_box(&raw);
+        Ok(len)
+    }
+
+    pub struct BenchFetchedBlock {
+        source: WorkerSource,
+        fetched: FetchedHotBlock,
+    }
+
+    pub fn prepare_fetched_block(
+        hot_bytes: bytes::Bytes,
+        row: ArchiveV2HotBlockIndexRow,
+        access: ArchiveV2BlockAccessBlob,
+    ) -> std::result::Result<BenchFetchedBlock, String> {
+        let source = client::offline_source();
+        let decoded_len = hot_bytes.len();
+        let block = HotBlockData::decode_bytes(hot_bytes)?;
+        let full_access = FullAccessData::from(access);
+        let fetched = FetchedHotBlock {
+            epoch: row.slot / SLOTS_PER_EPOCH,
+            index_row: ArchiveV2GetBlockIndexRow {
+                block_offset: row.compressed_offset,
+                block_len: row.compressed_len,
+                access_offset: 0,
+                access_len: 0,
+            },
+            row,
+            decoded_len,
+            block,
+            access: Some(FetchedAccess::Full(full_access)),
+            message_schema: MessageSchema::Current,
+            metadata_schema: MetadataSchema::Current,
+        };
+        Ok(BenchFetchedBlock { source, fetched })
+    }
+
+    pub fn render_single_tx_wincode(
+        block: &BenchFetchedBlock,
+        tx_index: u32,
+    ) -> std::result::Result<Vec<u8>, String> {
+        tx_render::render_single_tx_wincode_bytes(&block.source, &block.fetched, tx_index, Some(2))
+            .map_err(|e| e.message())?
+            .ok_or_else(|| "tx_index out of bounds".to_owned())
+    }
+
+    pub fn render_single_tx_json(
+        block: &BenchFetchedBlock,
+        tx_index: u32,
+        base64: bool,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let opts = tx_render::TxRenderOptions {
+            encoding: if base64 {
+                tx_render::TxEncoding::Base64
+            } else {
+                tx_render::TxEncoding::Json
+            },
+            max_supported_transaction_version: Some(2),
+        };
+        tx_render::render_single_tx_json_bytes(&block.source, &block.fetched, tx_index, opts)
+            .map_err(|e| e.message())?
+            .ok_or_else(|| "tx_index out of bounds".to_owned())
+    }
+
+    pub fn render_slot_txs_batch(
+        block: &BenchFetchedBlock,
+        tx_indices: &[u32],
+        base64: bool,
+    ) -> std::result::Result<usize, String> {
+        let opts = tx_render::TxRenderOptions {
+            encoding: if base64 {
+                tx_render::TxEncoding::Base64
+            } else {
+                tx_render::TxEncoding::Json
+            },
+            max_supported_transaction_version: Some(2),
+        };
+        let res =
+            tx_render::render_slot_txs_json_bytes(&block.source, &block.fetched, tx_indices, opts)
+                .map_err(|e| e.message())?;
+        Ok(res.iter().flatten().map(Vec::len).sum())
+    }
+
+    pub fn encode_tx_slot_bundle(
+        block: &BenchFetchedBlock,
+    ) -> std::result::Result<Vec<u8>, String> {
+        unified_rpc::encode_fetched_to_tx_slot_bundle(&block.fetched)
+    }
+
+    pub fn decode_tx_slot_bundle(
+        slot: u64,
+        bundle: bytes::Bytes,
+    ) -> std::result::Result<usize, String> {
+        let fetched = unified_rpc::decode_cached_block_bundle(slot, bundle)?;
+        let n = fetched.block.tx_rows.len();
+        std::hint::black_box(&fetched);
+        Ok(n)
     }
 }

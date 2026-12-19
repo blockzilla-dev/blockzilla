@@ -38,11 +38,15 @@ use blockzilla_primitives::{CompactPubkey, wincode_leb128_config};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Error, Result,
+    BlockhashResolver, Error, MAX_BLOCKHASH_REGISTRY_BYTES, MmapPubkeyRegistry,
+    PREVIOUS_BLOCKHASH_CURRENT_RECORD_LEN, PREVIOUS_BLOCKHASH_TAIL_CAPACITY,
+    PinnedLocalRangeSource, PreviousBlockhashTail, PreviousBlockhashTailSchema, Result,
+    VoteHashRegistry,
     descriptor::{
         ArchiveDescriptor, ArchiveIdentity, ArchiveSourceBinding, COMPACT_V2_OPTIONAL_OBJECTS,
         COMPACT_V2_REQUIRED_OBJECTS,
     },
+    detect_previous_blockhash_tail,
     manifest::{
         BLOCK_INDEX_FILE, BLOCKS_FILE, GENERATION_MANIFEST_FILE, GENESIS_BIN_FILE,
         GenerationManifest, META_FILE, OperatorTrustedLocalDescriptor, REGISTRY_FILE,
@@ -1334,6 +1338,10 @@ impl<S: RangeSource> ArchiveReader<S> {
         self.source_kind
     }
 
+    pub const fn tower_sync_canonical(&self) -> bool {
+        false
+    }
+
     /// Decode one complete transaction message with this generation's grammar.
     pub fn decode_message(
         &self,
@@ -1348,6 +1356,52 @@ impl<S: RangeSource> ArchiveReader<S> {
         bytes: &[u8],
     ) -> std::result::Result<CompactMetaV1, CompactV2MetadataSchemaError> {
         decode_compact_v2_metadata(self.metadata_schema, bytes)
+    }
+
+    /// Load and validate `blockhash_registry.bin` and optional predecessor tail for signed-message
+    /// resolution.
+    pub fn load_blockhash_resolver(&self) -> Result<BlockhashResolver> {
+        let current = self.source.read_all_bounded(
+            ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE,
+            MAX_BLOCKHASH_REGISTRY_BYTES,
+        )?;
+        let has_tail = self
+            .source
+            .size(ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE)?
+            .is_some();
+        let previous = if self.epoch() == 0 || !has_tail {
+            PreviousBlockhashTail {
+                schema: PreviousBlockhashTailSchema::CurrentHashAndSlot,
+                entries: Vec::new(),
+            }
+        } else {
+            let max_tail = PREVIOUS_BLOCKHASH_TAIL_CAPACITY * PREVIOUS_BLOCKHASH_CURRENT_RECORD_LEN;
+            let bytes = self
+                .source
+                .read_all_bounded(ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE, max_tail)?;
+            detect_previous_blockhash_tail(&bytes, self.epoch(), self.slots_per_epoch())
+                .map_err(|err| Error::InvalidManifest(format!("invalid blockhash tail: {err}")))?
+        };
+        BlockhashResolver::from_bytes(&current, previous)
+            .map_err(|err| Error::InvalidManifest(format!("invalid blockhash registry: {err}")))
+    }
+
+    /// Load and validate optional `vote_hash_registry.bin` for typed vote reconstruction.
+    pub fn load_vote_hash_registry(&self) -> Result<Option<VoteHashRegistry>> {
+        if self
+            .source
+            .size(ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let bytes = self.source.read_all_bounded(
+            ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE,
+            crate::MAX_VOTE_HASH_REGISTRY_BYTES,
+        )?;
+        let registry = VoteHashRegistry::from_bytes(&bytes)
+            .map_err(|err| Error::InvalidManifest(format!("invalid vote-hash registry: {err}")))?;
+        Ok(Some(registry))
     }
 
     /// Compile an include-any pubkey filter by scanning `registry.bin` once.
@@ -1724,7 +1778,7 @@ impl<S: RangeSource> ArchiveReader<S> {
         &self,
         range: Range<usize>,
         config: OrderedParallelBlockConfig,
-        mut make_worker_state: MakeWorkerState,
+        make_worker_state: MakeWorkerState,
         project: Project,
         mut consume_ordered: Consume,
     ) -> std::result::Result<OrderedParallelBlockStats, E>
@@ -1742,6 +1796,114 @@ impl<S: RangeSource> ArchiveReader<S> {
             + Sync,
         Consume: FnMut(usize, Output) -> std::result::Result<(), E>,
     {
+        self.process_borrowed_blocks_parallel_ordered_reusing(
+            range,
+            config,
+            make_worker_state,
+            || Ok(None::<Output>),
+            |worker, row_number, block, slot| {
+                *slot = Some(project(worker, row_number, block)?);
+                Ok(())
+            },
+            |row_number, slot| {
+                consume_ordered(
+                    row_number,
+                    slot.take()
+                        .expect("ordered parallel projection populated output"),
+                )
+            },
+        )
+    }
+
+    /// Like [`Self::process_borrowed_blocks_parallel_ordered`], but recycles a bounded pool of
+    /// `Output` buffers between the ordered coordinator and workers.
+    pub fn process_borrowed_blocks_parallel_ordered_reusing<
+        WorkerState,
+        Output,
+        E,
+        MakeWorkerState,
+        MakeOutput,
+        Project,
+        Consume,
+    >(
+        &self,
+        range: Range<usize>,
+        config: OrderedParallelBlockConfig,
+        make_worker_state: MakeWorkerState,
+        make_output: MakeOutput,
+        project: Project,
+        consume_ordered: Consume,
+    ) -> std::result::Result<OrderedParallelBlockStats, E>
+    where
+        WorkerState: Send,
+        Output: Send,
+        E: From<Error> + Send,
+        MakeWorkerState: FnMut(usize) -> std::result::Result<WorkerState, E>,
+        MakeOutput: FnMut() -> std::result::Result<Output, E>,
+        Project: for<'block> Fn(
+                &mut WorkerState,
+                usize,
+                BorrowedDecodedBlock<'block>,
+                &mut Output,
+            ) -> std::result::Result<(), E>
+            + Send
+            + Sync,
+        Consume: FnMut(usize, &mut Output) -> std::result::Result<(), E>,
+    {
+        self.process_borrowed_blocks_parallel_ordered_grouped_reusing(
+            range,
+            config,
+            1,
+            make_worker_state,
+            make_output,
+            project,
+            |_, _| Ok(()),
+            consume_ordered,
+        )
+    }
+
+    /// Process a contiguous range of blocks across bounded worker threads while allowing each
+    /// worker to project up to `group_blocks` consecutive blocks and run `flush_group` before
+    /// publishing all grouped outputs in ascending order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_borrowed_blocks_parallel_ordered_grouped_reusing<
+        WorkerState,
+        Output,
+        E,
+        MakeWorkerState,
+        MakeOutput,
+        Project,
+        FlushGroup,
+        Consume,
+    >(
+        &self,
+        range: Range<usize>,
+        config: OrderedParallelBlockConfig,
+        group_blocks: usize,
+        mut make_worker_state: MakeWorkerState,
+        mut make_output: MakeOutput,
+        project: Project,
+        flush_group: FlushGroup,
+        mut consume_ordered: Consume,
+    ) -> std::result::Result<OrderedParallelBlockStats, E>
+    where
+        WorkerState: Send,
+        Output: Send,
+        E: From<Error> + Send,
+        MakeWorkerState: FnMut(usize) -> std::result::Result<WorkerState, E>,
+        MakeOutput: FnMut() -> std::result::Result<Output, E>,
+        Project: for<'block> Fn(
+                &mut WorkerState,
+                usize,
+                BorrowedDecodedBlock<'block>,
+                &mut Output,
+            ) -> std::result::Result<(), E>
+            + Send
+            + Sync,
+        FlushGroup: Fn(&mut WorkerState, &mut [Output]) -> std::result::Result<(), E> + Send + Sync,
+        Consume: FnMut(usize, &mut Output) -> std::result::Result<(), E>,
+    {
+        let group_blocks = group_blocks.max(1);
         let row_count = self.index.rows.len();
         if range.start > range.end || range.end > row_count {
             return Err(E::from(Error::InvalidIndex(format!(
@@ -1778,12 +1940,6 @@ impl<S: RangeSource> ArchiveReader<S> {
                     "one compressed frame exceeds the network input byte budget".into(),
                 )));
             }
-            // Each request in flight owns one buffer of `capacity` bytes. The
-            // index rejects empty frames, so `capacity` is not zero here. A
-            // worker without a plan does not get a thread or a buffer.
-            // The producer kind follows the configured window, not the plan
-            // count, so a short range keeps the concurrent producer and its
-            // error behaviour.
             let window = remote.workers.min(remote.max_buffer_bytes / capacity);
             let count = window.min(plans.len());
             (count, count, capacity, window == 1)
@@ -1804,6 +1960,15 @@ impl<S: RangeSource> ArchiveReader<S> {
                 })
             })
             .collect::<std::result::Result<_, E>>()?;
+        let slot_count = (range.end - range.start).min(
+            2 * config
+                .max_blocks_per_batch
+                .min(group_blocks.max(4) * config.decode_workers),
+        );
+        let mut initial_outputs = Vec::with_capacity(slot_count);
+        for _ in 0..slot_count {
+            initial_outputs.push(make_output()?);
+        }
         let (free_sender, free_receiver) = sync_channel(buffer_count);
         for _ in 0..buffer_count {
             free_sender
@@ -1811,13 +1976,16 @@ impl<S: RangeSource> ArchiveReader<S> {
                 .expect("the new recycled-buffer channel has a receiver");
         }
         let (ready_sender, ready_receiver) = sync_channel(buffer_count);
-        let window = OrderedRollingWindow::<Output, E>::new(range.clone(), config, free_sender);
+        let window = OrderedRollingWindow::<Output, E>::new(
+            range.clone(),
+            config,
+            free_sender,
+            initial_outputs,
+        );
         let active_workers = AtomicUsize::new(0);
         let max_active_workers = AtomicUsize::new(0);
 
         thread::scope(|scope| {
-            // This also handles partial native-thread creation failure. It must
-            // run before Scope joins workers waiting for jobs or buffer tokens.
             let mut shutdown = OrderedRollingShutdown {
                 window: &window,
                 armed: true,
@@ -1826,6 +1994,7 @@ impl<S: RangeSource> ArchiveReader<S> {
             for (worker_number, mut worker) in workers.into_iter().enumerate() {
                 let window = &window;
                 let project = &project;
+                let flush_group = &flush_group;
                 let active_workers = &active_workers;
                 let max_active_workers = &max_active_workers;
                 worker_handles.push(
@@ -1836,46 +2005,85 @@ impl<S: RangeSource> ArchiveReader<S> {
                                 window,
                                 armed: true,
                             };
-                            while let Some(job) = window.next_job() {
+                            let mut pulled = Vec::with_capacity(group_blocks);
+                            let mut group_rows = Vec::with_capacity(group_blocks);
+                            let mut group_outputs = Vec::with_capacity(group_blocks);
+                            while window.next_job_group(group_blocks, &mut pulled) {
                                 worker.used = true;
                                 let active = active_workers.fetch_add(1, Ordering::AcqRel) + 1;
                                 max_active_workers.fetch_max(active, Ordering::Relaxed);
-                                let result = (|| {
-                                    let start = job
-                                        .row
-                                        .compressed_offset
-                                        .checked_sub(job.batch.plan.compressed_offset)
-                                        .and_then(|offset| usize::try_from(offset).ok())
-                                        .ok_or_else(|| {
-                                            E::from(Error::Overflow("parallel frame offset"))
-                                        })?;
-                                    let end = start
-                                        .checked_add(job.row.compressed_len as usize)
-                                        .ok_or_else(|| {
-                                            E::from(Error::Overflow("parallel frame end"))
-                                        })?;
-                                    let compressed = job.batch.bytes.get(start..end).ok_or_else(|| {
-                                    E::from(Error::InvalidIndex(format!(
-                                        "ordered block row {} is outside its compressed batch",
-                                        job.row_number,
-                                    )))
-                                })?;
-                                    worker.decode_and_project(
-                                        self,
-                                        job.row,
-                                        compressed,
-                                        job.row_number,
-                                        config.discard_rewards,
-                                        config.retained_decompressed_bytes_per_worker,
-                                        project,
-                                    )
-                                })();
+
+                                group_rows.clear();
+                                group_outputs.clear();
+                                let mut first_error: Option<E> = None;
+
+                                for (job, mut output) in pulled.drain(..) {
+                                    let row_number = job.row_number;
+                                    if first_error.is_none() {
+                                        let step_res = (|| {
+                                            let start = job
+                                                .row
+                                                .compressed_offset
+                                                .checked_sub(job.batch.plan.compressed_offset)
+                                                .and_then(|offset| usize::try_from(offset).ok())
+                                                .ok_or_else(|| {
+                                                    E::from(Error::Overflow(
+                                                        "parallel frame offset",
+                                                    ))
+                                                })?;
+                                            let end = start
+                                                .checked_add(job.row.compressed_len as usize)
+                                                .ok_or_else(|| {
+                                                    E::from(Error::Overflow("parallel frame end"))
+                                                })?;
+                                            let compressed =
+                                                job.batch.bytes.get(start..end).ok_or_else(
+                                                    || {
+                                                        E::from(Error::InvalidIndex(format!(
+                                                            "ordered block row {} is outside its compressed batch",
+                                                            job.row_number,
+                                                        )))
+                                                    },
+                                                )?;
+                                            worker.decode_and_project(
+                                                self,
+                                                job.row,
+                                                compressed,
+                                                job.row_number,
+                                                config.discard_rewards,
+                                                config.retained_decompressed_bytes_per_worker,
+                                                &mut output,
+                                                project,
+                                            )
+                                        })();
+                                        if let Err(err) = step_res {
+                                            first_error = Some(err);
+                                        }
+                                    }
+                                    drop(job);
+                                    group_rows.push(row_number);
+                                    group_outputs.push(output);
+                                }
+
+                                let group_result = match first_error {
+                                    Some(err) => Err(err),
+                                    None => {
+                                        let flush_started = Instant::now();
+                                        let res =
+                                            flush_group(&mut worker.caller, &mut group_outputs);
+                                        worker.projection_sum_time = worker
+                                            .projection_sum_time
+                                            .saturating_add(flush_started.elapsed());
+                                        res
+                                    }
+                                };
+
                                 active_workers.fetch_sub(1, Ordering::AcqRel);
-                                let row_number = job.row_number;
-                                // Results cannot borrow source bytes. Release the
-                                // batch before waiting for another worker job.
-                                drop(job);
-                                window.publish(row_number, result);
+                                window.publish_group(
+                                    &group_rows,
+                                    &mut group_outputs,
+                                    group_result,
+                                );
                             }
                             shutdown.armed = false;
                             worker
@@ -1904,8 +2112,6 @@ impl<S: RangeSource> ArchiveReader<S> {
                         window_ref,
                     );
                     window_ref.finish_dispatch();
-                    // Also wake a producer awaiting a free token after an
-                    // internal dispatch error. The ready receiver is now gone.
                     let _ = window_ref.free_sender.try_send(None);
                     shutdown.armed = false;
                     result
@@ -1940,8 +2146,6 @@ impl<S: RangeSource> ArchiveReader<S> {
                             input_workers,
                         )
                     };
-                    // Source errors close the ready stream. Already admitted
-                    // earlier rows still reach the ordered consumer.
                     shutdown.armed = false;
                     result
                 })
@@ -1952,16 +2156,14 @@ impl<S: RangeSource> ArchiveReader<S> {
                 })?;
 
             let mut consume_time = Duration::ZERO;
-            // Catch only to cancel and join on the caller's panic, then resume
-            // that same panic after every worker and retained output is gone.
             let delivery = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                while let Some((row_number, result)) = window.next_result() {
-                    let output = result?;
+                while let Some((row_number, mut output, result)) = window.next_result() {
+                    result?;
                     let started = Instant::now();
-                    let consumed = consume_ordered(row_number, output);
+                    let consumed = consume_ordered(row_number, &mut output);
                     consume_time = consume_time.saturating_add(started.elapsed());
                     consumed?;
-                    window.release(row_number);
+                    window.release(row_number, output);
                 }
                 Ok::<(), E>(())
             }));
@@ -1997,7 +2199,6 @@ impl<S: RangeSource> ArchiveReader<S> {
             shutdown.armed = false;
             match delivery {
                 Err(panic) => {
-                    // Drop retained caller-owned outputs before propagating.
                     window.discard_results();
                     std::panic::resume_unwind(panic);
                 }
@@ -2939,7 +3140,7 @@ struct OrderedRollingSlot<Output, E> {
     transactions: u64,
     declared_bytes: u64,
     job: Option<OrderedRollingJob>,
-    result: Option<std::result::Result<Output, E>>,
+    result: Option<(Output, std::result::Result<(), E>)>,
 }
 
 struct OrderedRollingJob {
@@ -2966,6 +3167,7 @@ impl Drop for OrderedSharedCompressedBatch {
 
 struct OrderedRollingState<Output, E> {
     slots: Vec<OrderedRollingSlot<Output, E>>,
+    free_outputs: Vec<Output>,
     next_admit: usize,
     next_start: usize,
     next_consume: usize,
@@ -2996,9 +3198,10 @@ impl<Output, E> OrderedRollingWindow<Output, E> {
         range: Range<usize>,
         config: OrderedParallelBlockConfig,
         free_sender: SyncSender<Option<Vec<u8>>>,
+        free_outputs: Vec<Output>,
     ) -> Self {
-        let slots = (range.end - range.start)
-            .min(2 * config.max_blocks_per_batch.min(4 * config.decode_workers));
+        let slots = free_outputs.len();
+        debug_assert!(slots > 0 || range.is_empty());
         Self {
             state: Mutex::new(OrderedRollingState {
                 slots: (0..slots)
@@ -3010,6 +3213,7 @@ impl<Output, E> OrderedRollingWindow<Output, E> {
                         result: None,
                     })
                     .collect(),
+                free_outputs,
                 next_admit: range.start,
                 next_start: range.start,
                 next_consume: range.start,
@@ -3095,23 +3299,36 @@ impl<Output, E> OrderedRollingWindow<Output, E> {
         true
     }
 
-    fn next_job(&self) -> Option<OrderedRollingJob> {
+    fn next_job_group(
+        &self,
+        group_blocks: usize,
+        out_group: &mut Vec<(OrderedRollingJob, Output)>,
+    ) -> bool {
+        out_group.clear();
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         loop {
             if self.cancelled.load(Ordering::Acquire) {
-                return None;
+                return false;
             }
             if state.next_start < state.next_admit {
-                let index = state.next_start % state.slots.len();
-                let job = state.slots[index]
-                    .job
-                    .take()
-                    .expect("admitted job remains in its reserved slot");
-                state.next_start += 1;
-                return Some(job);
+                let want = group_blocks.max(1);
+                while out_group.len() < want && state.next_start < state.next_admit {
+                    let index = state.next_start % state.slots.len();
+                    let job = state.slots[index]
+                        .job
+                        .take()
+                        .expect("admitted job remains in its reserved slot");
+                    let output = state
+                        .free_outputs
+                        .pop()
+                        .expect("admission credit guarantees a free recycled output buffer");
+                    state.next_start += 1;
+                    out_group.push((job, output));
+                }
+                return true;
             }
             if state.dispatcher_finished {
-                return None;
+                return false;
             }
             state = self
                 .jobs_ready
@@ -3120,33 +3337,47 @@ impl<Output, E> OrderedRollingWindow<Output, E> {
         }
     }
 
-    fn publish(&self, row_number: usize, result: std::result::Result<Output, E>) {
+    fn publish_group(
+        &self,
+        row_numbers: &[usize],
+        outputs: &mut Vec<Output>,
+        result: std::result::Result<(), E>,
+    ) {
+        debug_assert_eq!(row_numbers.len(), outputs.len());
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if self.cancelled.load(Ordering::Acquire) {
-            // Caller-owned output destructors must never run under this lock.
             drop(state);
+            outputs.clear();
             drop(result);
             return;
         }
-        let index = row_number % state.slots.len();
-        debug_assert_eq!(state.slots[index].sequence, Some(row_number));
-        debug_assert!(state.slots[index].result.is_none());
-        state.slots[index].result = Some(result);
+        let mut first_result = Some(result);
+        let mut notify_next = false;
+        let slots_len = state.slots.len();
+        for (&row_number, output) in row_numbers.iter().zip(outputs.drain(..)) {
+            let index = row_number % slots_len;
+            debug_assert_eq!(state.slots[index].sequence, Some(row_number));
+            debug_assert!(state.slots[index].result.is_none());
+            let slot_res = first_result.take().unwrap_or(Ok(()));
+            state.slots[index].result = Some((output, slot_res));
+            if row_number == state.next_consume {
+                notify_next = true;
+            }
+        }
         state.last_completion = Some(Instant::now());
-        let is_next = row_number == state.next_consume;
         drop(state);
-        if is_next {
+        if notify_next {
             self.results_ready.notify_one();
         }
     }
 
-    fn next_result(&self) -> Option<(usize, std::result::Result<Output, E>)> {
+    fn next_result(&self) -> Option<(usize, Output, std::result::Result<(), E>)> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         loop {
             if state.next_consume < state.next_admit {
                 let index = state.next_consume % state.slots.len();
-                if let Some(result) = state.slots[index].result.take() {
-                    return Some((state.next_consume, result));
+                if let Some((output, result)) = state.slots[index].result.take() {
+                    return Some((state.next_consume, output, result));
                 }
             }
             if self.cancelled.load(Ordering::Acquire)
@@ -3161,7 +3392,7 @@ impl<Output, E> OrderedRollingWindow<Output, E> {
         }
     }
 
-    fn release(&self, row_number: usize) {
+    fn release(&self, row_number: usize, output: Output) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         debug_assert_eq!(state.next_consume, row_number);
         let index = row_number % state.slots.len();
@@ -3170,6 +3401,7 @@ impl<Output, E> OrderedRollingWindow<Output, E> {
         debug_assert!(slot.job.is_none() && slot.result.is_none());
         slot.sequence = None;
         let (transactions, declared_bytes) = (slot.transactions, slot.declared_bytes);
+        state.free_outputs.push(output);
         state.in_flight_blocks -= 1;
         state.in_flight_transactions -= transactions;
         state.in_flight_declared_bytes -= declared_bytes;
@@ -3204,6 +3436,14 @@ impl<Output, E> OrderedRollingWindow<Output, E> {
     }
 
     fn discard_results(&self) {
+        let free = std::mem::take(
+            &mut self
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .free_outputs,
+        );
+        drop(free);
         let count = self
             .state
             .lock()
@@ -3319,8 +3559,9 @@ impl<T> OrderedParallelWorker<T> {
         row_number: usize,
         discard_rewards: bool,
         retained_decompressed_bytes: usize,
+        output: &mut Output,
         project: &Project,
-    ) -> std::result::Result<Output, E>
+    ) -> std::result::Result<(), E>
     where
         S: RangeSource,
         E: From<Error>,
@@ -3328,7 +3569,8 @@ impl<T> OrderedParallelWorker<T> {
             &mut T,
             usize,
             BorrowedDecodedBlock<'block>,
-        ) -> std::result::Result<Output, E>,
+            &mut Output,
+        ) -> std::result::Result<(), E>,
     {
         let result = (|| {
             if self.decompressor.is_none() {
@@ -3356,20 +3598,53 @@ impl<T> OrderedParallelWorker<T> {
                 .saturating_add(decode_started.elapsed());
             let block = block_result.map_err(E::from)?;
             let projection_started = Instant::now();
-            let projected = project(&mut self.caller, row_number, block);
+            let projected = project(&mut self.caller, row_number, block, output);
             self.projection_sum_time = self
                 .projection_sum_time
                 .saturating_add(projection_started.elapsed());
             projected
         })();
         if self.decompressed.capacity() > retained_decompressed_bytes {
-            self.decompressed = Vec::new();
+            self.decompressed.clear();
+            self.decompressed.shrink_to(retained_decompressed_bytes);
         } else {
             self.max_retained_decompressed_buffer_bytes = self
                 .max_retained_decompressed_buffer_bytes
                 .max(self.decompressed.capacity());
         }
         result
+    }
+}
+
+impl ArchiveReader<PinnedLocalRangeSource> {
+    /// Open and optionally pre-warm `registry.bin` using the source's pinned file descriptor
+    /// so memory mapping uses the exact verified inode without a pathname-replacement race.
+    pub fn open_mmap_pubkey_registry(
+        &self,
+        prewarm: bool,
+    ) -> Result<(MmapPubkeyRegistry, Duration)> {
+        self.open_mmap_pubkey_registry_staged(None, u64::MAX, prewarm)
+    }
+
+    /// Open `registry.bin` from the pinned descriptor, optionally staging files `>= stage_threshold_bytes`
+    /// sequentially onto `stage_dir` (e.g. NVMe) to prevent HDD random page-fault stalls.
+    pub fn open_mmap_pubkey_registry_staged(
+        &self,
+        stage_dir: Option<&std::path::Path>,
+        stage_threshold_bytes: u64,
+        prewarm: bool,
+    ) -> Result<(MmapPubkeyRegistry, Duration)> {
+        let file = self
+            .source
+            .pinned_file_clone(REGISTRY_FILE)?
+            .ok_or_else(|| Error::MissingLocalFile(REGISTRY_FILE.to_owned()))?;
+        MmapPubkeyRegistry::open_from_file_staged_with_prewarm(
+            file,
+            stage_dir,
+            stage_threshold_bytes,
+            self.registry_entries,
+            prewarm,
+        )
     }
 }
 

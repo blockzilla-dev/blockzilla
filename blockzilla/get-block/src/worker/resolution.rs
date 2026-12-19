@@ -1141,9 +1141,11 @@ pub(super) async fn pinned_origin_response(
         ArchiveBackend::S3(s3) => {
             let range = s3_range_header(offset, len)?;
             let (url, headers) = s3.signed_get(path, Some(&range))?;
-            headers
-                .set("If-Match", &identity.etag)
-                .map_err(|e| e.to_string())?;
+            if !identity.is_any_etag() {
+                headers
+                    .set("If-Match", &identity.etag)
+                    .map_err(|e| e.to_string())?;
+            }
             let request = request_with_headers(&url, headers).map_err(|e| e.to_string())?;
             let response = Fetch::Request(request)
                 .send()
@@ -1174,8 +1176,10 @@ pub(super) async fn pinned_origin_response(
                 ));
             }
             let headers = response.headers();
-            if headers.get("ETag").map_err(|e| e.to_string())?.as_deref()
-                != Some(identity.etag.as_str())
+            let etag_mismatch = !identity.is_any_etag()
+                && headers.get("ETag").map_err(|e| e.to_string())?.as_deref()
+                    != Some(identity.etag.as_str());
+            if etag_mismatch
                 || headers
                     .get("Content-Length")
                     .map_err(|e| e.to_string())?
@@ -1199,16 +1203,19 @@ pub(super) async fn pinned_origin_response(
             Ok(response)
         }
         ArchiveBackend::R2 { bucket, .. } => {
-            let object = bucket
-                .get(path)
-                .range(R2Range::OffsetWithLength {
-                    offset,
-                    length: len as u64,
-                })
-                .only_if(worker::Conditional {
+            let get = bucket.get(path).range(R2Range::OffsetWithLength {
+                offset,
+                length: len as u64,
+            });
+            let get = if identity.is_any_etag() {
+                get
+            } else {
+                get.only_if(worker::Conditional {
                     etag_matches: Some(identity.etag.trim_matches('"').to_string()),
                     ..Default::default()
                 })
+            };
+            let object = get
                 .execute()
                 .await
                 .map_err(|e| e.to_string())?
@@ -1224,7 +1231,9 @@ pub(super) async fn pinned_origin_response(
                 "r2_binding",
                 Some(206),
             );
-            if object.http_etag() != identity.etag || object.size() != identity.length {
+            if (!identity.is_any_etag() && object.http_etag() != identity.etag)
+                || object.size() != identity.length
+            {
                 return Err("pinned R2 ETag or object length differs".into());
             }
             Response::from_body(
@@ -1505,9 +1514,8 @@ pub(super) async fn index_response(
 }
 
 pub(super) fn query_locator(req: &Request) -> Option<String> {
-    req.url()
-        .ok()?
-        .query_pairs()
+    let raw_q = raw_request_query(req)?;
+    iter_query_pairs(&raw_q)
         .find(|(k, _)| k == "locator")
         .map(|(_, v)| v.into_owned())
 }
@@ -1585,8 +1593,7 @@ async fn handle_authenticated_index(
     let generation = archive_cache_generation(&env);
     let cache_key = if profile.is_none() {
         Some(format!(
-            "{}/__blockzilla-resolution-response/{generation}/{slot}",
-            req.url()?.origin().ascii_serialization()
+            "{CANONICAL_CACHE_ORIGIN}/__blockzilla-resolution-response/{generation}/{slot}"
         ))
     } else {
         None
@@ -1630,7 +1637,7 @@ async fn handle_authenticated_index(
     };
     if allow_index_and_auth_cache(profile.as_ref()) {
         source.cache = Some(ArchiveCache {
-            origin: req.url()?.origin().ascii_serialization(),
+            origin: CANONICAL_CACHE_ORIGIN.to_owned(),
             generation,
             context: ctx.clone(),
         });

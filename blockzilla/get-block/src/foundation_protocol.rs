@@ -39,8 +39,8 @@ impl PendingLocatorV1 {
     pub fn validate(&self, prefix: &str, generation: &str, slot: u64) -> Result<(), String> {
         self.validate_source_geometry(prefix, generation, slot)?;
         let row = &self.hot;
-        if row.compressed_len > 16 * 1024 * 1024
-            || row.uncompressed_len > 32 * 1024 * 1024
+        if row.compressed_len > 48 * 1024 * 1024
+            || row.uncompressed_len > 64 * 1024 * 1024
             || row.signature_count > 8 * 1024 * 1024 / 64
         {
             return Err("pending locator exceeds source or block bounds".into());

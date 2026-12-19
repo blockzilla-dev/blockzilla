@@ -370,8 +370,7 @@ impl Config {
             .as_ref()
             .ok_or("native source is disabled")?;
         let (_, plan) = self.plan(slot, read_mode(source))?;
-        let mut url = self.endpoint.clone();
-        url.set_path(&format!("/v1/finalized/{slot}"));
+        let url = format!("{}/v1/finalized/{slot}", self.endpoint_origin);
         let headers = Headers::new();
         for (name, value) in plan {
             headers
