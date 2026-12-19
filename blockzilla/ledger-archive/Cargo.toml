@@ -8,7 +8,7 @@ publish = false
 description = "Build Compact V2 hot archives from an Agave validator ledger"
 
 [[bin]]
-name = "hivezilla-ledger-archive"
+name = "ledger-archive"
 path = "src/main.rs"
 
 [features]
