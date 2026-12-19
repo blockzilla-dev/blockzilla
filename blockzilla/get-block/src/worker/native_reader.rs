@@ -10,7 +10,7 @@ const EXPIRY_SECONDS: u64 = 30;
 
 #[derive(Clone)]
 pub(super) struct Config {
-    endpoint: worker::Url,
+    endpoint_origin: String,
     secret: String,
 }
 
@@ -44,30 +44,18 @@ impl Config {
         secret: String,
         allow_test_loopback: bool,
     ) -> std::result::Result<Self, String> {
-        let mut endpoint =
-            worker::Url::parse(endpoint).map_err(|_| "native reader URL is invalid".to_string())?;
-        let test_loopback = cfg!(test)
-            && allow_test_loopback
-            && endpoint.scheme() == "http"
-            && matches!(
-                endpoint.host_str(),
-                Some("localhost" | "127.0.0.1" | "[::1]")
-            );
-        if (endpoint.scheme() != "https" && !test_loopback)
-            || endpoint.host_str().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-            || !matches!(endpoint.path(), "" | "/" | "/v1/range")
-        {
-            return Err("native reader URL must be a private HTTPS range endpoint".into());
-        }
+        let endpoint_origin =
+            parse_ascii_endpoint_origin(endpoint, &["", "/", "/v1/range"], allow_test_loopback)
+                .map_err(|()| {
+                    "native reader URL must be a private HTTPS range endpoint".to_string()
+                })?;
         if secret.len() < 32 || secret.len() > 1024 {
             return Err("native reader secret must contain 32 to 1024 UTF-8 bytes".into());
         }
-        endpoint.set_path("/v1/range");
-        Ok(Self { endpoint, secret })
+        Ok(Self {
+            endpoint_origin,
+            secret,
+        })
     }
 
     fn plan(
@@ -88,15 +76,14 @@ impl Config {
         let offset = offset.to_string();
         let length = len.to_string();
         let object_length = identity.length.to_string();
-        let mut url = self.endpoint.clone();
-        url.query_pairs_mut()
-            .append_pair("key", path)
-            .append_pair("offset", &offset)
-            .append_pair("length", &length)
-            .append_pair("object_length", &object_length)
-            .append_pair("etag", &identity.etag);
+        let mut url = format!("{}/v1/range", self.endpoint_origin);
+        append_query_param(&mut url, true, "key", path);
+        append_query_param(&mut url, false, "offset", &offset);
+        append_query_param(&mut url, false, "length", &length);
+        append_query_param(&mut url, false, "object_length", &object_length);
+        append_query_param(&mut url, false, "etag", &identity.etag);
         Ok(RequestPlan {
-            url: url.into(),
+            url,
             expires,
             signature,
         })

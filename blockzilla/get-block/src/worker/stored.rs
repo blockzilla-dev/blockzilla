@@ -26,15 +26,16 @@ const MIN_EDGE_CACHE_PAGE_BYTES: usize = 4 * 1024;
 const MAX_REGISTRY_FAMILY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REGISTRY_COALESCE_GAP_BYTES: usize = 32 * 1024;
 const MAX_REGISTRY_RANGE_BYTES: usize = 256 * 1024;
-const MAX_REGISTRY_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REGISTRY_REQUEST_BYTES: usize = 512 * 1024 * 1024;
 const REGISTRY_CONCURRENCY: usize = 24;
 const S3_MAX_REGISTRY_COALESCE_GAP_BYTES: usize = 512 * 1024;
-const S3_MAX_REGISTRY_RANGE_BYTES: usize = 2 * 1024 * 1024;
-const S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
-const S3_REGISTRY_CONCURRENCY: usize = 12;
-const MAX_REFERENCES: usize = 65_536;
-const MAX_COMPRESSED_BLOCK_BYTES: usize = 16 * 1024 * 1024;
-const MAX_UNCOMPRESSED_BLOCK_BYTES: usize = 32 * 1024 * 1024;
+const S3_MAX_REGISTRY_RANGE_BYTES: usize = 4 * 1024 * 1024;
+const S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+const S3_REGISTRY_CONCURRENCY: usize = 8;
+const MAX_REFERENCES: usize = 1_048_576;
+const MAX_RAW_REFERENCES: usize = 4 * 1024 * 1024;
+const MAX_COMPRESSED_BLOCK_BYTES: usize = 48 * 1024 * 1024;
+const MAX_UNCOMPRESSED_BLOCK_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
@@ -75,7 +76,7 @@ impl RegistryBudget {
             .get()
             .checked_add(bytes)
             .filter(|total| *total <= MAX_REGISTRY_REQUEST_BYTES)
-            .ok_or_else(|| "block registry reads exceed the 16 MiB request limit".to_string())?;
+            .ok_or_else(|| "block registry reads exceed the request byte limit".to_string())?;
         self.bytes.set(total);
         Ok(())
     }
@@ -157,7 +158,7 @@ async fn warm_registry_sizes(
         epoch,
         ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE,
     );
-    if mode == AccessFetchMode::Full && location.hot.tx_count > 0 {
+    if mode.is_full() && location.hot.tx_count > 0 {
         let pubkey_path = epoch_file(
             &source.archive_prefix,
             epoch,
@@ -178,6 +179,26 @@ pub(super) async fn fetch_block(
     source: &WorkerSource,
     slot: u64,
     access_mode: AccessFetchMode,
+) -> std::result::Result<Option<FetchedHotBlock>, String> {
+    fetch_block_inner(source, slot, access_mode, None).await
+}
+
+/// Surgical single-tx / small-batch R2 fetcher: decompresses the slot's hot block and resolves
+/// ONLY the pubkeys/blockhashes/vote-hashes referenced by `tx_indices` (typically 3–30 pubkeys
+/// in ~2–8 parallel R2 reads instead of ~370 reads / ~10 MB for the whole block).
+pub(super) async fn fetch_block_for_tx_indices(
+    source: &WorkerSource,
+    slot: u64,
+    tx_indices: &[u32],
+) -> std::result::Result<Option<FetchedHotBlock>, String> {
+    fetch_block_inner(source, slot, AccessFetchMode::FullNoRewards, Some(tx_indices)).await
+}
+
+async fn fetch_block_inner(
+    source: &WorkerSource,
+    slot: u64,
+    access_mode: AccessFetchMode,
+    only_tx_indices: Option<&[u32]>,
 ) -> std::result::Result<Option<FetchedHotBlock>, String> {
     let started = now_ms();
     let epoch = epoch_for_slot(slot);
@@ -202,6 +223,7 @@ pub(super) async fn fetch_block(
         access_mode,
         schemas,
         prefetched_signatures,
+        only_tx_indices,
     )
     .await?;
     source.record_elapsed(
@@ -256,6 +278,7 @@ pub(super) async fn fetch_bundle(
             AccessFetchMode::Full,
             schemas,
             prefetched_signatures,
+            None,
         )
         .await?
         else {
@@ -571,14 +594,16 @@ async fn find_index_row(
         } else if slot > last.slot {
             low = page_start + count;
         } else {
-            return Ok(rows
-                .binary_search_by_key(&slot, |row| row.slot)
-                .ok()
-                .map(|index| LocatedRow {
-                    hot: rows[index],
-                    blocks: header.rows,
-                    dense: None,
-                }));
+            let Some(index) = rows.binary_search_by_key(&slot, |row| row.slot).ok() else {
+                return Ok(None);
+            };
+            let hot = rows[index];
+            validate_row_bounds(&hot, header.blocks_bytes)?;
+            return Ok(Some(LocatedRow {
+                hot,
+                blocks: header.rows,
+                dense: None,
+            }));
         }
     }
     Ok(None)
@@ -699,7 +724,7 @@ fn parse_index_page(
         {
             return Err("hot-index row identity does not match its epoch and ordinal".to_string());
         }
-        validate_row_bounds(&row, blocks_bytes)?;
+        validate_index_row_integrity(&row, blocks_bytes)?;
         if let Some(previous) = rows.last() {
             if previous.slot >= row.slot
                 || previous
@@ -723,19 +748,16 @@ fn parse_index_page(
     Ok(rows)
 }
 
-fn validate_row_bounds(
+fn validate_index_row_integrity(
     row: &ArchiveV2HotBlockIndexRow,
     blocks_bytes: u64,
 ) -> std::result::Result<(), String> {
     if row.compressed_len == 0
-        || row.compressed_len as usize > MAX_COMPRESSED_BLOCK_BYTES
         || row.uncompressed_len == 0
-        || row.uncompressed_len as usize > MAX_UNCOMPRESSED_BLOCK_BYTES
         || row
             .compressed_offset
             .checked_add(u64::from(row.compressed_len))
             .is_none_or(|end| end > blocks_bytes)
-        || u64::from(row.signature_count) * SIGNATURE_BYTES > MAX_SIGNATURE_BYTES as u64
         || row
             .first_signature_ordinal
             .checked_add(u64::from(row.signature_count))
@@ -744,6 +766,20 @@ fn validate_row_bounds(
             .first_tx_ordinal
             .checked_add(u64::from(row.tx_count))
             .is_none()
+    {
+        return Err(format!("slot {} has invalid stored index bounds", row.slot));
+    }
+    Ok(())
+}
+
+fn validate_row_bounds(
+    row: &ArchiveV2HotBlockIndexRow,
+    blocks_bytes: u64,
+) -> std::result::Result<(), String> {
+    validate_index_row_integrity(row, blocks_bytes)?;
+    if row.compressed_len as usize > MAX_COMPRESSED_BLOCK_BYTES
+        || row.uncompressed_len as usize > MAX_UNCOMPRESSED_BLOCK_BYTES
+        || u64::from(row.signature_count) * SIGNATURE_BYTES > MAX_SIGNATURE_BYTES as u64
     {
         return Err(format!("slot {} exceeds stored block bounds", row.slot));
     }
@@ -768,24 +804,14 @@ pub(super) fn decode_block(
     compressed: &[u8],
 ) -> std::result::Result<(usize, HotBlockData), String> {
     let started = now_ms();
-    let mut decoder =
-        StreamingDecoder::new_with_max_window_size(compressed, MAX_UNCOMPRESSED_BLOCK_BYTES as u64)
-            .map_err(|error| format!("initialize zstd slot {slot}: {error}"))?;
-    let mut bytes = Vec::with_capacity(row.uncompressed_len as usize);
-    std::io::Read::by_ref(&mut decoder)
-        .take(u64::from(row.uncompressed_len) + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("decode zstd slot {slot}: {error}"))?;
-    if bytes.len() != row.uncompressed_len as usize {
-        return Err(format!(
-            "slot {slot} decoded length differs from its hot index"
-        ));
-    }
-    if !decoder.into_inner().is_empty() {
-        return Err(format!(
-            "slot {slot} compressed range contains bytes after its zstd frame"
-        ));
-    }
+    let bytes = decode_zstd_frame_reusable(
+        compressed,
+        MAX_UNCOMPRESSED_BLOCK_BYTES,
+        MAX_UNCOMPRESSED_BLOCK_BYTES,
+        Some(row.uncompressed_len as usize),
+        true,
+    )
+    .map_err(|error| format!("decode stored zstd slot {slot}: {error}"))?;
     let decoded_len = bytes.len();
     let block = HotBlockData::decode_bytes(bytes::Bytes::from(bytes))
         .map_err(|error| format!("decode stored hot block slot {slot}: {error}"))?;
@@ -880,6 +906,7 @@ async fn build_access(
     mode: AccessFetchMode,
     schemas: Schemas,
     signatures: Vec<u8>,
+    only_tx_indices: Option<&[u32]>,
 ) -> std::result::Result<Option<FetchedAccess>, String> {
     if mode == AccessFetchMode::None {
         return Ok(None);
@@ -908,30 +935,49 @@ async fn build_access(
     let mut pubkey_ids = Vec::new();
     let mut blockhash_ids = vec![blockhash_id, previous_id];
     let mut vote_ids = Vec::new();
-    if mode == AccessFetchMode::Full {
-        if let Some(rewards) = &block.header.rewards {
+    if mode.is_full() {
+        let include_rewards = mode.include_rewards();
+        if include_rewards
+            && let Some(rewards) = &block.header.rewards
+        {
             for reward in &rewards.decoded {
                 collect_access_pubkey_id(reward.pubkey, &mut pubkey_ids);
             }
         }
-        for tx in &block.tx_rows {
-            let message = decode_message(block, &tx, schemas.0)?;
-            collect_access_message_refs(&message, &mut pubkey_ids, &mut blockhash_ids);
-            collect_access_message_vote_hash_refs(&message, &mut vote_ids);
+        let scan_one_tx = |tx: &ArchiveV2HotTxRow,
+                           pubkey_ids: &mut Vec<u32>,
+                           blockhash_ids: &mut Vec<i32>,
+                           vote_ids: &mut Vec<u32>|
+         -> std::result::Result<(), String> {
+            let message = decode_message(block, tx, schemas.0)?;
+            collect_access_message_refs(&message, pubkey_ids, blockhash_ids);
+            collect_access_message_vote_hash_refs(&message, vote_ids);
             if tx.flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK != 0 {
                 return Err(format!(
                     "tx_index {} uses raw metadata fallback; complete JSON access is unavailable",
                     tx.tx_index
                 ));
             }
-            if let Some(meta) = decode_metadata(block, &tx, schemas.1)? {
-                collect_access_metadata_refs(&meta, &mut pubkey_ids);
+            if let Some(meta) = decode_metadata(block, tx, schemas.1)? {
+                collect_access_metadata_refs(&meta, pubkey_ids, include_rewards);
             }
-            if pubkey_ids.len() > MAX_REFERENCES * 16
-                || blockhash_ids.len() > MAX_REFERENCES * 16
-                || vote_ids.len() > MAX_REFERENCES * 16
+            if pubkey_ids.len() > MAX_RAW_REFERENCES
+                || blockhash_ids.len() > MAX_RAW_REFERENCES
+                || vote_ids.len() > MAX_RAW_REFERENCES
             {
                 return Err("block has too many registry references".to_string());
+            }
+            Ok(())
+        };
+        if let Some(indices) = only_tx_indices {
+            for &tx_idx in indices {
+                if let Some(tx) = block.tx_rows.get(tx_idx as usize) {
+                    scan_one_tx(&tx, &mut pubkey_ids, &mut blockhash_ids, &mut vote_ids)?;
+                }
+            }
+        } else {
+            for tx in &block.tx_rows {
+                scan_one_tx(&tx, &mut pubkey_ids, &mut blockhash_ids, &mut vote_ids)?;
             }
         }
     }
@@ -956,7 +1002,30 @@ async fn build_access(
     }
     let needs_tail = blockhash_ids.iter().any(|id| *id < 0)
         || (location.dense.is_none() && !genesis && blockhash_id == 0 && previous_id == 0);
+    // Pre-reserve the exact minimum required bytes for every concurrent family
+    // (plus the bounded predecessor tail) before launching `try_join3`. That
+    // guarantees optional page-rounding or S3 gap-coalescing in one family can
+    // never starve another family's mandatory read.
+    let positive_hash_count = blockhash_ids.iter().filter(|id| **id >= 0).count();
+    let reserved_tail_bytes = if needs_tail { 300 * 40 } else { 0 };
+    let mandatory_bytes = pubkey_ids
+        .len()
+        .checked_mul(32)
+        .and_then(|total| {
+            positive_hash_count
+                .checked_mul(32)
+                .and_then(|bytes| total.checked_add(bytes))
+        })
+        .and_then(|total| {
+            vote_ids
+                .len()
+                .checked_mul(65)
+                .and_then(|bytes| total.checked_add(bytes))
+        })
+        .and_then(|total| total.checked_add(reserved_tail_bytes))
+        .ok_or_else(|| "block registry byte count overflow".to_string())?;
     let budget = RegistryBudget::default();
+    budget.reserve(mandatory_bytes)?;
     let hashes_future = resolve_blockhashes(
         source,
         epoch,
@@ -1040,7 +1109,7 @@ async fn build_access(
             .get(&previous_id)
             .ok_or_else(|| "missing previous block hash".to_string())?
     };
-    if mode != AccessFetchMode::Full {
+    if !mode.is_full() {
         return Ok(Some(FetchedAccess::Lite(FetchedAccessLite {
             blockhash,
             previous_blockhash,
@@ -1424,8 +1493,14 @@ async fn read_records<const N: usize>(
         .len()
         .checked_mul(N)
         .ok_or_else(|| "registry family byte count overflow".to_string())?;
-    if min_family_bytes > MAX_REGISTRY_FAMILY_BYTES {
-        return Err("required registry records exceed the 4 MiB family limit".to_string());
+    let fast_r2 = source.is_r2_backed_path(path);
+    let budget_limit = if fast_r2 {
+        MAX_REGISTRY_REQUEST_BYTES
+    } else {
+        S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES
+    };
+    if min_family_bytes > budget_limit {
+        return Err("required registry records exceed the request byte limit".to_string());
     }
     let size = match known_size {
         Some(size) => size,
@@ -1438,7 +1513,6 @@ async fn read_records<const N: usize>(
         return Err(format!("registry {path} has an invalid record width"));
     }
     let total_records = size / N as u64;
-    let fast_r2 = source.is_r2_backed_path(path);
     let concurrency = if fast_r2 {
         REGISTRY_CONCURRENCY
     } else {
@@ -1446,16 +1520,25 @@ async fn read_records<const N: usize>(
     };
 
     // Check whether canonical >= 4 KiB Edge Cache pages apply when Edge Cache is active.
-    let edge_plan = if source.cache.is_some() {
+    // `min_family_bytes` was already pre-reserved by `build_access`; only the
+    // extra page-rounding overhead draws from optional slack. If slack is tight,
+    // fall through cleanly to the exact-ID DP planner instead of failing.
+    let edge_plan = if source.cache.is_some()
+        && min_family_bytes <= MAX_REGISTRY_FAMILY_BYTES
+        && ids.len() <= 16_384
+    {
         plan_adaptive_registry_pages_with_geometry::<N>(ids, total_records)
             .ok()
             .filter(|(_, _, page_bytes)| *page_bytes >= MIN_EDGE_CACHE_PAGE_BYTES)
+            .filter(|(_, planned_bytes, _)| {
+                let extra = planned_bytes.saturating_sub(min_family_bytes);
+                extra == 0 || budget.try_reserve_up_to(extra, budget_limit)
+            })
     } else {
         None
     };
 
-    if let Some((pages, planned_bytes, _)) = edge_plan {
-        budget.reserve(planned_bytes)?;
+    if let Some((pages, _, _)) = edge_plan {
         let mut out = Vec::with_capacity(ids.len());
         let mut missing = Vec::new();
         let cached = stream::iter(pages.into_iter().map(|page| async move {
@@ -1498,30 +1581,30 @@ async fn read_records<const N: usize>(
                 S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES,
             )
         };
-        let batches = stream::iter(ranges.into_iter().map(|range| async move {
-            let _permit = budget.acquire_with_limit(concurrency).await;
-            let bytes = source
-                .get_range(path, range.first * N as u64, range.count as usize * N)
-                .await?;
-            let mut records = Vec::new();
-            for page in range.pages {
-                let offset = (page.first - range.first) as usize * N;
-                let page_bytes = bytes
-                    .get(offset..offset + page.count as usize * N)
-                    .ok_or_else(|| "truncated coalesced registry range".to_string())?;
-                if let Some(key) =
-                    source.range_cache_key(path, page.first * N as u64, page.count as usize * N)
-                {
-                    source.cache_bytes(key, page_bytes);
+        let mut fetches = std::pin::pin!(
+            stream::iter(ranges.into_iter().map(|range| async move {
+                let _permit = budget.acquire_with_limit(concurrency).await;
+                let bytes = source
+                    .get_range(path, range.first * N as u64, range.count as usize * N)
+                    .await?;
+                let mut records = Vec::new();
+                for page in range.pages {
+                    let offset = (page.first - range.first) as usize * N;
+                    let page_bytes = bytes
+                        .get(offset..offset + page.count as usize * N)
+                        .ok_or_else(|| "truncated coalesced registry range".to_string())?;
+                    if let Some(key) =
+                        source.range_cache_key(path, page.first * N as u64, page.count as usize * N)
+                    {
+                        source.cache_bytes(key, page_bytes);
+                    }
+                    records.extend(extract_records::<N>(page_bytes, page.first, &page.ids)?);
                 }
-                records.extend(extract_records::<N>(page_bytes, page.first, &page.ids)?);
-            }
-            Ok::<_, String>(records)
-        }))
-        .buffer_unordered(concurrency)
-        .try_collect::<Vec<_>>()
-        .await?;
-        for batch in batches {
+                Ok::<_, String>(records)
+            }))
+            .buffer_unordered(concurrency)
+        );
+        while let Some(batch) = fetches.try_next().await? {
             out.extend(batch);
         }
         out.sort_unstable_by_key(|(id, _)| *id);
@@ -1531,25 +1614,22 @@ async fn read_records<const N: usize>(
     // Direct O(K) monotonic-deque DP range resolver over exact sorted IDs:
     // avoids inflating isolated IDs to page grids and splits dense runs at
     // their widest internal gap instead of leaving tiny orphan tail chunks.
-    let remaining_budget = if fast_r2 {
-        MAX_REGISTRY_REQUEST_BYTES.saturating_sub(budget.bytes.get())
-    } else {
-        S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES.saturating_sub(budget.bytes.get())
-    };
+    // `min_family_bytes` is already pre-reserved in `budget`, so `plan_ranges`
+    // can spend up to `min_family_bytes + remaining_slack` and is guaranteed
+    // to fit even when slack is zero (`alpha = 0`).
+    let remaining_slack = budget_limit.saturating_sub(budget.bytes.get());
     let mut plan_cfg = if fast_r2 {
         crate::range_resolver::RangePlanConfig::R2_RANGE
     } else {
         crate::range_resolver::RangePlanConfig::S3_HTTP_RANGE
     };
-    plan_cfg.max_total_bytes = plan_cfg.max_total_bytes.min(remaining_budget);
+    plan_cfg.max_total_bytes = plan_cfg
+        .max_total_bytes
+        .min(min_family_bytes.saturating_add(remaining_slack));
     let planned = crate::range_resolver::plan_ranges::<N>(ids, total_records, plan_cfg)?;
     let total_bytes = crate::range_resolver::total_planned_bytes::<N>(&planned)?;
-    let budget_limit = if fast_r2 {
-        MAX_REGISTRY_REQUEST_BYTES
-    } else {
-        S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES
-    };
-    if !budget.try_reserve_up_to(total_bytes, budget_limit) {
+    let extra_bytes = total_bytes.saturating_sub(min_family_bytes);
+    if extra_bytes > 0 && !budget.try_reserve_up_to(extra_bytes, budget_limit) {
         return Err("block registry reads exceed the request byte limit".to_string());
     }
 
@@ -1585,26 +1665,26 @@ async fn read_records<const N: usize>(
         }
     }
 
-    let batches = stream::iter(to_fetch.into_iter().map(|range| async move {
-        let _permit = budget.acquire_with_limit(concurrency).await;
-        let byte_offset = range
-            .byte_offset::<N>()
-            .ok_or_else(|| "registry range offset overflow".to_string())?;
-        let byte_len = range
-            .byte_len::<N>()
-            .ok_or_else(|| "registry range length overflow".to_string())?;
-        let bytes = source.get_range(path, byte_offset, byte_len).await?;
-        if byte_len <= 64 * 1024
-            && let Some(key) = source.range_cache_key(path, byte_offset, byte_len)
-        {
-            ARCHIVE_BYTES.with(|cache| cache.borrow_mut().insert(key, bytes.clone()));
-        }
-        extract_records::<N>(&bytes, range.first_record, &ids[range.id_range])
-    }))
-    .buffer_unordered(concurrency)
-    .try_collect::<Vec<_>>()
-    .await?;
-    for batch in batches {
+    let mut fetches = std::pin::pin!(
+        stream::iter(to_fetch.into_iter().map(|range| async move {
+            let _permit = budget.acquire_with_limit(concurrency).await;
+            let byte_offset = range
+                .byte_offset::<N>()
+                .ok_or_else(|| "registry range offset overflow".to_string())?;
+            let byte_len = range
+                .byte_len::<N>()
+                .ok_or_else(|| "registry range length overflow".to_string())?;
+            let bytes = source.get_range(path, byte_offset, byte_len).await?;
+            if byte_len <= 64 * 1024
+                && let Some(key) = source.range_cache_key(path, byte_offset, byte_len)
+            {
+                ARCHIVE_BYTES.with(|cache| cache.borrow_mut().insert(key, bytes.clone()));
+            }
+            extract_records::<N>(&bytes, range.first_record, &ids[range.id_range])
+        }))
+        .buffer_unordered(concurrency)
+    );
+    while let Some(batch) = fetches.try_next().await? {
         out.extend(batch);
     }
     out.sort_unstable_by_key(|(id, _)| *id);
@@ -1656,7 +1736,6 @@ async fn resolve_blockhashes(
         if size == 0 || size > 300 * 40 {
             return Err("previous-blockhash tail exceeds its 300-record bound".to_string());
         }
-        budget.reserve(size as usize)?;
         let _permit = budget.acquire().await;
         let bytes = source.get_cached_range(&path, 0, size as usize).await?;
         parse_tail(&bytes, epoch)
@@ -1827,7 +1906,11 @@ fn collect_access_vote_hash_ref(value: ArchiveV2VoteHashRef, vote_hash_block_ids
     }
 }
 
-fn collect_access_metadata_refs(metadata: &CompactMetaV1, pubkey_ids: &mut Vec<u32>) {
+fn collect_access_metadata_refs(
+    metadata: &CompactMetaV1,
+    pubkey_ids: &mut Vec<u32>,
+    include_rewards: bool,
+) {
     collect_access_pubkeys(
         metadata
             .loaded_writable_addresses
@@ -1851,8 +1934,10 @@ fn collect_access_metadata_refs(metadata: &CompactMetaV1, pubkey_ids: &mut Vec<u
             collect_access_pubkey_id(key, pubkey_ids);
         }
     }
-    for reward in &metadata.rewards {
-        collect_access_pubkey_id(reward.pubkey, pubkey_ids);
+    if include_rewards {
+        for reward in &metadata.rewards {
+            collect_access_pubkey_id(reward.pubkey, pubkey_ids);
+        }
     }
     if let Some(return_data) = &metadata.return_data {
         collect_access_pubkey_id(return_data.program_id, pubkey_ids);

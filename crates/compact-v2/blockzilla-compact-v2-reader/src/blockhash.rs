@@ -57,15 +57,13 @@ impl BlockhashResolver {
         &self.previous
     }
 
-    /// Resolve `>= 0` in the registry and `< 0` from the legacy previous tail,
-    /// where `-1` is the newest previous hash. In a boundary-prefixed
-    /// registry, ID 0 resolves to the epoch boundary hash.
-    pub fn resolve(&self, id: i32) -> Result<[u8; 32], BlockhashResolverError> {
+    /// Zero-copy borrow equivalent of [`Self::resolve`].
+    #[inline]
+    pub fn resolve_ref(&self, id: i32) -> Result<&[u8; 32], BlockhashResolverError> {
         if id >= 0 {
             return self
                 .current
                 .get(usize::try_from(id).expect("non-negative i32 fits usize"))
-                .copied()
                 .ok_or(BlockhashResolverError::CurrentBlockhashIdOutOfRange {
                     id,
                     records: self.current.len(),
@@ -84,11 +82,18 @@ impl BlockhashResolver {
         self.previous
             .entries
             .get(index)
-            .map(|entry| entry.hash)
+            .map(|entry| &entry.hash)
             .ok_or(BlockhashResolverError::PreviousBlockhashIdOutOfRange {
                 id,
                 records: self.previous.entries.len(),
             })
+    }
+
+    /// Resolve `>= 0` in the registry and `< 0` from the legacy previous tail,
+    /// where `-1` is the newest previous hash. In a boundary-prefixed
+    /// registry, ID 0 resolves to the epoch boundary hash.
+    pub fn resolve(&self, id: i32) -> Result<[u8; 32], BlockhashResolverError> {
+        self.resolve_ref(id).copied()
     }
 
     /// Resolve the unsigned header representation of the previous blockhash.

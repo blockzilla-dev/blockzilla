@@ -23,16 +23,104 @@ use blockzilla_get_block::{
     },
     slot_resolution::{LocatorV1, NamedSourceObject, SourceObjectIdentity, decode_checked, encode},
     worker::bench_support::{
-        decode_hot_block_zero_copy, plan_registry_ranges_32, plan_registry_ranges_32_s3,
+        decode_hot_block_zero_copy, decode_tx_slot_bundle, encode_tx_slot_bundle,
+        plan_registry_ranges_32, plan_registry_ranges_32_s3, prepare_fetched_block,
         render_base64_json_buffered, render_base64_json_streamed,
-        render_base64_json_streamed_after_collect,
+        render_base64_json_streamed_after_collect, render_single_tx_json, render_single_tx_wincode,
+        render_slot_txs_batch,
     },
 };
 use blockzilla_primitives::{CompactPubkey, wincode_leb128_config};
 use bytes::Bytes;
 use std::{
-    fs::File, hint::black_box, io::Write, os::unix::fs::FileExt, path::PathBuf, time::Instant,
+    alloc::{GlobalAlloc, Layout, System},
+    fs::File,
+    hint::black_box,
+    io::Write,
+    os::unix::fs::FileExt,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Instant,
 };
+use tx_locator_wire::{
+    COMMITMENT_FINALIZED, GetTransactionStatusResponseV1, MSG_STATUS_FOUND, MessageOccurrenceV1,
+    RECENT_BLOCKHASH_WINDOW, RecentBlockhashesV1, SingleTxBundleV1, TX_ERR_UNKNOWN, TxLocator,
+    WIRE_VERSION_V1,
+};
+
+struct CountingAlloc;
+
+static TRACKING: AtomicBool = AtomicBool::new(false);
+static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() && TRACKING.load(Ordering::Relaxed) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+            let live = LIVE_BYTES.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if TRACKING.load(Ordering::Relaxed) {
+            let _ = LIVE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(layout.size()))
+            });
+        }
+        unsafe { System.dealloc(ptr, layout) };
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        if !new_ptr.is_null() && TRACKING.load(Ordering::Relaxed) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+            let live = if new_size >= layout.size() {
+                LIVE_BYTES.fetch_add(new_size - layout.size(), Ordering::Relaxed)
+                    + (new_size - layout.size())
+            } else {
+                LIVE_BYTES
+                    .fetch_sub(layout.size() - new_size, Ordering::Relaxed)
+                    .saturating_sub(layout.size() - new_size)
+            };
+            PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
+        }
+        new_ptr
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+#[derive(Debug, Clone, Copy)]
+struct AllocStats {
+    allocs: usize,
+    total_bytes: usize,
+    peak_bytes: usize,
+}
+
+fn measure_allocs<T>(f: impl FnOnce() -> T) -> (T, AllocStats) {
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    ALLOC_BYTES.store(0, Ordering::SeqCst);
+    LIVE_BYTES.store(0, Ordering::SeqCst);
+    PEAK_BYTES.store(0, Ordering::SeqCst);
+    TRACKING.store(true, Ordering::SeqCst);
+    let out = f();
+    TRACKING.store(false, Ordering::SeqCst);
+    let stats = AllocStats {
+        allocs: ALLOC_COUNT.load(Ordering::SeqCst),
+        total_bytes: ALLOC_BYTES.load(Ordering::SeqCst),
+        peak_bytes: PEAK_BYTES.load(Ordering::SeqCst),
+    };
+    (out, stats)
+}
 
 const SLOT: u64 = 438_782_541;
 const PARENT_SLOT: u64 = 438_782_540;
@@ -924,7 +1012,367 @@ fn main() {
         v_med
     );
     println!(
-        "| **Total Foundation cold resolve (`collect` + `resolve` + `encode`)** | **{:.2} ms** | End-to-end native service CPU/local I/O |",
+        "| **Total Foundation cold resolve (`collect` + `resolve` + `encode`)** | **{:.2} ms** | End-to-end native service CPU/local I/O |\n",
         (c_zc + r_med + e_med) / 1000.0
+    );
+
+    // 5. Unified Archival RPC: Single-Tx `.bin`/JSON/Base64, Shared Slot Cache, `tx-status`, `recentBlockhash`, JSON-RPC Parse + Allocation Audit.
+    let prepared = prepare_fetched_block(
+        fixture.hot_bytes.clone(),
+        fixture.hot_row,
+        clone_access(&fixture.access),
+    )
+    .unwrap();
+    // Pick a rich V0 DeFi swap transaction (tx_idx = 3 is V0 with LUTs, ComputeBudget, token balances, inner ixs, logs).
+    let sample_tx_idx = 3u32;
+
+    let (bin_tx, bin_alloc) = measure_allocs(|| render_single_tx_wincode(&prepared, sample_tx_idx).unwrap());
+    let (json_tx, json_alloc) = measure_allocs(|| render_single_tx_json(&prepared, sample_tx_idx, false).unwrap());
+    let (b64_tx, b64_alloc) = measure_allocs(|| render_single_tx_json(&prepared, sample_tx_idx, true).unwrap());
+    let _ = SingleTxBundleV1::from_wincode_bytes(&bin_tx).unwrap();
+
+    let mut bin_samples = Vec::with_capacity(500);
+    let mut json_samples = Vec::with_capacity(500);
+    let mut b64_samples = Vec::with_capacity(500);
+    for _ in 0..500 {
+        let t0 = Instant::now();
+        black_box(render_single_tx_wincode(&prepared, sample_tx_idx).unwrap());
+        bin_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+
+        let t0 = Instant::now();
+        black_box(render_single_tx_json(&prepared, sample_tx_idx, false).unwrap());
+        json_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+
+        let t0 = Instant::now();
+        black_box(render_single_tx_json(&prepared, sample_tx_idx, true).unwrap());
+        b64_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+
+    // 100-tx same-slot batch render
+    let batch_100: Vec<u32> = (0..100).map(|i| (i * 15) as u32).collect();
+    let (batch_bytes, batch_alloc) = measure_allocs(|| render_slot_txs_batch(&prepared, &batch_100, false).unwrap());
+    let mut batch_samples = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let t0 = Instant::now();
+        black_box(render_slot_txs_batch(&prepared, &batch_100, false).unwrap());
+        batch_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+
+    // Shared tx-slot uncompressed zero-copy bundle encode/decode
+    let (slot_bundle, enc_bundle_alloc) = measure_allocs(|| encode_tx_slot_bundle(&prepared).unwrap());
+    let slot_bundle_bytes = Bytes::from(slot_bundle);
+    let (_, dec_bundle_alloc) = measure_allocs(|| decode_tx_slot_bundle(SLOT, slot_bundle_bytes.clone()).unwrap());
+    let mut dec_bundle_samples = Vec::with_capacity(200);
+    for _ in 0..200 {
+        let b = slot_bundle_bytes.clone();
+        let t0 = Instant::now();
+        black_box(decode_tx_slot_bundle(SLOT, b).unwrap());
+        dec_bundle_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+
+    // RecentBlockhashesV1 (300 entries, ~12 KiB) check_blockhash (active & expired) + GetTransactionStatusResponseV1 Wincode vs JSON
+    let ring_entries: Vec<(u64, [u8; 32])> = (0..RECENT_BLOCKHASH_WINDOW as u64)
+        .map(|i| (SLOT - 300 + i, det_bytes_32(99_000 + i)))
+        .collect();
+    let active_bh = ring_entries[290].1;
+    let expired_bh = det_bytes_32(1);
+    let ring = RecentBlockhashesV1::new(SLOT - 1, ring_entries);
+    let ring_wincode = ring.to_wincode_bytes().unwrap();
+
+    let mut ring_hit_ns = Vec::with_capacity(1000);
+    let mut ring_miss_ns = Vec::with_capacity(1000);
+    for _ in 0..1000 {
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            black_box(ring.check_blockhash(black_box(&active_bh)));
+        }
+        ring_hit_ns.push(t0.elapsed().as_secs_f64() * 1e9 / 100.0);
+
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            black_box(ring.check_blockhash(black_box(&expired_bh)));
+        }
+        ring_miss_ns.push(t0.elapsed().as_secs_f64() * 1e9 / 100.0);
+    }
+
+    let status_resp = GetTransactionStatusResponseV1 {
+        version: WIRE_VERSION_V1,
+        status: MSG_STATUS_FOUND,
+        context_slot: SLOT,
+        occurrences: vec![MessageOccurrenceV1 {
+            locator: TxLocator::try_new(SLOT, sample_tx_idx).unwrap().raw(),
+            commitment: COMMITMENT_FINALIZED,
+            err_flag: TX_ERR_UNKNOWN,
+            signature: Some(det_bytes_64(42)),
+        }],
+    };
+    let status_wincode = status_resp.to_wincode_bytes().unwrap();
+    let (_, status_dec_alloc) =
+        measure_allocs(|| GetTransactionStatusResponseV1::from_wincode_bytes(&status_wincode).unwrap());
+
+    // JSON-RPC POST parse comparison: untyped serde_json::Value vs lightweight typed struct
+    let rpc_sample = br#"{"jsonrpc":"2.0","id":1,"method":"getTransaction","params":["438782541.3",{"encoding":"json","maxSupportedTransactionVersion":2}]}"#;
+    #[derive(serde::Deserialize)]
+    struct TypedRpcReq<'a> {
+        #[serde(borrow)]
+        method: &'a str,
+        #[serde(default)]
+        id: Option<&'a serde_json::value::RawValue>,
+        #[serde(default)]
+        params: Option<&'a serde_json::value::RawValue>,
+    }
+    let (_, val_parse_alloc) = measure_allocs(|| {
+        let v: serde_json::Value = serde_json::from_slice(rpc_sample).unwrap();
+        black_box(v)
+    });
+    let (_, typed_parse_alloc) = measure_allocs(|| {
+        let r: TypedRpcReq<'_> = serde_json::from_slice(rpc_sample).unwrap();
+        black_box((r.method, r.id.map(|v| v.get()), r.params.map(|v| v.get())))
+    });
+    let mut val_parse_samples = Vec::with_capacity(1000);
+    let mut typed_parse_samples = Vec::with_capacity(1000);
+    for _ in 0..1000 {
+        let t0 = Instant::now();
+        let v: serde_json::Value = serde_json::from_slice(black_box(rpc_sample)).unwrap();
+        black_box(v);
+        val_parse_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+
+        let t0 = Instant::now();
+        let r: TypedRpcReq<'_> = serde_json::from_slice(black_box(rpc_sample)).unwrap();
+        black_box(r.method);
+        typed_parse_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+
+    println!("## 5. Unified Archival RPC Hot Paths & Heap Allocation Audit (V0 DeFi tx_index={sample_tx_idx})");
+    println!("| Operation | Payload Size | Median Time | Heap Allocs | Total Alloc Bytes | Peak Live Bytes |");
+    println!("|---|---:|---:|---:|---:|---:|");
+    println!(
+        "| `SingleTxBundleV1` (`.bin` first-class Wincode) | **{} B** | **{:.2} µs** | {} | {} B | {} B |",
+        bin_tx.len(),
+        median_us(bin_samples),
+        bin_alloc.allocs,
+        bin_alloc.total_bytes,
+        bin_alloc.peak_bytes,
+    );
+    println!(
+        "| `tx_render` JSON (`?encoding=json`) | {} B | {:.2} µs | {} | {} B | {} B |",
+        json_tx.len(),
+        median_us(json_samples),
+        json_alloc.allocs,
+        json_alloc.total_bytes,
+        json_alloc.peak_bytes,
+    );
+    println!(
+        "| `tx_render` Base64 (`?encoding=base64`) | {} B | {:.2} µs | {} | {} B | {} B |",
+        b64_tx.len(),
+        median_us(b64_samples),
+        b64_alloc.allocs,
+        b64_alloc.total_bytes,
+        b64_alloc.peak_bytes,
+    );
+    println!(
+        "| `tx_render` 100-tx same-slot batch (JSON) | {:.1} KiB | **{:.2} µs** | {} | {:.1} KiB | {:.1} KiB |",
+        batch_bytes as f64 / 1024.0,
+        median_us(batch_samples),
+        batch_alloc.allocs,
+        batch_alloc.total_bytes as f64 / 1024.0,
+        batch_alloc.peak_bytes as f64 / 1024.0,
+    );
+    println!(
+        "| `tx-slot-v1` uncompressed bundle encode (cold fill) | {:.1} KiB | — | {} | {:.1} KiB | {:.1} KiB |",
+        slot_bundle_bytes.len() as f64 / 1024.0,
+        enc_bundle_alloc.allocs,
+        enc_bundle_alloc.total_bytes as f64 / 1024.0,
+        enc_bundle_alloc.peak_bytes as f64 / 1024.0,
+    );
+    println!(
+        "| `tx-slot-v1` uncompressed bundle decode (warm hit) | {:.1} KiB | **{:.2} µs** | {} | {:.1} KiB | {:.1} KiB |",
+        slot_bundle_bytes.len() as f64 / 1024.0,
+        median_us(dec_bundle_samples),
+        dec_bundle_alloc.allocs,
+        dec_bundle_alloc.total_bytes as f64 / 1024.0,
+        dec_bundle_alloc.peak_bytes as f64 / 1024.0,
+    );
+    println!(
+        "| `RecentBlockhashesV1` (300 blocks) active HIT | {} B | **{:.1} ns** | 0 | 0 B | 0 B |",
+        ring_wincode.len(),
+        median_us(ring_hit_ns),
+    );
+    println!(
+        "| `RecentBlockhashesV1` (300 blocks) expired MISS | {} B | **{:.1} ns** | 0 | 0 B | 0 B |",
+        ring_wincode.len(),
+        median_us(ring_miss_ns),
+    );
+    println!(
+        "| `GetTransactionStatusResponseV1` Wincode decode | {} B | — | {} | {} B | {} B |",
+        status_wincode.len(),
+        status_dec_alloc.allocs,
+        status_dec_alloc.total_bytes,
+        status_dec_alloc.peak_bytes,
+    );
+    println!(
+        "| JSON-RPC `POST /` parse: `serde_json::Value` (current) | {} B | {:.2} µs | {} | {} B | {} B |",
+        rpc_sample.len(),
+        median_us(val_parse_samples),
+        val_parse_alloc.allocs,
+        val_parse_alloc.total_bytes,
+        val_parse_alloc.peak_bytes,
+    );
+    println!(
+        "| JSON-RPC `POST /` parse: zero-copy `TypedRpcReq<&RawValue>` | {} B | **{:.2} µs** | **{}** | **{} B** | **{} B** |\n",
+        rpc_sample.len(),
+        median_us(typed_parse_samples),
+        typed_parse_alloc.allocs,
+        typed_parse_alloc.total_bytes,
+        typed_parse_alloc.peak_bytes,
+    );
+
+    // 6. Dependency Microbenchmarks: ruzstd vs libzstd, ed25519-dalek verify_strict, five8, base64.
+    let mut zstd_enc = zstd::bulk::Compressor::new(3).unwrap();
+    zstd_enc.include_checksum(true).unwrap();
+    let compressed_hot_cksum = zstd_enc.compress(&fixture.hot_bytes).unwrap();
+    let mut zstd_enc_no_cksum = zstd::bulk::Compressor::new(3).unwrap();
+    zstd_enc_no_cksum.include_checksum(false).unwrap();
+    let compressed_hot_plain = zstd_enc_no_cksum.compress(&fixture.hot_bytes).unwrap();
+
+    let mut frame_dec = ruzstd::decoding::FrameDecoder::new();
+    let mut ruzstd_out = Vec::with_capacity(fixture.hot_bytes.len());
+    // Warm up reusable ringbuffer once.
+    {
+        use std::io::Read;
+        let mut dec = ruzstd::decoding::StreamingDecoder::new_with_decoder(
+            compressed_hot_cksum.as_slice(),
+            &mut frame_dec,
+        )
+        .unwrap();
+        ruzstd_out.clear();
+        dec.read_to_end(&mut ruzstd_out).unwrap();
+        assert_eq!(ruzstd_out.as_slice(), fixture.hot_bytes.as_ref());
+    }
+    let mut ruzstd_cksum_samples = Vec::with_capacity(40);
+    let mut ruzstd_plain_samples = Vec::with_capacity(40);
+    let mut libzstd_samples = Vec::with_capacity(40);
+    for _ in 0..40 {
+        use std::io::Read;
+        let t0 = Instant::now();
+        let mut dec = ruzstd::decoding::StreamingDecoder::new_with_decoder(
+            black_box(compressed_hot_cksum.as_slice()),
+            &mut frame_dec,
+        )
+        .unwrap();
+        ruzstd_out.clear();
+        dec.read_to_end(&mut ruzstd_out).unwrap();
+        black_box(ruzstd_out.len());
+        ruzstd_cksum_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+
+        let t0 = Instant::now();
+        let mut dec = ruzstd::decoding::StreamingDecoder::new_with_decoder(
+            black_box(compressed_hot_plain.as_slice()),
+            &mut frame_dec,
+        )
+        .unwrap();
+        ruzstd_out.clear();
+        dec.read_to_end(&mut ruzstd_out).unwrap();
+        black_box(ruzstd_out.len());
+        ruzstd_plain_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+
+        let t0 = Instant::now();
+        let dec = zstd::bulk::decompress(
+            black_box(&compressed_hot_cksum),
+            fixture.hot_bytes.len() + 64,
+        )
+        .unwrap();
+        black_box(dec.len());
+        libzstd_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+
+    // RFC 8032 Section 7.1 Test Vector 3.
+    let ed_pk_bytes: [u8; 32] = [
+        0xfc, 0x51, 0xcd, 0x8e, 0x62, 0x18, 0xa1, 0xa3, 0x8d, 0xa4, 0x7e, 0xd0, 0x02, 0x30, 0xf0,
+        0x58, 0x08, 0x16, 0xed, 0x13, 0xba, 0x33, 0x03, 0xac, 0x5d, 0xeb, 0x91, 0x15, 0x48, 0x90,
+        0x80, 0x25,
+    ];
+    let ed_sig_bytes: [u8; 64] = [
+        0x62, 0x91, 0xd6, 0x57, 0xde, 0xec, 0x24, 0x02, 0x48, 0x27, 0xe6, 0x9c, 0x3a, 0xbe, 0x01,
+        0xa3, 0x0c, 0xe5, 0x48, 0xa2, 0x84, 0x74, 0x3a, 0x44, 0x5e, 0x36, 0x80, 0xd7, 0xdb, 0x5a,
+        0xc3, 0xac, 0x18, 0xff, 0x9b, 0x53, 0x8d, 0x16, 0xf2, 0x90, 0xae, 0x67, 0xf7, 0x60, 0x98,
+        0x4d, 0xc6, 0x59, 0x4a, 0x7c, 0x15, 0xe9, 0x71, 0x6e, 0xd2, 0x8d, 0xc0, 0x27, 0xbe, 0xce,
+        0xea, 0x1e, 0xc4, 0x0a,
+    ];
+    let ed_msg = [0xafu8, 0x82u8];
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&ed_pk_bytes).unwrap();
+    let ed_sig = ed25519_dalek::Signature::from_bytes(&ed_sig_bytes);
+    vk.verify_strict(&ed_msg, &ed_sig).unwrap();
+    let mut ed_samples = Vec::with_capacity(200);
+    for _ in 0..200 {
+        let t0 = Instant::now();
+        let vk = ed25519_dalek::VerifyingKey::from_bytes(black_box(&ed_pk_bytes)).unwrap();
+        let sig = ed25519_dalek::Signature::from_bytes(black_box(&ed_sig_bytes));
+        vk.verify_strict(black_box(&ed_msg), &sig).unwrap();
+        ed_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+
+    let mut b64_crate_samples = Vec::with_capacity(200);
+    let b64_input = &fixture.hot_bytes[..64 * 1024];
+    let mut b64_buf = String::with_capacity(b64_input.len() * 4 / 3 + 4);
+    for _ in 0..200 {
+        use base64::Engine;
+        let t0 = Instant::now();
+        b64_buf.clear();
+        base64::engine::general_purpose::STANDARD.encode_string(black_box(b64_input), &mut b64_buf);
+        black_box(b64_buf.len());
+        b64_crate_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+
+    let mut five8_samples = Vec::with_capacity(1000);
+    let mut five8_buf = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+    for _ in 0..1000 {
+        let t0 = Instant::now();
+        let n = five8::encode_32(black_box(&ed_pk_bytes), &mut five8_buf);
+        black_box(n);
+        five8_samples.push(t0.elapsed().as_secs_f64() * 1e9);
+    }
+
+    let ruzstd_cksum_us = median_us(ruzstd_cksum_samples);
+    let ruzstd_plain_us = median_us(ruzstd_plain_samples);
+    let libzstd_us = median_us(libzstd_samples);
+    let hot_mib = fixture.hot_bytes.len() as f64 / (1024.0 * 1024.0);
+    println!("## 6. Dependency Microbenchmarks");
+    println!("| Crate / Operation | Input Size | Median | Throughput |");
+    println!("|---|---:|---:|---:|");
+    println!(
+        "| `ruzstd` reusable `FrameDecoder` (checksummed frame) | {:.1} KiB -> {:.1} KiB | **{:.1} µs** | **{:.1} MiB/s** |",
+        compressed_hot_cksum.len() as f64 / 1024.0,
+        fixture.hot_bytes.len() as f64 / 1024.0,
+        ruzstd_cksum_us,
+        hot_mib / (ruzstd_cksum_us / 1e6),
+    );
+    println!(
+        "| `ruzstd` reusable `FrameDecoder` (no-checksum frame) | {:.1} KiB -> {:.1} KiB | **{:.1} µs** | **{:.1} MiB/s** |",
+        compressed_hot_plain.len() as f64 / 1024.0,
+        fixture.hot_bytes.len() as f64 / 1024.0,
+        ruzstd_plain_us,
+        hot_mib / (ruzstd_plain_us / 1e6),
+    );
+    println!(
+        "| `zstd` (native C libzstd reference) | {:.1} KiB -> {:.1} KiB | {:.1} µs | {:.1} MiB/s |",
+        compressed_hot_cksum.len() as f64 / 1024.0,
+        fixture.hot_bytes.len() as f64 / 1024.0,
+        libzstd_us,
+        hot_mib / (libzstd_us / 1e6),
+    );
+    println!(
+        "| `ed25519-dalek` `verify_strict` (RFC 8032 TV3) | 32 B pk + 64 B sig | **{:.2} µs** | — |",
+        median_us(ed_samples),
+    );
+    let b64_crate_us = median_us(b64_crate_samples);
+    println!(
+        "| `base64` crate `STANDARD.encode_string` | 64.0 KiB | {:.2} µs | {:.1} MiB/s |",
+        b64_crate_us,
+        (64.0 / 1024.0) / (b64_crate_us / 1e6),
+    );
+    println!(
+        "| `five8::encode_32` | 32 B pubkey | **{:.1} ns** | — |\n",
+        median_us(five8_samples),
     );
 }

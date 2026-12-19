@@ -12,8 +12,8 @@ pub const SLOT_INDEX_ROW_LEN: usize = 128;
 pub const SLOT_INDEX_MAGIC: &[u8; 8] = b"BZSLOF1!";
 pub const SLOT_INDEX_VERSION: u16 = 1;
 pub const MAX_SLOT_COUNT: u64 = 432_000;
-pub const MAX_BLOCK_BYTES: u64 = 32 * 1024 * 1024;
-pub const MAX_COMPRESSED_BLOCK_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_COMPRESSED_BLOCK_BYTES: u64 = 48 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotIndexHeader {

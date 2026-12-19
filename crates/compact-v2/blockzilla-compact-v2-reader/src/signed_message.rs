@@ -14,6 +14,7 @@ use blockzilla_archive_v2::{
     ArchiveV2VoteTowerSync,
 };
 use blockzilla_compact::CompactMessageHeader;
+#[cfg(not(target_arch = "wasm32"))]
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use thiserror::Error;
 
@@ -391,6 +392,7 @@ pub fn serialize_signed_message_into(
 ///
 /// Signer public key `i` must match signature `i`. The function rejects empty
 /// and unequal lists, and it reports the first signature that does not verify.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn verify_ed25519_signatures(
     signed_message: &[u8],
     signer_pubkeys: &[[u8; 32]],
@@ -408,6 +410,7 @@ pub fn verify_ed25519_signatures(
     verify_ed25519_signatures_from(signed_message, signer_pubkeys, signatures, 0)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn verify_ed25519_signature(signer: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool {
     let Ok(verifying_key) = VerifyingKey::from_bytes(signer) else {
         return false;
@@ -416,6 +419,7 @@ fn verify_ed25519_signature(signer: &[u8; 32], signature: &[u8; 64], message: &[
     verifying_key.verify_strict(message, &signature).is_ok()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn verify_ed25519_signatures_from(
     signed_message: &[u8],
     signer_pubkeys: &[[u8; 32]],
@@ -441,6 +445,7 @@ fn verify_ed25519_signatures_from(
 /// enough to prove the exact signed bytes. After it selects one unique byte
 /// form, the remaining signers are checked against those same bytes. Missing,
 /// extra, invalid, absent, and non-unique proofs are errors.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn select_signed_message_candidate_ed25519(
     message: &SignedMessageCandidates<'_>,
     max_combinations: usize,

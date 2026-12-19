@@ -27,3 +27,6 @@ bridge is an independent API in the Agave fork.
 
 Use `wrangler.example.toml` as the starting point for a Worker deployment. Set
 your own account, storage and endpoint values in a separate deployment config.
+See [`BUILD_PERFORMANCE.md`](BUILD_PERFORMANCE.md) for the exact release build
+flags (`+simd128`, LTO, feature gating), R2 Smart Placement settings, and
+staged parity-checked rollout workflow.

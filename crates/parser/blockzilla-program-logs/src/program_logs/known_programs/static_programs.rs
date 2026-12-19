@@ -40,20 +40,27 @@ impl StaticProgramLog {
         }
     }
 
-    pub fn as_str(&self) -> String {
+    #[inline]
+    pub fn write_to(&self, out: &mut String) {
+        use core::fmt::Write as _;
         match self {
-            Self::SolanaMevBotCom => "SolanaMevBot.com",
-            Self::NoProfitableArbitrageFound => "No profitable arbitrage found",
+            Self::SolanaMevBotCom => out.push_str("SolanaMevBot.com"),
+            Self::NoProfitableArbitrageFound => out.push_str("No profitable arbitrage found"),
             Self::NoProfitableArbitrageOpportunityFound => {
-                "No profitable arbitrage opportunity found"
+                out.push_str("No profitable arbitrage opportunity found")
             }
-            Self::NoArbitrageProfitFound => "No arbitrage profit found!",
-            Self::MoneyBag => "🤑",
+            Self::NoArbitrageProfitFound => out.push_str("No arbitrage profit found!"),
+            Self::MoneyBag => out.push_str("🤑"),
             Self::NoArbitrageProfitFoundIndex(index) => {
-                return format!("No arbitrage profit found! ({index})");
+                let _ = write!(out, "No arbitrage profit found! ({index})");
             }
         }
-        .to_string()
+    }
+
+    pub fn as_str(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out);
+        out
     }
 }
 

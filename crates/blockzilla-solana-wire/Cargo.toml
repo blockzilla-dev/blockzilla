@@ -16,15 +16,15 @@ zstd-wasm = ["dep:ruzstd"]
 
 [dependencies]
 minicbor = { version = "2.3.0", default-features = false, features = ["alloc"] }
-prost = { version = "0.14.6", optional = true }
+prost = { workspace = true, optional = true }
 quick-protobuf = { version = "0.8.1", optional = true }
-serde = { version = "1.0.229", features = ["derive"] }
-wincode = { version = "=0.6.3", features = ["derive"] }
-zstd = { version = "0.14.5", default-features = false, optional = true }
-ruzstd = { version = "0.9.0", optional = true }
+serde = { workspace = true }
+wincode = { workspace = true, features = ["derive"] }
+zstd = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
 
 [dev-dependencies]
-serde_json = "1.0.154"
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

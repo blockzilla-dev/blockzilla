@@ -338,12 +338,26 @@ pub fn parse_line(line: &str) -> ParsedLogLine<'_> {
 }
 
 #[inline]
+fn parse_colon_log_payload(rest: &str) -> Option<&str> {
+    if rest.is_empty() {
+        Some("")
+    } else if let Some(payload) = rest.strip_prefix(' ') {
+        (!payload.is_empty()).then_some(payload)
+    } else {
+        None
+    }
+}
+
+#[inline]
 fn parse_program_line<'a>(line: &'a str, program_rest: &'a str) -> ParsedLogLine<'a> {
-    if let Some(text) = program_rest.strip_prefix("log:") {
-        return ParsedLogLine::ProgramLog { text: text.trim() };
+    if let Some(rest) = program_rest.strip_prefix("log:") {
+        if let Some(text) = parse_colon_log_payload(rest) {
+            return ParsedLogLine::ProgramLog { text };
+        }
+        return ParsedLogLine::Plain { text: line };
     }
 
-    if let Some(reason) = parse_prefixed_rest(program_rest, "failed to complete: ") {
+    if let Some(reason) = program_rest.strip_prefix("failed to complete: ") {
         return ParsedLogLine::FailedToComplete { reason };
     }
 
@@ -513,20 +527,21 @@ fn parse_program_consumption(input: &str) -> Option<u32> {
 
 #[inline]
 fn parse_program_id_log(input: &str) -> Option<(&str, &str)> {
-    let (program, text) = input.split_once(" log:")?;
-    if program.trim().is_empty() {
+    let (program, rest) = input.split_once(" log:")?;
+    if program.is_empty() || program.trim() != program {
         return None;
     }
-    Some((program.trim(), text.trim()))
+    let text = parse_colon_log_payload(rest)?;
+    Some((program, text))
 }
 
 #[inline]
 fn parse_program_keyed(input: &str) -> Option<(&str, &str)> {
     let (program, tail) = input.split_once(' ')?;
-    if program.is_empty() {
+    if program.is_empty() || tail.is_empty() {
         return None;
     }
-    Some((program.trim(), tail.trim()))
+    Some((program, tail))
 }
 
 #[inline]
@@ -589,10 +604,7 @@ fn parse_program_tail<'a>(program: &'a str, tail: &'a str) -> ParsedLogLine<'a> 
         }
         Some(b'f') => {
             if let Some(reason) = tail.strip_prefix("failed: ") {
-                return ParsedLogLine::Failure {
-                    program,
-                    reason: reason.trim(),
-                };
+                return ParsedLogLine::Failure { program, reason };
             }
         }
         Some(b'c') => {
@@ -610,11 +622,10 @@ fn parse_program_tail<'a>(program: &'a str, tail: &'a str) -> ParsedLogLine<'a> 
             }
         }
         Some(b'l') => {
-            if let Some(text) = tail.strip_prefix("log:") {
-                return ParsedLogLine::ProgramIdLog {
-                    program,
-                    text: text.trim(),
-                };
+            if let Some(rest) = tail.strip_prefix("log:")
+                && let Some(text) = parse_colon_log_payload(rest)
+            {
+                return ParsedLogLine::ProgramIdLog { program, text };
             }
         }
         _ => {}
@@ -704,9 +715,13 @@ mod tests {
             parse_line("Program log:"),
             ParsedLogLine::ProgramLog { text: "" }
         );
+        // "Program log: " carries a trailing space that `ProgramLog { text: "" }`
+        // would drop on render, so it stays Plain for lossless round-tripping.
         assert_eq!(
             parse_line("Program log: "),
-            ParsedLogLine::ProgramLog { text: "" }
+            ParsedLogLine::Plain {
+                text: "Program log: "
+            }
         );
         assert_eq!(
             parse_line(&format!("Program {program} log:")),
@@ -714,7 +729,49 @@ mod tests {
         );
         assert_eq!(
             parse_line(&format!("Program {program} log: ")),
-            ParsedLogLine::ProgramIdLog { program, text: "" }
+            ParsedLogLine::UnparsedProgram
+        );
+    }
+
+    #[test]
+    fn preserves_program_log_whitespace() {
+        let program = CB_PK;
+
+        assert_eq!(
+            parse_line("Program log: process_deposit withdraw reward a: 0 "),
+            ParsedLogLine::ProgramLog {
+                text: "process_deposit withdraw reward a: 0 ",
+            }
+        );
+        assert_eq!(
+            parse_line("Program log:   indented  "),
+            ParsedLogLine::ProgramLog {
+                text: "  indented  ",
+            }
+        );
+        assert_eq!(
+            parse_line(&format!("Program {program} log: trailing ")),
+            ParsedLogLine::ProgramIdLog {
+                program,
+                text: "trailing ",
+            }
+        );
+        assert_eq!(
+            parse_line(&format!("Program {program} failed: custom reason ")),
+            ParsedLogLine::Failure {
+                program,
+                reason: "custom reason ",
+            }
+        );
+        assert_eq!(
+            parse_line("Program failed to complete: trailing "),
+            ParsedLogLine::FailedToComplete {
+                reason: "trailing ",
+            }
+        );
+        assert_eq!(
+            parse_line(&format!("Program {program} invoke [1] ")),
+            ParsedLogLine::UnparsedProgram
         );
     }
 

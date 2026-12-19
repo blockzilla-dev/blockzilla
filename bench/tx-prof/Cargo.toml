@@ -1,0 +1,24 @@
+[package]
+name = "tx-prof"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Lock-free SIGPROF flamegraph & heap allocation profiler for tx-id-map NAS indexer"
+
+[dependencies]
+anyhow = "1.0.105"
+blockzilla-archive-v2 = { path = "../../crates/compact-v2/blockzilla-archive-v2", features = ["known-program-logs"] }
+blockzilla-compact-v2-reader = { path = "../../crates/compact-v2/blockzilla-compact-v2-reader", default-features = false }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+libc = "0.2.191"
+serde_json = "1.0.154"
+tx-id-map = { path = "../../crates/tx-id-map" }
+tx-index = { path = "../../crates/tx-index" }
+tx-locator-wire = { path = "../../crates/tx-locator-wire", features = ["compact-v2-slice"] }
+tx-resolver = { path = "../../crates/tx-resolver" }
+
+[lints]
+workspace = true

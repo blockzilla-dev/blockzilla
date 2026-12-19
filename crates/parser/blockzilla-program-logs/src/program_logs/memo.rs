@@ -43,18 +43,32 @@ impl MemoLog {
     }
 
     #[inline]
-    pub fn as_str(&self, st: &StringTable) -> String {
+    pub fn write_to(&self, st: &StringTable, out: &mut String) {
         match self {
             // These tails already contain the source program's Debug output.
             // Rendering them with Debug again adds quotes and escape bytes.
-            Self::SignedByDebug { address } => format!("Signed by {}", st.resolve(*address)),
+            Self::SignedByDebug { address } => {
+                out.push_str("Signed by ");
+                out.push_str(st.resolve(*address));
+            }
             Self::InvalidUtf8FromByte { valid_up_to } => {
-                format!("Invalid UTF-8, from byte {}", st.resolve(*valid_up_to))
+                out.push_str("Invalid UTF-8, from byte ");
+                out.push_str(st.resolve(*valid_up_to));
             }
             Self::MemoLenAndDebug { len, memo } => {
-                format!("Memo (len {}): {}", st.resolve(*len), st.resolve(*memo))
+                out.push_str("Memo (len ");
+                out.push_str(st.resolve(*len));
+                out.push_str("): ");
+                out.push_str(st.resolve(*memo));
             }
         }
+    }
+
+    #[inline]
+    pub fn as_str(&self, st: &StringTable) -> String {
+        let mut out = String::new();
+        self.write_to(st, &mut out);
+        out
     }
 }
 

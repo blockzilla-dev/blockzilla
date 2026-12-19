@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
-pub const MAX_PLANNED_IDS: usize = 65_536;
+pub const MAX_PLANNED_IDS: usize = 1_048_576;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RangePlanConfig {
@@ -39,18 +39,18 @@ impl RangePlanConfig {
         max_total_bytes: 16 * 1024 * 1024,
     };
 
-    /// Native Cloudflare R2 binding range reads (`64 KiB` gap, `1 MiB` max chunk).
+    /// Native Cloudflare R2 binding range reads (`64 KiB` gap, `2 MiB` max chunk).
     pub const R2_RANGE: Self = Self {
         request_overhead_bytes: 64 * 1024,
-        max_range_bytes: 1024 * 1024,
-        max_total_bytes: 16 * 1024 * 1024,
+        max_range_bytes: 2 * 1024 * 1024,
+        max_total_bytes: 512 * 1024 * 1024,
     };
 
-    /// Cross-provider HTTP/1.1 S3 range reads (`512 KiB` gap, `2 MiB` max chunk).
+    /// Cross-provider HTTP/1.1 S3 range reads (`512 KiB` gap, `4 MiB` max chunk).
     pub const S3_HTTP_RANGE: Self = Self {
         request_overhead_bytes: 512 * 1024,
-        max_range_bytes: 2 * 1024 * 1024,
-        max_total_bytes: 32 * 1024 * 1024,
+        max_range_bytes: 4 * 1024 * 1024,
+        max_total_bytes: 512 * 1024 * 1024,
     };
 }
 
@@ -192,15 +192,15 @@ fn solve_dp<const N: usize>(
     let max_span = max_range_bytes as u64;
     let alpha_i128 = alpha as i128;
 
-    let mut dp = vec![0i128; len + 1];
+    let mut dp_cur: i128 = 0;
     let mut prev = vec![0usize; len + 1];
     // Stores candidate chunk start indices `i` with strictly increasing `f(i) = dp[i] - start_byte(i)`.
     let mut deque: VecDeque<(usize, i128, u64)> = VecDeque::with_capacity(len.min(1024));
 
     for j in 0..len {
         let start_j = id_at(j) * n_u64;
-        let end_j = (id_at(j) + 1) * n_u64;
-        let f_j = dp[j] - start_j as i128;
+        let end_j = start_j + n_u64;
+        let f_j = dp_cur - start_j as i128;
 
         // `>=` breaks exact cost ties in favor of larger `i` (tighter byte span, zero wasted gap).
         while let Some(&(_, back_f, _)) = deque.back() {
@@ -224,10 +224,17 @@ fn solve_dp<const N: usize>(
             .front()
             .expect("j itself is always within max_range_bytes >= N");
         prev[j + 1] = best_i;
-        dp[j + 1] = best_f + alpha_i128 + end_j as i128;
+        dp_cur = best_f + alpha_i128 + end_j as i128;
     }
 
-    let mut ranges = Vec::new();
+    // Count exact number of chunks first so `ranges` is allocated once with zero reallocations.
+    let mut range_count = 0usize;
+    let mut c = len;
+    while c > 0 {
+        range_count += 1;
+        c = prev[c];
+    }
+    let mut ranges = Vec::with_capacity(range_count);
     let mut cur = len;
     while cur > 0 {
         let start_idx = prev[cur];

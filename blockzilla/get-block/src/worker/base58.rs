@@ -65,6 +65,8 @@ fn fill_limbs(significant: &[u8], limbs: &mut [u32]) -> usize {
 }
 
 fn emit_limbs(limbs: &[u32], write: &mut impl FnMut(&[u8])) {
+    let mut stack = [0u8; 256];
+    let mut pos = 0usize;
     let mut first = true;
     for &limb_val in limbs.iter().rev() {
         let mut limb = limb_val;
@@ -73,15 +75,24 @@ fn emit_limbs(limbs: &[u32], write: &mut impl FnMut(&[u8])) {
             *digit = ALPHABET[(limb % 58) as usize];
             limb /= 58;
         }
-        if first {
+        let slice = if first {
             let start = digits
                 .iter()
                 .position(|digit| *digit != b'1')
                 .expect("nonzero top limb");
-            write(&digits[start..]);
             first = false;
+            &digits[start..]
         } else {
-            write(&digits);
+            &digits[..]
+        };
+        if pos + slice.len() > stack.len() {
+            write(&stack[..pos]);
+            pos = 0;
         }
+        stack[pos..pos + slice.len()].copy_from_slice(slice);
+        pos += slice.len();
+    }
+    if pos > 0 {
+        write(&stack[..pos]);
     }
 }

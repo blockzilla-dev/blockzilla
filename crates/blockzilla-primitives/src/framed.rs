@@ -457,49 +457,49 @@ unsafe impl<B: ByteOrder> IntEncoding<B> for Leb128 {
     const STATIC: bool = false;
     const ZERO_COPY: bool = false;
 
-    #[inline]
+    #[inline(always)]
     fn encode_u16(val: u16, writer: impl Writer) -> WriteResult<()> {
-        encode_unsigned_leb128(val as u128, writer)
+        encode_u64_leb128(u64::from(val), writer)
     }
 
-    #[inline]
+    #[inline(always)]
     fn size_of_u16(val: u16) -> usize {
-        unsigned_leb128_size(val as u128)
+        unsigned_leb128_size_u64(u64::from(val))
     }
 
-    #[inline]
+    #[inline(always)]
     fn decode_u16<'de>(reader: impl Reader<'de>) -> ReadResult<u16> {
-        Ok(decode_unsigned_leb128::<true>(reader, u16::BITS)? as u16)
+        decode_u16_leb128::<true>(reader)
     }
 
-    #[inline]
+    #[inline(always)]
     fn encode_u32(val: u32, writer: impl Writer) -> WriteResult<()> {
-        encode_unsigned_leb128(val as u128, writer)
+        encode_u64_leb128(u64::from(val), writer)
     }
 
-    #[inline]
+    #[inline(always)]
     fn size_of_u32(val: u32) -> usize {
-        unsigned_leb128_size(val as u128)
+        unsigned_leb128_size_u64(u64::from(val))
     }
 
-    #[inline]
+    #[inline(always)]
     fn decode_u32<'de>(reader: impl Reader<'de>) -> ReadResult<u32> {
-        Ok(decode_unsigned_leb128::<true>(reader, u32::BITS)? as u32)
+        decode_u32_leb128::<true>(reader)
     }
 
-    #[inline]
+    #[inline(always)]
     fn encode_u64(val: u64, writer: impl Writer) -> WriteResult<()> {
-        encode_unsigned_leb128(val as u128, writer)
+        encode_u64_leb128(val, writer)
     }
 
-    #[inline]
+    #[inline(always)]
     fn size_of_u64(val: u64) -> usize {
-        unsigned_leb128_size(val as u128)
+        unsigned_leb128_size_u64(val)
     }
 
-    #[inline]
+    #[inline(always)]
     fn decode_u64<'de>(reader: impl Reader<'de>) -> ReadResult<u64> {
-        Ok(decode_unsigned_leb128::<true>(reader, u64::BITS)? as u64)
+        decode_u64_leb128::<true>(reader)
     }
 
     #[inline]
@@ -517,55 +517,49 @@ unsafe impl<B: ByteOrder> IntEncoding<B> for Leb128 {
         decode_unsigned_leb128::<true>(reader, u128::BITS)
     }
 
-    #[inline]
+    #[inline(always)]
     fn encode_i16(val: i16, writer: impl Writer) -> WriteResult<()> {
-        encode_unsigned_leb128(zigzag_i16(val) as u128, writer)
+        encode_u64_leb128(u64::from(zigzag_i16(val)), writer)
     }
 
-    #[inline]
+    #[inline(always)]
     fn size_of_i16(val: i16) -> usize {
-        unsigned_leb128_size(zigzag_i16(val) as u128)
+        unsigned_leb128_size_u64(u64::from(zigzag_i16(val)))
     }
 
-    #[inline]
+    #[inline(always)]
     fn decode_i16<'de>(reader: impl Reader<'de>) -> ReadResult<i16> {
-        Ok(unzigzag_i16(
-            decode_unsigned_leb128::<true>(reader, u16::BITS)? as u16,
-        ))
+        Ok(unzigzag_i16(decode_u16_leb128::<true>(reader)?))
     }
 
-    #[inline]
+    #[inline(always)]
     fn encode_i32(val: i32, writer: impl Writer) -> WriteResult<()> {
-        encode_unsigned_leb128(zigzag_i32(val) as u128, writer)
+        encode_u64_leb128(u64::from(zigzag_i32(val)), writer)
     }
 
-    #[inline]
+    #[inline(always)]
     fn size_of_i32(val: i32) -> usize {
-        unsigned_leb128_size(zigzag_i32(val) as u128)
+        unsigned_leb128_size_u64(u64::from(zigzag_i32(val)))
     }
 
-    #[inline]
+    #[inline(always)]
     fn decode_i32<'de>(reader: impl Reader<'de>) -> ReadResult<i32> {
-        Ok(unzigzag_i32(
-            decode_unsigned_leb128::<true>(reader, u32::BITS)? as u32,
-        ))
+        Ok(unzigzag_i32(decode_u32_leb128::<true>(reader)?))
     }
 
-    #[inline]
+    #[inline(always)]
     fn encode_i64(val: i64, writer: impl Writer) -> WriteResult<()> {
-        encode_unsigned_leb128(zigzag_i64(val) as u128, writer)
+        encode_u64_leb128(zigzag_i64(val), writer)
     }
 
-    #[inline]
+    #[inline(always)]
     fn size_of_i64(val: i64) -> usize {
-        unsigned_leb128_size(zigzag_i64(val) as u128)
+        unsigned_leb128_size_u64(zigzag_i64(val))
     }
 
-    #[inline]
+    #[inline(always)]
     fn decode_i64<'de>(reader: impl Reader<'de>) -> ReadResult<i64> {
-        Ok(unzigzag_i64(
-            decode_unsigned_leb128::<true>(reader, u64::BITS)? as u64,
-        ))
+        Ok(unzigzag_i64(decode_u64_leb128::<true>(reader)?))
     }
 
     #[inline]
@@ -593,56 +587,177 @@ unsafe impl<B: ByteOrder> IntEncoding<B> for Leb128 {
 #[derive(Debug, Clone, Copy)]
 pub struct HistoricalSourceLeb128;
 
-macro_rules! historical_source_integer {
-    ($ty:ty, $encode:ident, $size:ident, $decode:ident, $convert:expr) => {
-        #[inline]
-        fn $encode(value: $ty, writer: impl Writer) -> WriteResult<()> {
-            <Leb128 as IntEncoding<B>>::$encode(value, writer)
-        }
-
-        #[inline]
-        fn $size(value: $ty) -> usize {
-            <Leb128 as IntEncoding<B>>::$size(value)
-        }
-
-        #[inline]
-        fn $decode<'de>(reader: impl Reader<'de>) -> ReadResult<$ty> {
-            let value = decode_unsigned_leb128::<false>(reader, <$ty>::BITS)?;
-            Ok(($convert)(value))
-        }
-    };
-}
-
-// SAFETY: sizes and writes use the canonical implementation. Reads use its
-// shared bounded loop and the same unsigned or zigzag value conversion.
+// SAFETY: sizes and writes use the canonical implementation. Reads use the
+// specialized bounded non-minimal decoders with the same overflow and zigzag rules.
 unsafe impl<B: ByteOrder> IntEncoding<B> for HistoricalSourceLeb128 {
     const STATIC: bool = false;
     const ZERO_COPY: bool = false;
 
-    historical_source_integer!(u16, encode_u16, size_of_u16, decode_u16, |v| v as u16);
-    historical_source_integer!(u32, encode_u32, size_of_u32, decode_u32, |v| v as u32);
-    historical_source_integer!(u64, encode_u64, size_of_u64, decode_u64, |v| v as u64);
-    historical_source_integer!(u128, encode_u128, size_of_u128, decode_u128, |v| v);
-    historical_source_integer!(i16, encode_i16, size_of_i16, decode_i16, |v| unzigzag_i16(
-        v as u16
-    ));
-    historical_source_integer!(i32, encode_i32, size_of_i32, decode_i32, |v| unzigzag_i32(
-        v as u32
-    ));
-    historical_source_integer!(i64, encode_i64, size_of_i64, decode_i64, |v| unzigzag_i64(
-        v as u64
-    ));
-    historical_source_integer!(i128, encode_i128, size_of_i128, decode_i128, unzigzag_i128);
+    #[inline(always)]
+    fn encode_u16(val: u16, writer: impl Writer) -> WriteResult<()> {
+        <Leb128 as IntEncoding<B>>::encode_u16(val, writer)
+    }
+
+    #[inline(always)]
+    fn size_of_u16(val: u16) -> usize {
+        <Leb128 as IntEncoding<B>>::size_of_u16(val)
+    }
+
+    #[inline(always)]
+    fn decode_u16<'de>(reader: impl Reader<'de>) -> ReadResult<u16> {
+        decode_u16_leb128::<false>(reader)
+    }
+
+    #[inline(always)]
+    fn encode_u32(val: u32, writer: impl Writer) -> WriteResult<()> {
+        <Leb128 as IntEncoding<B>>::encode_u32(val, writer)
+    }
+
+    #[inline(always)]
+    fn size_of_u32(val: u32) -> usize {
+        <Leb128 as IntEncoding<B>>::size_of_u32(val)
+    }
+
+    #[inline(always)]
+    fn decode_u32<'de>(reader: impl Reader<'de>) -> ReadResult<u32> {
+        decode_u32_leb128::<false>(reader)
+    }
+
+    #[inline(always)]
+    fn encode_u64(val: u64, writer: impl Writer) -> WriteResult<()> {
+        <Leb128 as IntEncoding<B>>::encode_u64(val, writer)
+    }
+
+    #[inline(always)]
+    fn size_of_u64(val: u64) -> usize {
+        <Leb128 as IntEncoding<B>>::size_of_u64(val)
+    }
+
+    #[inline(always)]
+    fn decode_u64<'de>(reader: impl Reader<'de>) -> ReadResult<u64> {
+        decode_u64_leb128::<false>(reader)
+    }
+
+    #[inline]
+    fn encode_u128(val: u128, writer: impl Writer) -> WriteResult<()> {
+        <Leb128 as IntEncoding<B>>::encode_u128(val, writer)
+    }
+
+    #[inline]
+    fn size_of_u128(val: u128) -> usize {
+        <Leb128 as IntEncoding<B>>::size_of_u128(val)
+    }
+
+    #[inline]
+    fn decode_u128<'de>(reader: impl Reader<'de>) -> ReadResult<u128> {
+        decode_unsigned_leb128::<false>(reader, u128::BITS)
+    }
+
+    #[inline(always)]
+    fn encode_i16(val: i16, writer: impl Writer) -> WriteResult<()> {
+        <Leb128 as IntEncoding<B>>::encode_i16(val, writer)
+    }
+
+    #[inline(always)]
+    fn size_of_i16(val: i16) -> usize {
+        <Leb128 as IntEncoding<B>>::size_of_i16(val)
+    }
+
+    #[inline(always)]
+    fn decode_i16<'de>(reader: impl Reader<'de>) -> ReadResult<i16> {
+        Ok(unzigzag_i16(decode_u16_leb128::<false>(reader)?))
+    }
+
+    #[inline(always)]
+    fn encode_i32(val: i32, writer: impl Writer) -> WriteResult<()> {
+        <Leb128 as IntEncoding<B>>::encode_i32(val, writer)
+    }
+
+    #[inline(always)]
+    fn size_of_i32(val: i32) -> usize {
+        <Leb128 as IntEncoding<B>>::size_of_i32(val)
+    }
+
+    #[inline(always)]
+    fn decode_i32<'de>(reader: impl Reader<'de>) -> ReadResult<i32> {
+        Ok(unzigzag_i32(decode_u32_leb128::<false>(reader)?))
+    }
+
+    #[inline(always)]
+    fn encode_i64(val: i64, writer: impl Writer) -> WriteResult<()> {
+        <Leb128 as IntEncoding<B>>::encode_i64(val, writer)
+    }
+
+    #[inline(always)]
+    fn size_of_i64(val: i64) -> usize {
+        <Leb128 as IntEncoding<B>>::size_of_i64(val)
+    }
+
+    #[inline(always)]
+    fn decode_i64<'de>(reader: impl Reader<'de>) -> ReadResult<i64> {
+        Ok(unzigzag_i64(decode_u64_leb128::<false>(reader)?))
+    }
+
+    #[inline]
+    fn encode_i128(val: i128, writer: impl Writer) -> WriteResult<()> {
+        <Leb128 as IntEncoding<B>>::encode_i128(val, writer)
+    }
+
+    #[inline]
+    fn size_of_i128(val: i128) -> usize {
+        <Leb128 as IntEncoding<B>>::size_of_i128(val)
+    }
+
+    #[inline]
+    fn decode_i128<'de>(reader: impl Reader<'de>) -> ReadResult<i128> {
+        Ok(unzigzag_i128(decode_unsigned_leb128::<false>(
+            reader,
+            u128::BITS,
+        )?))
+    }
+}
+
+#[inline(always)]
+fn unsigned_leb128_size_u64(value: u64) -> usize {
+    if value == 0 {
+        1
+    } else {
+        ((u64::BITS - value.leading_zeros() + 6) / 7) as usize
+    }
 }
 
 #[inline]
-fn unsigned_leb128_size(mut value: u128) -> usize {
-    let mut size = 1usize;
-    while value >= 0x80 {
-        value >>= 7;
-        size += 1;
+fn unsigned_leb128_size(value: u128) -> usize {
+    if value == 0 {
+        1
+    } else {
+        ((u128::BITS - value.leading_zeros() + 6) / 7) as usize
     }
-    size
+}
+
+#[inline(always)]
+fn encode_u64_leb128(mut value: u64, mut writer: impl Writer) -> WriteResult<()> {
+    if value < 0x80 {
+        let byte = [value as u8];
+        writer.write(&byte)?;
+        return Ok(());
+    }
+    let mut bytes = [0u8; 10];
+    let mut len = 0usize;
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        bytes[len] = byte;
+        len += 1;
+        if value == 0 {
+            break;
+        }
+    }
+    writer.write(&bytes[..len])?;
+    Ok(())
 }
 
 #[inline]
@@ -665,6 +780,121 @@ fn encode_unsigned_leb128(mut value: u128, mut writer: impl Writer) -> WriteResu
 
     writer.write(&bytes[..len])?;
     Ok(())
+}
+
+#[inline]
+fn decode_u16_leb128<'de, const REQUIRE_MINIMAL: bool>(
+    mut reader: impl Reader<'de>,
+) -> ReadResult<u16> {
+    let b0 = reader.take_byte()?;
+    if b0 < 0x80 {
+        return Ok(u16::from(b0));
+    }
+    decode_u16_leb128_multi::<REQUIRE_MINIMAL>(reader, b0)
+}
+
+#[inline]
+fn decode_u16_leb128_multi<'de, const REQUIRE_MINIMAL: bool>(
+    mut reader: impl Reader<'de>,
+    b0: u8,
+) -> ReadResult<u16> {
+    let b1 = reader.take_byte()?;
+    if b1 < 0x80 {
+        if REQUIRE_MINIMAL && b1 == 0 {
+            return Err(invalid_value("non-minimal LEB128 integer"));
+        }
+        return Ok(u16::from(b0 & 0x7f) | (u16::from(b1) << 7));
+    }
+    let b2 = reader.take_byte()?;
+    if b2 >= 0x80 || b2 > 0x03 {
+        return Err(invalid_value("LEB128 integer overflow"));
+    }
+    if REQUIRE_MINIMAL && b2 == 0 {
+        return Err(invalid_value("non-minimal LEB128 integer"));
+    }
+    Ok(u16::from(b0 & 0x7f) | (u16::from(b1 & 0x7f) << 7) | (u16::from(b2) << 14))
+}
+
+#[inline]
+fn decode_u32_leb128<'de, const REQUIRE_MINIMAL: bool>(
+    mut reader: impl Reader<'de>,
+) -> ReadResult<u32> {
+    let b0 = reader.take_byte()?;
+    if b0 < 0x80 {
+        return Ok(u32::from(b0));
+    }
+    decode_u32_leb128_multi::<REQUIRE_MINIMAL>(reader, b0)
+}
+
+#[inline]
+fn decode_u32_leb128_multi<'de, const REQUIRE_MINIMAL: bool>(
+    mut reader: impl Reader<'de>,
+    b0: u8,
+) -> ReadResult<u32> {
+    let mut value = u32::from(b0 & 0x7f);
+    let mut shift = 7u32;
+    loop {
+        let byte = reader.take_byte()?;
+        let payload = u32::from(byte & 0x7f);
+        if shift == 28 {
+            if byte >= 0x80 || payload > 0x0f {
+                return Err(invalid_value("LEB128 integer overflow"));
+            }
+            if REQUIRE_MINIMAL && payload == 0 {
+                return Err(invalid_value("non-minimal LEB128 integer"));
+            }
+            return Ok(value | (payload << 28));
+        }
+        value |= payload << shift;
+        if byte < 0x80 {
+            if REQUIRE_MINIMAL && payload == 0 {
+                return Err(invalid_value("non-minimal LEB128 integer"));
+            }
+            return Ok(value);
+        }
+        shift += 7;
+    }
+}
+
+#[inline]
+fn decode_u64_leb128<'de, const REQUIRE_MINIMAL: bool>(
+    mut reader: impl Reader<'de>,
+) -> ReadResult<u64> {
+    let b0 = reader.take_byte()?;
+    if b0 < 0x80 {
+        return Ok(u64::from(b0));
+    }
+    decode_u64_leb128_multi::<REQUIRE_MINIMAL>(reader, b0)
+}
+
+#[inline]
+fn decode_u64_leb128_multi<'de, const REQUIRE_MINIMAL: bool>(
+    mut reader: impl Reader<'de>,
+    b0: u8,
+) -> ReadResult<u64> {
+    let mut value = u64::from(b0 & 0x7f);
+    let mut shift = 7u32;
+    loop {
+        let byte = reader.take_byte()?;
+        let payload = u64::from(byte & 0x7f);
+        if shift == 63 {
+            if byte >= 0x80 || payload > 1 {
+                return Err(invalid_value("LEB128 integer overflow"));
+            }
+            if REQUIRE_MINIMAL && payload == 0 {
+                return Err(invalid_value("non-minimal LEB128 integer"));
+            }
+            return Ok(value | (payload << 63));
+        }
+        value |= payload << shift;
+        if byte < 0x80 {
+            if REQUIRE_MINIMAL && payload == 0 {
+                return Err(invalid_value("non-minimal LEB128 integer"));
+            }
+            return Ok(value);
+        }
+        shift += 7;
+    }
 }
 
 #[inline]

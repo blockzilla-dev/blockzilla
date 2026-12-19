@@ -139,11 +139,15 @@ impl<'a> SlicePubkeyRegistry<'a> {
 
     #[inline]
     pub fn get(&self, id: u32) -> Option<[u8; 32]> {
+        self.get_ref(id).copied()
+    }
+
+    #[inline]
+    pub fn get_ref(&self, id: u32) -> Option<&'a [u8; 32]> {
         let index = usize::try_from(id).ok()?.checked_sub(1)?;
         let start = index.checked_mul(32)?;
         let end = start.checked_add(32)?;
-        let slice = self.bytes.get(start..end)?;
-        slice.try_into().ok()
+        self.bytes.get(start..end)?.try_into().ok()
     }
 
     #[inline]
