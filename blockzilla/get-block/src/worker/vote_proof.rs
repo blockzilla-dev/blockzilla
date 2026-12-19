@@ -9,15 +9,15 @@ pub(super) mod signed_message;
 
 use super::*;
 use blockzilla_archive_v2::ArchiveV2HotInstruction;
+#[cfg(target_arch = "wasm32")]
+use signed_message::select_signed_message_candidate;
+#[cfg(not(target_arch = "wasm32"))]
+use signed_message::select_signed_message_candidate_ed25519;
 use signed_message::{
     MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS, ResolvedAddressTableLookup, SelectedSignedMessage,
     SignedInstructionCandidates, SignedMessageCandidates, SignedMessageError, SignedMessageVersion,
     SignedTransactionConfig, VoteHashResolver, reconstruct_instruction_data_candidates,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use signed_message::select_signed_message_candidate_ed25519;
-#[cfg(target_arch = "wasm32")]
-use signed_message::select_signed_message_candidate;
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
@@ -110,11 +110,8 @@ fn select_signed_message_candidate_ed25519(
     let selected = select_signed_message_candidate(message, max_combinations, |signed_message| {
         verify_ed25519_native(first_signer, first_signature, signed_message)
     })?;
-    for (signer_index, (signer, signature)) in signer_pubkeys
-        .iter()
-        .zip(signatures)
-        .enumerate()
-        .skip(1)
+    for (signer_index, (signer, signature)) in
+        signer_pubkeys.iter().zip(signatures).enumerate().skip(1)
     {
         if !verify_ed25519_native(signer, signature, &selected.signed_message) {
             return Err(SignedMessageError::SignatureVerificationFailed { signer_index });

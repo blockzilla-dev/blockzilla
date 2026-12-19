@@ -1026,9 +1026,12 @@ fn main() {
     // Pick a rich V0 DeFi swap transaction (tx_idx = 3 is V0 with LUTs, ComputeBudget, token balances, inner ixs, logs).
     let sample_tx_idx = 3u32;
 
-    let (bin_tx, bin_alloc) = measure_allocs(|| render_single_tx_wincode(&prepared, sample_tx_idx).unwrap());
-    let (json_tx, json_alloc) = measure_allocs(|| render_single_tx_json(&prepared, sample_tx_idx, false).unwrap());
-    let (b64_tx, b64_alloc) = measure_allocs(|| render_single_tx_json(&prepared, sample_tx_idx, true).unwrap());
+    let (bin_tx, bin_alloc) =
+        measure_allocs(|| render_single_tx_wincode(&prepared, sample_tx_idx).unwrap());
+    let (json_tx, json_alloc) =
+        measure_allocs(|| render_single_tx_json(&prepared, sample_tx_idx, false).unwrap());
+    let (b64_tx, b64_alloc) =
+        measure_allocs(|| render_single_tx_json(&prepared, sample_tx_idx, true).unwrap());
     let _ = SingleTxBundleV1::from_wincode_bytes(&bin_tx).unwrap();
 
     let mut bin_samples = Vec::with_capacity(500);
@@ -1050,7 +1053,8 @@ fn main() {
 
     // 100-tx same-slot batch render
     let batch_100: Vec<u32> = (0..100).map(|i| (i * 15) as u32).collect();
-    let (batch_bytes, batch_alloc) = measure_allocs(|| render_slot_txs_batch(&prepared, &batch_100, false).unwrap());
+    let (batch_bytes, batch_alloc) =
+        measure_allocs(|| render_slot_txs_batch(&prepared, &batch_100, false).unwrap());
     let mut batch_samples = Vec::with_capacity(50);
     for _ in 0..50 {
         let t0 = Instant::now();
@@ -1059,9 +1063,11 @@ fn main() {
     }
 
     // Shared tx-slot uncompressed zero-copy bundle encode/decode
-    let (slot_bundle, enc_bundle_alloc) = measure_allocs(|| encode_tx_slot_bundle(&prepared).unwrap());
+    let (slot_bundle, enc_bundle_alloc) =
+        measure_allocs(|| encode_tx_slot_bundle(&prepared).unwrap());
     let slot_bundle_bytes = Bytes::from(slot_bundle);
-    let (_, dec_bundle_alloc) = measure_allocs(|| decode_tx_slot_bundle(SLOT, slot_bundle_bytes.clone()).unwrap());
+    let (_, dec_bundle_alloc) =
+        measure_allocs(|| decode_tx_slot_bundle(SLOT, slot_bundle_bytes.clone()).unwrap());
     let mut dec_bundle_samples = Vec::with_capacity(200);
     for _ in 0..200 {
         let b = slot_bundle_bytes.clone();
@@ -1107,8 +1113,9 @@ fn main() {
         }],
     };
     let status_wincode = status_resp.to_wincode_bytes().unwrap();
-    let (_, status_dec_alloc) =
-        measure_allocs(|| GetTransactionStatusResponseV1::from_wincode_bytes(&status_wincode).unwrap());
+    let (_, status_dec_alloc) = measure_allocs(|| {
+        GetTransactionStatusResponseV1::from_wincode_bytes(&status_wincode).unwrap()
+    });
 
     // JSON-RPC POST parse comparison: untyped serde_json::Value vs lightweight typed struct
     let rpc_sample = br#"{"jsonrpc":"2.0","id":1,"method":"getTransaction","params":["438782541.3",{"encoding":"json","maxSupportedTransactionVersion":2}]}"#;
@@ -1143,8 +1150,12 @@ fn main() {
         typed_parse_samples.push(t0.elapsed().as_secs_f64() * 1e6);
     }
 
-    println!("## 5. Unified Archival RPC Hot Paths & Heap Allocation Audit (V0 DeFi tx_index={sample_tx_idx})");
-    println!("| Operation | Payload Size | Median Time | Heap Allocs | Total Alloc Bytes | Peak Live Bytes |");
+    println!(
+        "## 5. Unified Archival RPC Hot Paths & Heap Allocation Audit (V0 DeFi tx_index={sample_tx_idx})"
+    );
+    println!(
+        "| Operation | Payload Size | Median Time | Heap Allocs | Total Alloc Bytes | Peak Live Bytes |"
+    );
     println!("|---|---:|---:|---:|---:|---:|");
     println!(
         "| `SingleTxBundleV1` (`.bin` first-class Wincode) | **{} B** | **{:.2} µs** | {} | {} B | {} B |",

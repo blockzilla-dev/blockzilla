@@ -1,9 +1,7 @@
 //! Remote `getBlock` HTTP client resolver (supports Blockzilla `/block/:slot.json` and Solana JSON-RPC `getBlock`).
 
 use crate::render::{GetTransactionOptions, ResolvedTransaction, TransactionEncoding};
-use crate::wire::{
-    extract_first_signature_from_wire, extract_message_hash_from_wire_with_algo,
-};
+use crate::wire::{extract_first_signature_from_wire, extract_message_hash_from_wire_with_algo};
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{Value, json};
@@ -203,10 +201,7 @@ impl RemoteGetBlockResolver {
         for (idx, tx_entry) in arr[start..end].iter().enumerate() {
             let real_idx = start + idx;
             let tx_ref = tx_entry.get("transaction").unwrap_or(&Value::Null);
-            let is_v1 = tx_entry
-                .get("version")
-                .and_then(Value::as_u64)
-                == Some(1);
+            let is_v1 = tx_entry.get("version").and_then(Value::as_u64) == Some(1);
 
             let (sig, msg_hash) = extract_ids_from_tx_value(tx_ref, is_v1, hash_algo)?;
             if &sig != expected_sig {
@@ -310,10 +305,7 @@ impl RemoteGetBlockResolver {
         for (idx, tx_entry) in arr[start..end].iter().enumerate() {
             let real_idx = start + idx;
             let tx_ref = tx_entry.get("transaction").unwrap_or(&Value::Null);
-            let is_v1 = tx_entry
-                .get("version")
-                .and_then(Value::as_u64)
-                == Some(1);
+            let is_v1 = tx_entry.get("version").and_then(Value::as_u64) == Some(1);
             let (sig, Some(msg_hash)) = extract_ids_from_tx_value(tx_ref, is_v1, hash_algo)? else {
                 continue;
             };
@@ -355,11 +347,7 @@ impl RemoteGetBlockResolver {
         block: &Value,
         locator: TxLocator,
     ) -> Result<Option<ResolvedTransaction>> {
-        Self::resolve_by_locator_from_block_value_with_algo(
-            block,
-            locator,
-            MessageHashAlgo::Blake3,
-        )
+        Self::resolve_by_locator_from_block_value_with_algo(block, locator, MessageHashAlgo::Blake3)
     }
 
     pub fn resolve_by_locator_from_block_value_with_algo(
@@ -453,7 +441,10 @@ impl RemoteGetBlockResolver {
                 matched = keys.iter().any(|k| k.as_str() == Some(target_b58.as_str()));
             }
             if !matched {
-                for ptr in ["/meta/loadedAddresses/writable", "/meta/loadedAddresses/readonly"] {
+                for ptr in [
+                    "/meta/loadedAddresses/writable",
+                    "/meta/loadedAddresses/readonly",
+                ] {
                     if let Some(keys) = tx_entry.pointer(ptr).and_then(|v| v.as_array())
                         && keys.iter().any(|k| k.as_str() == Some(target_b58.as_str()))
                     {

@@ -413,7 +413,13 @@ pub mod sampler {
                 other_ranges.push((start, end, format!("[{short}]")));
             }
         }
-        Ok((exe_path, exe_ranges, other_ranges, exe_base.unwrap_or(0), is_pie))
+        Ok((
+            exe_path,
+            exe_ranges,
+            other_ranges,
+            exe_base.unwrap_or(0),
+            is_pie,
+        ))
     }
 
     fn clean_symbol(raw: &str) -> String {
@@ -1073,7 +1079,15 @@ pub fn write_flamegraph_svg(
         }
     }
 
-    collect_rects(&root, "all".to_string(), 0, xpad, usable_w, total_f, &mut rects);
+    collect_rects(
+        &root,
+        "all".to_string(),
+        0,
+        xpad,
+        usable_w,
+        total_f,
+        &mut rects,
+    );
 
     let depth_cnt = max_depth(&root).max(2);
     let box_h = 16.0_f64;
@@ -1284,7 +1298,9 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let epoch = cli.epochs.context("--epochs is required unless --bench-hotpaths is set")?;
+    let epoch = cli
+        .epochs
+        .context("--epochs is required unless --bench-hotpaths is set")?;
     let mode: NasOutputMode = cli.mode.into();
     if mode != NasOutputMode::Null && cli.output_dir.is_none() {
         bail!("--output-dir is required unless --mode null");

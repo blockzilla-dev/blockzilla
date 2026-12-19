@@ -108,8 +108,9 @@ fn build_realistic_pda_streams(
     let base_slot = 480_000_000u64;
 
     let mut base_items = Vec::with_capacity(num_slots * 2);
-    let mut pda_items: Vec<Vec<AccountTxPosting>> =
-        (0..num_pdas).map(|_| Vec::with_capacity(num_slots / 2)).collect();
+    let mut pda_items: Vec<Vec<AccountTxPosting>> = (0..num_pdas)
+        .map(|_| Vec::with_capacity(num_slots / 2))
+        .collect();
 
     // Generate descending streams (matching real query order) across `num_slots` slots:
     // ~65% Single slots, ~25% Inline (2..=6 txs), ~10% Summary (12 txs)
@@ -310,10 +311,8 @@ pub fn run_hotpaths(cfg: &HotpathBenchConfig) -> Result<()> {
             };
             mem.ingest_tx(loc, i % 17 == 0, Some(1_750_000_000 + i as i64), &accts);
         }
-        let shard_path = std::env::temp_dir().join(format!(
-            "tx-prof-bzax01-{}.shard",
-            std::process::id()
-        ));
+        let shard_path =
+            std::env::temp_dir().join(format!("tx-prof-bzax01-{}.shard", std::process::id()));
         mem.write_shard(&shard_path)?;
         let reader = AddressTxShardReader::open(&shard_path)?;
         let req = GetTransactionsForAddressRequestV1 {
@@ -419,12 +418,17 @@ pub fn run_hotpaths(cfg: &HotpathBenchConfig) -> Result<()> {
     if want("address_page") || want("address_merge") {
         let req = pda_req.as_ref().unwrap();
         let mut pool_iter = merge_pool.drain(..);
-        results.push(measure_case("address_merge_pda_24x1000", 5, merge_ops, || {
-            let streams = pool_iter.next().unwrap();
-            let page = merge_streams_into_page(req, true, 1_000, true, streams)?;
-            black_box(page);
-            Ok(())
-        })?);
+        results.push(measure_case(
+            "address_merge_pda_24x1000",
+            5,
+            merge_ops,
+            || {
+                let streams = pool_iter.next().unwrap();
+                let page = merge_streams_into_page(req, true, 1_000, true, streams)?;
+                black_box(page);
+                Ok(())
+            },
+        )?);
     }
 
     if want("address_page") {
@@ -454,11 +458,16 @@ pub fn run_hotpaths(cfg: &HotpathBenchConfig) -> Result<()> {
             },
         )?);
 
-        results.push(measure_case("address_page_to_json", 5, 150 * scale, || {
-            let val = page.to_json_value().map_err(anyhow::Error::msg)?;
-            black_box(val);
-            Ok(())
-        })?);
+        results.push(measure_case(
+            "address_page_to_json",
+            5,
+            150 * scale,
+            || {
+                let val = page.to_json_value().map_err(anyhow::Error::msg)?;
+                black_box(val);
+                Ok(())
+            },
+        )?);
 
         results.push(measure_case(
             "address_page_to_json_bytes",
@@ -494,11 +503,16 @@ pub fn run_hotpaths(cfg: &HotpathBenchConfig) -> Result<()> {
         let reader = bzax_reader.as_ref().unwrap();
         let req = bzax_req.as_ref().unwrap();
 
-        results.push(measure_case("bzax_shard_query_pda", 5, 250 * scale, || {
-            let page = reader.query_address_page(req)?;
-            black_box(page);
-            Ok(())
-        })?);
+        results.push(measure_case(
+            "bzax_shard_query_pda",
+            5,
+            250 * scale,
+            || {
+                let page = reader.query_address_page(req)?;
+                black_box(page);
+                Ok(())
+            },
+        )?);
 
         results.push(measure_case("mem_store_query_pda", 5, 250 * scale, || {
             let page = mem.query_address_page(req)?;
@@ -506,15 +520,18 @@ pub fn run_hotpaths(cfg: &HotpathBenchConfig) -> Result<()> {
             Ok(())
         })?);
 
-        let write_path = std::env::temp_dir().join(format!(
-            "tx-prof-bzax01-write-{}.shard",
-            std::process::id()
-        ));
-        results.push(measure_case("bzax_shard_write_6000tx", 2, 15 * scale, || {
-            let stats = mem.write_shard(&write_path)?;
-            black_box(stats);
-            Ok(())
-        })?);
+        let write_path =
+            std::env::temp_dir().join(format!("tx-prof-bzax01-write-{}.shard", std::process::id()));
+        results.push(measure_case(
+            "bzax_shard_write_6000tx",
+            2,
+            15 * scale,
+            || {
+                let stats = mem.write_shard(&write_path)?;
+                black_box(stats);
+                Ok(())
+            },
+        )?);
         let _ = fs::remove_file(&write_path);
     }
 
@@ -549,8 +566,8 @@ pub fn run_hotpaths(cfg: &HotpathBenchConfig) -> Result<()> {
             10,
             600 * scale,
             || {
-                let slices = slice_hot_block_blob(blob, 100_000, idxs)
-                    .map_err(anyhow::Error::msg)?;
+                let slices =
+                    slice_hot_block_blob(blob, 100_000, idxs).map_err(anyhow::Error::msg)?;
                 let specs: Vec<_> = slices
                     .iter()
                     .filter_map(|s| s.as_ref().map(|x| x.spec))

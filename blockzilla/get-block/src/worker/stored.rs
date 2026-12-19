@@ -191,7 +191,13 @@ pub(super) async fn fetch_block_for_tx_indices(
     slot: u64,
     tx_indices: &[u32],
 ) -> std::result::Result<Option<FetchedHotBlock>, String> {
-    fetch_block_inner(source, slot, AccessFetchMode::FullNoRewards, Some(tx_indices)).await
+    fetch_block_inner(
+        source,
+        slot,
+        AccessFetchMode::FullNoRewards,
+        Some(tx_indices),
+    )
+    .await
 }
 
 async fn fetch_block_inner(
@@ -937,9 +943,7 @@ async fn build_access(
     let mut vote_ids = Vec::new();
     if mode.is_full() {
         let include_rewards = mode.include_rewards();
-        if include_rewards
-            && let Some(rewards) = &block.header.rewards
-        {
+        if include_rewards && let Some(rewards) = &block.header.rewards {
             for reward in &rewards.decoded {
                 collect_access_pubkey_id(reward.pubkey, &mut pubkey_ids);
             }

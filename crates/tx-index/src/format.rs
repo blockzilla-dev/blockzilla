@@ -159,8 +159,7 @@ fn choose_window_around_record(
     let page = byte_pos / PAGE_BYTES as u64;
     let in_page = (byte_pos % PAGE_BYTES as u64) as usize;
 
-    if in_page + SORTED_RECORD_BYTES > PAGE_BYTES
-        && ((page + 1) * PAGE_BYTES as u64) < total_bytes
+    if in_page + SORTED_RECORD_BYTES > PAGE_BYTES && ((page + 1) * PAGE_BYTES as u64) < total_bytes
     {
         return (
             page * PAGE_BYTES as u64,
@@ -223,7 +222,11 @@ pub(crate) fn lookup_first_in_file(
         let (win_start, win_end, used_8k) =
             choose_window_around_record(target_rec, total_bytes, margin);
         let read_len = (win_end - win_start) as usize;
-        read_exact_at(&sf.file, &mut buf[..read_len], sf.records_offset + win_start)?;
+        read_exact_at(
+            &sf.file,
+            &mut buf[..read_len],
+            sf.records_offset + win_start,
+        )?;
         counters.ssd_reads.fetch_add(1, Ordering::Relaxed);
         if is_first {
             if used_8k {
@@ -231,7 +234,9 @@ pub(crate) fn lookup_first_in_file(
             }
             is_first = false;
         } else {
-            counters.extra_boundary_reads.fetch_add(1, Ordering::Relaxed);
+            counters
+                .extra_boundary_reads
+                .fetch_add(1, Ordering::Relaxed);
         }
 
         let rec_lo = win_start.div_ceil(SORTED_RECORD_BYTES as u64).max(lo_bound);
@@ -314,7 +319,11 @@ pub(crate) fn lookup_all_in_file(
         let (win_start, win_end, used_8k) =
             choose_window_around_record(target_rec, total_bytes, margin);
         let read_len = (win_end - win_start) as usize;
-        read_exact_at(&sf.file, &mut buf[..read_len], sf.records_offset + win_start)?;
+        read_exact_at(
+            &sf.file,
+            &mut buf[..read_len],
+            sf.records_offset + win_start,
+        )?;
         counters.ssd_reads.fetch_add(1, Ordering::Relaxed);
         if is_first {
             if used_8k {
@@ -322,7 +331,9 @@ pub(crate) fn lookup_all_in_file(
             }
             is_first = false;
         } else {
-            counters.extra_boundary_reads.fetch_add(1, Ordering::Relaxed);
+            counters
+                .extra_boundary_reads
+                .fetch_add(1, Ordering::Relaxed);
         }
 
         let rec_lo = win_start.div_ceil(SORTED_RECORD_BYTES as u64).max(lo_bound);
@@ -390,7 +401,9 @@ pub(crate) fn lookup_all_in_file(
                     sf.records_offset + cursor * SORTED_RECORD_BYTES as u64,
                 )?;
                 counters.ssd_reads.fetch_add(1, Ordering::Relaxed);
-                counters.extra_boundary_reads.fetch_add(1, Ordering::Relaxed);
+                counters
+                    .extra_boundary_reads
+                    .fetch_add(1, Ordering::Relaxed);
                 let parsed = MergeRecord::decode(local_anchor as u32, &rec);
                 if parsed.suffix32 != suffix32 {
                     break;
@@ -409,7 +422,9 @@ pub(crate) fn lookup_all_in_file(
                     sf.records_offset + cursor * SORTED_RECORD_BYTES as u64,
                 )?;
                 counters.ssd_reads.fetch_add(1, Ordering::Relaxed);
-                counters.extra_boundary_reads.fetch_add(1, Ordering::Relaxed);
+                counters
+                    .extra_boundary_reads
+                    .fetch_add(1, Ordering::Relaxed);
                 let parsed = MergeRecord::decode(local_anchor as u32, &rec);
                 if parsed.suffix32 != suffix32 {
                     break;
@@ -432,8 +447,7 @@ fn compute_residuals(counts: &[u64], local_anchor_bits: u8) -> io::Result<(u64, 
         let expected =
             ((u128::from((k + 1) as u64) * u128::from(entries)) >> local_anchor_bits) as i64;
         let diff = (actual as i64) - expected;
-        let res =
-            i32::try_from(diff).map_err(|_| invalid("anchor residual exceeds i32 range"))?;
+        let res = i32::try_from(diff).map_err(|_| invalid("anchor residual exceeds i32 range"))?;
         residuals.push(res);
     }
     Ok((entries, residuals))
@@ -987,7 +1001,10 @@ pub(crate) fn load_sorted_file(
     })
 }
 
-pub(crate) fn rebuild_l1_bloom(sf: &SortedFile, bits_per_key: usize) -> io::Result<BlockedBloomFilter> {
+pub(crate) fn rebuild_l1_bloom(
+    sf: &SortedFile,
+    bits_per_key: usize,
+) -> io::Result<BlockedBloomFilter> {
     let mut bloom = BlockedBloomFilter::new(sf.entries as usize, bits_per_key);
     let mut f = File::open(&sf.path)?;
     f.seek(SeekFrom::Start(sf.records_offset))?;

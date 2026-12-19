@@ -29,8 +29,8 @@ use blockzilla_compact_v2_reader::{
     ArchiveIdentity, ArchiveReader, BorrowedDecodedBlock,
     COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE, COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_FILE,
     COMPACT_V2_MAY24_MESSAGE_SCHEMA_MARKER_FILE, COMPACT_V2_OPTIONAL_OBJECTS,
-    COMPACT_V2_REQUIRED_OBJECTS, CompactV2MessageSchema, CompactV2MetadataSchema,
-    HashVerification, MAX_ORDERED_PARALLEL_TRANSACTIONS_PER_BATCH, OpenOptions as ReaderOptions,
+    COMPACT_V2_REQUIRED_OBJECTS, CompactV2MessageSchema, CompactV2MetadataSchema, HashVerification,
+    MAX_ORDERED_PARALLEL_TRANSACTIONS_PER_BATCH, OpenOptions as ReaderOptions,
     OrderedParallelBlockConfig, PinnedLocalRangeSource, RangeSource, RecycledBlockScratch,
     advise_file_dontneed_range, advise_file_sequential, detect_compact_v2_message_schema,
     detect_compact_v2_metadata_schema,
@@ -420,19 +420,11 @@ fn extract_tx_accounts_u32(
 
     let mut id_len;
     if !has_loaded && !exclude_votes {
-        id_len = decode_static_account_keys_fast_u32(
-            message_bytes,
-            message_schema,
-            id_keys,
-            raw_keys,
-        )?;
+        id_len =
+            decode_static_account_keys_fast_u32(message_bytes, message_schema, id_keys, raw_keys)?;
     } else if !has_loaded && exclude_votes {
-        id_len = decode_static_account_keys_fast_u32(
-            message_bytes,
-            message_schema,
-            id_keys,
-            raw_keys,
-        )?;
+        id_len =
+            decode_static_account_keys_fast_u32(message_bytes, message_schema, id_keys, raw_keys)?;
         let has_vote_key = vote_program_id.is_some_and(|vid| id_keys[..id_len].contains(&vid));
         if has_vote_key {
             let mut cursor = message_bytes;
@@ -802,7 +794,9 @@ fn stage0_scan_registry(
     let mut reg_files: Vec<File> = Vec::with_capacity(NUM_BUCKETS);
     let mut reg_bufs: Vec<Vec<u8>> = Vec::with_capacity(NUM_BUCKETS);
     for b in 0..NUM_BUCKETS {
-        reg_files.push(File::create(reg_spill_dir.join(format!("reg-{b:02x}.bin")))?);
+        reg_files.push(File::create(
+            reg_spill_dir.join(format!("reg-{b:02x}.bin")),
+        )?);
         reg_bufs.push(Vec::with_capacity(REG_BUF_CAP + REG_BUCKET_RECORD_BYTES));
     }
 
@@ -1128,7 +1122,9 @@ fn process_stage2_bucket(
         debug_assert_eq!(acc as usize, total_bucket_recs);
 
         scratch.offsets.clear();
-        scratch.offsets.extend_from_slice(&scratch.starts[..num_accounts]);
+        scratch
+            .offsets
+            .extend_from_slice(&scratch.starts[..num_accounts]);
         scratch.sorted_locs.clear();
         scratch.sorted_locs.resize(total_bucket_recs, 0);
 
@@ -1159,18 +1155,14 @@ fn process_stage2_bucket(
                     }
                 }
                 let pk = scratch.pubkey_at(r, use_inline_reg);
-                scratch.encoder.encode_account_packed_slice(
-                    out,
-                    pk,
-                    &scratch.sorted_locs[s..w],
-                )?;
+                scratch
+                    .encoder
+                    .encode_account_packed_slice(out, pk, &scratch.sorted_locs[s..w])?;
             } else {
                 let pk = scratch.pubkey_at(r, use_inline_reg);
-                scratch.encoder.encode_account_packed_slice(
-                    out,
-                    pk,
-                    &scratch.sorted_locs[s..e],
-                )?;
+                scratch
+                    .encoder
+                    .encode_account_packed_slice(out, pk, &scratch.sorted_locs[s..e])?;
             }
         }
         scratch.encoder.finish_bucket()?;
@@ -1226,7 +1218,9 @@ fn process_stage2_bucket(
             scratch.starts.push(acc);
 
             scratch.offsets.clear();
-            scratch.offsets.extend_from_slice(&scratch.starts[..num_accounts]);
+            scratch
+                .offsets
+                .extend_from_slice(&scratch.starts[..num_accounts]);
             scratch.sorted_locs.clear();
             scratch.sorted_locs.resize(take, 0);
             for (&r, &loc) in scratch.ranks.iter().zip(scratch.locs.iter()) {
@@ -1311,14 +1305,17 @@ fn process_stage2_bucket(
                                 .chunks_exact(8)
                                 .map(|c| u64::from_le_bytes(c.try_into().unwrap())),
                         );
-                        scratch.encoder.push_packed_slice(out, &scratch.run_u64_buf)?;
+                        scratch
+                            .encoder
+                            .push_packed_slice(out, &scratch.run_u64_buf)?;
                         cnt -= step;
                     }
                 }
                 scratch.encoder.finish_account(out)?;
             } else {
                 // Rare path when a key had both registry IDs and raw fallback keys.
-                let mut combined = Vec::with_capacity(total_r as usize + extra_raw.as_ref().map_or(0, Vec::len));
+                let mut combined =
+                    Vec::with_capacity(total_r as usize + extra_raw.as_ref().map_or(0, Vec::len));
                 for (k, reader) in readers.iter_mut().enumerate() {
                     let mut cnt = chunk_counts_all[k][r] as usize;
                     while cnt > 0 {
@@ -1518,7 +1515,9 @@ pub fn build_address_index_for_epoch(
             let mut id_files: Vec<File> = Vec::with_capacity(NUM_BUCKETS);
             let mut id_bufs: Vec<Vec<u8>> = Vec::with_capacity(NUM_BUCKETS);
             for b in 0..NUM_BUCKETS {
-                id_files.push(File::create(post_spill_dir.join(format!("part-{b:02x}.bin")))?);
+                id_files.push(File::create(
+                    post_spill_dir.join(format!("part-{b:02x}.bin")),
+                )?);
                 id_bufs.push(Vec::with_capacity(POST_BUF_CAP + ID_SPILL_RECORD_BYTES));
             }
             let mut raw_files: Vec<Option<File>> = (0..NUM_BUCKETS).map(|_| None).collect();
@@ -1590,9 +1589,8 @@ pub fn build_address_index_for_epoch(
                         let f = match raw_files[b0].as_mut() {
                             Some(f) => f,
                             None => {
-                                let nf = File::create(
-                                    post_spill_dir.join(format!("raw-{b0:02x}.bin")),
-                                )?;
+                                let nf =
+                                    File::create(post_spill_dir.join(format!("raw-{b0:02x}.bin")))?;
                                 raw_files[b0] = Some(nf);
                                 raw_files[b0].as_mut().unwrap()
                             }
@@ -1640,15 +1638,14 @@ pub fn build_address_index_for_epoch(
                             )?;
                         }
                         RowSegment::OversizedSingle(row_idx) => {
-                            let (recycled, worker, out) = oversized_scratch.get_or_insert_with(
-                                || {
+                            let (recycled, worker, out) =
+                                oversized_scratch.get_or_insert_with(|| {
                                     (
                                         RecycledBlockScratch::new(),
                                         AddrWorkerScratch::default(),
                                         AddrBlockOutput::new_recycled(),
                                     )
-                                },
-                            );
+                                });
                             recycled.reset_stats();
                             {
                                 let block =
@@ -1710,176 +1707,181 @@ pub fn build_address_index_for_epoch(
         let external_merge_buckets = AtomicU32::new(0);
         let mut stage3_pda_ms = 0.0f64;
 
-        let pda_stats: Option<Bzpd01Stats> = std::thread::scope(|scope| -> Result<Option<Bzpd01Stats>> {
-            // Spawn Stage 3 (PDA conversion) concurrently so its wall time overlaps Stage 2!
-            let pda_handle = opts.pda_bin.as_ref().map(|pda_bin| {
-                let staging_ref = &staging_dir;
-                let epoch = opts.epoch;
-                let sync = opts.sync;
-                scope.spawn(move || -> Result<(Bzpd01Stats, f64)> {
-                    let t0 = Instant::now();
-                    let stats = convert_fwpda_epoch_to_bzpd01(pda_bin, staging_ref, epoch, sync)
-                        .with_context(|| {
-                            format!("convert FWPDAE01 {} to BZPD01", pda_bin.display())
-                        })?;
-                    Ok((stats, t0.elapsed().as_secs_f64() * 1000.0))
-                })
-            });
+        let pda_stats: Option<Bzpd01Stats> = std::thread::scope(
+            |scope| -> Result<Option<Bzpd01Stats>> {
+                // Spawn Stage 3 (PDA conversion) concurrently so its wall time overlaps Stage 2!
+                let pda_handle = opts.pda_bin.as_ref().map(|pda_bin| {
+                    let staging_ref = &staging_dir;
+                    let epoch = opts.epoch;
+                    let sync = opts.sync;
+                    scope.spawn(move || -> Result<(Bzpd01Stats, f64)> {
+                        let t0 = Instant::now();
+                        let stats =
+                            convert_fwpda_epoch_to_bzpd01(pda_bin, staging_ref, epoch, sync)
+                                .with_context(|| {
+                                    format!("convert FWPDAE01 {} to BZPD01", pda_bin.display())
+                                })?;
+                        Ok((stats, t0.elapsed().as_secs_f64() * 1000.0))
+                    })
+                });
 
-            if stage2_workers == 1 {
-                // Single-threaded direct path (zero channel overhead).
-                let mut scratch = Stage2WorkerScratch::new(epoch_first_slot, enc_spill_dir.clone());
-                let mut bucket = Bzax02EncodedBucket::with_capacity();
-                let mut copy_buf = Vec::new();
-                for b in 0..NUM_BUCKETS {
-                    let used_ext = process_stage2_bucket(
-                        b,
-                        &reg_spill_dir,
-                        &post_spill_dir,
-                        &run_spill_dir,
-                        stage2_chunk_cap,
-                        &mut scratch,
-                        &mut bucket,
-                    )?;
-                    if used_ext {
-                        external_merge_buckets.fetch_add(1, Ordering::Relaxed);
+                if stage2_workers == 1 {
+                    // Single-threaded direct path (zero channel overhead).
+                    let mut scratch =
+                        Stage2WorkerScratch::new(epoch_first_slot, enc_spill_dir.clone());
+                    let mut bucket = Bzax02EncodedBucket::with_capacity();
+                    let mut copy_buf = Vec::new();
+                    for b in 0..NUM_BUCKETS {
+                        let used_ext = process_stage2_bucket(
+                            b,
+                            &reg_spill_dir,
+                            &post_spill_dir,
+                            &run_spill_dir,
+                            stage2_chunk_cap,
+                            &mut scratch,
+                            &mut bucket,
+                        )?;
+                        if used_ext {
+                            external_merge_buckets.fetch_add(1, Ordering::Relaxed);
+                        }
+                        epoch_writer.append_encoded_bucket(&mut bucket, &mut copy_buf)?;
                     }
-                    epoch_writer.append_encoded_bucket(&mut bucket, &mut copy_buf)?;
-                }
-            } else {
-                // Multi-threaded Stage 2 with deadlock-free recycled bucket pool:
-                // Each worker acquires a recycled `Bzax02EncodedBucket` BEFORE claiming the next
-                // ascending bucket index, bounding RAM strictly to `stage2_workers + 2` buckets.
-                let pool_size = stage2_workers + 2;
-                let (recycle_tx, recycle_rx) = mpsc::channel::<Bzax02EncodedBucket>();
-                let (ready_tx, ready_rx) = mpsc::channel::<Result<Bzax02EncodedBucket>>();
-                for _ in 0..pool_size {
-                    let _ = recycle_tx.send(Bzax02EncodedBucket::with_capacity());
-                }
-                let recycle_rx = Mutex::new(recycle_rx);
-                let next_bucket = AtomicUsize::new(0);
-                let abort = AtomicBool::new(false);
+                } else {
+                    // Multi-threaded Stage 2 with deadlock-free recycled bucket pool:
+                    // Each worker acquires a recycled `Bzax02EncodedBucket` BEFORE claiming the next
+                    // ascending bucket index, bounding RAM strictly to `stage2_workers + 2` buckets.
+                    let pool_size = stage2_workers + 2;
+                    let (recycle_tx, recycle_rx) = mpsc::channel::<Bzax02EncodedBucket>();
+                    let (ready_tx, ready_rx) = mpsc::channel::<Result<Bzax02EncodedBucket>>();
+                    for _ in 0..pool_size {
+                        let _ = recycle_tx.send(Bzax02EncodedBucket::with_capacity());
+                    }
+                    let recycle_rx = Mutex::new(recycle_rx);
+                    let next_bucket = AtomicUsize::new(0);
+                    let abort = AtomicBool::new(false);
 
-                let commit_err: Option<anyhow::Error> = std::thread::scope(|s2_scope| {
-                    let mut worker_handles = Vec::with_capacity(stage2_workers);
-                    for _ in 0..stage2_workers {
-                        let ready_tx = ready_tx.clone();
-                        let recycle_rx = &recycle_rx;
-                        let next_bucket = &next_bucket;
-                        let abort = &abort;
-                        let ext_counter = &external_merge_buckets;
-                        let reg_dir = &reg_spill_dir;
-                        let post_dir = &post_spill_dir;
-                        let run_dir = &run_spill_dir;
-                        let enc_dir = enc_spill_dir.clone();
-                        worker_handles.push(s2_scope.spawn(move || {
-                            let mut scratch = Stage2WorkerScratch::new(epoch_first_slot, enc_dir);
-                            loop {
-                                if abort.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                let mut bucket = {
-                                    let rx = recycle_rx.lock().unwrap();
-                                    match rx.recv() {
-                                        Ok(b) => b,
-                                        Err(_) => break,
+                    let commit_err: Option<anyhow::Error> = std::thread::scope(|s2_scope| {
+                        let mut worker_handles = Vec::with_capacity(stage2_workers);
+                        for _ in 0..stage2_workers {
+                            let ready_tx = ready_tx.clone();
+                            let recycle_rx = &recycle_rx;
+                            let next_bucket = &next_bucket;
+                            let abort = &abort;
+                            let ext_counter = &external_merge_buckets;
+                            let reg_dir = &reg_spill_dir;
+                            let post_dir = &post_spill_dir;
+                            let run_dir = &run_spill_dir;
+                            let enc_dir = enc_spill_dir.clone();
+                            worker_handles.push(s2_scope.spawn(move || {
+                                let mut scratch =
+                                    Stage2WorkerScratch::new(epoch_first_slot, enc_dir);
+                                loop {
+                                    if abort.load(Ordering::Acquire) {
+                                        break;
                                     }
-                                };
-                                let b = next_bucket.fetch_add(1, Ordering::AcqRel);
-                                if b >= NUM_BUCKETS {
-                                    break;
-                                }
-                                match process_stage2_bucket(
-                                    b,
-                                    reg_dir,
-                                    post_dir,
-                                    run_dir,
-                                    stage2_chunk_cap,
-                                    &mut scratch,
-                                    &mut bucket,
-                                ) {
-                                    Ok(used_ext) => {
-                                        if used_ext {
-                                            ext_counter.fetch_add(1, Ordering::Relaxed);
+                                    let mut bucket = {
+                                        let rx = recycle_rx.lock().unwrap();
+                                        match rx.recv() {
+                                            Ok(b) => b,
+                                            Err(_) => break,
                                         }
-                                        if ready_tx.send(Ok(bucket)).is_err() {
+                                    };
+                                    let b = next_bucket.fetch_add(1, Ordering::AcqRel);
+                                    if b >= NUM_BUCKETS {
+                                        break;
+                                    }
+                                    match process_stage2_bucket(
+                                        b,
+                                        reg_dir,
+                                        post_dir,
+                                        run_dir,
+                                        stage2_chunk_cap,
+                                        &mut scratch,
+                                        &mut bucket,
+                                    ) {
+                                        Ok(used_ext) => {
+                                            if used_ext {
+                                                ext_counter.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            if ready_tx.send(Ok(bucket)).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            abort.store(true, Ordering::Release);
+                                            let _ = ready_tx.send(Err(e));
                                             break;
                                         }
                                     }
-                                    Err(e) => {
-                                        abort.store(true, Ordering::Release);
-                                        let _ = ready_tx.send(Err(e));
+                                }
+                            }));
+                        }
+                        drop(ready_tx);
+
+                        // Ordered committer writes buckets `0..256` strictly sequentially & recycles buffers.
+                        let mut pending: HashMap<usize, Bzax02EncodedBucket> =
+                            HashMap::with_capacity(pool_size);
+                        let mut next_commit = 0usize;
+                        let mut copy_buf = Vec::new();
+                        let mut commit_err: Option<anyhow::Error> = None;
+
+                        while next_commit < NUM_BUCKETS {
+                            match ready_rx.recv() {
+                                Ok(Ok(bucket)) => {
+                                    let idx = usize::from(bucket.bucket_idx);
+                                    pending.insert(idx, bucket);
+                                    while let Some(mut ready_b) = pending.remove(&next_commit) {
+                                        if let Err(e) = epoch_writer
+                                            .append_encoded_bucket(&mut ready_b, &mut copy_buf)
+                                        {
+                                            abort.store(true, Ordering::Release);
+                                            commit_err = Some(e.into());
+                                            break;
+                                        }
+                                        let _ = recycle_tx.send(ready_b);
+                                        next_commit += 1;
+                                    }
+                                    if commit_err.is_some() {
                                         break;
                                     }
                                 }
-                            }
-                        }));
-                    }
-                    drop(ready_tx);
-
-                    // Ordered committer writes buckets `0..256` strictly sequentially & recycles buffers.
-                    let mut pending: HashMap<usize, Bzax02EncodedBucket> =
-                        HashMap::with_capacity(pool_size);
-                    let mut next_commit = 0usize;
-                    let mut copy_buf = Vec::new();
-                    let mut commit_err: Option<anyhow::Error> = None;
-
-                    while next_commit < NUM_BUCKETS {
-                        match ready_rx.recv() {
-                            Ok(Ok(bucket)) => {
-                                let idx = usize::from(bucket.bucket_idx);
-                                pending.insert(idx, bucket);
-                                while let Some(mut ready_b) = pending.remove(&next_commit) {
-                                    if let Err(e) = epoch_writer
-                                        .append_encoded_bucket(&mut ready_b, &mut copy_buf)
-                                    {
-                                        abort.store(true, Ordering::Release);
-                                        commit_err = Some(e.into());
-                                        break;
-                                    }
-                                    let _ = recycle_tx.send(ready_b);
-                                    next_commit += 1;
+                                Ok(Err(e)) => {
+                                    abort.store(true, Ordering::Release);
+                                    commit_err = Some(e);
+                                    break;
                                 }
-                                if commit_err.is_some() {
+                                Err(_) => {
+                                    if next_commit < NUM_BUCKETS {
+                                        commit_err = Some(anyhow::anyhow!(
+                                            "Stage 2 worker channel closed early at bucket {next_commit}"
+                                        ));
+                                    }
                                     break;
                                 }
                             }
-                            Ok(Err(e)) => {
-                                abort.store(true, Ordering::Release);
-                                commit_err = Some(e);
-                                break;
-                            }
-                            Err(_) => {
-                                if next_commit < NUM_BUCKETS {
-                                    commit_err = Some(anyhow::anyhow!(
-                                        "Stage 2 worker channel closed early at bucket {next_commit}"
-                                    ));
-                                }
-                                break;
-                            }
                         }
+                        drop(recycle_tx);
+                        for h in worker_handles {
+                            let _ = h.join();
+                        }
+                        commit_err
+                    });
+                    if let Some(e) = commit_err {
+                        return Err(e);
                     }
-                    drop(recycle_tx);
-                    for h in worker_handles {
-                        let _ = h.join();
-                    }
-                    commit_err
-                });
-                if let Some(e) = commit_err {
-                    return Err(e);
                 }
-            }
 
-            if let Some(handle) = pda_handle {
-                let (stats, ms) = handle
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("Stage 3 PDA worker panicked"))??;
-                stage3_pda_ms = ms;
-                Ok(Some(stats))
-            } else {
-                Ok(None)
-            }
-        })?;
+                if let Some(handle) = pda_handle {
+                    let (stats, ms) = handle
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("Stage 3 PDA worker panicked"))??;
+                    stage3_pda_ms = ms;
+                    Ok(Some(stats))
+                } else {
+                    Ok(None)
+                }
+            },
+        )?;
 
         let stage2_finalize_ms = s2_t0.elapsed().as_secs_f64() * 1000.0;
 

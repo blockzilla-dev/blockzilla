@@ -57,7 +57,12 @@ impl RecentRequest {
             for (key, value) in iter_query_pairs(&raw_q) {
                 if !matches!(
                     key.as_ref(),
-                    "blockhash" | "commitment" | "cursor" | "source_session" | "bank_id" | "profile"
+                    "blockhash"
+                        | "commitment"
+                        | "cursor"
+                        | "source_session"
+                        | "bank_id"
+                        | "profile"
                 ) || value.len() > 512
                     || values
                         .insert(key.into_owned(), value.into_owned())

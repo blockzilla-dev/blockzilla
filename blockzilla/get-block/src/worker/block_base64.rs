@@ -94,7 +94,9 @@ pub(super) async fn stream_full_value_into(
                     &mut scratch.wire_message,
                 )? {
                     Some(req) => req,
-                    None => fill_message_scratch_wire_bytes(&msg_scratch, &mut resolver, &mut scratch)?,
+                    None => {
+                        fill_message_scratch_wire_bytes(&msg_scratch, &mut resolver, &mut scratch)?
+                    }
                 }
             } else {
                 fill_message_scratch_wire_bytes(&msg_scratch, &mut resolver, &mut scratch)?
@@ -129,7 +131,12 @@ pub(super) async fn stream_full_value_into(
                 ArchiveV2HotMessagePayload::V0(_) => crate::wire_decode::MessageKind::V0,
                 ArchiveV2HotMessagePayload::V1(_) => crate::wire_decode::MessageKind::V1,
             };
-            (required, kind == crate::wire_decode::MessageKind::V1, kind, pre_meta)
+            (
+                required,
+                kind == crate::wire_decode::MessageKind::V1,
+                kind,
+                pre_meta,
+            )
         };
         if usize::from(required) != usize::from(row.signature_count) {
             return Err(format!(
@@ -168,7 +175,12 @@ pub(super) async fn stream_full_value_into(
                 meta_scratch
                     .decode_current(meta_slice)
                     .map_err(|err| format!("decode metadata tx_index {}: {err}", row.tx_index))?;
-                stream_metadata_scratch_value(writer, &mut resolver, &meta_scratch, config.rewards)?;
+                stream_metadata_scratch_value(
+                    writer,
+                    &mut resolver,
+                    &meta_scratch,
+                    config.rewards,
+                )?;
             }
         } else {
             let metadata = decode_metadata(&fetched.block, &row, fetched.metadata_schema)?;
@@ -231,13 +243,16 @@ pub(super) fn fill_message_scratch_wire_bytes(
     scratch.static_keys.clear();
     scratch.static_keys.reserve(msg.account_keys.len());
     for &key in &msg.account_keys {
-        scratch.static_keys.push(resolver.resolve_pubkey_bytes(key)?);
+        scratch
+            .static_keys
+            .push(resolver.resolve_pubkey_bytes(key)?);
     }
     let recent_blockhash = resolver.resolve_recent_blockhash_bytes(&msg.recent_blockhash)?;
 
     if msg.kind == MessageKind::V1 {
         let cfg = msg.config.as_ref().ok_or("missing V1 config")?;
-        let mut owned_data: Vec<std::borrow::Cow<'_, [u8]>> = Vec::with_capacity(msg.instructions.len());
+        let mut owned_data: Vec<std::borrow::Cow<'_, [u8]>> =
+            Vec::with_capacity(msg.instructions.len());
         for ix in &msg.instructions {
             match &ix.data {
                 ScratchIxData::Raw(b)
@@ -317,7 +332,10 @@ pub(super) fn fill_message_scratch_wire_bytes(
             required,
         }));
     }
-    let unsigned_static = scratch.static_keys.len().saturating_sub(usize::from(required));
+    let unsigned_static = scratch
+        .static_keys
+        .len()
+        .saturating_sub(usize::from(required));
     let readonly_unsigned = header.num_readonly_unsigned_accounts;
     if usize::from(readonly_unsigned) > unsigned_static {
         return Err(fmt_err(
@@ -438,11 +456,19 @@ pub(super) fn fill_message_scratch_wire_bytes(
         push_short_vec_len(out, msg.lookups.len(), "address-table lookups").map_err(fmt_err)?;
         for (lookup, key) in msg.lookups.iter().zip(&scratch.lookup_keys) {
             out.extend_from_slice(key);
-            push_short_vec_len(out, lookup.writable_indexes.len(), "writable lookup indexes")
-                .map_err(fmt_err)?;
+            push_short_vec_len(
+                out,
+                lookup.writable_indexes.len(),
+                "writable lookup indexes",
+            )
+            .map_err(fmt_err)?;
             out.extend_from_slice(lookup.writable_indexes);
-            push_short_vec_len(out, lookup.readonly_indexes.len(), "readonly lookup indexes")
-                .map_err(fmt_err)?;
+            push_short_vec_len(
+                out,
+                lookup.readonly_indexes.len(),
+                "readonly lookup indexes",
+            )
+            .map_err(fmt_err)?;
             out.extend_from_slice(lookup.readonly_indexes);
         }
     }

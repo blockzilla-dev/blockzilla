@@ -34,7 +34,9 @@ use tx_index::{
     format_txid_hex, parse_message_hash, parse_pubkey_bs58, parse_signature, parse_tx_id,
     parse_tx_locator, relation_kind_name,
 };
-use tx_resolver::{ChainedResolver, GetTransactionOptions, ResolvedTransaction, TransactionEncoding};
+use tx_resolver::{
+    ChainedResolver, GetTransactionOptions, ResolvedTransaction, TransactionEncoding,
+};
 
 pub const MAX_BATCH_SIZE: usize = 1_000;
 
@@ -87,7 +89,10 @@ async fn auth_and_readonly_guard(
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")));
+            .and_then(|s| {
+                s.strip_prefix("Bearer ")
+                    .or_else(|| s.strip_prefix("bearer "))
+            });
         let ok = provided.is_some_and(|p| ct_eq_bytes(p.as_bytes(), expected.as_bytes()));
         if !ok {
             return (
@@ -112,16 +117,34 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/tx-status/{txid}", get(get_message_status_http))
         .route("/v1/tx-status", post(post_message_status_http))
         .route("/v1/tx-statuses", post(post_tx_statuses_http))
-        .route("/v1/message-status/{message_hash}", get(get_message_status_http))
+        .route(
+            "/v1/message-status/{message_hash}",
+            get(get_message_status_http),
+        )
         .route("/v1/message-status", post(post_message_status_http))
         .route("/v1/blockhash/{blockhash}", get(get_blockhash_http))
-        .route("/v1/recent-blockhashes.bin", get(get_recent_blockhashes_bin_http))
-        .route("/v1/recent-blockhashes.json", get(get_recent_blockhashes_json_http))
+        .route(
+            "/v1/recent-blockhashes.bin",
+            get(get_recent_blockhashes_bin_http),
+        )
+        .route(
+            "/v1/recent-blockhashes.json",
+            get(get_recent_blockhashes_json_http),
+        )
         .route("/v1/recent-blockhashes", get(get_recent_blockhashes_http))
-        .route("/v1/address/{pubkey}/txs.bin", get(get_address_txs_bin_http))
-        .route("/v1/address/{pubkey}/txs.json", get(get_address_txs_json_http))
+        .route(
+            "/v1/address/{pubkey}/txs.bin",
+            get(get_address_txs_bin_http),
+        )
+        .route(
+            "/v1/address/{pubkey}/txs.json",
+            get(get_address_txs_json_http),
+        )
         .route("/v1/address/{pubkey}/txs", get(get_address_txs_http))
-        .route("/v1/address/{pubkey}/related", get(get_address_related_http))
+        .route(
+            "/v1/address/{pubkey}/related",
+            get(get_address_related_http),
+        )
         .route("/v1/address-txs", post(post_address_txs_http))
         .route("/v1/block/{slot}/txs", get(get_block_txs_http))
         .route("/v1/signature/{message_hash}", get(get_signature_http))
@@ -325,13 +348,15 @@ fn parse_json_tx_locator(val: &Value) -> Result<TxLocator, String> {
     match val {
         Value::String(s) => parse_tx_locator(s),
         Value::Array(pair) if pair.len() == 2 => {
-            let slot = pair[0]
-                .as_u64()
-                .ok_or_else(|| "locator tuple[0] (slot) must be a non-negative integer".to_owned())?;
+            let slot = pair[0].as_u64().ok_or_else(|| {
+                "locator tuple[0] (slot) must be a non-negative integer".to_owned()
+            })?;
             let tx_idx = pair[1]
                 .as_u64()
                 .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| "locator tuple[1] (txIndex) must be a non-negative u32".to_owned())?;
+                .ok_or_else(|| {
+                    "locator tuple[1] (txIndex) must be a non-negative u32".to_owned()
+                })?;
             TxLocator::try_new(slot, tx_idx)
                 .ok_or_else(|| format!("locator ({slot}, {tx_idx}) out of TxLocator range"))
         }
@@ -386,7 +411,10 @@ async fn post_txs_batch_http(
         let locs = req
             .decode_locators(MAX_BATCH_SIZE)
             .map_err(ApiError::bad_request)?;
-        (locs, tx_opts_from_wincode_flags(req.flags, state.message_hash_algo))
+        (
+            locs,
+            tx_opts_from_wincode_flags(req.flags, state.message_hash_algo),
+        )
     } else {
         let req: BatchTxJsonRequest = serde_json::from_slice(&body)
             .map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))?;
@@ -531,8 +559,7 @@ fn parse_blockhash_str(s: &str) -> Result<[u8; 32], String> {
         .unwrap_or(trimmed);
     if body.len() == 64 && body.bytes().all(|b| b.is_ascii_hexdigit()) {
         let mut out = [0u8; 32];
-        hex::decode_to_slice(body, &mut out)
-            .map_err(|e| format!("invalid hex blockhash: {e}"))?;
+        hex::decode_to_slice(body, &mut out).map_err(|e| format!("invalid hex blockhash: {e}"))?;
         return Ok(out);
     }
     Err(format!(
@@ -819,7 +846,10 @@ fn format_message_status_json(_hash: &MessageHash32, exec: &TxStatusExecution) -
                 m.insert("err".into(), Value::Bool(true));
             }
             if let Some(sig) = o.signature {
-                m.insert("signature".into(), Value::String(format_signature_bs58(&sig)));
+                m.insert(
+                    "signature".into(),
+                    Value::String(format_signature_bs58(&sig)),
+                );
             }
             Value::Object(m)
         })
@@ -862,9 +892,11 @@ async fn get_message_status_http(
         search_history,
     )?;
     let exec = execute_message_status(&state, &req).await?;
-    let want_wincode = suffix_wincode.unwrap_or_else(|| header_wants_wincode(&headers, header::ACCEPT));
+    let want_wincode =
+        suffix_wincode.unwrap_or_else(|| header_wants_wincode(&headers, header::ACCEPT));
     if want_wincode {
-        let bytes = encode_wincode(&exec.response).map_err(|e| ApiError::internal(e.to_string()))?;
+        let bytes =
+            encode_wincode(&exec.response).map_err(|e| ApiError::internal(e.to_string()))?;
         return Ok(wincode_response(bytes));
     }
     Ok(Json(format_message_status_json(&hash, &exec)).into_response())
@@ -895,7 +927,8 @@ async fn post_message_status_http(
     };
     let exec = execute_message_status(&state, &req).await?;
     if header_wants_wincode(&headers, header::ACCEPT) {
-        let bytes = encode_wincode(&exec.response).map_err(|e| ApiError::internal(e.to_string()))?;
+        let bytes =
+            encode_wincode(&exec.response).map_err(|e| ApiError::internal(e.to_string()))?;
         return Ok(wincode_response(bytes));
     }
     Ok(Json(format_message_status_json(&req.message_hash, &exec)).into_response())
@@ -938,7 +971,9 @@ fn parse_batch_tx_status_reqs(
                     .or_else(|| obj.get("messageHash"))
                     .or_else(|| obj.get("message_hash"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| ApiError::bad_request("batch item object requires 'txid' string"))?;
+                    .ok_or_else(|| {
+                        ApiError::bad_request("batch item object requires 'txid' string")
+                    })?;
                 let hash = parse_message_hash(id_str).map_err(ApiError::bad_request)?;
                 let slot = obj.get("slot").and_then(Value::as_u64).or(default_slot);
                 let min_slot = obj
@@ -1000,8 +1035,7 @@ async fn execute_tx_statuses_batch(
         .iter()
         .any(|r| (r.flags & MSG_STATUS_FLAG_SEARCH_HISTORY) != 0);
     let hashes: Vec<MessageHash32> = reqs.iter().map(|r| r.message_hash).collect();
-    let groups =
-        resolve_matches_batch(state, &hashes, any_include_sig, any_search_history).await?;
+    let groups = resolve_matches_batch(state, &hashes, any_include_sig, any_search_history).await?;
 
     let mut context_slot = tip;
     let mut values = Vec::with_capacity(reqs.len());
@@ -1083,7 +1117,9 @@ async fn get_recent_blockhashes_http(
     if header_wants_wincode(&headers, header::ACCEPT) {
         return get_recent_blockhashes_bin_http(State(state)).await;
     }
-    Ok(get_recent_blockhashes_json_http(State(state)).await?.into_response())
+    Ok(get_recent_blockhashes_json_http(State(state))
+        .await?
+        .into_response())
 }
 
 async fn get_blockhash_http(
@@ -1699,10 +1735,7 @@ fn rpc_raw_result(id: &Value, result_json: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn post_json_rpc(
-    State(state): State<AppState>,
-    Json(payload): Json<Value>,
-) -> Response {
+async fn post_json_rpc(State(state): State<AppState>, Json(payload): Json<Value>) -> Response {
     match payload {
         Value::Object(_) => raw_json_response(handle_single_json_rpc_bytes(&state, payload).await),
         Value::Array(items) => {
@@ -1753,13 +1786,15 @@ async fn handle_single_json_rpc_bytes(state: &AppState, raw: Value) -> Vec<u8> {
                                 .unwrap_or_default();
                         }
                     };
-                    return match state.resolver.resolve_by_locator_json_bytes(locator, opts).await {
+                    return match state
+                        .resolver
+                        .resolve_by_locator_json_bytes(locator, opts)
+                        .await
+                    {
                         Ok(Some(bytes)) => rpc_raw_result(&id, &bytes),
                         Ok(None) => rpc_raw_result(&id, b"null"),
-                        Err(err) => {
-                            serde_json::to_vec(&rpc_error(id, -32000, &err.to_string()).0)
-                                .unwrap_or_default()
-                        }
+                        Err(err) => serde_json::to_vec(&rpc_error(id, -32000, &err.to_string()).0)
+                            .unwrap_or_default(),
                     };
                 }
             }
@@ -1798,7 +1833,10 @@ async fn handle_single_json_rpc_bytes(state: &AppState, raw: Value) -> Vec<u8> {
                                 .unwrap_or_default();
                         }
                     };
-                    (locs, tx_opts_from_wincode_flags(wreq.flags, state.message_hash_algo))
+                    (
+                        locs,
+                        tx_opts_from_wincode_flags(wreq.flags, state.message_hash_algo),
+                    )
                 } else {
                     let Some(arr) = params.first().and_then(|v| v.as_array()) else {
                         return serde_json::to_vec(
@@ -1866,10 +1904,8 @@ async fn handle_single_json_rpc_bytes(state: &AppState, raw: Value) -> Vec<u8> {
                         out.extend_from_slice(b"]}");
                         out
                     }
-                    Err(err) => {
-                        serde_json::to_vec(&rpc_error(id, -32000, &err.to_string()).0)
-                            .unwrap_or_default()
-                    }
+                    Err(err) => serde_json::to_vec(&rpc_error(id, -32000, &err.to_string()).0)
+                        .unwrap_or_default(),
                 };
             }
             "getTransactionsForAddress" => {
@@ -2002,7 +2038,10 @@ async fn handle_single_json_rpc(state: &AppState, raw: Value) -> Json<Value> {
                     Ok(l) => l,
                     Err(msg) => return rpc_error(req.id, -32602, &msg),
                 };
-                (locs, tx_opts_from_wincode_flags(wreq.flags, state.message_hash_algo))
+                (
+                    locs,
+                    tx_opts_from_wincode_flags(wreq.flags, state.message_hash_algo),
+                )
             } else {
                 let Some(arr) = params.first().and_then(|v| v.as_array()) else {
                     return rpc_error(
@@ -2034,11 +2073,19 @@ async fn handle_single_json_rpc(state: &AppState, raw: Value) -> Json<Value> {
                 };
                 (locs, opts)
             };
-            match state.resolver.resolve_batch_by_locators(&locators, opts).await {
+            match state
+                .resolver
+                .resolve_batch_by_locators(&locators, opts)
+                .await
+            {
                 Ok(hits) => {
                     let rows: Vec<Value> = hits
                         .into_iter()
-                        .map(|(_, tx_opt)| tx_opt.map(|t| t.into_solana_rpc_value()).unwrap_or(Value::Null))
+                        .map(|(_, tx_opt)| {
+                            tx_opt
+                                .map(|t| t.into_solana_rpc_value())
+                                .unwrap_or(Value::Null)
+                        })
                         .collect();
                     Json(json!({
                         "jsonrpc": "2.0",
@@ -2066,10 +2113,16 @@ async fn handle_single_json_rpc(state: &AppState, raw: Value) -> Json<Value> {
                 .and_then(|o| o.get("maxSlot").or_else(|| o.get("max_slot")))
                 .and_then(|v| v.as_u64());
             let recent_bh = cfg
-                .and_then(|o| o.get("recentBlockhash").or_else(|| o.get("recent_blockhash")))
+                .and_then(|o| {
+                    o.get("recentBlockhash")
+                        .or_else(|| o.get("recent_blockhash"))
+                })
                 .and_then(|v| v.as_str());
             let include_sig = cfg
-                .and_then(|o| o.get("includeSignature").or_else(|| o.get("include_signature")))
+                .and_then(|o| {
+                    o.get("includeSignature")
+                        .or_else(|| o.get("include_signature"))
+                })
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let search_history = match parse_search_history_scope(
@@ -2116,10 +2169,16 @@ async fn handle_single_json_rpc(state: &AppState, raw: Value) -> Json<Value> {
                 .and_then(|o| o.get("maxSlot").or_else(|| o.get("max_slot")))
                 .and_then(|v| v.as_u64());
             let recent_bh = cfg
-                .and_then(|o| o.get("recentBlockhash").or_else(|| o.get("recent_blockhash")))
+                .and_then(|o| {
+                    o.get("recentBlockhash")
+                        .or_else(|| o.get("recent_blockhash"))
+                })
                 .and_then(|v| v.as_str());
             let include_sig = cfg
-                .and_then(|o| o.get("includeSignature").or_else(|| o.get("include_signature")))
+                .and_then(|o| {
+                    o.get("includeSignature")
+                        .or_else(|| o.get("include_signature"))
+                })
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let search_history = match parse_search_history_scope(
@@ -2254,7 +2313,11 @@ async fn handle_single_json_rpc(state: &AppState, raw: Value) -> Json<Value> {
                 return rpc_error(req.id, -32602, "params[1] must be an object with 'account'");
             };
             let Some(acct_str) = cfg.get("account").and_then(|v| v.as_str()) else {
-                return rpc_error(req.id, -32602, "params[1].account must be a base58 pubkey string");
+                return rpc_error(
+                    req.id,
+                    -32602,
+                    "params[1].account must be a base58 pubkey string",
+                );
             };
             let account = match parse_pubkey_bs58(acct_str) {
                 Ok(pk) => pk,
@@ -2264,7 +2327,11 @@ async fn handle_single_json_rpc(state: &AppState, raw: Value) -> Json<Value> {
                 Ok(o) => o,
                 Err(msg) => return rpc_error(req.id, -32602, &msg),
             };
-            match state.resolver.resolve_slot_for_account(slot, &account, opts).await {
+            match state
+                .resolver
+                .resolve_slot_for_account(slot, &account, opts)
+                .await
+            {
                 Ok(txs) => {
                     let rows: Vec<Value> = txs
                         .into_iter()
@@ -2306,19 +2373,30 @@ async fn handle_single_json_rpc(state: &AppState, raw: Value) -> Json<Value> {
         }
         "getSignatures" => {
             let Some(arr) = params.first().and_then(|v| v.as_array()) else {
-                return rpc_error(req.id, -32602, "params[0] must be an array of message_hash strings");
+                return rpc_error(
+                    req.id,
+                    -32602,
+                    "params[0] must be an array of message_hash strings",
+                );
             };
             if arr.len() > MAX_BATCH_SIZE {
                 return rpc_error(
                     req.id,
                     -32602,
-                    &format!("batch size {} exceeds MAX_BATCH_SIZE ({MAX_BATCH_SIZE})", arr.len()),
+                    &format!(
+                        "batch size {} exceeds MAX_BATCH_SIZE ({MAX_BATCH_SIZE})",
+                        arr.len()
+                    ),
                 );
             }
             let mut hashes = Vec::with_capacity(arr.len());
             for v in arr {
                 let Some(s) = v.as_str() else {
-                    return rpc_error(req.id, -32602, "each element in params[0] must be a message_hash string");
+                    return rpc_error(
+                        req.id,
+                        -32602,
+                        "each element in params[0] must be a message_hash string",
+                    );
                 };
                 match parse_message_hash(s) {
                     Ok(h) => hashes.push(h),
@@ -2370,7 +2448,11 @@ async fn handle_single_json_rpc(state: &AppState, raw: Value) -> Json<Value> {
         }
         "getTransactionLocation" => {
             let Some(id_str) = params.first().and_then(|v| v.as_str()) else {
-                return rpc_error(req.id, -32602, "params[0] must be signature or message_hash");
+                return rpc_error(
+                    req.id,
+                    -32602,
+                    "params[0] must be signature or message_hash",
+                );
             };
             let tx_id = match parse_tx_id(id_str) {
                 Ok(v) => v,
@@ -2425,9 +2507,9 @@ fn parse_rpc_tx_options(
     if let Some(mv) = obj.get("maxSupportedTransactionVersion")
         && !mv.is_null()
     {
-        let n = mv
-            .as_u64()
-            .ok_or_else(|| "maxSupportedTransactionVersion must be an unsigned integer".to_owned())?;
+        let n = mv.as_u64().ok_or_else(|| {
+            "maxSupportedTransactionVersion must be an unsigned integer".to_owned()
+        })?;
         opts.max_supported_transaction_version =
             Some(u8::try_from(n).map_err(|_| "maxSupportedTransactionVersion out of range")?);
     }
@@ -2604,18 +2686,28 @@ async fn resolve_transaction(
 
 fn merge_and_dedup_sig_matches(matches: &mut Vec<(FullTxLocation, Signature64)>) {
     matches.sort_unstable_by(|a, b| {
-        (a.0.slot, a.0.tx_index, a.0.sig_ordinal, a.1)
-            .cmp(&(b.0.slot, b.0.tx_index, b.0.sig_ordinal, b.1))
+        (a.0.slot, a.0.tx_index, a.0.sig_ordinal, a.1).cmp(&(
+            b.0.slot,
+            b.0.tx_index,
+            b.0.sig_ordinal,
+            b.1,
+        ))
     });
     matches.dedup();
 }
 
 fn merge_and_dedup_opt_matches(matches: &mut Vec<(FullTxLocation, Option<Signature64>)>) {
     matches.sort_unstable_by(|a, b| {
-        (a.0.slot, a.0.tx_index, a.0.sig_ordinal, a.1)
-            .cmp(&(b.0.slot, b.0.tx_index, b.0.sig_ordinal, b.1))
+        (a.0.slot, a.0.tx_index, a.0.sig_ordinal, a.1).cmp(&(
+            b.0.slot,
+            b.0.tx_index,
+            b.0.sig_ordinal,
+            b.1,
+        ))
     });
-    matches.dedup_by(|a, b| a.0.slot == b.0.slot && a.0.tx_index == b.0.tx_index && a.0.sig_ordinal == b.0.sig_ordinal);
+    matches.dedup_by(|a, b| {
+        a.0.slot == b.0.slot && a.0.tx_index == b.0.tx_index && a.0.sig_ordinal == b.0.sig_ordinal
+    });
 }
 
 /// Optimized locator/signature lookup for `getTransactionStatus`:
@@ -2678,7 +2770,11 @@ async fn resolve_matches_for_hash(
         if let Some(live) = live_opt {
             let _ = live.reload_if_changed();
             if include_signature {
-                out.extend(live.get_signatures(&h).into_iter().map(|(l, s)| (l, Some(s))));
+                out.extend(
+                    live.get_signatures(&h)
+                        .into_iter()
+                        .map(|(l, s)| (l, Some(s))),
+                );
             } else {
                 out.extend(live.locate_message_hash(&h).into_iter().map(|l| (l, None)));
             }
@@ -2731,9 +2827,7 @@ async fn resolve_matches_batch(
                         .locate_exact(hash)
                         .map_err(|e| ApiError::internal(e.to_string()))?;
                     slot.extend(locs.into_iter().map(|l| (l, None)));
-                } else if include_signature
-                    && let Some(ref pool) = pool_opt
-                {
+                } else if include_signature && let Some(ref pool) = pool_opt {
                     let hits = full
                         .get_signatures_recent_with_pool(pool, hash)
                         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -2750,9 +2844,17 @@ async fn resolve_matches_batch(
             let _ = live.reload_if_changed();
             for (slot, hash) in out.iter_mut().zip(owned_hashes.iter()) {
                 if include_signature {
-                    slot.extend(live.get_signatures(hash).into_iter().map(|(l, s)| (l, Some(s))));
+                    slot.extend(
+                        live.get_signatures(hash)
+                            .into_iter()
+                            .map(|(l, s)| (l, Some(s))),
+                    );
                 } else {
-                    slot.extend(live.locate_message_hash(hash).into_iter().map(|l| (l, None)));
+                    slot.extend(
+                        live.locate_message_hash(hash)
+                            .into_iter()
+                            .map(|l| (l, None)),
+                    );
                 }
             }
         }
@@ -3139,8 +3241,16 @@ mod tests {
         let mut msg_batch = Vec::new();
         id_reader
             .stream_records(|rec| {
-                sig_batch.push(IndexEntry::from_signature(&rec.signature, rec.slot, rec.tx_index));
-                msg_batch.push(IndexEntry::from_message_hash(&rec.message_hash, rec.slot, rec.tx_index));
+                sig_batch.push(IndexEntry::from_signature(
+                    &rec.signature,
+                    rec.slot,
+                    rec.tx_index,
+                ));
+                msg_batch.push(IndexEntry::from_message_hash(
+                    &rec.message_hash,
+                    rec.slot,
+                    rec.tx_index,
+                ));
                 Ok(())
             })
             .unwrap();
@@ -3194,10 +3304,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let body: Value = serde_json::from_slice(
-            &to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(body["result"]["slot"], 355_294_915);
         assert_eq!(body["result"]["transaction"]["signatures"][0], sig0_b58);
         assert!(body["result"]["meta"]["fee"].as_u64().is_some());
@@ -3221,10 +3330,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let body2: Value = serde_json::from_slice(
-            &to_bytes(resp2.into_body(), 4 * 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let body2: Value =
+            serde_json::from_slice(&to_bytes(resp2.into_body(), 4 * 1024 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(body2["result"]["slot"], 355_294_915);
         assert_eq!(body2["result"]["transaction"][1], "base64");
 
@@ -3247,10 +3355,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let body3: Value = serde_json::from_slice(
-            &to_bytes(resp3.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let body3: Value =
+            serde_json::from_slice(&to_bytes(resp3.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(body3["result"]["signature"], sig0_b58);
         assert_eq!(body3["result"]["slot"], 355_294_915);
         assert_eq!(body3["result"]["txIndex"], 0);
@@ -3274,10 +3381,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let body4: Value = serde_json::from_slice(
-            &to_bytes(resp4.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let body4: Value =
+            serde_json::from_slice(&to_bytes(resp4.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(body4["result"]["txid"], format_txid_hex(&msg_v0));
         assert_eq!(body4["result"]["txIndex"], 5);
 
@@ -3300,10 +3406,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let body5: Value = serde_json::from_slice(
-            &to_bytes(resp5.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let body5: Value =
+            serde_json::from_slice(&to_bytes(resp5.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         assert!(body5["result"].is_null());
     }
 
@@ -3326,8 +3431,9 @@ mod tests {
         let sig_live_shared = [0x44u8; 64];
         let sig_live_only = [0x55u8; 64];
 
-        let mut w = FullMsgStage1Writer::open_or_create(&idx_dir, Some(spill_dir.clone()), 10_000, false)
-            .unwrap();
+        let mut w =
+            FullMsgStage1Writer::open_or_create(&idx_dir, Some(spill_dir.clone()), 10_000, false)
+                .unwrap();
         w.begin_epoch(0).unwrap();
         w.push_batch(&[FullMsgEntry {
             message_hash: h_shared,
@@ -3361,7 +3467,11 @@ mod tests {
 
         finalize_full_msg_index(&idx_dir, Some(&spill_dir), 16, 2, false, false).unwrap();
 
-        for (ep, ord, sig) in [(0u64, 1u32, sig_ep0), (2u64, 3u32, sig_ep2), (3u64, 5u32, sig_ep3)] {
+        for (ep, ord, sig) in [
+            (0u64, 1u32, sig_ep0),
+            (2u64, 3u32, sig_ep2),
+            (3u64, 5u32, sig_ep3),
+        ] {
             let ep_dir = archive_dir.join(format!("epoch-{ep}"));
             fs::create_dir_all(&ep_dir).unwrap();
             let mut buf = vec![0u8; (ord as usize + 2) * 64];
@@ -3427,7 +3537,9 @@ mod tests {
             .unwrap();
         assert_eq!(resp_ingest.status(), StatusCode::OK);
         let ingest_json: Value = serde_json::from_slice(
-            &to_bytes(resp_ingest.into_body(), 1024 * 1024).await.unwrap(),
+            &to_bytes(resp_ingest.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(ingest_json["ingested_live_tail"], 2);
@@ -3446,10 +3558,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_get.status(), StatusCode::OK);
-        let get_json: Value = serde_json::from_slice(
-            &to_bytes(resp_get.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let get_json: Value =
+            serde_json::from_slice(&to_bytes(resp_get.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(get_json["found"], true);
         assert_eq!(get_json["signature"], format_signature_bs58(&sig_ep0));
         assert_eq!(get_json["match_count"], 3);
@@ -3475,15 +3586,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_batch.status(), StatusCode::OK);
-        let batch_json: Value = serde_json::from_slice(
-            &to_bytes(resp_batch.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let batch_json: Value =
+            serde_json::from_slice(&to_bytes(resp_batch.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(batch_json["count"], 4);
         assert_eq!(batch_json["found"], 3);
-        assert_eq!(batch_json["results"][0]["signature"], format_signature_bs58(&sig_ep3));
+        assert_eq!(
+            batch_json["results"][0]["signature"],
+            format_signature_bs58(&sig_ep3)
+        );
         assert_eq!(batch_json["results"][1]["found"], false);
-        assert_eq!(batch_json["results"][2]["signature"], format_signature_bs58(&sig_live_only));
+        assert_eq!(
+            batch_json["results"][2]["signature"],
+            format_signature_bs58(&sig_live_only)
+        );
         assert_eq!(batch_json["results"][3]["match_count"], 3);
 
         // 4. JSON-RPC 2.0 batch request mixing getSignature, getSignatures, and getMessageHash
@@ -3520,12 +3636,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_rpc.status(), StatusCode::OK);
-        let rpc_json: Value = serde_json::from_slice(
-            &to_bytes(resp_rpc.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let rpc_json: Value =
+            serde_json::from_slice(&to_bytes(resp_rpc.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         assert!(rpc_json[0]["result"].is_null());
-        assert_eq!(rpc_json[1]["result"][0]["signature"], format_signature_bs58(&sig_ep3));
+        assert_eq!(
+            rpc_json[1]["result"][0]["signature"],
+            format_signature_bs58(&sig_ep3)
+        );
         assert!(rpc_json[1]["result"][1].is_null());
         assert_eq!(rpc_json[2]["result"]["txid"], format_txid_hex(&h_live_only));
 
@@ -3542,10 +3660,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_loc.status(), StatusCode::OK);
-        let loc_json: Value = serde_json::from_slice(
-            &to_bytes(resp_loc.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let loc_json: Value =
+            serde_json::from_slice(&to_bytes(resp_loc.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(loc_json["candidates"].as_array().unwrap().len(), 3);
         assert_eq!(loc_json["candidates"][0]["sig_ordinal"], 1);
         assert_eq!(loc_json["candidates"][2]["sig_ordinal"], 11);
@@ -3561,10 +3678,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_stats.status(), StatusCode::OK);
-        let stats_json: Value = serde_json::from_slice(
-            &to_bytes(resp_stats.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let stats_json: Value =
+            serde_json::from_slice(&to_bytes(resp_stats.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         assert!(stats_json["sig_index"].is_null());
         assert_eq!(stats_json["full_msg_index"]["total_entries"], 3);
         assert_eq!(stats_json["live_tail"]["entries"], 2);
@@ -3709,7 +3825,9 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri(format!("/v1/tx/{slot}/0?max_supported_transaction_version=0"))
+                    .uri(format!(
+                        "/v1/tx/{slot}/0?max_supported_transaction_version=0"
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -3717,7 +3835,9 @@ mod tests {
             .unwrap();
         assert_eq!(resp_direct.status(), StatusCode::OK);
         let direct_json: Value = serde_json::from_slice(
-            &to_bytes(resp_direct.into_body(), 1024 * 1024).await.unwrap(),
+            &to_bytes(resp_direct.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(direct_json["slot"], slot);
@@ -3731,7 +3851,9 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri(format!("/v1/tx/{slot}.5?max_supported_transaction_version=0"))
+                    .uri(format!(
+                        "/v1/tx/{slot}.5?max_supported_transaction_version=0"
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -3762,7 +3884,9 @@ mod tests {
             .unwrap();
         assert_eq!(resp_txs.status(), StatusCode::OK);
         let txs_json: Value = serde_json::from_slice(
-            &to_bytes(resp_txs.into_body(), 2 * 1024 * 1024).await.unwrap(),
+            &to_bytes(resp_txs.into_body(), 2 * 1024 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(txs_json["count"], 2);
@@ -3803,11 +3927,16 @@ mod tests {
                 .unwrap()
                 .contains(WINCODE_CONTENT_TYPE)
         );
-        let ms_bytes = to_bytes(resp_ms_all.into_body(), 1024 * 1024).await.unwrap();
+        let ms_bytes = to_bytes(resp_ms_all.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let ms_decoded: GetMessageStatusResponseV1 = decode_wincode_bounded(&ms_bytes).unwrap();
         assert_eq!(ms_decoded.status, MSG_STATUS_FOUND);
         assert_eq!(ms_decoded.occurrences.len(), 2);
-        assert_eq!(TxLocator(ms_decoded.occurrences[0].locator), TxLocator::try_new(slot, 0).unwrap());
+        assert_eq!(
+            TxLocator(ms_decoded.occurrences[0].locator),
+            TxLocator::try_new(slot, 0).unwrap()
+        );
         assert_eq!(ms_decoded.occurrences[0].signature, Some(tx0.signature));
 
         let mreq_scoped = GetMessageStatusRequestV1 {
@@ -3830,7 +3959,9 @@ mod tests {
             .await
             .unwrap();
         let ms_scoped: GetMessageStatusResponseV1 = decode_wincode_bounded(
-            &to_bytes(resp_ms_scoped.into_body(), 1024 * 1024).await.unwrap(),
+            &to_bytes(resp_ms_scoped.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(ms_scoped.occurrences.len(), 1);
@@ -3925,10 +4056,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_rel.status(), StatusCode::OK);
-        let rel_json: Value = serde_json::from_slice(
-            &to_bytes(resp_rel.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let rel_json: Value =
+            serde_json::from_slice(&to_bytes(resp_rel.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(rel_json["count"], 2);
 
         let resp_blk = app
@@ -3946,7 +4076,9 @@ mod tests {
             .unwrap();
         assert_eq!(resp_blk.status(), StatusCode::OK);
         let blk_json: Value = serde_json::from_slice(
-            &to_bytes(resp_blk.into_body(), 2 * 1024 * 1024).await.unwrap(),
+            &to_bytes(resp_blk.into_body(), 2 * 1024 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert!(blk_json["count"].as_u64().unwrap() >= 1);
@@ -3997,13 +4129,21 @@ mod tests {
             .unwrap();
         assert_eq!(resp_rpc.status(), StatusCode::OK);
         let rpc_val: Value = serde_json::from_slice(
-            &to_bytes(resp_rpc.into_body(), 4 * 1024 * 1024).await.unwrap(),
+            &to_bytes(resp_rpc.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(rpc_val[0]["result"]["slot"], slot);
         assert_eq!(rpc_val[1]["result"].as_array().unwrap().len(), 2);
         assert!(rpc_val[2]["result"].get("status").is_none());
-        assert_eq!(rpc_val[2]["result"]["occurrences"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            rpc_val[2]["result"]["occurrences"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         assert_eq!(rpc_val[3]["result"]["encoding"], "wincodeBase64");
         let b64_bytes = BASE64
             .decode(rpc_val[3]["result"]["data"].as_str().unwrap())
@@ -4095,14 +4235,18 @@ mod tests {
         // 1. /v1/stats reports sha256 on both server and BZTX02 metadata
         let resp_stats = app
             .clone()
-            .oneshot(Request::builder().uri("/v1/stats").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp_stats.status(), StatusCode::OK);
-        let stats_val: Value = serde_json::from_slice(
-            &to_bytes(resp_stats.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let stats_val: Value =
+            serde_json::from_slice(&to_bytes(resp_stats.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(stats_val["message_hash_algo"], "sha256");
         assert_eq!(stats_val["full_msg_index"]["hash_algo"], "sha256");
 
@@ -4112,17 +4256,18 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/v1/tx/{sha_hex}?max_supported_transaction_version=0"))
+                    .uri(format!(
+                        "/v1/tx/{sha_hex}?max_supported_transaction_version=0"
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(resp_tx.status(), StatusCode::OK);
-        let tx_val: Value = serde_json::from_slice(
-            &to_bytes(resp_tx.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let tx_val: Value =
+            serde_json::from_slice(&to_bytes(resp_tx.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(tx_val["slot"], 355_294_915);
         assert_eq!(
             tx_val["transaction"]["signatures"][0],
@@ -4220,10 +4365,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_found.status(), StatusCode::OK);
-        let v_found: Value = serde_json::from_slice(
-            &to_bytes(resp_found.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let v_found: Value =
+            serde_json::from_slice(&to_bytes(resp_found.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         assert!(v_found.get("txid").is_none());
         assert!(v_found.get("version").is_none());
         assert!(v_found.get("status").is_none());
@@ -4246,7 +4390,9 @@ mod tests {
             .unwrap();
         assert_eq!(resp_padded.status(), StatusCode::OK);
         let v_padded: Value = serde_json::from_slice(
-            &to_bytes(resp_padded.into_body(), 1024 * 1024).await.unwrap(),
+            &to_bytes(resp_padded.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert!(v_padded.get("txid").is_none());
@@ -4267,10 +4413,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_exp.status(), StatusCode::OK);
-        let v_exp: Value = serde_json::from_slice(
-            &to_bytes(resp_exp.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let v_exp: Value =
+            serde_json::from_slice(&to_bytes(resp_exp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(v_exp["expired"], true);
         assert!(v_exp.get("status").is_none());
         assert_eq!(v_exp["blockhashSlot"], blocks[5].0);
@@ -4292,7 +4437,9 @@ mod tests {
             .await
             .unwrap();
         let bin_decoded: GetMessageStatusResponseV1 = decode_wincode_bounded(
-            &to_bytes(resp_exp_bin.into_body(), 1024 * 1024).await.unwrap(),
+            &to_bytes(resp_exp_bin.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(bin_decoded.status, MSG_STATUS_EXPIRED);
@@ -4331,10 +4478,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_rpc.status(), StatusCode::OK);
-        let rpc_val: Value = serde_json::from_slice(
-            &to_bytes(resp_rpc.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let rpc_val: Value =
+            serde_json::from_slice(&to_bytes(resp_rpc.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         let statuses = rpc_val[0]["result"]["value"].as_array().unwrap();
         assert_eq!(rpc_val[0]["result"]["context"]["slot"], blocks[299].0);
         assert_eq!(statuses[0]["occurrences"].as_array().unwrap().len(), 1);
@@ -4358,10 +4504,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_bh.status(), StatusCode::OK);
-        let bh_json: Value = serde_json::from_slice(
-            &to_bytes(resp_bh.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let bh_json: Value =
+            serde_json::from_slice(&to_bytes(resp_bh.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(bh_json["found"], true);
         assert_eq!(bh_json["slot"], blocks[260].0);
         assert!(bh_json["lastValidSlot"].is_null());
@@ -4389,7 +4534,12 @@ mod tests {
         // /healthz bypasses auth
         let r_health = app
             .clone()
-            .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(r_health.status(), StatusCode::OK);
@@ -4397,7 +4547,12 @@ mod tests {
         // /v1/stats without token -> 401
         let r_unauth = app
             .clone()
-            .oneshot(Request::builder().uri("/v1/stats").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
@@ -4483,7 +4638,10 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/v1/tx-status/{}.json", format_txid_hex(&tx_landed)))
+                    .uri(format!(
+                        "/v1/tx-status/{}.json",
+                        format_txid_hex(&tx_landed)
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4491,7 +4649,9 @@ mod tests {
             .unwrap();
         assert_eq!(resp_landed.status(), StatusCode::OK);
         let v_landed: Value = serde_json::from_slice(
-            &to_bytes(resp_landed.into_body(), 1024 * 1024).await.unwrap(),
+            &to_bytes(resp_landed.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(v_landed["occurrences"][0]["slot"], land_slot);
@@ -4532,7 +4692,9 @@ mod tests {
             .await
             .unwrap();
         let v_active: Value = serde_json::from_slice(
-            &to_bytes(resp_active.into_body(), 1024 * 1024).await.unwrap(),
+            &to_bytes(resp_active.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(v_active["blockhashValid"], true);
@@ -4553,10 +4715,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let v_exp1: Value = serde_json::from_slice(
-            &to_bytes(resp_exp1.into_body(), 1024 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let v_exp1: Value =
+            serde_json::from_slice(&to_bytes(resp_exp1.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(v_exp1["expired"], true);
         assert_eq!(v_exp1["blockhashSlot"], entries[10].0);
         assert_eq!(v_exp1["lastValidSlot"], entries[160].0);

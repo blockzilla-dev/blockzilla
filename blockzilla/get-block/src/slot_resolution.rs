@@ -731,7 +731,10 @@ pub(crate) fn validate_resolved_table_membership(
     let mut prev_pk = None::<u32>;
     for &id in pubkeys {
         if prev_pk.is_some_and(|p| id <= p) {
-            if resolved_pubkeys.binary_search_by_key(&id, |v| v.id).is_err() {
+            if resolved_pubkeys
+                .binary_search_by_key(&id, |v| v.id)
+                .is_err()
+            {
                 return Err(format!("resolution is missing pubkey ID {id}"));
             }
         } else {

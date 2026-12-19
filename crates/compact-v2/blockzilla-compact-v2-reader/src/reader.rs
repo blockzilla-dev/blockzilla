@@ -3619,7 +3619,10 @@ impl<T> OrderedParallelWorker<T> {
 impl ArchiveReader<PinnedLocalRangeSource> {
     /// Open and optionally pre-warm `registry.bin` using the source's pinned file descriptor
     /// so memory mapping uses the exact verified inode without a pathname-replacement race.
-    pub fn open_mmap_pubkey_registry(&self, prewarm: bool) -> Result<(MmapPubkeyRegistry, Duration)> {
+    pub fn open_mmap_pubkey_registry(
+        &self,
+        prewarm: bool,
+    ) -> Result<(MmapPubkeyRegistry, Duration)> {
         self.open_mmap_pubkey_registry_staged(None, u64::MAX, prewarm)
     }
 

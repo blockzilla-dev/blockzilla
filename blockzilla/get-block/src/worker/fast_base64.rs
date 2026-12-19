@@ -5,8 +5,7 @@
 
 use core::mem::MaybeUninit;
 
-const ENCODE_TABLE: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const ENCODE_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Append standard padded Base64 of `input` directly onto `out`, returning bytes written.
 #[inline]
@@ -51,7 +50,8 @@ fn encode_to_uninit(input: &[u8], dst: &mut [MaybeUninit<u8>]) -> usize {
         if input.len() >= 16 {
             // SAFETY: `simd128` target feature is enabled; `dst` has at least `encoded_len` bytes.
             unsafe {
-                let (consumed, written) = encode_wasm_simd128_chunks(input, dst.as_mut_ptr().cast::<u8>());
+                let (consumed, written) =
+                    encode_wasm_simd128_chunks(input, dst.as_mut_ptr().cast::<u8>());
                 in_pos = consumed;
                 out_pos = written;
             }

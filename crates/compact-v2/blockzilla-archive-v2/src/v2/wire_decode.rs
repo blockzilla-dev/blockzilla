@@ -64,9 +64,9 @@ fn read_u32<'de>(r: &mut &'de [u8]) -> Result<u32, String> {
             let b2 = s[2];
             if b2 < 0x80 {
                 *r = &s[3..];
-                return Ok(
-                    u32::from(b0 & 0x7f) | (u32::from(b1 & 0x7f) << 7) | (u32::from(b2) << 14),
-                );
+                return Ok(u32::from(b0 & 0x7f)
+                    | (u32::from(b1 & 0x7f) << 7)
+                    | (u32::from(b2) << 14));
             }
         }
     }
@@ -279,9 +279,9 @@ fn read_compute_budget<'de>(
         3 => Ok(ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(
             read_u64(r)?,
         )),
-        4 => Ok(
-            ArchiveV2ComputeBudgetInstructionData::SetLoadedAccountsDataSizeLimit(read_u32(r)?),
-        ),
+        4 => {
+            Ok(ArchiveV2ComputeBudgetInstructionData::SetLoadedAccountsDataSizeLimit(read_u32(r)?))
+        }
         other => Err(format!("invalid compute budget variant {other}")),
     }
 }
@@ -1385,7 +1385,10 @@ mod tests {
         assert_eq!(meta_scratch.pre_balances, vec![100, 200]);
         assert_eq!(meta_scratch.inner_ixs.len(), 1);
         assert_eq!(meta_scratch.inner_ixs[0].data, &[9, 8, 7]);
-        assert_eq!(meta_scratch.return_data, Some((CompactPubkey::Id(107), &[0xaa, 0xbb][..])));
+        assert_eq!(
+            meta_scratch.return_data,
+            Some((CompactPubkey::Id(107), &[0xaa, 0xbb][..]))
+        );
         assert_eq!(meta_scratch.compute_units_consumed, Some(4200));
         assert_eq!(meta_scratch.cost_units, Some(5000));
     }

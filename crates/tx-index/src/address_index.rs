@@ -753,19 +753,54 @@ mod tests {
             last_slot: 1_000,
         });
 
-        mem.ingest_tx(TxLocator::try_new(100, 1).unwrap(), false, Some(1000), &[ata_old]);
-        mem.ingest_tx(TxLocator::try_new(150, 2).unwrap(), false, Some(1020), &[wallet, ata_old]);
-        mem.ingest_tx(TxLocator::try_new(900, 50).unwrap(), false, Some(2000), &[ata_usdc]);
+        mem.ingest_tx(
+            TxLocator::try_new(100, 1).unwrap(),
+            false,
+            Some(1000),
+            &[ata_old],
+        );
+        mem.ingest_tx(
+            TxLocator::try_new(150, 2).unwrap(),
+            false,
+            Some(1020),
+            &[wallet, ata_old],
+        );
+        mem.ingest_tx(
+            TxLocator::try_new(900, 50).unwrap(),
+            false,
+            Some(2000),
+            &[ata_usdc],
+        );
         mem.ingest_tx(
             TxLocator::try_new(800, 10).unwrap(),
             false,
             Some(1960),
             &[wallet, ata_usdc, defi_pda],
         );
-        mem.ingest_tx(TxLocator::try_new(800, 25).unwrap(), true, Some(1960), &[wallet]);
-        mem.ingest_tx(TxLocator::try_new(700, 3).unwrap(), false, Some(1920), &[wallet, defi_pda]);
-        mem.ingest_tx(TxLocator::try_new(600, 4).unwrap(), false, Some(1880), &[wallet, ata_usdc]);
-        mem.ingest_tx(TxLocator::try_new(500, 8).unwrap(), false, Some(1840), &[defi_pda]);
+        mem.ingest_tx(
+            TxLocator::try_new(800, 25).unwrap(),
+            true,
+            Some(1960),
+            &[wallet],
+        );
+        mem.ingest_tx(
+            TxLocator::try_new(700, 3).unwrap(),
+            false,
+            Some(1920),
+            &[wallet, defi_pda],
+        );
+        mem.ingest_tx(
+            TxLocator::try_new(600, 4).unwrap(),
+            false,
+            Some(1880),
+            &[wallet, ata_usdc],
+        );
+        mem.ingest_tx(
+            TxLocator::try_new(500, 8).unwrap(),
+            false,
+            Some(1840),
+            &[defi_pda],
+        );
 
         let shard_path = temp_shard_path("parity");
         let stats = mem.write_shard(&shard_path).unwrap();
@@ -817,7 +852,12 @@ mod tests {
                     .unwrap();
                 pages += 1;
                 if pages == 1 {
-                    assert!(!decoded.related_accounts.iter().any(|r| r.address == ata_old));
+                    assert!(
+                        !decoded
+                            .related_accounts
+                            .iter()
+                            .any(|r| r.address == ata_old)
+                    );
                 }
                 for slot_e in &decoded.slots {
                     let resolve_pks = |idxs: &[u32]| -> Vec<Pubkey32> {
@@ -837,7 +877,11 @@ mod tests {
                         }
                         DecodedSlotHits::Inline(txs) => {
                             for tx in txs {
-                                all_txs.push((tx.locator, tx.err, resolve_pks(&tx.account_indices)));
+                                all_txs.push((
+                                    tx.locator,
+                                    tx.err,
+                                    resolve_pks(&tx.account_indices),
+                                ));
                             }
                         }
                         DecodedSlotHits::Summary { .. } => panic!("unexpected summary"),

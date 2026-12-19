@@ -52,8 +52,7 @@ pub fn read_epoch_blockhashes(epoch_dir: &Path) -> Result<(Vec<(u64, [u8; 32])>,
     let reg_path = epoch_dir.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE);
     let hot_idx = read_archive_v2_hot_block_index(&idx_path)
         .with_context(|| format!("read {}", idx_path.display()))?;
-    let reg_bytes =
-        fs::read(&reg_path).with_context(|| format!("read {}", reg_path.display()))?;
+    let reg_bytes = fs::read(&reg_path).with_context(|| format!("read {}", reg_path.display()))?;
     let hashes = parse_blockhash_registry(&reg_bytes)
         .map_err(|e| anyhow::anyhow!("parse {}: {e}", reg_path.display()))?;
     let block_count = hot_idx.rows.len();
@@ -136,8 +135,8 @@ pub fn build_blockhash_index_from_archive(
     let mut registry_epochs = 0usize;
 
     for (idx, (ep, dir)) in epochs.iter().enumerate() {
-        let (rows, used_v3) = read_epoch_blockhashes(dir)
-            .with_context(|| format!("read epoch-{ep} blockhashes"))?;
+        let (rows, used_v3) =
+            read_epoch_blockhashes(dir).with_context(|| format!("read epoch-{ep} blockhashes"))?;
         if used_v3 {
             v3_epochs += 1;
         } else {

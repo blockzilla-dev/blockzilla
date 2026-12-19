@@ -161,7 +161,9 @@ impl IdMapWriter {
         if let Some(prev) = self.last_slot
             && slot <= prev
         {
-            return Err(invalid("BZID01 blocks must be in strictly ascending slot order"));
+            return Err(invalid(
+                "BZID01 blocks must be in strictly ascending slot order",
+            ));
         }
         let tx_count = u32::try_from(entries.len())
             .map_err(|_| invalid("block transaction count exceeds u32::MAX"))?;
@@ -192,10 +194,14 @@ impl IdMapWriter {
         if let Some(prev) = self.last_slot
             && slot <= prev
         {
-            return Err(invalid("BZID01 blocks must be in strictly ascending slot order"));
+            return Err(invalid(
+                "BZID01 blocks must be in strictly ascending slot order",
+            ));
         }
         if packed_96.len() != (tx_count as usize) * ID_MAP_RECORD_BYTES {
-            return Err(invalid("packed_96 slice length does not match tx_count * 96"));
+            return Err(invalid(
+                "packed_96 slice length does not match tx_count * 96",
+            ));
         }
         self.slots.push(IdMapSlotEntry {
             slot,
@@ -380,10 +386,14 @@ impl HashSidecarWriter {
         if let Some(prev) = self.last_slot
             && slot <= prev
         {
-            return Err(invalid("BZMH01 blocks must be in strictly ascending slot order"));
+            return Err(invalid(
+                "BZMH01 blocks must be in strictly ascending slot order",
+            ));
         }
         if packed_32.len() != (tx_count as usize) * HASH_SIDECAR_RECORD_BYTES {
-            return Err(invalid("packed_32 slice length does not match tx_count * 32"));
+            return Err(invalid(
+                "packed_32 slice length does not match tx_count * 32",
+            ));
         }
         self.slots.push(IdMapSlotEntry {
             slot,
@@ -619,7 +629,10 @@ impl HashSidecarReader {
 
     /// O(log B) slot lookup + 1 positioned 32-byte `pread` -> `MessageHash32`.
     pub fn get_at(&self, slot: u32, slot_offset: u16) -> io::Result<Option<MessageHash32>> {
-        let Ok(idx) = self.slots.binary_search_by_key(&u64::from(slot), |s| s.slot) else {
+        let Ok(idx) = self
+            .slots
+            .binary_search_by_key(&u64::from(slot), |s| s.slot)
+        else {
             return Ok(None);
         };
         let entry = self.slots[idx];
@@ -817,7 +830,10 @@ impl IdMapReader {
         slot: u32,
         tx_index: u16,
     ) -> io::Result<Option<(Signature64, MessageHash32)>> {
-        let Ok(idx) = self.slots.binary_search_by_key(&u64::from(slot), |s| s.slot) else {
+        let Ok(idx) = self
+            .slots
+            .binary_search_by_key(&u64::from(slot), |s| s.slot)
+        else {
             return Ok(None);
         };
         let entry = self.slots[idx];
@@ -904,7 +920,8 @@ impl Iterator for IdMapRecordIter {
     type Item = io::Result<IdMapRecord>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.slot_idx < self.slots.len() && self.tx_in_slot >= self.slots[self.slot_idx].tx_count
+        while self.slot_idx < self.slots.len()
+            && self.tx_in_slot >= self.slots[self.slot_idx].tx_count
         {
             self.slot_idx += 1;
             self.tx_in_slot = 0;

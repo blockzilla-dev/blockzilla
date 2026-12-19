@@ -84,14 +84,6 @@ pub use ed25519_batch::{
 };
 pub use error::{Error, Result, SourceError};
 pub use finalized_block::FinalizedArchiveBlock;
-pub use pubkey_registry::{
-    MmapPubkeyRegistry, PubkeySliceResolver, advise_file_dontneed_range, advise_file_sequential,
-};
-pub use signed_message_stream::{
-    SignedMessageSink, SignedMessageStreamError, SignedMessageStreamMode,
-    SignedMessageStreamOutcome, SignedMessageStreamResult, SignedMessageStreamScratch,
-    stream_compact_v2_signed_message,
-};
 #[cfg(feature = "http")]
 pub use http::{
     HttpJsonClient, HttpObjectIdentity, HttpObjectPathLayout, HttpRangeSource,
@@ -137,6 +129,9 @@ pub use metadata_schema::{
     detect_compact_v2_metadata_schema, select_compact_v2_metadata_schema,
     select_unpublished_compact_v2_metadata_schema,
 };
+pub use pubkey_registry::{
+    MmapPubkeyRegistry, PubkeySliceResolver, advise_file_dontneed_range, advise_file_sequential,
+};
 pub use reader::{
     ArchiveGenerationDescriptor, ArchiveReader, ArchiveReaderSourceKind, BlockIterator,
     BorrowedBlockStream, BorrowedBlockStreamIoStats, BorrowedDecodedBlock,
@@ -162,6 +157,11 @@ pub use signed_message::{
     reconstruct_instruction_data, reconstruct_instruction_data_candidates,
     select_signed_message_candidate, select_signed_message_candidate_ed25519,
     serialize_signed_message, serialize_signed_message_into, verify_ed25519_signatures,
+};
+pub use signed_message_stream::{
+    SignedMessageSink, SignedMessageStreamError, SignedMessageStreamMode,
+    SignedMessageStreamOutcome, SignedMessageStreamResult, SignedMessageStreamScratch,
+    stream_compact_v2_signed_message,
 };
 pub use source::{
     LocalRangeSource, OverlayRangeSource, PinnedLocalObjectIdentity, PinnedLocalRangeSource,

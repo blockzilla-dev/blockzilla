@@ -7,12 +7,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use blockzilla_primitives::{bounded_wincode_leb128_config, wincode_leb128_config};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::HashMap,
-    fmt,
-    io,
-    str::FromStr,
-};
+use std::{collections::HashMap, fmt, io, str::FromStr};
 use wincode::{SchemaRead, SchemaWrite};
 
 /// Canonical HTTP `Content-Type` / `Accept` media type for `wincode` LEB128 payloads.
@@ -131,7 +126,9 @@ pub fn relation_kind_name(kind: u8) -> &'static str {
 ///
 /// Natural unsigned `u64` ordering equals exact canonical ledger execution order.
 #[repr(transparent)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct TxLocator(pub u64);
 
 impl TxLocator {
@@ -495,10 +492,7 @@ impl SingleTxBundleV1 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecentBlockhashCheck {
     /// Blockhash is within Solana's active 150-block confirmation window (still valid).
-    Valid {
-        slot: u64,
-        tip_slot: u64,
-    },
+    Valid { slot: u64, tip_slot: u64 },
     /// Blockhash is older than 150 rooted/finalized blocks (definitively expired for non-nonce txs).
     Expired {
         slot: Option<u64>,
@@ -545,7 +539,10 @@ impl RecentBlockhashesV1 {
                     };
                 }
                 let idx = len - 1 - rev_age;
-                let last_valid_slot = self.entries.get(idx + SOLANA_VALID_BLOCKHASH_AGE).map(|&(s, _)| s);
+                let last_valid_slot = self
+                    .entries
+                    .get(idx + SOLANA_VALID_BLOCKHASH_AGE)
+                    .map(|&(s, _)| s);
                 return RecentBlockhashCheck::Expired {
                     slot: Some(slot),
                     last_valid_slot,
@@ -615,7 +612,12 @@ where
         bytes,
         bounded_wincode_leb128_config::<MAX_RPC_WINCODE_BYTES>(),
     )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("wincode decode failed: {e}")))
+    .map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("wincode decode failed: {e}"),
+        )
+    })
 }
 
 /// Decoded single transaction inside a decoded `AddressTxPageV1`.
@@ -653,9 +655,7 @@ pub struct DecodedAddressTxPage {
 
 #[inline]
 pub(crate) fn predicted_block_time_delta_secs(signed_slot_delta: i64) -> i64 {
-    signed_slot_delta
-        .saturating_mul(400)
-        / 1000
+    signed_slot_delta.saturating_mul(400) / 1000
 }
 
 impl AddressTxPageV1 {
@@ -699,10 +699,16 @@ impl AddressTxPageV1 {
     /// Zero-allocation fail-closed validation of all structural & semantic invariants.
     pub fn validate(&self) -> Result<(), String> {
         if self.version != WIRE_VERSION_V1 {
-            return Err(format!("unsupported AddressTxPageV1 version {}", self.version));
+            return Err(format!(
+                "unsupported AddressTxPageV1 version {}",
+                self.version
+            ));
         }
         if (self.flags & !ALLOWED_PAGE_FLAGS) != 0 {
-            return Err(format!("reserved AddressTxPageV1 flags set: 0x{:02x}", self.flags));
+            return Err(format!(
+                "reserved AddressTxPageV1 flags set: 0x{:02x}",
+                self.flags
+            ));
         }
 
         let descending = (self.flags & FLAG_DESCENDING) != 0;
@@ -902,8 +908,8 @@ impl AddressTxPageV1 {
                             ));
                         }
                         let mut prev = first;
-                        for &d in &self.tx_multi_account_deltas
-                            [multi_pos + 1..multi_pos + count_usize]
+                        for &d in
+                            &self.tx_multi_account_deltas[multi_pos + 1..multi_pos + count_usize]
                         {
                             let next = prev
                                 .checked_add(d)
@@ -1004,7 +1010,9 @@ impl AddressTxPageV1 {
                         && ((self.tx_status_bitmap[tx_pos / 8] & (1u8 << (tx_pos % 8))) != 0);
                     tx_pos += 1;
                     out.push(crate::bzax_range::AccountTxPosting {
-                        locator: TxLocator((cur_slot << TxLocator::TX_INDEX_BITS) | u64::from(tx_index)),
+                        locator: TxLocator(
+                            (cur_slot << TxLocator::TX_INDEX_BITS) | u64::from(tx_index),
+                        ),
                         err,
                         block_time,
                     });
@@ -1192,10 +1200,16 @@ impl AddressTxPageV1 {
     /// Fail-closed decode of the columnar `AddressTxPageV1` into structured slots & txs.
     pub fn decode_entries(&self) -> Result<DecodedAddressTxPage, String> {
         if self.version != WIRE_VERSION_V1 {
-            return Err(format!("unsupported AddressTxPageV1 version {}", self.version));
+            return Err(format!(
+                "unsupported AddressTxPageV1 version {}",
+                self.version
+            ));
         }
         if (self.flags & !ALLOWED_PAGE_FLAGS) != 0 {
-            return Err(format!("reserved AddressTxPageV1 flags set: 0x{:02x}", self.flags));
+            return Err(format!(
+                "reserved AddressTxPageV1 flags set: 0x{:02x}",
+                self.flags
+            ));
         }
 
         let descending = (self.flags & FLAG_DESCENDING) != 0;
@@ -1282,7 +1296,9 @@ impl AddressTxPageV1 {
                 ));
             }
         } else if !self.block_time_deltas.is_empty() {
-            return Err("block_time_deltas must be empty when FLAG_HAS_BLOCK_TIMES is unset".to_owned());
+            return Err(
+                "block_time_deltas must be empty when FLAG_HAS_BLOCK_TIMES is unset".to_owned(),
+            );
         }
 
         let max_account_idx = self.related_accounts.len() as u32;
@@ -1293,64 +1309,66 @@ impl AddressTxPageV1 {
         let mut tx_pos = 0usize;
         let mut multi_pos = 0usize;
 
-        let decode_account_ref = |tx_idx_in_page: usize,
-                                  multi_cursor: &mut usize|
-         -> Result<Vec<u32>, String> {
-            if !has_related {
-                return Ok(Vec::new());
-            }
-            let &raw_ref = self.tx_account_refs.get(tx_idx_in_page).ok_or_else(|| {
-                format!("tx_account_refs truncated at tx {tx_idx_in_page}")
-            })?;
-            match TxAccountRefTag::decode(raw_ref)? {
-                TxAccountRefTag::Single(idx) => {
-                    if idx > max_account_idx {
-                        return Err(format!(
-                            "tx_account_refs Single idx {idx} > max {max_account_idx}"
-                        ));
-                    }
-                    Ok(vec![idx])
+        let decode_account_ref =
+            |tx_idx_in_page: usize, multi_cursor: &mut usize| -> Result<Vec<u32>, String> {
+                if !has_related {
+                    return Ok(Vec::new());
                 }
-                TxAccountRefTag::WalletAndPda(pda_idx) => {
-                    if pda_idx > max_account_idx {
-                        return Err(format!(
-                            "tx_account_refs WalletAndPda idx {pda_idx} > max {max_account_idx}"
-                        ));
-                    }
-                    Ok(vec![0, pda_idx])
-                }
-                TxAccountRefTag::Multi(count) => {
-                    let count_usize = count as usize;
-                    if *multi_cursor + count_usize > self.tx_multi_account_deltas.len() {
-                        return Err("tx_multi_account_deltas truncated".to_owned());
-                    }
-                    let mut out = Vec::with_capacity(count_usize);
-                    let first = self.tx_multi_account_deltas[*multi_cursor];
-                    if first > max_account_idx {
-                        return Err(format!(
-                            "tx_multi_account_deltas idx {first} > max {max_account_idx}"
-                        ));
-                    }
-                    out.push(first);
-                    let mut prev = first;
-                    for d in &self.tx_multi_account_deltas[*multi_cursor + 1..*multi_cursor + count_usize] {
-                        let next = prev
-                            .checked_add(*d)
-                            .and_then(|v| v.checked_add(1))
-                            .ok_or_else(|| "tx_multi_account_deltas overflow".to_owned())?;
-                        if next > max_account_idx {
+                let &raw_ref = self
+                    .tx_account_refs
+                    .get(tx_idx_in_page)
+                    .ok_or_else(|| format!("tx_account_refs truncated at tx {tx_idx_in_page}"))?;
+                match TxAccountRefTag::decode(raw_ref)? {
+                    TxAccountRefTag::Single(idx) => {
+                        if idx > max_account_idx {
                             return Err(format!(
-                                "tx_multi_account_deltas idx {next} > max {max_account_idx}"
+                                "tx_account_refs Single idx {idx} > max {max_account_idx}"
                             ));
                         }
-                        out.push(next);
-                        prev = next;
+                        Ok(vec![idx])
                     }
-                    *multi_cursor += count_usize;
-                    Ok(out)
+                    TxAccountRefTag::WalletAndPda(pda_idx) => {
+                        if pda_idx > max_account_idx {
+                            return Err(format!(
+                                "tx_account_refs WalletAndPda idx {pda_idx} > max {max_account_idx}"
+                            ));
+                        }
+                        Ok(vec![0, pda_idx])
+                    }
+                    TxAccountRefTag::Multi(count) => {
+                        let count_usize = count as usize;
+                        if *multi_cursor + count_usize > self.tx_multi_account_deltas.len() {
+                            return Err("tx_multi_account_deltas truncated".to_owned());
+                        }
+                        let mut out = Vec::with_capacity(count_usize);
+                        let first = self.tx_multi_account_deltas[*multi_cursor];
+                        if first > max_account_idx {
+                            return Err(format!(
+                                "tx_multi_account_deltas idx {first} > max {max_account_idx}"
+                            ));
+                        }
+                        out.push(first);
+                        let mut prev = first;
+                        for d in &self.tx_multi_account_deltas
+                            [*multi_cursor + 1..*multi_cursor + count_usize]
+                        {
+                            let next = prev
+                                .checked_add(*d)
+                                .and_then(|v| v.checked_add(1))
+                                .ok_or_else(|| "tx_multi_account_deltas overflow".to_owned())?;
+                            if next > max_account_idx {
+                                return Err(format!(
+                                    "tx_multi_account_deltas idx {next} > max {max_account_idx}"
+                                ));
+                            }
+                            out.push(next);
+                            prev = next;
+                        }
+                        *multi_cursor += count_usize;
+                        Ok(out)
+                    }
                 }
-            }
-        };
+            };
 
         let status_bit = |tx_idx_in_page: usize| -> Result<Option<bool>, String> {
             if !has_status {
@@ -1502,7 +1520,9 @@ impl AddressTxPageV1 {
                 }
             }
         } else if !self.tx_status_bitmap.is_empty() {
-            return Err("tx_status_bitmap must be empty when FLAG_HAS_STATUS_BITMAP is unset".to_owned());
+            return Err(
+                "tx_status_bitmap must be empty when FLAG_HAS_STATUS_BITMAP is unset".to_owned(),
+            );
         }
 
         Ok(DecodedAddressTxPage {
@@ -1539,7 +1559,10 @@ impl AddressTxPageV1 {
             let mut related_json = Vec::with_capacity(self.related_accounts.len());
             for ra in &self.related_accounts {
                 let mut rm = serde_json::Map::with_capacity(3);
-                rm.insert("address".into(), Value::String(format_pubkey_bs58(&ra.address)));
+                rm.insert(
+                    "address".into(),
+                    Value::String(format_pubkey_bs58(&ra.address)),
+                );
                 rm.insert("programIdx".into(), Value::from(ra.owner_program_idx));
                 rm.insert(
                     "kind".into(),
@@ -1618,7 +1641,10 @@ impl AddressTxPageV1 {
             }
             match SlotTag::decode(raw_tag)? {
                 SlotTag::Single(tx_index) => {
-                    slots_json.push(Value::Array(vec![Value::from(delta), Value::from(tx_index)]));
+                    slots_json.push(Value::Array(vec![
+                        Value::from(delta),
+                        Value::from(tx_index),
+                    ]));
                     if has_related {
                         push_tx_acct(
                             self.tx_account_refs[tx_pos],
@@ -1770,7 +1796,8 @@ impl AddressTxPageV1 {
                         }
                         let raw_d = self.inline_offset_deltas[inline_pos + j];
                         out.extend_from_slice(
-                            ibuf.format(if j == 0 { raw_d } else { raw_d + 1 }).as_bytes(),
+                            ibuf.format(if j == 0 { raw_d } else { raw_d + 1 })
+                                .as_bytes(),
                         );
                     }
                     inline_pos += count_usize;
@@ -1808,8 +1835,8 @@ impl AddressTxPageV1 {
                         out.push(b'[');
                         let mut prev = self.tx_multi_account_deltas[multi_pos];
                         out.extend_from_slice(ibuf.format(prev).as_bytes());
-                        for &d in &self.tx_multi_account_deltas
-                            [multi_pos + 1..multi_pos + count_usize]
+                        for &d in
+                            &self.tx_multi_account_deltas[multi_pos + 1..multi_pos + count_usize]
                         {
                             out.push(b',');
                             prev = prev + d + 1;
@@ -2211,9 +2238,8 @@ impl AddressTxPageBuilder {
                 }
             }
             let mut ranked: Vec<(u64, RelatedAccountMeta)> = freq.into_values().collect();
-            ranked.sort_unstable_by(|a, b| {
-                b.0.cmp(&a.0).then_with(|| a.1.address.cmp(&b.1.address))
-            });
+            ranked
+                .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.address.cmp(&b.1.address)));
             let mut program_map: HashMap<Pubkey32, u32> = HashMap::with_capacity(8);
             related_accounts.reserve(ranked.len());
             related_idx_map.reserve(ranked.len());
@@ -2274,65 +2300,63 @@ impl AddressTxPageBuilder {
         let mut bit_idx = 0usize;
         let mut idxs_scratch: Vec<u32> = Vec::with_capacity(8);
 
-        let mut push_account_ref = |tg: &TxGroup,
-                                    refs: &mut Vec<u32>,
-                                    multi: &mut Vec<u32>|
-         -> Result<(), String> {
-            let span = &order[tg.ord_start as usize..tg.ord_end as usize];
-            if span.len() == 1 {
-                let rels = &txs[span[0]].touched_related;
-                if rels.is_empty() {
-                    refs.push(TxAccountRefTag::Single(0).encode()?);
-                    return Ok(());
-                }
-                if rels.len() == 1 {
-                    if let Some(&id) = related_idx_map.get(&rels[0].address) {
-                        if tg.touched_base {
-                            refs.push(TxAccountRefTag::WalletAndPda(id).encode()?);
-                        } else {
-                            refs.push(TxAccountRefTag::Single(id).encode()?);
-                        }
-                    } else {
+        let mut push_account_ref =
+            |tg: &TxGroup, refs: &mut Vec<u32>, multi: &mut Vec<u32>| -> Result<(), String> {
+                let span = &order[tg.ord_start as usize..tg.ord_end as usize];
+                if span.len() == 1 {
+                    let rels = &txs[span[0]].touched_related;
+                    if rels.is_empty() {
                         refs.push(TxAccountRefTag::Single(0).encode()?);
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-            }
-            idxs_scratch.clear();
-            if tg.touched_base {
-                idxs_scratch.push(0u32);
-            }
-            for &idx in span {
-                for r in &txs[idx].touched_related {
-                    if let Some(&id) = related_idx_map.get(&r.address) {
-                        idxs_scratch.push(id);
-                    }
-                }
-            }
-            idxs_scratch.sort_unstable();
-            idxs_scratch.dedup();
-            if idxs_scratch.is_empty() {
-                idxs_scratch.push(0);
-            }
-            match idxs_scratch.as_slice() {
-                [only] => refs.push(TxAccountRefTag::Single(*only).encode()?),
-                [0, pda] => refs.push(TxAccountRefTag::WalletAndPda(*pda).encode()?),
-                many => {
-                    refs.push(
-                        TxAccountRefTag::Multi(
-                            u32::try_from(many.len())
-                                .map_err(|_| "too many accounts in tx".to_owned())?,
-                        )
-                        .encode()?,
-                    );
-                    multi.push(many[0]);
-                    for win in many.windows(2) {
-                        multi.push(win[1] - win[0] - 1);
+                    if rels.len() == 1 {
+                        if let Some(&id) = related_idx_map.get(&rels[0].address) {
+                            if tg.touched_base {
+                                refs.push(TxAccountRefTag::WalletAndPda(id).encode()?);
+                            } else {
+                                refs.push(TxAccountRefTag::Single(id).encode()?);
+                            }
+                        } else {
+                            refs.push(TxAccountRefTag::Single(0).encode()?);
+                        }
+                        return Ok(());
                     }
                 }
-            }
-            Ok(())
-        };
+                idxs_scratch.clear();
+                if tg.touched_base {
+                    idxs_scratch.push(0u32);
+                }
+                for &idx in span {
+                    for r in &txs[idx].touched_related {
+                        if let Some(&id) = related_idx_map.get(&r.address) {
+                            idxs_scratch.push(id);
+                        }
+                    }
+                }
+                idxs_scratch.sort_unstable();
+                idxs_scratch.dedup();
+                if idxs_scratch.is_empty() {
+                    idxs_scratch.push(0);
+                }
+                match idxs_scratch.as_slice() {
+                    [only] => refs.push(TxAccountRefTag::Single(*only).encode()?),
+                    [0, pda] => refs.push(TxAccountRefTag::WalletAndPda(*pda).encode()?),
+                    many => {
+                        refs.push(
+                            TxAccountRefTag::Multi(
+                                u32::try_from(many.len())
+                                    .map_err(|_| "too many accounts in tx".to_owned())?,
+                            )
+                            .encode()?,
+                        );
+                        multi.push(many[0]);
+                        for win in many.windows(2) {
+                            multi.push(win[1] - win[0] - 1);
+                        }
+                    }
+                }
+                Ok(())
+            };
 
         for (i, sg) in slot_groups.iter().enumerate() {
             let slot = sg.slot;
@@ -2563,7 +2587,10 @@ impl GetTransactionsRequestV1 {
     /// Fail-closed decode of delta-encoded locators (strictly ascending, no Summary tags).
     pub fn decode_locators(&self, max_total_locators: usize) -> Result<Vec<TxLocator>, String> {
         if self.version != WIRE_VERSION_V1 {
-            return Err(format!("unsupported GetTransactionsRequestV1 version {}", self.version));
+            return Err(format!(
+                "unsupported GetTransactionsRequestV1 version {}",
+                self.version
+            ));
         }
         if self.slot_tags.is_empty() {
             if self.base_slot != 0
@@ -2821,7 +2848,10 @@ mod tests {
             }
             other => panic!("expected Inline, got {other:?}"),
         }
-        assert_eq!(decoded.slots[2].hits, DecodedSlotHits::Summary { count: 10 });
+        assert_eq!(
+            decoded.slots[2].hits,
+            DecodedSlotHits::Summary { count: 10 }
+        );
 
         // JSON compatibility rendering
         let j = page.to_json_value().unwrap();
@@ -3011,7 +3041,10 @@ mod tests {
         };
         let msg_bytes = encode_wincode(&msg_req).unwrap();
         assert_eq!(msg_bytes.len(), 1 + 1 + 32 + 1 + 32); // 67 B exact!
-        assert_eq!(decode_wincode_bounded::<GetMessageStatusRequestV1>(&msg_bytes).unwrap(), msg_req);
+        assert_eq!(
+            decode_wincode_bounded::<GetMessageStatusRequestV1>(&msg_bytes).unwrap(),
+            msg_req
+        );
 
         let unscoped = GetMessageStatusRequestV1 {
             version: WIRE_VERSION_V1,
@@ -3104,8 +3137,12 @@ mod tests {
                 }
                 DecodedSlotHits::Inline(ts) => {
                     for t in ts {
-                        expected_txs
-                            .push((t.locator, s.block_time, t.err, t.account_indices.clone()));
+                        expected_txs.push((
+                            t.locator,
+                            s.block_time,
+                            t.err,
+                            t.account_indices.clone(),
+                        ));
                     }
                 }
                 DecodedSlotHits::Summary { count } => {

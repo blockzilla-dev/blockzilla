@@ -216,7 +216,10 @@ impl Config {
 
     /// Source lookup cache scope. Credentials are deliberately excluded.
     pub(super) fn cache_identity(&self) -> String {
-        format!("{}/v1/block/|{}|{}", self.endpoint_origin, self.prefix, self.generation)
+        format!(
+            "{}/v1/block/|{}|{}",
+            self.endpoint_origin, self.prefix, self.generation
+        )
     }
 
     pub(super) fn from_env(

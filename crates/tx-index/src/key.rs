@@ -277,7 +277,10 @@ pub fn parse_signature(input: &str) -> Result<Signature64, String> {
         .or_else(|| trimmed.strip_prefix("0X"));
     if let Some(body) = hex_body {
         if body.len() != 128 {
-            return Err(format!("signature must be 64 bytes, got {} hex chars", body.len()));
+            return Err(format!(
+                "signature must be 64 bytes, got {} hex chars",
+                body.len()
+            ));
         }
         let mut out = [0u8; 64];
         hex::decode_to_slice(body, &mut out).map_err(|e| format!("invalid hex signature: {e}"))?;
@@ -290,8 +293,7 @@ pub fn parse_signature(input: &str) -> Result<Signature64, String> {
         return Ok(out);
     }
     let mut out = [0u8; 64];
-    five8::decode_64(trimmed, &mut out)
-        .map_err(|e| format!("invalid base58 signature: {e:?}"))?;
+    five8::decode_64(trimmed, &mut out).map_err(|e| format!("invalid base58 signature: {e:?}"))?;
     Ok(out)
 }
 
@@ -311,8 +313,7 @@ pub fn parse_message_hash(input: &str) -> Result<MessageHash32, String> {
     if let Some(body) = hex_body {
         if body.len() == 64 {
             let mut out = [0u8; 32];
-            hex::decode_to_slice(body, &mut out)
-                .map_err(|e| format!("invalid hex txid: {e}"))?;
+            hex::decode_to_slice(body, &mut out).map_err(|e| format!("invalid hex txid: {e}"))?;
             return Ok(out);
         }
         if body.len() == 128 {
@@ -323,12 +324,14 @@ pub fn parse_message_hash(input: &str) -> Result<MessageHash32, String> {
                 return Ok(txid);
             }
         }
-        return Err(format!("txid must be 32 bytes, got {} hex chars", body.len()));
+        return Err(format!(
+            "txid must be 32 bytes, got {} hex chars",
+            body.len()
+        ));
     }
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         let mut out = [0u8; 32];
-        hex::decode_to_slice(trimmed, &mut out)
-            .map_err(|e| format!("invalid hex txid: {e}"))?;
+        hex::decode_to_slice(trimmed, &mut out).map_err(|e| format!("invalid hex txid: {e}"))?;
         return Ok(out);
     }
     if trimmed.len() == 128 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -352,7 +355,10 @@ pub fn parse_message_hash(input: &str) -> Result<MessageHash32, String> {
     {
         return Ok(txid);
     }
-    Err("invalid txid: expected 64-char hex, base58 32-byte hash, or base58(txid || 0xff*32)".into())
+    Err(
+        "invalid txid: expected 64-char hex, base58 32-byte hash, or base58(txid || 0xff*32)"
+            .into(),
+    )
 }
 
 /// Alias for [`parse_message_hash`] matching sRFC 19 terminology.
@@ -523,10 +529,19 @@ mod tests {
 
             // Lowercase hex, uppercase hex, 0x-hex, Base58 32B, and Agave 0xff*32 compat key.
             assert_eq!(parse_txid(expected_txid).unwrap(), digest);
-            assert_eq!(parse_txid(&expected_txid.to_ascii_uppercase()).unwrap(), digest);
+            assert_eq!(
+                parse_txid(&expected_txid.to_ascii_uppercase()).unwrap(),
+                digest
+            );
             assert_eq!(parse_txid(&format!("0x{expected_txid}")).unwrap(), digest);
-            assert_eq!(parse_txid(&format_message_hash_bs58(&digest)).unwrap(), digest);
-            assert_eq!(parse_tx_id(expected_txid).unwrap(), TxId::MessageHash(digest));
+            assert_eq!(
+                parse_txid(&format_message_hash_bs58(&digest)).unwrap(),
+                digest
+            );
+            assert_eq!(
+                parse_tx_id(expected_txid).unwrap(),
+                TxId::MessageHash(digest)
+            );
             assert_eq!(
                 parse_tx_id(&expected_txid.to_ascii_uppercase()).unwrap(),
                 TxId::MessageHash(digest)
@@ -571,7 +586,13 @@ mod tests {
         assert_eq!(MessageHashAlgo::from_u8(0), Some(MessageHashAlgo::Blake3));
         assert_eq!(MessageHashAlgo::from_u8(1), Some(MessageHashAlgo::Sha256));
         assert_eq!(MessageHashAlgo::from_u8(2), None);
-        assert_eq!(MessageHashAlgo::parse("sha256"), Ok(MessageHashAlgo::Sha256));
-        assert_eq!(MessageHashAlgo::parse("blake3"), Ok(MessageHashAlgo::Blake3));
+        assert_eq!(
+            MessageHashAlgo::parse("sha256"),
+            Ok(MessageHashAlgo::Sha256)
+        );
+        assert_eq!(
+            MessageHashAlgo::parse("blake3"),
+            Ok(MessageHashAlgo::Blake3)
+        );
     }
 }

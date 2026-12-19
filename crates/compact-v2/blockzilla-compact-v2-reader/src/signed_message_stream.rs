@@ -319,11 +319,9 @@ fn stream_const<const MAY24: bool, R: PubkeySliceResolver, S: SignedMessageSink>
                 SignedMessageStreamMode::SingleTowerSync { historical } => historical,
             };
             let mut stack_buf = [0u8; 64];
-            if let Some(len) = try_encode_fixed_instruction_to_stack::<MAY24>(
-                &mut cursor,
-                tag,
-                &mut stack_buf,
-            )? {
+            if let Some(len) =
+                try_encode_fixed_instruction_to_stack::<MAY24>(&mut cursor, tag, &mut stack_buf)?
+            {
                 let (d_len_buf, d_len_sz) = encode_short_vec_u16(len)?;
                 sink.write_bytes(&d_len_buf[..d_len_sz]);
                 sink.write_bytes(&stack_buf[..len]);
@@ -381,9 +379,7 @@ fn stream_const<const MAY24: bool, R: PubkeySliceResolver, S: SignedMessageSink>
         .and_then(|c| c.checked_add(expected_loaded_readonly))
         .ok_or(SignedMessageStreamError::Wire("account count overflow"))?;
     if total_accounts > MAX_MESSAGE_ACCOUNTS {
-        return Err(SignedMessageStreamError::Wire(
-            "total accounts exceeds 256",
-        ));
+        return Err(SignedMessageStreamError::Wire("total accounts exceeds 256"));
     }
     if had_any_account_index && usize::from(max_account_index) >= total_accounts {
         return Err(SignedMessageStreamError::Wire(
@@ -431,7 +427,9 @@ fn stream_v1<'a, const MAY24: bool, R: PubkeySliceResolver, S: SignedMessageSink
     )?;
 
     scratch.v1_header_buf.clear();
-    scratch.v1_header_buf.push(VERSIONED_MESSAGE_PREFIX | V1_MESSAGE_VERSION);
+    scratch
+        .v1_header_buf
+        .push(VERSIONED_MESSAGE_PREFIX | V1_MESSAGE_VERSION);
     scratch.v1_header_buf.extend_from_slice(&header);
 
     let mut mask = 0u32;
@@ -470,8 +468,8 @@ fn stream_v1<'a, const MAY24: bool, R: PubkeySliceResolver, S: SignedMessageSink
     scratch.v1_header_buf[keys_start..keys_start + 32].copy_from_slice(blockhash);
 
     let instruction_count = read_bounded_len_fast(cursor, V1_MAX_INSTRUCTIONS, 1)?;
-    scratch.v1_header_buf[keys_start + 32] =
-        u8::try_from(instruction_count).map_err(|_| SignedMessageStreamError::Wire("v1 ix count"))?;
+    scratch.v1_header_buf[keys_start + 32] = u8::try_from(instruction_count)
+        .map_err(|_| SignedMessageStreamError::Wire("v1 ix count"))?;
     scratch.v1_header_buf[keys_start + 33] =
         u8::try_from(static_count).map_err(|_| SignedMessageStreamError::Wire("v1 addr count"))?;
 
@@ -665,7 +663,9 @@ fn normalize_typed_tag<const MAY24: bool>(tag: u32) -> SignedMessageStreamResult
             4 => Ok(6), // VoteCompactUpdateVoteStateSwitch
             5 => Ok(7), // VoteTowerSync
             6 => Ok(8), // VoteTowerSyncSwitch
-            _ => Err(SignedMessageStreamError::Wire("invalid MAY24 instruction tag")),
+            _ => Err(SignedMessageStreamError::Wire(
+                "invalid MAY24 instruction tag",
+            )),
         }
     } else {
         Ok(tag)
@@ -783,7 +783,10 @@ fn encode_variable_typed_instruction<const MAY24: bool>(
     }
 }
 
-fn encode_system_seed_instruction(cursor: &mut &[u8], out: &mut Vec<u8>) -> SignedMessageStreamResult<()> {
+fn encode_system_seed_instruction(
+    cursor: &mut &[u8],
+    out: &mut Vec<u8>,
+) -> SignedMessageStreamResult<()> {
     let variant = read_leb128_u32_fast(cursor)?;
     match variant {
         3 => {
@@ -832,7 +835,11 @@ fn encode_system_seed_instruction(cursor: &mut &[u8], out: &mut Vec<u8>) -> Sign
             out.extend_from_slice(seed);
             out.extend_from_slice(owner);
         }
-        _ => return Err(SignedMessageStreamError::Wire("invalid System instruction tag")),
+        _ => {
+            return Err(SignedMessageStreamError::Wire(
+                "invalid System instruction tag",
+            ));
+        }
     }
     Ok(())
 }
@@ -950,7 +957,9 @@ fn read_vote_hash_ref(
             Ok(resolver.resolve_vote_hash(block_id, kind)?)
         }
         2 => Ok(*read_fixed_32(cursor)?),
-        _ => Err(SignedMessageStreamError::Wire("invalid ArchiveV2VoteHashRef tag")),
+        _ => Err(SignedMessageStreamError::Wire(
+            "invalid ArchiveV2VoteHashRef tag",
+        )),
     }
 }
 
@@ -963,7 +972,9 @@ fn read_aux_vote_hash(cursor: &mut &[u8]) -> SignedMessageStreamResult<[u8; 32]>
             Err(SignedMessageError::AuxiliaryVoteHashBlockReference { block_id }.into())
         }
         2 => Ok(*read_fixed_32(cursor)?),
-        _ => Err(SignedMessageStreamError::Wire("invalid auxiliary VoteHashRef tag")),
+        _ => Err(SignedMessageStreamError::Wire(
+            "invalid auxiliary VoteHashRef tag",
+        )),
     }
 }
 
@@ -1094,11 +1105,13 @@ fn read_bounded_len_fast(
     min_item_bytes: usize,
 ) -> SignedMessageStreamResult<usize> {
     let len = read_leb128_u64_fast(cursor)?;
-    let len = usize::try_from(len)
-        .map_err(|_| SignedMessageStreamError::Wire("length exceeds usize"))?;
+    let len =
+        usize::try_from(len).map_err(|_| SignedMessageStreamError::Wire("length exceeds usize"))?;
     let max_cap = maximum.min(cursor.len() / min_item_bytes);
     if len > max_cap {
-        return Err(SignedMessageStreamError::Wire("length exceeds bounded message bytes"));
+        return Err(SignedMessageStreamError::Wire(
+            "length exceeds bounded message bytes",
+        ));
     }
     Ok(len)
 }
@@ -1180,7 +1193,9 @@ fn read_leb128_bounded(cursor: &mut &[u8], bits: u32) -> SignedMessageStreamResu
         }
         shift += 7;
         if shift >= bits {
-            return Err(SignedMessageStreamError::Wire("LEB128 integer exceeds bit width"));
+            return Err(SignedMessageStreamError::Wire(
+                "LEB128 integer exceeds bit width",
+            ));
         }
     }
 }
@@ -1762,22 +1777,23 @@ mod tests {
             }
         ));
 
-        let v1_tower = ArchiveV2HotMessagePayload::V1(blockzilla_archive_v2::ArchiveV2HotV1Message {
-            header: CompactMessageHeader {
-                num_required_signatures: 1,
-                num_readonly_signed_accounts: 0,
-                num_readonly_unsigned_accounts: 1,
-            },
-            config: blockzilla_compact::CompactTransactionConfig {
-                priority_fee: Some(42),
-                compute_unit_limit: None,
-                loaded_accounts_data_size_limit: None,
-                heap_size: None,
-            },
-            account_keys: vec![CompactPubkey::Id(6), CompactPubkey::Id(7)],
-            recent_blockhash: OwnedCompactRecentBlockhash::Id(0),
-            instructions: vec![make_tower_ix(), make_tower_ix()],
-        });
+        let v1_tower =
+            ArchiveV2HotMessagePayload::V1(blockzilla_archive_v2::ArchiveV2HotV1Message {
+                header: CompactMessageHeader {
+                    num_required_signatures: 1,
+                    num_readonly_signed_accounts: 0,
+                    num_readonly_unsigned_accounts: 1,
+                },
+                config: blockzilla_compact::CompactTransactionConfig {
+                    priority_fee: Some(42),
+                    compute_unit_limit: None,
+                    loaded_accounts_data_size_limit: None,
+                    heap_size: None,
+                },
+                account_keys: vec![CompactPubkey::Id(6), CompactPubkey::Id(7)],
+                recent_blockhash: OwnedCompactRecentBlockhash::Id(0),
+                instructions: vec![make_tower_ix(), make_tower_ix()],
+            });
         let v1_encoded = wincode::config::serialize(&v1_tower, wincode_leb128_config()).unwrap();
         sink_buf.clear();
         let v1_out = stream_compact_v2_signed_message(
@@ -1792,10 +1808,7 @@ mod tests {
             &mut sink_buf,
         )
         .unwrap();
-        assert_eq!(
-            sink_buf,
-            reference_wire(&v1_tower, &reg, &bh, &vh, false)
-        );
+        assert_eq!(sink_buf, reference_wire(&v1_tower, &reg, &bh, &vh, false));
         assert!(matches!(
             v1_out,
             SignedMessageStreamOutcome::Emitted {

@@ -7,6 +7,7 @@
 use crate::format::{HashSidecarWriter, IdMapMeta, IdMapWriter};
 use anyhow::{Context, Result, bail, ensure};
 use blockzilla_archive_v2::ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK;
+use blockzilla_compact::OwnedCompactRecentBlockhash;
 use blockzilla_compact_v2_reader::{
     ArchiveIdentity, ArchiveReader, BlockhashResolver, BorrowedDecodedBlock,
     COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE, COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_FILE,
@@ -26,10 +27,8 @@ use blockzilla_compact_v2_reader::{
         SignedTransactionConfig, reconstruct_instruction_data_candidates,
         select_signed_message_candidate_ed25519,
     },
-    stream_compact_v2_signed_message, verify_ed25519_batch_with_mode,
-    verify_ed25519_single_strict,
+    stream_compact_v2_signed_message, verify_ed25519_batch_with_mode, verify_ed25519_single_strict,
 };
-use blockzilla_compact::OwnedCompactRecentBlockhash;
 use blockzilla_primitives::CompactPubkey;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -269,13 +268,8 @@ impl Sha256MessageBatcher {
     }
 
     #[inline(always)]
-    fn finish_staged_message<F>(
-        &self,
-        tag: u32,
-        len: usize,
-        overflow: Option<Vec<u8>>,
-        mut emit: F,
-    ) where
+    fn finish_staged_message<F>(&self, tag: u32, len: usize, overflow: Option<Vec<u8>>, mut emit: F)
+    where
         F: FnMut(u32, [u8; 32]),
     {
         let slice = match overflow.as_deref() {
@@ -595,7 +589,10 @@ fn run_nas_epoch_indexer_inner(
 ) -> Result<(NasIndexReport, Option<FullMsgEpochCommit>)> {
     let started = Instant::now();
     ensure!(opts.workers >= 1, "workers must be >= 1");
-    ensure!(opts.ed25519_batch_size >= 1, "ed25519_batch_size must be >= 1");
+    ensure!(
+        opts.ed25519_batch_size >= 1,
+        "ed25519_batch_size must be >= 1"
+    );
 
     let mut allowlist = COMPACT_V2_REQUIRED_OBJECTS.to_vec();
     allowlist.extend(COMPACT_V2_OPTIONAL_OBJECTS);
@@ -648,7 +645,10 @@ fn run_nas_epoch_indexer_inner(
         message_schema,
         metadata_schema,
     )?;
-    ensure!(reader.signatures_available(), "epoch archive has no signatures.bin");
+    ensure!(
+        reader.signatures_available(),
+        "epoch archive has no signatures.bin"
+    );
 
     let total_blocks = reader.index().rows.len();
     ensure!(
@@ -746,24 +746,23 @@ fn run_nas_epoch_indexer_inner(
         _ => None,
     };
 
-    let mut owned_stage1 = if opts.mode.wants_full_msg_index()
-        && matches!(stage1_target, Stage1Target::None)
-    {
-        let dir = opts
-            .full_msg_index_dir
-            .as_ref()
-            .context("--output-dir / full_msg_index_dir is required for full-msg-index mode")?;
-        let buf_entries = opts.stage1_buffer_entries.max(100_000);
-        Some(FullMsgStage1Writer::open_or_create_with_algo(
-            dir,
-            opts.spill_dir.clone(),
-            buf_entries,
-            opts.sync,
-            opts.hash_algo,
-        )?)
-    } else {
-        None
-    };
+    let mut owned_stage1 =
+        if opts.mode.wants_full_msg_index() && matches!(stage1_target, Stage1Target::None) {
+            let dir = opts
+                .full_msg_index_dir
+                .as_ref()
+                .context("--output-dir / full_msg_index_dir is required for full-msg-index mode")?;
+            let buf_entries = opts.stage1_buffer_entries.max(100_000);
+            Some(FullMsgStage1Writer::open_or_create_with_algo(
+                dir,
+                opts.spill_dir.clone(),
+                buf_entries,
+                opts.sync,
+                opts.hash_algo,
+            )?)
+        } else {
+            None
+        };
     let mut active_stage1_writer: Option<&mut FullMsgStage1Writer> = None;
     let mut active_spiller: Option<&mut FullMsgEpochSpiller> = None;
     match stage1_target {
@@ -847,8 +846,11 @@ fn run_nas_epoch_indexer_inner(
     let mut pending_evict_sigs: Option<(u64, u64)> = None;
 
     let tx_counts: Vec<u32> = reader.index().rows.iter().map(|r| r.tx_count).collect();
-    let segments =
-        partition_row_segments(&tx_counts, range, MAX_ORDERED_PARALLEL_TRANSACTIONS_PER_BATCH);
+    let segments = partition_row_segments(
+        &tx_counts,
+        range,
+        MAX_ORDERED_PARALLEL_TRANSACTIONS_PER_BATCH,
+    );
 
     let mut total_blocks = 0u64;
     let mut total_compressed_bytes = 0u64;
@@ -927,7 +929,13 @@ fn run_nas_epoch_indexer_inner(
                             seg_range,
                             make_config(),
                             group_blocks,
-                            |_| Ok(WorkerScratch::new(registry_entries, ed25519_batch_size, hash_algo)),
+                            |_| {
+                                Ok(WorkerScratch::new(
+                                    registry_entries,
+                                    ed25519_batch_size,
+                                    hash_algo,
+                                ))
+                            },
                             || {
                                 Ok(BlockOutput::new_recycled(
                                     wants_96,
@@ -1087,8 +1095,9 @@ fn run_nas_epoch_indexer_inner(
             f.sync_all()?;
         }
         drop(f);
-        fs::rename(&tmp_path, &final_path)
-            .with_context(|| format!("rename {} -> {}", tmp_path.display(), final_path.display()))?;
+        fs::rename(&tmp_path, &final_path).with_context(|| {
+            format!("rename {} -> {}", tmp_path.display(), final_path.display())
+        })?;
         output_bytes += written;
         Some((written, hasher.finalize().to_hex().to_string()))
     } else {
@@ -1140,9 +1149,7 @@ fn run_nas_epoch_indexer_inner(
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let elapsed_sec = (elapsed_ms / 1000.0).max(1e-9);
-    let stage_commit_ms = full_stage1_commit
-        .as_ref()
-        .map_or(0.0, |c| c.commit_ms);
+    let stage_commit_ms = full_stage1_commit.as_ref().map_or(0.0, |c| c.commit_ms);
 
     let report = NasIndexReport {
         epoch: opts.epoch,
@@ -1155,8 +1162,7 @@ fn run_nas_epoch_indexer_inner(
         uncompressed_bytes: agg_uncompressed_bytes,
         elapsed_ms,
         tx_per_sec: agg_txs as f64 / elapsed_sec,
-        compressed_mb_per_sec: (total_compressed_bytes as f64 / (1024.0 * 1024.0))
-            / elapsed_sec,
+        compressed_mb_per_sec: (total_compressed_bytes as f64 / (1024.0 * 1024.0)) / elapsed_sec,
         uncompressed_mb_per_sec: (agg_uncompressed_bytes as f64 / (1024.0 * 1024.0)) / elapsed_sec,
         ambiguous_tower_syncs: agg_ambiguous,
         historical_tower_syncs: agg_historical_ts,
@@ -1246,7 +1252,10 @@ pub fn extract_shred_chunk_live_entries_with_algo(
         message_schema,
         metadata_schema,
     )?;
-    ensure!(reader.signatures_available(), "shred chunk has no signatures.bin");
+    ensure!(
+        reader.signatures_available(),
+        "shred chunk has no signatures.bin"
+    );
 
     let sig_bytes = std::fs::read(chunk_dir.join(SIGNATURES_FILE))
         .with_context(|| format!("read {}/{}", chunk_dir.display(), SIGNATURES_FILE))?;
@@ -1306,7 +1315,9 @@ pub fn extract_shred_chunk_live_entries_with_algo(
             std::slice::from_mut(&mut out),
             &registry_mmap,
             &blockhash_resolver,
-            vote_hash_registry.as_ref().map(|v| v as &dyn VoteHashResolver),
+            vote_hash_registry
+                .as_ref()
+                .map(|v| v as &dyn VoteHashResolver),
             4096,
             false,
             false,
@@ -1530,7 +1541,12 @@ fn process_borrowed_block<S: RangeSource>(
             row.tx_index
         );
         let sc = usize::from(row.signature_count);
-        ensure!(sc > 0, "tx {} at slot {} has 0 signatures", row.tx_index, slot);
+        ensure!(
+            sc > 0,
+            "tx {} at slot {} has 0 signatures",
+            row.tx_index,
+            slot
+        );
         let sig_end = sig_cursor + sc * 64;
         ensure!(sig_end <= sig_len_usize, "tx signatures exceed block range");
 
@@ -1546,12 +1562,15 @@ fn process_borrowed_block<S: RangeSource>(
         if wants_index || wants_full_index {
             let tx_index_u16 = encode_tx_index_u16(row.tx_index);
             if wants_index {
-                out.index_entries
-                    .push(IndexEntry::from_message_hash(&[0u8; 32], slot_u32, tx_index_u16));
+                out.index_entries.push(IndexEntry::from_message_hash(
+                    &[0u8; 32],
+                    slot_u32,
+                    tx_index_u16,
+                ));
             }
             if wants_full_index {
-                let sig_ordinal = u32::try_from(sig_ordinal_cursor)
-                    .context("sig_ordinal exceeds u32::MAX")?;
+                let sig_ordinal =
+                    u32::try_from(sig_ordinal_cursor).context("sig_ordinal exceeds u32::MAX")?;
                 out.full_msg_entries.push(FullMsgEntry {
                     message_hash: [0u8; 32],
                     slot: slot_u32,
@@ -2032,7 +2051,10 @@ fn process_borrowed_block<S: RangeSource>(
         );
     });
 
-    ensure!(sig_cursor == sig_len_usize, "unused signature bytes at slot {slot}");
+    ensure!(
+        sig_cursor == sig_len_usize,
+        "unused signature bytes at slot {slot}"
+    );
     if !verify_all_ed25519 && ambiguous_tower_syncs == 0 {
         worker.expect_tower_sync = false;
     }
@@ -2201,7 +2223,11 @@ fn flush_group_blocks<S: RangeSource>(
                     &mut worker.fallback_wire_buf,
                 )? {
                     SignedMessageStreamOutcome::Emitted { .. }
-                        if verify_ed25519_single_strict(&p.signer, sig, &worker.fallback_wire_buf) =>
+                        if verify_ed25519_single_strict(
+                            &p.signer,
+                            sig,
+                            &worker.fallback_wire_buf,
+                        ) =>
                     {
                         if alt_hist {
                             hist_ts_count += 1;
@@ -2420,12 +2446,7 @@ fn ensure_block_sigs_loaded(
     Ok(())
 }
 
-fn accumulate_dontneed(
-    file: &File,
-    pending: &mut Option<(u64, u64)>,
-    offset: u64,
-    len: u64,
-) {
+fn accumulate_dontneed(file: &File, pending: &mut Option<(u64, u64)>, offset: u64, len: u64) {
     if len == 0 {
         return;
     }
@@ -2558,7 +2579,10 @@ mod tests {
         batcher.flush(|tag, h| {
             got_staged[tag as usize] = h;
         });
-        assert_eq!(got_staged, expected, "begin_message + finish_staged_message mismatch");
+        assert_eq!(
+            got_staged, expected,
+            "begin_message + finish_staged_message mismatch"
+        );
 
         let mut got_push = vec![[0u8; 32]; lens.len()];
         for (idx, &len) in lens.iter().enumerate() {

@@ -292,7 +292,9 @@ where
         };
 
         scratch.r_bytes.push(r_bytes);
-        scratch.hrams.push(Scalar::from_bytes_mod_order_wide(&hram_bytes));
+        scratch
+            .hrams
+            .push(Scalar::from_bytes_mod_order_wide(&hram_bytes));
         scratch.s_scalars.push(s_scalar);
         scratch.a_slots.push(slot);
     }
@@ -462,7 +464,9 @@ unsafe fn verify_batch_avx2(
         Ed25519BatchZMode::Fast64Bit => 64u16,
     };
     scratch.all_scalars.extend_from_slice(&scratch.z_scalars);
-    scratch.avx2_points.extend_from_slice(&scratch.avx2_r_points);
+    scratch
+        .avx2_points
+        .extend_from_slice(&scratch.avx2_r_points);
     scratch.scalar_max_bits.resize(total_terms, z_max_bits);
 
     let sum = unsafe {
@@ -630,19 +634,20 @@ mod tests {
             Ed25519BatchZMode::Strict128Bit,
             Ed25519BatchZMode::Fast64Bit,
         ] {
-            let run = |msgs: &[Vec<u8>], c: &mut ValidatorPointCache, sc: &mut Ed25519BatchScratch| {
-                verify_ed25519_batch_with_mode(
-                    (0..msgs.len()).map(|i| Ed25519BatchItem {
-                        message: &msgs[i],
-                        signature: &sigs[i],
-                        pubkey: &pubkeys[i],
-                        registry_id: reg_ids[i],
-                    }),
-                    c,
-                    sc,
-                    mode,
-                )
-            };
+            let run =
+                |msgs: &[Vec<u8>], c: &mut ValidatorPointCache, sc: &mut Ed25519BatchScratch| {
+                    verify_ed25519_batch_with_mode(
+                        (0..msgs.len()).map(|i| Ed25519BatchItem {
+                            message: &msgs[i],
+                            signature: &sigs[i],
+                            pubkey: &pubkeys[i],
+                            registry_id: reg_ids[i],
+                        }),
+                        c,
+                        sc,
+                        mode,
+                    )
+                };
             assert!(run(&messages, &mut cache, &mut scratch));
             assert!(run(&messages, &mut cache, &mut scratch));
 

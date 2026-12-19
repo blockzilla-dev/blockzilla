@@ -16,8 +16,7 @@ const PARENT: u32 = 1 << 2;
 const ROOT: u32 = 1 << 3;
 
 const IV: [u32; 8] = [
-    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
-    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
 ];
 
 const MSG_SCHEDULE: [[usize; 16]; 7] = [
@@ -103,7 +102,13 @@ fn portable_g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32,
 }
 
 #[inline(always)]
-fn compress_block_words(cv: &[u32; 8], m: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 8] {
+fn compress_block_words(
+    cv: &[u32; 8],
+    m: &[u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 8] {
     let mut s = [
         cv[0],
         cv[1],
@@ -233,7 +238,10 @@ unsafe fn avx2_transpose8(rows: &mut [core::arch::x86_64::__m256i; 8]) {
 #[target_feature(enable = "avx2")]
 #[inline]
 #[allow(unused_unsafe)]
-unsafe fn avx2_rotr16(x: core::arch::x86_64::__m256i, shuf16: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i {
+unsafe fn avx2_rotr16(
+    x: core::arch::x86_64::__m256i,
+    shuf16: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
     unsafe { core::arch::x86_64::_mm256_shuffle_epi8(x, shuf16) }
 }
 
@@ -241,7 +249,10 @@ unsafe fn avx2_rotr16(x: core::arch::x86_64::__m256i, shuf16: core::arch::x86_64
 #[target_feature(enable = "avx2")]
 #[inline]
 #[allow(unused_unsafe)]
-unsafe fn avx2_rotr8(x: core::arch::x86_64::__m256i, shuf8: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i {
+unsafe fn avx2_rotr8(
+    x: core::arch::x86_64::__m256i,
+    shuf8: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
     unsafe { core::arch::x86_64::_mm256_shuffle_epi8(x, shuf8) }
 }
 
@@ -279,12 +290,12 @@ unsafe fn hash_8_short_blake3_avx2(inputs: [&[u8]; 8], out: &mut [[u8; 32]; 8]) 
     }
 
     let shuf16 = _mm256_set_epi8(
-        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
-        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2,
+        13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2, 13, 12, 15, 14, 9, 8, 11, 10, 5, 4,
+        7, 6, 1, 0, 3, 2,
     );
     let shuf8 = _mm256_set_epi8(
-        12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1,
-        12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1,
+        12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1, 12, 15, 14, 13, 8, 11, 10, 9, 4, 7,
+        6, 5, 0, 3, 2, 1,
     );
 
     let mut cv = [
@@ -354,10 +365,9 @@ unsafe fn hash_8_short_blake3_avx2(inputs: [&[u8]; 8], out: &mut [[u8; 32]; 8]) 
         }
 
         let m = [
-            lo_rows[0], lo_rows[1], lo_rows[2], lo_rows[3],
-            lo_rows[4], lo_rows[5], lo_rows[6], lo_rows[7],
-            hi_rows[0], hi_rows[1], hi_rows[2], hi_rows[3],
-            hi_rows[4], hi_rows[5], hi_rows[6], hi_rows[7],
+            lo_rows[0], lo_rows[1], lo_rows[2], lo_rows[3], lo_rows[4], lo_rows[5], lo_rows[6],
+            lo_rows[7], hi_rows[0], hi_rows[1], hi_rows[2], hi_rows[3], hi_rows[4], hi_rows[5],
+            hi_rows[6], hi_rows[7],
         ];
 
         // SAFETY: all slices are 8 i32s on stack.
@@ -370,10 +380,8 @@ unsafe fn hash_8_short_blake3_avx2(inputs: [&[u8]; 8], out: &mut [[u8; 32]; 8]) 
         };
 
         let mut v = [
-            cv[0], cv[1], cv[2], cv[3],
-            cv[4], cv[5], cv[6], cv[7],
-            iv0, iv1, iv2, iv3,
-            zero, zero, len_v, flags_v,
+            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7], iv0, iv1, iv2, iv3, zero, zero,
+            len_v, flags_v,
         ];
 
         macro_rules! g {
@@ -660,10 +668,9 @@ mod tests {
         assert_eq!(
             blake3_hash_portable(b""),
             [
-                0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6,
-                0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc, 0xc9, 0x49,
-                0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7,
-                0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62,
+                0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc,
+                0xc9, 0x49, 0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca,
+                0xe4, 0x1f, 0x32, 0x62,
             ]
         );
 
@@ -696,7 +703,9 @@ mod tests {
 
         // Verify staged messages across <=256B AVX2, 257..=2048B in-place, and >2048B overflow.
         let mut batcher = DomainBlake3Batcher::new(b"solana-tx-message-v1");
-        let test_sizes = [0, 40, 180, 236, 237, 320, 490, 990, 1004, 1400, 2028, 2029, 2500];
+        let test_sizes = [
+            0, 40, 180, 236, 237, 320, 490, 990, 1004, 1400, 2028, 2029, 2500,
+        ];
         let mut expected = vec![[0u8; 32]; test_sizes.len()];
         let mut got = vec![[0u8; 32]; test_sizes.len()];
         for (idx, &sz) in test_sizes.iter().enumerate() {
@@ -719,7 +728,9 @@ mod tests {
         // Verify direct `push_message_bytes` path matches `blake3_hash_portable(domain || msg)` across 0..=2600.
         let push_sizes: Vec<usize> = (0..=2600)
             .step_by(53)
-            .chain([235, 236, 237, 491, 492, 493, 1003, 1004, 1005, 2027, 2028, 2029])
+            .chain([
+                235, 236, 237, 491, 492, 493, 1003, 1004, 1005, 2027, 2028, 2029,
+            ])
             .collect();
         let mut push_expected = vec![[0u8; 32]; push_sizes.len()];
         let mut push_got = vec![[0u8; 32]; push_sizes.len()];

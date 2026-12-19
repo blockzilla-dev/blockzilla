@@ -6,7 +6,9 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use blockzilla_archive_v2::{WincodeArchiveV2Block, WincodeArchiveV2Payload};
-use blockzilla_compact::{OwnedCompactMessage, OwnedCompactRecentBlockhash, OwnedCompactTransaction};
+use blockzilla_compact::{
+    OwnedCompactMessage, OwnedCompactRecentBlockhash, OwnedCompactTransaction,
+};
 use blockzilla_compact_v2_reader::signed_message::{
     ResolvedAddressTableLookup, SignedInstruction, SignedMessage, SignedMessageVersion,
     SignedTransactionConfig, serialize_signed_message, verify_ed25519_signatures,
@@ -103,17 +105,17 @@ pub fn build_id_map_from_single_block_zst(
                 let (wire_msg, static_keys, sig_slices) = reconstruct_owned_tx_wire(tx)?;
                 if opts.verify_all_ed25519 {
                     let required = match &tx.message {
-                        OwnedCompactMessage::Legacy(m) => usize::from(m.header.num_required_signatures),
+                        OwnedCompactMessage::Legacy(m) => {
+                            usize::from(m.header.num_required_signatures)
+                        }
                         OwnedCompactMessage::V0(m) => usize::from(m.header.num_required_signatures),
                         OwnedCompactMessage::V1(m) => usize::from(m.header.num_required_signatures),
                     };
                     ensure!(sig_slices.len() == required, "signature count mismatch");
-                    verify_ed25519_signatures(
-                        &wire_msg,
-                        &static_keys[..required],
-                        &sig_slices,
-                    )
-                    .map_err(|e| anyhow::anyhow!("ed25519 verify failed at tx {}: {e}", row.tx_index))?;
+                    verify_ed25519_signatures(&wire_msg, &static_keys[..required], &sig_slices)
+                        .map_err(|e| {
+                            anyhow::anyhow!("ed25519 verify failed at tx {}: {e}", row.tx_index)
+                        })?;
                     ed_verified.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok((first_sig, opts.hash_algo.hash_message(&wire_msg)))
@@ -179,7 +181,9 @@ fn reconstruct_owned_tx_wire(
         .collect::<Result<_>>()?;
     let recent_blockhash = match hash {
         OwnedCompactRecentBlockhash::Nonce(v) => *v,
-        OwnedCompactRecentBlockhash::Id(_) => bail!("single-block fixture requires inline blockhash"),
+        OwnedCompactRecentBlockhash::Id(_) => {
+            bail!("single-block fixture requires inline blockhash")
+        }
     };
     let signed_ix: Vec<SignedInstruction<'_>> = instructions
         .iter()
@@ -251,7 +255,9 @@ pub fn build_id_map_from_compact_v2_epoch(
         epoch,
         start_row: 0,
         max_blocks: None,
-        workers: opts.threads.unwrap_or_else(NasIndexOptions::default_workers),
+        workers: opts
+            .threads
+            .unwrap_or_else(NasIndexOptions::default_workers),
         ed25519_batch_size: 4096,
         verify_all_ed25519: opts.verify_all_ed25519,
         drop_cache_behind: true,

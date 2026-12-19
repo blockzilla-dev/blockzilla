@@ -10,7 +10,8 @@ use blockzilla_compact::{
 use blockzilla_compact_v2_reader::{
     BlockhashResolver,
     signed_message::{
-        ResolvedAddressTableLookup, SignedInstruction, SignedMessageVersion, SignedTransactionConfig,
+        ResolvedAddressTableLookup, SignedInstruction, SignedMessageVersion,
+        SignedTransactionConfig,
     },
 };
 use blockzilla_primitives::PubkeyResolver;
@@ -35,7 +36,9 @@ impl TransactionEncoding {
         match s {
             "json" => Ok(Self::Json),
             "base64" => Ok(Self::Base64),
-            other => Err(format!("unsupported transaction encoding '{other}'; expected 'json' or 'base64'")),
+            other => Err(format!(
+                "unsupported transaction encoding '{other}'; expected 'json' or 'base64'"
+            )),
         }
     }
 }
@@ -124,8 +127,7 @@ pub fn check_supported_version(
     Ok(())
 }
 
-const BS58_ALPHABET: &[u8; 58] =
-    b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const BS58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const BS58_RADIX_5: u64 = 58 * 58 * 58 * 58 * 58; // 656_356_768 (< 2^30)
 
 /// Fast zero-allocation Base58 writer appending directly into `out`:
@@ -298,7 +300,10 @@ pub fn write_resolved_transaction_json_bytes(
             out.extend_from_slice(b",\"numReadonlySignedAccounts\":");
             out.extend_from_slice(ibuf.format(header.num_readonly_signed_accounts).as_bytes());
             out.extend_from_slice(b",\"numReadonlyUnsignedAccounts\":");
-            out.extend_from_slice(ibuf.format(header.num_readonly_unsigned_accounts).as_bytes());
+            out.extend_from_slice(
+                ibuf.format(header.num_readonly_unsigned_accounts)
+                    .as_bytes(),
+            );
             out.extend_from_slice(b"},\"accountKeys\":[");
             for (i, k) in static_keys.iter().enumerate() {
                 if i > 0 {
@@ -895,7 +900,10 @@ fn render_meta(
     obj.insert("innerInstructions".into(), Value::Array(inner_instructions));
     obj.insert("logMessages".into(), logs);
     obj.insert("preTokenBalances".into(), Value::Array(pre_token_balances));
-    obj.insert("postTokenBalances".into(), Value::Array(post_token_balances));
+    obj.insert(
+        "postTokenBalances".into(),
+        Value::Array(post_token_balances),
+    );
     obj.insert("rewards".into(), Value::Array(rewards));
     obj.insert("loadedAddresses".into(), Value::Object(loaded_map));
     if let Some(rd) = &m.return_data {
@@ -1029,7 +1037,8 @@ pub fn resolve_owned_blockhash(
     match hash {
         OwnedCompactRecentBlockhash::Nonce(bytes) => Ok(*bytes),
         OwnedCompactRecentBlockhash::Id(id) => {
-            let r = resolver.ok_or_else(|| anyhow::anyhow!("missing blockhash resolver for Id({id})"))?;
+            let r = resolver
+                .ok_or_else(|| anyhow::anyhow!("missing blockhash resolver for Id({id})"))?;
             Ok(r.resolve(*id)?)
         }
     }
@@ -1091,7 +1100,9 @@ mod tests {
                 if i < (len % 5) && len % 7 == 0 {
                     buf.push(0);
                 } else {
-                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
                     buf.push((state >> 56) as u8);
                 }
             }

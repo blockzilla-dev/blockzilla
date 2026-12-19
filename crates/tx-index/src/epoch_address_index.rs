@@ -17,18 +17,18 @@ use tx_locator_wire::{
     BZAX02_DEFAULT_CHUNK_SLOTS, BZAX02_FLAG_HAS_BLOCK_TIMES, BZAX02_FLAG_HAS_PDA_INDEX,
     BZAX02_FLAG_HAS_SKIP_TABLE, BZAX02_FLAG_VOTES_EXCLUDED, BZAX02_META_FILE, BZAX02_META_SCHEMA,
     BZAX02_MULTI_SKIP_BIT, BZAX02_POSTINGS_FILE, BZAX02_POSTINGS_HEADER_BYTES,
-    BZAX02_POSTINGS_MAGIC, BZAX02_SKIP_RECORD_BYTES, BZAX02_SKIPS_FILE,
-    BZAX02_SKIPS_HEADER_BYTES, BZAX02_SKIPS_MAGIC, BZAX02_VERSION, BZPD01_LINK_RECORD_BYTES,
-    BZPD01_LINKS_FILE, BZPD01_LINKS_HEADER_BYTES, BZPD01_LINKS_MAGIC, BZPD01_META_FILE,
-    BZPD01_PROGRAMS_FILE, BZPD01_VERSION, BZPD01_WALLET_RECORD_BYTES, BZPD01_WALLETS_FILE,
-    BZPD01_WALLETS_HEADER_BYTES, Bzax02AccountRecord, Bzax02AccountsHeader,
-    Bzax02ChunkEncoderScratch, Bzax02EpochMeta, Bzax02SkipBlock, Bzpd01LinkRecord,
-    Bzpd01WalletRecord, Bzpd01WalletsHeader, GetTransactionsForAddressRequestV1,
-    OrientedAccountStream, ParsedAddressQueryBounds, PdaScopeV1, Pubkey32,
-    REQ_FLAG_INCLUDE_BLOCK_TIMES, RegisteredPda, RelatedAccountMeta, ShardSkipBlock, TxLocator,
-    append_decoded_block_postings_slice, bzax02_account_bucket_byte_range,
-    bzpd01_wallet_bucket_byte_range, classify_fwpda_relation_kind, decode_bzax_skip_block_into,
-    decode_bzax02_skip_blocks, decode_bzpd01_links, decode_bzpd01_programs, decode_prefix_table_16,
+    BZAX02_POSTINGS_MAGIC, BZAX02_SKIP_RECORD_BYTES, BZAX02_SKIPS_FILE, BZAX02_SKIPS_HEADER_BYTES,
+    BZAX02_SKIPS_MAGIC, BZAX02_VERSION, BZPD01_LINK_RECORD_BYTES, BZPD01_LINKS_FILE,
+    BZPD01_LINKS_HEADER_BYTES, BZPD01_LINKS_MAGIC, BZPD01_META_FILE, BZPD01_PROGRAMS_FILE,
+    BZPD01_VERSION, BZPD01_WALLET_RECORD_BYTES, BZPD01_WALLETS_FILE, BZPD01_WALLETS_HEADER_BYTES,
+    Bzax02AccountRecord, Bzax02AccountsHeader, Bzax02ChunkEncoderScratch, Bzax02EpochMeta,
+    Bzax02SkipBlock, Bzpd01LinkRecord, Bzpd01WalletRecord, Bzpd01WalletsHeader,
+    GetTransactionsForAddressRequestV1, OrientedAccountStream, ParsedAddressQueryBounds,
+    PdaScopeV1, Pubkey32, REQ_FLAG_INCLUDE_BLOCK_TIMES, RegisteredPda, RelatedAccountMeta,
+    ShardSkipBlock, TxLocator, append_decoded_block_postings_slice,
+    bzax02_account_bucket_byte_range, bzpd01_wallet_bucket_byte_range,
+    classify_fwpda_relation_kind, decode_bzax_skip_block_into, decode_bzax02_skip_blocks,
+    decode_bzpd01_links, decode_bzpd01_programs, decode_prefix_table_16,
     encode_bzax02_block_times_header, encode_bzax02_packed_chunk_append,
     encode_bzax02_postings_header, encode_bzax02_skips_header, encode_bzpd01_links_header,
     encode_bzpd01_programs, merge_stream_slices_into_page, pack_bzax02_loc, parse_request_bounds,
@@ -111,9 +111,7 @@ impl Bzpd01Reader {
         if wallets_len < expected_wallets_len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!(
-                    "pda_wallets.idx truncated: {wallets_len} < {expected_wallets_len}"
-                ),
+                format!("pda_wallets.idx truncated: {wallets_len} < {expected_wallets_len}"),
             ));
         }
 
@@ -1620,7 +1618,8 @@ impl Bzax02EpochWriter {
             let mut bt_w = BufWriter::with_capacity(1024 * 1024, File::create(&bt_path)?);
             let hdr = encode_bzax02_block_times_header(
                 self.epoch_first_slot,
-                u32::try_from(times.len()).map_err(|_| io::Error::other("block_times too large"))?,
+                u32::try_from(times.len())
+                    .map_err(|_| io::Error::other("block_times too large"))?,
             );
             bt_w.write_all(&hdr)?;
             for &t in times {
@@ -1750,9 +1749,7 @@ impl Bzax02EpochReader {
         if accounts_len < expected_accounts_len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!(
-                    "BZAX02 accounts.idx truncated: {accounts_len} < {expected_accounts_len}"
-                ),
+                format!("BZAX02 accounts.idx truncated: {accounts_len} < {expected_accounts_len}"),
             ));
         }
 
@@ -1923,7 +1920,10 @@ impl Bzax02EpochReader {
 
     /// Resolve an account's skip blocks (0 `pread` for inline single-chunk accounts, 1 `pread`
     /// in `skips.bin` for hot multi-chunk accounts).
-    pub fn resolve_skip_blocks(&self, rec: &Bzax02AccountRecord) -> io::Result<Vec<ShardSkipBlock>> {
+    pub fn resolve_skip_blocks(
+        &self,
+        rec: &Bzax02AccountRecord,
+    ) -> io::Result<Vec<ShardSkipBlock>> {
         if !rec.is_multi_skip {
             return Ok(vec![rec.as_single_skip_block(self.header.epoch_first_slot)]);
         }
@@ -2419,11 +2419,12 @@ impl AddressTxStore for EpochAddressCatalog {
             total_postings = total_postings.saturating_add(ep.header().total_postings);
             shard_bytes = shard_bytes.saturating_add(ep.disk_bytes());
             if let Some(p) = ep.pda_reader() {
-                let covered = global_range
-                    .is_some_and(|(lo, hi)| ep.epoch() >= lo && ep.epoch() <= hi);
+                let covered =
+                    global_range.is_some_and(|(lo, hi)| ep.epoch() >= lo && ep.epoch() <= hi);
                 if !covered {
-                    wallet_pda_links = wallet_pda_links
-                        .saturating_add(usize::try_from(p.header().link_count).unwrap_or(usize::MAX));
+                    wallet_pda_links = wallet_pda_links.saturating_add(
+                        usize::try_from(p.header().link_count).unwrap_or(usize::MAX),
+                    );
                 }
             }
         }
@@ -2471,7 +2472,10 @@ mod tests {
         out
     }
 
-    fn write_synthetic_fwpdae01(path: &Path, rows: &[(Pubkey32, Pubkey32, u8, u8, Option<Pubkey32>, u64)]) {
+    fn write_synthetic_fwpdae01(
+        path: &Path,
+        rows: &[(Pubkey32, Pubkey32, u8, u8, Option<Pubkey32>, u64)],
+    ) {
         let mut f = File::create(path).unwrap();
         f.write_all(FWPDAE01_MAGIC).unwrap();
         f.write_all(&(rows.len() as u64).to_le_bytes()).unwrap();
@@ -2507,7 +2511,8 @@ mod tests {
         // Epoch 100 (slots 43_200_000 .. 43_631_999)
         let ep100_base = 100 * 432_000;
         let ep100_dir = root.join("epoch-100");
-        let mut w100 = Bzax02EpochWriter::create(&ep100_dir, 100, ep100_base, false, false).unwrap();
+        let mut w100 =
+            Bzax02EpochWriter::create(&ep100_dir, 100, ep100_base, false, false).unwrap();
         w100.set_chunk_limits(4, 16); // force multi-skip blocks!
         let mut bt100 = vec![i64::MIN; 100];
         for i in 0..100u64 {
@@ -2516,7 +2521,10 @@ mod tests {
         // Wallet has 10 slots (forces 3 skip blocks)
         let mut wallet_e100 = Vec::new();
         for s in 0..10u64 {
-            wallet_e100.push((TxLocator::try_new(ep100_base + s * 2, 1).unwrap(), s % 3 == 0));
+            wallet_e100.push((
+                TxLocator::try_new(ep100_base + s * 2, 1).unwrap(),
+                s % 3 == 0,
+            ));
         }
         let ata_e100 = vec![
             (TxLocator::try_new(ep100_base + 1, 5).unwrap(), false),
@@ -2533,7 +2541,8 @@ mod tests {
         // Epoch 101 (slots 43_632_000 ..) + FWPDAE01 -> BZPD01 embedded PDA index
         let ep101_base = 101 * 432_000;
         let ep101_dir = root.join("epoch-101");
-        let mut w101 = Bzax02EpochWriter::create(&ep101_dir, 101, ep101_base, false, false).unwrap();
+        let mut w101 =
+            Bzax02EpochWriter::create(&ep101_dir, 101, ep101_base, false, false).unwrap();
         let mut bt101 = vec![i64::MIN; 50];
         for i in 0..50u64 {
             bt101[i as usize] = 1_700_500_000 + i as i64;
@@ -2555,12 +2564,27 @@ mod tests {
             &[
                 // Duplicate ATA records: basis 4 (slot ep100_base+1) vs basis 1 (slot ep100_base+5)
                 // -> must keep basis 1 AND min first_slot = ep100_base+1!
-                (wallet, ata, 2, 4, Some(SPL_TOKEN_PROGRAM_BYTES), ep100_base + 1),
-                (wallet, ata, 1, 1, Some(SPL_TOKEN_PROGRAM_BYTES), ep100_base + 5),
+                (
+                    wallet,
+                    ata,
+                    2,
+                    4,
+                    Some(SPL_TOKEN_PROGRAM_BYTES),
+                    ep100_base + 1,
+                ),
+                (
+                    wallet,
+                    ata,
+                    1,
+                    1,
+                    Some(SPL_TOKEN_PROGRAM_BYTES),
+                    ep100_base + 5,
+                ),
                 (wallet, defi_pda, 3, 5, Some(defi_prog), ep101_base + 15),
             ],
         );
-        let pda_stats = convert_fwpda_epoch_to_bzpd01(&raw_pda_path, &ep101_dir, 101, false).unwrap();
+        let pda_stats =
+            convert_fwpda_epoch_to_bzpd01(&raw_pda_path, &ep101_dir, 101, false).unwrap();
         assert_eq!(pda_stats.wallet_count, 1);
         assert_eq!(pda_stats.link_count, 2);
         let _meta101 = w101.finish(50, 20, Some(&bt101), Some(&pda_stats)).unwrap();
@@ -2607,7 +2631,9 @@ mod tests {
                             all_locators.push((tx.locator.slot(), tx.locator.tx_index()));
                         }
                     }
-                    tx_locator_wire::DecodedSlotHits::Summary { .. } => panic!("unexpected summary"),
+                    tx_locator_wire::DecodedSlotHits::Summary { .. } => {
+                        panic!("unexpected summary")
+                    }
                 }
             }
             if !decoded.has_more {
@@ -2634,7 +2660,11 @@ mod tests {
             max_slots: 50,
             max_inline_offsets: 8,
         };
-        let dec_prog = catalog.query_address_page(&req_prog).unwrap().decode_entries().unwrap();
+        let dec_prog = catalog
+            .query_address_page(&req_prog)
+            .unwrap()
+            .decode_entries()
+            .unwrap();
         assert_eq!(dec_prog.related_accounts.len(), 1);
         assert_eq!(dec_prog.related_accounts[0].address, defi_pda);
 

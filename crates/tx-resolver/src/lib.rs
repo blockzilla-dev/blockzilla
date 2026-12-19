@@ -44,9 +44,9 @@ impl ChainedResolver {
         opts: GetTransactionOptions,
     ) -> Result<Option<ResolvedTransaction>> {
         if self.local.covers_slot(slot)
-            && let Some(res) = self
-                .local
-                .resolve_by_signature(slot, tx_index, expected_sig, opts)?
+            && let Some(res) =
+                self.local
+                    .resolve_by_signature(slot, tx_index, expected_sig, opts)?
         {
             return Ok(Some(res));
         }
@@ -103,7 +103,9 @@ impl ChainedResolver {
         sig_ordinal: u32,
     ) -> Result<Option<u32>> {
         if self.local.covers_slot(slot) {
-            return self.local.resolve_tx_index_by_sig_ordinal(slot, sig_ordinal);
+            return self
+                .local
+                .resolve_tx_index_by_sig_ordinal(slot, sig_ordinal);
         }
         Ok(None)
     }
@@ -154,7 +156,9 @@ impl ChainedResolver {
             return Ok(ResolvedJsonBatch::default());
         }
         if self.remote.is_none() {
-            return self.local.resolve_batch_by_locators_json_bytes(locators, opts);
+            return self
+                .local
+                .resolve_batch_by_locators_json_bytes(locators, opts);
         }
 
         let mut local_locs = Vec::new();
@@ -419,25 +423,34 @@ mod tests {
                 }
             ]
         });
-        let remote_hit =
-            RemoteGetBlockResolver::resolve_by_signature_from_block_value(&mock_block, slot, 0, &sig0)
-                .unwrap()
-                .unwrap();
-        assert_eq!(remote_hit.signature, sig0);
-        assert_eq!(remote_hit.message_hash, Some(msg_hash0));
-        assert_eq!(
-            BASE64.decode(remote_hit.transaction[0].as_str().unwrap()).unwrap(),
-            BASE64.decode(tx_b64.transaction[0].as_str().unwrap()).unwrap()
-        );
-
-        let remote_msg_hit = RemoteGetBlockResolver::resolve_by_message_hash_from_base64_block_value(
+        let remote_hit = RemoteGetBlockResolver::resolve_by_signature_from_block_value(
             &mock_block,
             slot,
             0,
-            &msg_hash0,
+            &sig0,
         )
         .unwrap()
         .unwrap();
+        assert_eq!(remote_hit.signature, sig0);
+        assert_eq!(remote_hit.message_hash, Some(msg_hash0));
+        assert_eq!(
+            BASE64
+                .decode(remote_hit.transaction[0].as_str().unwrap())
+                .unwrap(),
+            BASE64
+                .decode(tx_b64.transaction[0].as_str().unwrap())
+                .unwrap()
+        );
+
+        let remote_msg_hit =
+            RemoteGetBlockResolver::resolve_by_message_hash_from_base64_block_value(
+                &mock_block,
+                slot,
+                0,
+                &msg_hash0,
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(remote_msg_hit.signature, sig0);
 
         let remote_sha_hit =
@@ -505,7 +518,9 @@ mod tests {
 
         // Ingest the real mainnet block into MemoryAddressTxStore and verify parity with resolve_slot_for_account!
         let mut store = MemoryAddressTxStore::new();
-        let count = local.ingest_single_blocks_into_address_store(&mut store).unwrap();
+        let count = local
+            .ingest_single_blocks_into_address_store(&mut store)
+            .unwrap();
         assert!(count > 10);
 
         let first_key_b58 = single0
@@ -515,7 +530,9 @@ mod tests {
             .unwrap();
         let first_pk = parse_pubkey_bs58(first_key_b58).unwrap();
 
-        let direct_hits = local.resolve_slot_for_account(slot, &first_pk, opts).unwrap();
+        let direct_hits = local
+            .resolve_slot_for_account(slot, &first_pk, opts)
+            .unwrap();
         assert!(!direct_hits.is_empty());
 
         let page = store
@@ -564,7 +581,8 @@ mod tests {
                 .unwrap();
             assert_eq!(ref_batch.len(), raw_batch.ranges.len());
 
-            for (i, ((loc, ref_tx), _)) in ref_batch.into_iter().zip(&raw_batch.ranges).enumerate() {
+            for (i, ((loc, ref_tx), _)) in ref_batch.into_iter().zip(&raw_batch.ranges).enumerate()
+            {
                 let raw_slice = raw_batch.slice(i);
                 match (ref_tx, raw_slice) {
                     (Some(expected), Some(bytes)) => {
@@ -575,8 +593,10 @@ mod tests {
                                     String::from_utf8_lossy(bytes)
                                 )
                             });
-                        let exp_bytes = serde_json::to_vec(&expected.into_solana_rpc_value()).unwrap();
-                        let exp_val: serde_json::Value = serde_json::from_slice(&exp_bytes).unwrap();
+                        let exp_bytes =
+                            serde_json::to_vec(&expected.into_solana_rpc_value()).unwrap();
+                        let exp_val: serde_json::Value =
+                            serde_json::from_slice(&exp_bytes).unwrap();
                         assert_eq!(
                             got_val, exp_val,
                             "JSON mismatch at idx {i} ({loc}) encoding {encoding:?}"

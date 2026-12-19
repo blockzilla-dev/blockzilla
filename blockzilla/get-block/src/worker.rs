@@ -2586,7 +2586,8 @@ async fn handle_info(env: worker::Env) -> Result<Response> {
     }
     let mut resp = cached_json_response(&info, INFO_CACHE_CONTROL)?;
     resp.headers_mut().set("Access-Control-Allow-Origin", "*")?;
-    resp.headers_mut().set("Access-Control-Expose-Headers", "*")?;
+    resp.headers_mut()
+        .set("Access-Control-Expose-Headers", "*")?;
     Ok(resp)
 }
 
@@ -4679,7 +4680,9 @@ fn try_decode_zstd_native(
     let out_arr: js_sys::Uint8Array = raw.dyn_into().ok()?;
     let len = out_arr.length() as usize;
     if len > max_decoded_bytes {
-        return Some(Err(format!("decoded block exceeds {max_decoded_bytes} bytes")));
+        return Some(Err(format!(
+            "decoded block exceeds {max_decoded_bytes} bytes"
+        )));
     }
     if let Some(expected) = expected_len
         && len != expected
@@ -5048,9 +5051,7 @@ fn stream_resolved_pubkey_value(
                 w.raw(quoted);
             } else {
                 let bytes = resolver.access_pubkey(id).ok_or_else(|| {
-                    format!(
-                        "block access is missing pubkey id {id}; registry fallback is disabled"
-                    )
+                    format!("block access is missing pubkey id {id}; registry fallback is disabled")
                 })?;
                 w.base58_32(&bytes);
             }
@@ -5502,7 +5503,15 @@ fn stream_message_scratch_value(
 ) -> std::result::Result<(), String> {
     w.raw(b"{\"accountKeys\":");
     if account_objects {
-        stream_account_key_objects_value(resolver, w, msg.header, &msg.account_keys, &[], &[], &[])?;
+        stream_account_key_objects_value(
+            resolver,
+            w,
+            msg.header,
+            &msg.account_keys,
+            &[],
+            &[],
+            &[],
+        )?;
     } else {
         stream_compact_pubkey_array_value(w, resolver, &msg.account_keys)?;
     }
@@ -6631,17 +6640,15 @@ fn reconstruct_owned_ix_data_into(
             system_instruction_bytes_into(value, out);
             Ok(())
         }
-        ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(update) => {
-            vote_update_parts_into(
-                12,
-                update.root,
-                &update.lockout_offsets,
-                update.hash,
-                update.timestamp,
-                resolver,
-                out,
-            )
-        }
+        ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(update) => vote_update_parts_into(
+            12,
+            update.root,
+            &update.lockout_offsets,
+            update.hash,
+            update.timestamp,
+            resolver,
+            out,
+        ),
         ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch {
             update,
             switch_proof_hash,
@@ -7056,8 +7063,8 @@ fn push_system_seed(out: &mut Vec<u8>, seed: &str) {
 #[inline]
 fn ui_amount_number(amount: u64, decimals: u8) -> f64 {
     const POW10: [f64; 20] = [
-        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-        1e16, 1e17, 1e18, 1e19,
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19,
     ];
     let scale = if let Some(&p) = POW10.get(usize::from(decimals)) {
         p
@@ -7330,10 +7337,7 @@ impl<'a> Resolver<'a> {
     }
 
     #[inline]
-    fn resolve_blockhash_id_bytes(
-        &mut self,
-        id: i32,
-    ) -> std::result::Result<[u8; 32], String> {
+    fn resolve_blockhash_id_bytes(&mut self, id: i32) -> std::result::Result<[u8; 32], String> {
         if let Some(bytes) = self.access_blockhash(id) {
             return Ok(bytes);
         }
@@ -8971,7 +8975,7 @@ pub mod bench_support {
             access: Some(FetchedAccess::Full(full_access)),
             message_schema: MessageSchema::Current,
             metadata_schema: MetadataSchema::Current,
-            };
+        };
         let access_ref = fetched
             .access
             .as_ref()
@@ -9043,7 +9047,7 @@ pub mod bench_support {
             access: Some(FetchedAccess::Full(full_access)),
             message_schema: MessageSchema::Current,
             metadata_schema: MetadataSchema::Current,
-            };
+        };
         let (sender, mut receiver) = mpsc::channel(1);
         let produce = async {
             let mut writer = JsonByteWriter::channel(JSON_STREAM_CHUNK_BYTES, sender);
@@ -9119,7 +9123,7 @@ pub mod bench_support {
             access: Some(FetchedAccess::Full(full_access)),
             message_schema: MessageSchema::Current,
             metadata_schema: MetadataSchema::Current,
-            };
+        };
         let (sender, mut receiver) = mpsc::channel(1);
         let produce = async {
             let mut writer = JsonByteWriter::channel(JSON_STREAM_CHUNK_BYTES, sender);
@@ -9266,13 +9270,9 @@ pub mod bench_support {
             },
             max_supported_transaction_version: Some(2),
         };
-        let res = tx_render::render_slot_txs_json_bytes(
-            &block.source,
-            &block.fetched,
-            tx_indices,
-            opts,
-        )
-        .map_err(|e| e.message())?;
+        let res =
+            tx_render::render_slot_txs_json_bytes(&block.source, &block.fetched, tx_indices, opts)
+                .map_err(|e| e.message())?;
         Ok(res.iter().flatten().map(Vec::len).sum())
     }
 

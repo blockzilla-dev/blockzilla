@@ -49,7 +49,9 @@ use tx_server::{AppState, router};
 
 #[derive(Parser)]
 #[command(name = "blockzilla-get-transaction")]
-#[command(about = "Full Solana getTransaction + getSignature + BZID01 identity map built on 2-tier sorted interpolation")]
+#[command(
+    about = "Full Solana getTransaction + getSignature + BZID01 identity map built on 2-tier sorted interpolation"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -766,9 +768,7 @@ async fn main() -> Result<()> {
             if let (Some(fa), Some(ia)) = (detected_full_algo, detected_idmap_algo)
                 && fa != ia
             {
-                bail!(
-                    "hash_algo mismatch between --full-msg-index ('{fa}') and --id-map ('{ia}')"
-                );
+                bail!("hash_algo mismatch between --full-msg-index ('{fa}') and --id-map ('{ia}')");
             }
             if let (Some(req), Some(ia)) = (requested_hash_algo, detected_idmap_algo)
                 && req != ia
@@ -806,20 +806,24 @@ async fn main() -> Result<()> {
                 );
                 Some(Arc::new(catalog))
             } else if let Some(shard_path) = address_shard {
-                Some(Arc::new(AddressTxShardReader::open(&shard_path).with_context(
-                    || format!("open BZAX01 address shard {}", shard_path.display()),
-                )?))
+                Some(Arc::new(
+                    AddressTxShardReader::open(&shard_path).with_context(|| {
+                        format!("open BZAX01 address shard {}", shard_path.display())
+                    })?,
+                ))
             } else if !sample_blocks.is_empty() {
                 let mut mem = MemoryAddressTxStore::new();
-                resolver.local.ingest_single_blocks_into_address_store(&mut mem)?;
+                resolver
+                    .local
+                    .ingest_single_blocks_into_address_store(&mut mem)?;
                 Some(Arc::new(mem))
             } else {
                 None
             };
             let blockhash_catalog = if let Some(bh_path) = blockhash_index {
-                Some(Arc::new(BlockhashCatalog::open(&bh_path).with_context(|| {
-                    format!("open BZBH01 blockhash index {}", bh_path.display())
-                })?))
+                Some(Arc::new(BlockhashCatalog::open(&bh_path).with_context(
+                    || format!("open BZBH01 blockhash index {}", bh_path.display()),
+                )?))
             } else if !archive_epochs.is_empty() {
                 let mut rows = Vec::new();
                 for spec in &archive_epochs {
@@ -996,7 +1000,11 @@ async fn main() -> Result<()> {
             let mut msg_batch = Vec::with_capacity(8192);
             let mut count = 0u64;
             reader.stream_records(|rec| {
-                sig_batch.push(IndexEntry::from_signature(&rec.signature, rec.slot, rec.tx_index));
+                sig_batch.push(IndexEntry::from_signature(
+                    &rec.signature,
+                    rec.slot,
+                    rec.tx_index,
+                ));
                 if msg_idx.is_some() {
                     msg_batch.push(IndexEntry::from_message_hash(
                         &rec.message_hash,
@@ -1198,7 +1206,9 @@ async fn main() -> Result<()> {
             let mh = parse_message_hash(&message_hash).map_err(anyhow::Error::msg)?;
             let mut out = serde_json::Value::Null;
             if let Some(full_dir) = full_msg_index {
-                let archive = archive_root.as_deref().unwrap_or_else(|| Path::new("/volume1/blockzilla/archive"));
+                let archive = archive_root
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new("/volume1/blockzilla/archive"));
                 let reader = FullMsgIndexReader::open(&full_dir)?;
                 let matches = reader.get_signatures_from_archive(archive, &mh)?;
                 if let Some(&(first_loc, first_sig)) = matches.first() {
@@ -1233,11 +1243,14 @@ async fn main() -> Result<()> {
                     });
                 }
             } else {
-                let msg_index = msg_index.context("--msg-index (or --full-msg-index) is required")?;
+                let msg_index =
+                    msg_index.context("--msg-index (or --full-msg-index) is required")?;
                 let idx = SortedTxIndex::open(&msg_index, false)?;
                 let catalog = load_id_map_catalog(&id_maps)?;
                 for c in idx.locate_message_hash_candidates(&mh)? {
-                    if let Some(sig) = catalog.resolve_signature_for_message_hash(c.slot, c.tx_index, &mh)? {
+                    if let Some(sig) =
+                        catalog.resolve_signature_for_message_hash(c.slot, c.tx_index, &mh)?
+                    {
                         out = json!({
                             "txid": format_txid_hex(&mh),
                             "signature": format_signature_bs58(&sig),
@@ -1261,7 +1274,9 @@ async fn main() -> Result<()> {
             let catalog = load_id_map_catalog(&id_maps)?;
             let mut out = serde_json::Value::Null;
             for c in idx.locate_signature_candidates(&sig)? {
-                if let Some(mh) = catalog.resolve_message_hash_for_signature(c.slot, c.tx_index, &sig)? {
+                if let Some(mh) =
+                    catalog.resolve_message_hash_for_signature(c.slot, c.tx_index, &sig)?
+                {
                     out = json!({
                         "signature": format_signature_bs58(&sig),
                         "txid": format_txid_hex(&mh),
@@ -1319,7 +1334,8 @@ async fn main() -> Result<()> {
                             .collect();
                         println!("{}", serde_json::to_string_pretty(&cands)?);
                     } else {
-                        let p = msg_index.context("--msg-index or --full-msg-index required for message_hash")?;
+                        let p = msg_index
+                            .context("--msg-index or --full-msg-index required for message_hash")?;
                         let idx = SortedTxIndex::open(p, false)?;
                         let cands = to_json_cands(idx.locate_message_hash_candidates(&mh)?);
                         println!("{}", serde_json::to_string_pretty(&cands)?);
@@ -1393,7 +1409,10 @@ async fn main() -> Result<()> {
                     .and_then(|s| s.to_str())
                     .and_then(|s| s.strip_prefix("epoch-"))
                     .context("specify --epochs <N> when --epoch-dir does not end in epoch-<N>")?;
-                vec![name.parse::<u64>().context("parse epoch from --epoch-dir")?]
+                vec![
+                    name.parse::<u64>()
+                        .context("parse epoch from --epoch-dir")?,
+                ]
             } else {
                 bail!("specify --epochs or --epoch-dir");
             };
@@ -1417,12 +1436,7 @@ async fn main() -> Result<()> {
                     if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
                         fs::create_dir_all(parent)?;
                     }
-                    Some(
-                        OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(p)?,
-                    )
+                    Some(OpenOptions::new().create(true).append(true).open(p)?)
                 }
                 None => None,
             };
@@ -1461,9 +1475,10 @@ async fn main() -> Result<()> {
                 let mut todo_epochs: Vec<(u64, Option<PathBuf>)> =
                     Vec::with_capacity(epoch_list.len());
                 for epoch in epoch_list {
-                    let receipt_path = output_dir
-                        .as_ref()
-                        .map(|r| r.join("receipts").join(format!("epoch-{epoch}.receipt.json")));
+                    let receipt_path = output_dir.as_ref().map(|r| {
+                        r.join("receipts")
+                            .join(format!("epoch-{epoch}.receipt.json"))
+                    });
                     if resume
                         && s1.is_epoch_completed(epoch)
                         && receipt_path.as_ref().is_none_or(|p| p.exists())
@@ -1642,160 +1657,159 @@ async fn main() -> Result<()> {
                     return Err(err);
                 }
             } else {
-            for epoch in epoch_list {
-                let dir = match &epoch_dir {
-                    Some(d) => d.clone(),
-                    None => archive_root.join(format!("epoch-{epoch}")),
-                };
-                let id_map_out = output_dir
-                    .as_ref()
-                    .filter(|_| out_mode.wants_packed_96())
-                    .map(|r| r.join("id-maps").join(format!("epoch-{epoch}.bzid")));
-                let hash_sidecar_out = output_dir.as_ref().and_then(|r| {
-                    if out_mode.wants_raw_txids() {
-                        Some(r.join(format!("epoch-{epoch}")).join("txids.bin"))
-                    } else if out_mode.wants_bzmh_sidecar() {
-                        Some(r.join("hash-sidecars").join(format!("epoch-{epoch}.bzmh")))
-                    } else {
-                        None
-                    }
-                });
-                let msg_index_dir = output_dir
-                    .as_ref()
-                    .filter(|_| out_mode.wants_index())
-                    .map(|r| r.join("msg-index"));
-                let receipt_path = output_dir
-                    .as_ref()
-                    .map(|r| r.join("receipts").join(format!("epoch-{epoch}.receipt.json")));
-
-                if resume {
-                    let done = if out_mode.wants_full_msg_index() {
-                        shared_stage1
-                            .as_ref()
-                            .is_some_and(|s| s.is_epoch_completed(epoch))
-                            && receipt_path.as_ref().is_none_or(|p| p.exists())
-                    } else {
-                        receipt_path.as_ref().is_some_and(|p| p.exists())
-                            && id_map_out.as_ref().is_none_or(|p| p.exists())
-                            && hash_sidecar_out.as_ref().is_none_or(|p| p.exists())
+                for epoch in epoch_list {
+                    let dir = match &epoch_dir {
+                        Some(d) => d.clone(),
+                        None => archive_root.join(format!("epoch-{epoch}")),
                     };
-                    if done {
-                        eprintln!("skipping epoch {epoch} (resume: already completed)");
-                        continue;
+                    let id_map_out = output_dir
+                        .as_ref()
+                        .filter(|_| out_mode.wants_packed_96())
+                        .map(|r| r.join("id-maps").join(format!("epoch-{epoch}.bzid")));
+                    let hash_sidecar_out = output_dir.as_ref().and_then(|r| {
+                        if out_mode.wants_raw_txids() {
+                            Some(r.join(format!("epoch-{epoch}")).join("txids.bin"))
+                        } else if out_mode.wants_bzmh_sidecar() {
+                            Some(r.join("hash-sidecars").join(format!("epoch-{epoch}.bzmh")))
+                        } else {
+                            None
+                        }
+                    });
+                    let msg_index_dir = output_dir
+                        .as_ref()
+                        .filter(|_| out_mode.wants_index())
+                        .map(|r| r.join("msg-index"));
+                    let receipt_path = output_dir.as_ref().map(|r| {
+                        r.join("receipts")
+                            .join(format!("epoch-{epoch}.receipt.json"))
+                    });
+
+                    if resume {
+                        let done = if out_mode.wants_full_msg_index() {
+                            shared_stage1
+                                .as_ref()
+                                .is_some_and(|s| s.is_epoch_completed(epoch))
+                                && receipt_path.as_ref().is_none_or(|p| p.exists())
+                        } else {
+                            receipt_path.as_ref().is_some_and(|p| p.exists())
+                                && id_map_out.as_ref().is_none_or(|p| p.exists())
+                                && hash_sidecar_out.as_ref().is_none_or(|p| p.exists())
+                        };
+                        if done {
+                            eprintln!("skipping epoch {epoch} (resume: already completed)");
+                            continue;
+                        }
                     }
-                }
 
-                let opts = NasIndexOptions {
-                    epoch_dir: dir,
-                    epoch,
-                    start_row,
-                    max_blocks,
-                    workers,
-                    ed25519_batch_size,
-                    verify_all_ed25519,
-                    drop_cache_behind: !no_drop_cache_behind,
-                    prewarm_registry: !no_prewarm_registry,
-                    compressed_batch_mb,
-                    anchor_bits,
-                    sync,
-                    hash_algo,
-                    mode: out_mode,
-                    id_map_out,
-                    hash_sidecar_out,
-                    msg_index_dir,
-                    full_msg_index_dir: full_msg_index_root.clone(),
-                    spill_dir: spill_dir.clone(),
-                    stage1_buffer_entries,
-                };
+                    let opts = NasIndexOptions {
+                        epoch_dir: dir,
+                        epoch,
+                        start_row,
+                        max_blocks,
+                        workers,
+                        ed25519_batch_size,
+                        verify_all_ed25519,
+                        drop_cache_behind: !no_drop_cache_behind,
+                        prewarm_registry: !no_prewarm_registry,
+                        compressed_batch_mb,
+                        anchor_bits,
+                        sync,
+                        hash_algo,
+                        mode: out_mode,
+                        id_map_out,
+                        hash_sidecar_out,
+                        msg_index_dir,
+                        full_msg_index_dir: full_msg_index_root.clone(),
+                        spill_dir: spill_dir.clone(),
+                        stage1_buffer_entries,
+                    };
 
-                if use_pipeline {
-                    let res = run_nas_epoch_indexer_pipelined(
-                        &opts,
-                        shared_stage1.as_mut().expect("shared_stage1 checked"),
-                    );
-                    match res {
-                        Ok((report, prev_commit)) => {
-                            if let (Some((prev_rp, prev_rep)), Some(c)) =
-                                (pending_report.take(), prev_commit)
-                            {
+                    if use_pipeline {
+                        let res = run_nas_epoch_indexer_pipelined(
+                            &opts,
+                            shared_stage1.as_mut().expect("shared_stage1 checked"),
+                        );
+                        match res {
+                            Ok((report, prev_commit)) => {
+                                if let (Some((prev_rp, prev_rep)), Some(c)) =
+                                    (pending_report.take(), prev_commit)
+                                {
+                                    finalize_epoch_report(
+                                        prev_rp,
+                                        prev_rep,
+                                        Some(c),
+                                        &mut progress_file,
+                                        &mut reports,
+                                    )?;
+                                }
+                                pending_report = Some((receipt_path, report));
+                            }
+                            Err(err) => {
+                                if let Some(ref mut s1) = shared_stage1
+                                    && let Ok(Some(c)) = s1.wait_pending_commit()
+                                    && let Some((prev_rp, prev_rep)) = pending_report.take()
+                                {
+                                    let _ = finalize_epoch_report(
+                                        prev_rp,
+                                        prev_rep,
+                                        Some(c),
+                                        &mut progress_file,
+                                        &mut reports,
+                                    );
+                                }
+                                if continue_on_error {
+                                    record_epoch_error(
+                                        epoch,
+                                        &err,
+                                        &mut progress_file,
+                                        &mut failed_epochs,
+                                    )?;
+                                } else {
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    } else {
+                        match run_nas_epoch_indexer_with_stage1(&opts, shared_stage1.as_mut()) {
+                            Ok(report) => {
                                 finalize_epoch_report(
-                                    prev_rp,
-                                    prev_rep,
-                                    Some(c),
+                                    receipt_path,
+                                    report,
+                                    None,
                                     &mut progress_file,
                                     &mut reports,
                                 )?;
                             }
-                            pending_report = Some((receipt_path, report));
-                        }
-                        Err(err) => {
-                            if let Some(ref mut s1) = shared_stage1
-                                && let Ok(Some(c)) = s1.wait_pending_commit()
-                                && let Some((prev_rp, prev_rep)) = pending_report.take()
-                            {
-                                let _ = finalize_epoch_report(
-                                    prev_rp,
-                                    prev_rep,
-                                    Some(c),
-                                    &mut progress_file,
-                                    &mut reports,
-                                );
-                            }
-                            if continue_on_error {
+                            Err(err) if continue_on_error => {
                                 record_epoch_error(
                                     epoch,
                                     &err,
                                     &mut progress_file,
                                     &mut failed_epochs,
                                 )?;
-                            } else {
-                                return Err(err);
                             }
+                            Err(err) => return Err(err),
                         }
-                    }
-                } else {
-                    match run_nas_epoch_indexer_with_stage1(&opts, shared_stage1.as_mut()) {
-                        Ok(report) => {
-                            finalize_epoch_report(
-                                receipt_path,
-                                report,
-                                None,
-                                &mut progress_file,
-                                &mut reports,
-                            )?;
-                        }
-                        Err(err) if continue_on_error => {
-                            record_epoch_error(
-                                epoch,
-                                &err,
-                                &mut progress_file,
-                                &mut failed_epochs,
-                            )?;
-                        }
-                        Err(err) => return Err(err),
                     }
                 }
-            }
 
-            if use_pipeline && let Some(ref mut s1) = shared_stage1 {
-                if let Some(c) = s1.wait_pending_commit()?
-                    && let Some((prev_rp, prev_rep)) = pending_report.take()
-                {
-                    finalize_epoch_report(
-                        prev_rp,
-                        prev_rep,
-                        Some(c),
-                        &mut progress_file,
-                        &mut reports,
-                    )?;
+                if use_pipeline && let Some(ref mut s1) = shared_stage1 {
+                    if let Some(c) = s1.wait_pending_commit()?
+                        && let Some((prev_rp, prev_rep)) = pending_report.take()
+                    {
+                        finalize_epoch_report(
+                            prev_rp,
+                            prev_rep,
+                            Some(c),
+                            &mut progress_file,
+                            &mut reports,
+                        )?;
+                    }
                 }
-            }
             }
 
             drop(shared_stage1);
-            let finalize_meta = if finalize
-                && let Some(ref dir) = full_msg_index_root
-            {
+            let finalize_meta = if finalize && let Some(ref dir) = full_msg_index_root {
                 let t_fin = Instant::now();
                 let meta = finalize_full_msg_index_with_algo(
                     dir,
@@ -2015,7 +2029,10 @@ async fn main() -> Result<()> {
                             && dir.join(BZAX02_META_FILE).is_file()
                     };
                     if exists_in(&out_dir) {
-                        eprintln!("skipping already-indexed epoch {ep} ({})", out_dir.display());
+                        eprintln!(
+                            "skipping already-indexed epoch {ep} ({})",
+                            out_dir.display()
+                        );
                         continue;
                     }
                     if let Some(existing) = skip_existing_dirs
@@ -2237,7 +2254,9 @@ async fn main() -> Result<()> {
                     other => bail!("unsupported --direction '{other}'"),
                 };
                 let cursor_raw = match cursor.as_deref() {
-                    Some(c) if !c.is_empty() => parse_tx_locator(c).map_err(anyhow::Error::msg)?.raw(),
+                    Some(c) if !c.is_empty() => {
+                        parse_tx_locator(c).map_err(anyhow::Error::msg)?.raw()
+                    }
                     _ => 0,
                 };
                 let mut flags = REQ_FLAG_INCLUDE_STATUS_BITMAP;
@@ -2440,7 +2459,9 @@ fn run_bench(entries: usize, batch_size: usize, anchor_bits: u8) -> Result<()> {
         .map(|i| {
             let mut sig = [0u8; 64];
             sig[0..32].copy_from_slice(&solana_message_hash(&(i as u64).to_le_bytes()));
-            sig[32..64].copy_from_slice(&solana_message_hash(&((i as u64) + 1_000_000_000).to_le_bytes()));
+            sig[32..64].copy_from_slice(&solana_message_hash(
+                &((i as u64) + 1_000_000_000).to_le_bytes(),
+            ));
             IndexEntry::from_signature(&sig, 355_000_000 + (i / 2_000) as u32, (i % 2_000) as u16)
         })
         .collect();
@@ -2479,11 +2500,10 @@ fn run_bench(entries: usize, batch_size: usize, anchor_bits: u8) -> Result<()> {
     for i in entries..(entries + 100_000) {
         let mut sig = [0u8; 64];
         sig[0..32].copy_from_slice(&solana_message_hash(&(i as u64).to_le_bytes()));
-        sig[32..64].copy_from_slice(&solana_message_hash(&((i as u64) + 2_000_000_000).to_le_bytes()));
-        if !reopened
-            .locate_signature_candidates(&sig)?
-            .is_empty()
-        {
+        sig[32..64].copy_from_slice(&solana_message_hash(
+            &((i as u64) + 2_000_000_000).to_le_bytes(),
+        ));
+        if !reopened.locate_signature_candidates(&sig)?.is_empty() {
             fp += 1;
         }
     }
@@ -2814,15 +2834,28 @@ fn run_audit_full_msg_duplicates(
             let g: DuplicateMsgHashGroup = serde_json::from_str(&line)?;
             loaded.push(g);
         }
-        let extra: u64 = loaded.iter().map(|g| g.count.saturating_sub(1) as u64).sum();
-        let max_l = loaded.iter().map(|g| g.count as u32).max().unwrap_or(if total_entries > 0 { 1 } else { 0 });
+        let extra: u64 = loaded
+            .iter()
+            .map(|g| g.count.saturating_sub(1) as u64)
+            .sum();
+        let max_l = loaded
+            .iter()
+            .map(|g| g.count as u32)
+            .max()
+            .unwrap_or(if total_entries > 0 { 1 } else { 0 });
         let uniq = if meta.unique_message_hashes > 0 {
             meta.unique_message_hashes
         } else {
             total_entries.saturating_sub(extra)
         };
         let dg = loaded.len() as u64;
-        (loaded, uniq, dg, extra, max_l.max(meta.max_locations_per_message_hash))
+        (
+            loaded,
+            uniq,
+            dg,
+            extra,
+            max_l.max(meta.max_locations_per_message_hash),
+        )
     } else {
         collect_duplicate_groups_from_iter(&reader)?
     };
@@ -2852,8 +2885,13 @@ fn run_audit_full_msg_duplicates(
             let f = if let Some(existing) = sig_files.get(&epoch) {
                 existing
             } else {
-                let p = archive_root.join(format!("epoch-{epoch}")).join("signatures.bin");
-                sig_files.insert(epoch, File::open(&p).with_context(|| format!("open {}", p.display()))?);
+                let p = archive_root
+                    .join(format!("epoch-{epoch}"))
+                    .join("signatures.bin");
+                sig_files.insert(
+                    epoch,
+                    File::open(&p).with_context(|| format!("open {}", p.display()))?,
+                );
                 sig_files.get(&epoch).unwrap()
             };
             let mut sig = [0u8; 64];

@@ -10,12 +10,12 @@ use blockzilla_archive_v2::{
 };
 use blockzilla_compact::{CompactMetaV1, OwnedCompactMessage, OwnedCompactRecentBlockhash};
 use blockzilla_compact_v2_reader::{
-    ArchiveIdentity, ArchiveReader, BlockhashResolver, COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE,
-    COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_FILE, COMPACT_V2_MAY24_MESSAGE_SCHEMA_MARKER_FILE,
-    COMPACT_V2_OPTIONAL_OBJECTS, COMPACT_V2_REQUIRED_OBJECTS, CompactV2MessageSchema,
-    CompactV2MetadataSchema, HashVerification, OpenOptions as ReaderOptions,
-    PinnedLocalRangeSource, RangeSource, detect_compact_v2_message_schema,
-    detect_compact_v2_metadata_schema,
+    ArchiveIdentity, ArchiveReader, BlockhashResolver,
+    COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE, COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_FILE,
+    COMPACT_V2_MAY24_MESSAGE_SCHEMA_MARKER_FILE, COMPACT_V2_OPTIONAL_OBJECTS,
+    COMPACT_V2_REQUIRED_OBJECTS, CompactV2MessageSchema, CompactV2MetadataSchema, HashVerification,
+    OpenOptions as ReaderOptions, PinnedLocalRangeSource, RangeSource,
+    detect_compact_v2_message_schema, detect_compact_v2_metadata_schema,
     manifest::{BLOCKS_FILE, GENESIS_BIN_FILE, SIGNATURES_FILE},
     signed_message::{
         MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS, ResolvedAddressTableLookup, SignedInstruction,
@@ -305,7 +305,10 @@ impl LocalCompactV2Resolver {
     }
 
     pub fn covers_slot(&self, slot: u64) -> bool {
-        if self.single_blocks.iter().any(|b| b.header.compact.slot == slot)
+        if self
+            .single_blocks
+            .iter()
+            .any(|b| b.header.compact.slot == slot)
             || self
                 .epochs
                 .iter()
@@ -398,7 +401,12 @@ impl LocalCompactV2Resolver {
         let Some(epoch) = self.epoch_for_slot(slot)? else {
             return Ok(None);
         };
-        let Ok(row_idx) = epoch.reader.index().rows.binary_search_by_key(&slot, |r| r.slot) else {
+        let Ok(row_idx) = epoch
+            .reader
+            .index()
+            .rows
+            .binary_search_by_key(&slot, |r| r.slot)
+        else {
             return Ok(None);
         };
         let block = epoch.reader.read_block(row_idx)?;
@@ -438,7 +446,12 @@ impl LocalCompactV2Resolver {
         let Some(epoch) = self.epoch_for_slot(slot)? else {
             return Ok(None);
         };
-        let Ok(row_idx) = epoch.reader.index().rows.binary_search_by_key(&slot, |r| r.slot) else {
+        let Ok(row_idx) = epoch
+            .reader
+            .index()
+            .rows
+            .binary_search_by_key(&slot, |r| r.slot)
+        else {
             return Ok(None);
         };
         let block = epoch.reader.read_block(row_idx)?;
@@ -447,7 +460,9 @@ impl LocalCompactV2Resolver {
         }
         let ordinal = block.index_row.first_signature_ordinal
             + sum_sig_counts(&block.block.tx_rows[..tx_idx]);
-        resolve_epoch_block_tx_at(&epoch, &block, slot, tx_idx, ordinal, None, None, None, None, None, opts)
+        resolve_epoch_block_tx_at(
+            &epoch, &block, slot, tx_idx, ordinal, None, None, None, None, None, opts,
+        )
     }
 
     /// Zero-AST direct JSON byte fetch by canonical `TxLocator(slot, tx_index)`.
@@ -486,7 +501,12 @@ impl LocalCompactV2Resolver {
         let Some(epoch) = self.epoch_for_slot(slot)? else {
             return Ok(None);
         };
-        let Ok(row_idx) = epoch.reader.index().rows.binary_search_by_key(&slot, |r| r.slot) else {
+        let Ok(row_idx) = epoch
+            .reader
+            .index()
+            .rows
+            .binary_search_by_key(&slot, |r| r.slot)
+        else {
             return Ok(None);
         };
         let block = epoch.reader.read_block(row_idx)?;
@@ -563,7 +583,11 @@ impl LocalCompactV2Resolver {
             let Some(epoch) = self.epoch_for_slot(slot)? else {
                 continue;
             };
-            let Ok(row_idx) = epoch.reader.index().rows.binary_search_by_key(&slot, |r| r.slot)
+            let Ok(row_idx) = epoch
+                .reader
+                .index()
+                .rows
+                .binary_search_by_key(&slot, |r| r.slot)
             else {
                 continue;
             };
@@ -680,7 +704,11 @@ impl LocalCompactV2Resolver {
             let Some(epoch) = self.epoch_for_slot(slot)? else {
                 continue;
             };
-            let Ok(row_idx) = epoch.reader.index().rows.binary_search_by_key(&slot, |r| r.slot)
+            let Ok(row_idx) = epoch
+                .reader
+                .index()
+                .rows
+                .binary_search_by_key(&slot, |r| r.slot)
             else {
                 continue;
             };
@@ -795,7 +823,12 @@ impl LocalCompactV2Resolver {
         let Some(epoch) = self.epoch_for_slot(slot)? else {
             return Ok(Vec::new());
         };
-        let Ok(row_idx) = epoch.reader.index().rows.binary_search_by_key(&slot, |r| r.slot) else {
+        let Ok(row_idx) = epoch
+            .reader
+            .index()
+            .rows
+            .binary_search_by_key(&slot, |r| r.slot)
+        else {
             return Ok(Vec::new());
         };
         let block = epoch.reader.read_block(row_idx)?;
@@ -978,7 +1011,10 @@ fn resolve_epoch_block_tx_at(
 
     let owned_sig_bytes: Vec<u8>;
     let sig_bytes: &[u8] = if let Some(pre) = prefetched_sig_bytes {
-        ensure!(pre.len() == sig_count * 64, "short prefetched signatures slice");
+        ensure!(
+            pre.len() == sig_count * 64,
+            "short prefetched signatures slice"
+        );
         pre
     } else {
         owned_sig_bytes =
@@ -986,7 +1022,10 @@ fn resolve_epoch_block_tx_at(
                 .reader
                 .source()
                 .read_range(SIGNATURES_FILE, ordinal * 64, sig_count * 64)?;
-        ensure!(owned_sig_bytes.len() == sig_count * 64, "short signatures.bin read");
+        ensure!(
+            owned_sig_bytes.len() == sig_count * 64,
+            "short signatures.bin read"
+        );
         &owned_sig_bytes
     };
 
@@ -1025,8 +1064,10 @@ fn resolve_epoch_block_tx_at(
         bail!("{msg}");
     }
 
-    let vote_dyn: Option<&dyn VoteHashResolver> =
-        epoch.vote_hashes.as_ref().map(|v| v as &dyn VoteHashResolver);
+    let vote_dyn: Option<&dyn VoteHashResolver> = epoch
+        .vote_hashes
+        .as_ref()
+        .map(|v| v as &dyn VoteHashResolver);
     let (header, account_keys, recent_blockhash, instructions, lookups, config) = match &payload {
         ArchiveV2HotMessagePayload::Legacy(m) => (
             m.header,
@@ -1168,7 +1209,11 @@ fn resolve_epoch_block_tx_at(
         None if row.metadata_len > 0 => {
             let ms = row.metadata_offset as usize;
             let me = ms + row.metadata_len as usize;
-            Some(epoch.reader.decode_metadata(&block.block.metadata_bytes[ms..me])?)
+            Some(
+                epoch
+                    .reader
+                    .decode_metadata(&block.block.metadata_bytes[ms..me])?,
+            )
         }
         None => None,
     };
@@ -1231,7 +1276,10 @@ fn resolve_epoch_block_tx_at_json_bytes(
 
     let owned_sig_bytes: Vec<u8>;
     let sig_bytes: &[u8] = if let Some(pre) = prefetched_sig_bytes {
-        ensure!(pre.len() == sig_count * 64, "short prefetched signatures slice");
+        ensure!(
+            pre.len() == sig_count * 64,
+            "short prefetched signatures slice"
+        );
         pre
     } else {
         owned_sig_bytes =
@@ -1239,7 +1287,10 @@ fn resolve_epoch_block_tx_at_json_bytes(
                 .reader
                 .source()
                 .read_range(SIGNATURES_FILE, ordinal * 64, sig_count * 64)?;
-        ensure!(owned_sig_bytes.len() == sig_count * 64, "short signatures.bin read");
+        ensure!(
+            owned_sig_bytes.len() == sig_count * 64,
+            "short signatures.bin read"
+        );
         &owned_sig_bytes
     };
 
@@ -1266,8 +1317,10 @@ fn resolve_epoch_block_tx_at_json_bytes(
         bail!("{msg}");
     }
 
-    let vote_dyn: Option<&dyn VoteHashResolver> =
-        epoch.vote_hashes.as_ref().map(|v| v as &dyn VoteHashResolver);
+    let vote_dyn: Option<&dyn VoteHashResolver> = epoch
+        .vote_hashes
+        .as_ref()
+        .map(|v| v as &dyn VoteHashResolver);
     let (header, account_keys, recent_blockhash, instructions, lookups, config) = match &payload {
         ArchiveV2HotMessagePayload::Legacy(m) => (
             m.header,
@@ -1403,7 +1456,11 @@ fn resolve_epoch_block_tx_at_json_bytes(
     let meta = if row.metadata_len > 0 {
         let ms = row.metadata_offset as usize;
         let me = ms + row.metadata_len as usize;
-        Some(epoch.reader.decode_metadata(&block.block.metadata_bytes[ms..me])?)
+        Some(
+            epoch
+                .reader
+                .decode_metadata(&block.block.metadata_bytes[ms..me])?,
+        )
     } else {
         None
     };
@@ -1411,13 +1468,21 @@ fn resolve_epoch_block_tx_at_json_bytes(
     scratch.loaded_writable.clear();
     scratch.loaded_readonly.clear();
     if let Some(m) = &meta {
-        scratch.loaded_writable.reserve(m.loaded_writable_addresses.len());
+        scratch
+            .loaded_writable
+            .reserve(m.loaded_writable_addresses.len());
         for k in &m.loaded_writable_addresses {
-            scratch.loaded_writable.push(epoch.reader.resolve_pubkey(k)?);
+            scratch
+                .loaded_writable
+                .push(epoch.reader.resolve_pubkey(k)?);
         }
-        scratch.loaded_readonly.reserve(m.loaded_readonly_addresses.len());
+        scratch
+            .loaded_readonly
+            .reserve(m.loaded_readonly_addresses.len());
         for k in &m.loaded_readonly_addresses {
-            scratch.loaded_readonly.push(epoch.reader.resolve_pubkey(k)?);
+            scratch
+                .loaded_readonly
+                .push(epoch.reader.resolve_pubkey(k)?);
         }
     }
 
@@ -1515,10 +1580,11 @@ fn resolve_epoch_tx(
             .sum();
         let tail_bytes = usize::try_from(tail_sig_count * 64)
             .context("mega-block tail signatures byte length overflow")?;
-        let sig_buf = epoch
-            .reader
-            .source()
-            .read_range(SIGNATURES_FILE, ordinal * 64, tail_bytes)?;
+        let sig_buf =
+            epoch
+                .reader
+                .source()
+                .read_range(SIGNATURES_FILE, ordinal * 64, tail_bytes)?;
         ensure!(sig_buf.len() == tail_bytes, "short signatures.bin read");
         let mut cur_byte = 0usize;
         let mut ord = ordinal;
@@ -1562,10 +1628,7 @@ fn resolve_single_block_tx_at(
     let mut single_sig = [[0u8; 64]; 1];
     let multi_sigs: Vec<Signature64>;
     let tx_sigs: &[Signature64] = if tx.signatures.len() == 1 {
-        single_sig[0] = tx.signatures[0]
-            .as_slice()
-            .try_into()
-            .context("sig len")?;
+        single_sig[0] = tx.signatures[0].as_slice().try_into().context("sig len")?;
         &single_sig
     } else {
         multi_sigs = tx
@@ -1623,7 +1686,9 @@ fn resolve_single_block_tx_at(
     }
     let blockhash = match recent_blockhash {
         OwnedCompactRecentBlockhash::Nonce(v) => *v,
-        OwnedCompactRecentBlockhash::Id(_) => bail!("single-block fixture requires inline blockhash"),
+        OwnedCompactRecentBlockhash::Id(_) => {
+            bail!("single-block fixture requires inline blockhash")
+        }
     };
     let mut signed_ix = Vec::with_capacity(instructions.len());
     for ix in instructions {
@@ -1740,10 +1805,7 @@ fn resolve_single_block_tx_at_json_bytes<'b>(
     let mut single_sig = [[0u8; 64]; 1];
     let multi_sigs: Vec<Signature64>;
     let tx_sigs: &[Signature64] = if tx.signatures.len() == 1 {
-        single_sig[0] = tx.signatures[0]
-            .as_slice()
-            .try_into()
-            .context("sig len")?;
+        single_sig[0] = tx.signatures[0].as_slice().try_into().context("sig len")?;
         &single_sig
     } else {
         multi_sigs = tx
@@ -1795,7 +1857,9 @@ fn resolve_single_block_tx_at_json_bytes<'b>(
     }
     let blockhash = match recent_blockhash {
         OwnedCompactRecentBlockhash::Nonce(v) => *v,
-        OwnedCompactRecentBlockhash::Id(_) => bail!("single-block fixture requires inline blockhash"),
+        OwnedCompactRecentBlockhash::Id(_) => {
+            bail!("single-block fixture requires inline blockhash")
+        }
     };
     signed_ix.clear();
     signed_ix.reserve(instructions.len());
@@ -1858,11 +1922,15 @@ fn resolve_single_block_tx_at_json_bytes<'b>(
     scratch.loaded_writable.clear();
     scratch.loaded_readonly.clear();
     if let Some(m) = meta {
-        scratch.loaded_writable.reserve(m.loaded_writable_addresses.len());
+        scratch
+            .loaded_writable
+            .reserve(m.loaded_writable_addresses.len());
         for k in &m.loaded_writable_addresses {
             scratch.loaded_writable.push(raw_pubkey(k)?);
         }
-        scratch.loaded_readonly.reserve(m.loaded_readonly_addresses.len());
+        scratch
+            .loaded_readonly
+            .reserve(m.loaded_readonly_addresses.len());
         for k in &m.loaded_readonly_addresses {
             scratch.loaded_readonly.push(raw_pubkey(k)?);
         }
@@ -1965,7 +2033,11 @@ pub fn scan_compact_v2_epoch_signatures(
         let mut offset = 0usize;
         for row in block.tx_rows() {
             let count = usize::from(row.signature_count);
-            ensure!(count > 0, "tx {} at slot {slot} has 0 signatures", row.tx_index);
+            ensure!(
+                count > 0,
+                "tx {} at slot {slot} has 0 signatures",
+                row.tx_index
+            );
             let sig: Signature64 = sigs[offset..offset + 64].try_into().unwrap();
             batch.push(IndexEntry::from_signature(
                 &sig,

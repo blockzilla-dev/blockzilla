@@ -467,10 +467,13 @@ impl BlockhashIndexReader {
                     std::cmp::Ordering::Less => left = mid + 1,
                     std::cmp::Ordering::Greater => right = mid,
                     std::cmp::Ordering::Equal => {
-                        let slot =
-                            u64::from_le_bytes(buf[off + tail_len..off + tail_len + 8].try_into().unwrap());
+                        let slot = u64::from_le_bytes(
+                            buf[off + tail_len..off + tail_len + 8].try_into().unwrap(),
+                        );
                         let delta = u32::from_le_bytes(
-                            buf[off + tail_len + 8..off + tail_len + 12].try_into().unwrap(),
+                            buf[off + tail_len + 8..off + tail_len + 12]
+                                .try_into()
+                                .unwrap(),
                         );
                         let last_valid = if delta == 0 {
                             None
@@ -496,12 +499,9 @@ impl BlockhashIndexReader {
                 std::cmp::Ordering::Less => left = mid + 1,
                 std::cmp::Ordering::Greater => right = mid,
                 std::cmp::Ordering::Equal => {
-                    let slot = u64::from_le_bytes(
-                        rec[tail_len..tail_len + 8].try_into().unwrap(),
-                    );
-                    let delta = u32::from_le_bytes(
-                        rec[tail_len + 8..tail_len + 12].try_into().unwrap(),
-                    );
+                    let slot = u64::from_le_bytes(rec[tail_len..tail_len + 8].try_into().unwrap());
+                    let delta =
+                        u32::from_le_bytes(rec[tail_len + 8..tail_len + 12].try_into().unwrap());
                     let last_valid = if delta == 0 {
                         None
                     } else {

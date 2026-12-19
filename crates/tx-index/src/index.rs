@@ -433,7 +433,9 @@ impl SortedTxIndex {
                         v.insert(L0Locations::One(loc));
                         true
                     }
-                    std::collections::hash_map::Entry::Occupied(mut o) => o.get_mut().push_unique(loc),
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        o.get_mut().push_unique(loc)
+                    }
                 };
                 if inserted {
                     self.l0_count += 1;
@@ -602,55 +604,63 @@ impl SortedTxIndex {
             let l2_generations = &self.l2_generations;
             let l2_dir_ref = &l2_dir;
 
-            let results = std::thread::scope(|scope| -> Result<Vec<(usize, SortedFile, u64)>, TxIndexError> {
-                let mut handles = Vec::with_capacity(worker_count);
-                for _ in 0..worker_count {
-                    handles.push(scope.spawn(|| -> Result<Vec<(usize, SortedFile, u64)>, TxIndexError> {
-                        let mut out = Vec::new();
-                        loop {
-                            let idx = next_part_idx.fetch_add(1, Ordering::Relaxed);
-                            let Some(&p) = active_parts.get(idx) else {
-                                break;
-                            };
-                            let g_start = p * local_anchors;
-                            let g_end = g_start + local_anchors;
-                            let mut sources: Vec<MergeSource> =
-                                Vec::with_capacity(l1_runs.len() + 1);
-                            for run in l1_runs {
-                                if let Some(src) = MergeSource::new_l1(&run.file, g_start, g_end)? {
-                                    sources.push(src);
+            let results = std::thread::scope(
+                |scope| -> Result<Vec<(usize, SortedFile, u64)>, TxIndexError> {
+                    let mut handles = Vec::with_capacity(worker_count);
+                    for _ in 0..worker_count {
+                        handles.push(scope.spawn(
+                            || -> Result<Vec<(usize, SortedFile, u64)>, TxIndexError> {
+                                let mut out = Vec::new();
+                                loop {
+                                    let idx = next_part_idx.fetch_add(1, Ordering::Relaxed);
+                                    let Some(&p) = active_parts.get(idx) else {
+                                        break;
+                                    };
+                                    let g_start = p * local_anchors;
+                                    let g_end = g_start + local_anchors;
+                                    let mut sources: Vec<MergeSource> =
+                                        Vec::with_capacity(l1_runs.len() + 1);
+                                    for run in l1_runs {
+                                        if let Some(src) =
+                                            MergeSource::new_l1(&run.file, g_start, g_end)?
+                                        {
+                                            sources.push(src);
+                                        }
+                                    }
+                                    if let Some(existing_l2) = &l2_parts[p]
+                                        && existing_l2.entries > 0
+                                    {
+                                        sources.push(MergeSource::new_l2(existing_l2)?);
+                                    }
+                                    let next_gen = l2_generations[p] + 1;
+                                    let part_path = l2_path(l2_dir_ref, p);
+                                    let new_sf = stream_merge_to_sorted_file(
+                                        &part_path,
+                                        key_kind,
+                                        p_bits,
+                                        a_bits,
+                                        p as u32,
+                                        next_gen,
+                                        local_anchors,
+                                        &mut sources,
+                                        sync_writes,
+                                    )?;
+                                    out.push((p, new_sf, next_gen));
                                 }
-                            }
-                            if let Some(existing_l2) = &l2_parts[p]
-                                && existing_l2.entries > 0
-                            {
-                                sources.push(MergeSource::new_l2(existing_l2)?);
-                            }
-                            let next_gen = l2_generations[p] + 1;
-                            let part_path = l2_path(l2_dir_ref, p);
-                            let new_sf = stream_merge_to_sorted_file(
-                                &part_path,
-                                key_kind,
-                                p_bits,
-                                a_bits,
-                                p as u32,
-                                next_gen,
-                                local_anchors,
-                                &mut sources,
-                                sync_writes,
-                            )?;
-                            out.push((p, new_sf, next_gen));
-                        }
-                        Ok(out)
-                    }));
-                }
-                let mut merged = Vec::with_capacity(active_parts.len());
-                for h in handles {
-                    let chunk = h.join().map_err(|_| TxIndexError::Codec("L2 compaction worker panicked".into()))??;
-                    merged.extend(chunk);
-                }
-                Ok(merged)
-            })?;
+                                Ok(out)
+                            },
+                        ));
+                    }
+                    let mut merged = Vec::with_capacity(active_parts.len());
+                    for h in handles {
+                        let chunk = h.join().map_err(|_| {
+                            TxIndexError::Codec("L2 compaction worker panicked".into())
+                        })??;
+                        merged.extend(chunk);
+                    }
+                    Ok(merged)
+                },
+            )?;
 
             for (p, new_sf, next_gen) in results {
                 self.l2_parts[p] = Some(new_sf);
@@ -880,11 +890,7 @@ impl SortedTxIndex {
     }
 }
 
-fn append_wal_batch(
-    file: &mut File,
-    entries: &[(u64, TxLocation)],
-    sync: bool,
-) -> io::Result<()> {
+fn append_wal_batch(file: &mut File, entries: &[(u64, TxLocation)], sync: bool) -> io::Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
@@ -933,7 +939,8 @@ fn read_wal(path: &Path) -> io::Result<Vec<(u64, TxLocation)>> {
             break;
         };
         let checksum_start = frame_end - 32;
-        if blake3::hash(&data[cursor..checksum_start]).as_bytes() != &data[checksum_start..frame_end]
+        if blake3::hash(&data[cursor..checksum_start]).as_bytes()
+            != &data[checksum_start..frame_end]
         {
             break;
         }
@@ -1086,7 +1093,10 @@ mod tests {
             );
         }
         let st_after = sig_reopen.stats();
-        assert_eq!(st_after.extra_boundary_reads - st_before.extra_boundary_reads, 0);
+        assert_eq!(
+            st_after.extra_boundary_reads - st_before.extra_boundary_reads,
+            0
+        );
     }
 
     #[test]

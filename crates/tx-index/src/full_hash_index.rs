@@ -568,7 +568,8 @@ pub struct FullMsgStage1Writer {
     spill_base_dir: PathBuf,
     max_buffer_entries: usize,
     commit_state: Option<Stage1CommitState>,
-    pending_commit: Option<std::thread::JoinHandle<io::Result<(Stage1CommitState, FullMsgEpochCommit)>>>,
+    pending_commit:
+        Option<std::thread::JoinHandle<io::Result<(Stage1CommitState, FullMsgEpochCommit)>>>,
     completed_set: HashSet<u64>,
     completed_epochs_cache: Vec<u64>,
     last_committed_bytes: u64,
@@ -635,7 +636,9 @@ impl FullMsgStage1Writer {
             if parsed.part_committed_bytes.len() != FULL_NUM_PARTITIONS
                 || parsed.part_run_counts.len() != FULL_NUM_PARTITIONS
             {
-                return Err(invalid("stage1 checkpoint partition vector length mismatch"));
+                return Err(invalid(
+                    "stage1 checkpoint partition vector length mismatch",
+                ));
             }
             if parsed.hash_algo != hash_algo {
                 return Err(invalid(&format!(
@@ -799,7 +802,9 @@ impl FullMsgStage1Writer {
     /// commit receipt if one was in flight.
     pub fn submit_epoch_commit(&mut self, epoch: u64) -> io::Result<Option<FullMsgEpochCommit>> {
         if self.active_epoch != Some(epoch) {
-            return Err(invalid("submit_epoch_commit epoch mismatch with begin_epoch"));
+            return Err(invalid(
+                "submit_epoch_commit epoch mismatch with begin_epoch",
+            ));
         }
         let had_spills = self.epoch_spill_counts.iter().any(|&c| c > 0);
         let payload = if had_spills {
@@ -810,7 +815,10 @@ impl FullMsgStage1Writer {
                 .epoch_spill_dir
                 .take()
                 .ok_or_else(|| invalid("missing spill dir on multi-spill commit"))?;
-            let counts = std::mem::replace(&mut self.epoch_spill_counts, vec![0u32; FULL_NUM_PARTITIONS]);
+            let counts = std::mem::replace(
+                &mut self.epoch_spill_counts,
+                vec![0u32; FULL_NUM_PARTITIONS],
+            );
             PendingCommitPayload::Spilled {
                 spill_dir: sd,
                 spill_counts: counts,
@@ -1026,8 +1034,7 @@ where
         return Ok(());
     }
     let shared_file = File::open(run_path)?;
-    let buf_bytes = (STAGE2_READ_BUDGET_BYTES / runs.len().max(1))
-        .clamp(32 * 1024, 1024 * 1024);
+    let buf_bytes = (STAGE2_READ_BUDGET_BYTES / runs.len().max(1)).clamp(32 * 1024, 1024 * 1024);
 
     if runs.len() == 1 {
         let mut cursor = Stage1RunCursor::open(&shared_file, &runs[0], buf_bytes)?;
@@ -1266,7 +1273,10 @@ fn finalize_single_partition(
         && sd != stage1_part_path.parent().unwrap_or(sd)
     {
         fs::create_dir_all(sd)?;
-        let staged = sd.join(format!("merge-part-{partition:03}.{}.runs", std::process::id()));
+        let staged = sd.join(format!(
+            "merge-part-{partition:03}.{}.runs",
+            std::process::id()
+        ));
         fs::copy(stage1_part_path, &staged)?;
         _copy_guard.0 = Some(staged);
         _copy_guard.0.as_deref().unwrap()
@@ -1482,44 +1492,48 @@ pub fn finalize_full_msg_index_with_algo(
 
     let worker_count = workers.clamp(1, 8);
     let next_part = AtomicUsize::new(0);
-    let part_stats = std::thread::scope(|scope| -> io::Result<Vec<(usize, PartitionFinalizeStats)>> {
-        let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            handles.push(scope.spawn(|| -> io::Result<Vec<(usize, PartitionFinalizeStats)>> {
-                let mut local = Vec::new();
-                loop {
-                    let p = next_part.fetch_add(1, Ordering::Relaxed);
-                    if p >= FULL_NUM_PARTITIONS {
-                        break;
-                    }
-                    let s_path = stage1_part_path(&stage1_dir, p);
-                    let l_path = l2_part_path(&l2_dir, p);
-                    let st = finalize_single_partition(
-                        &s_path,
-                        &l_path,
-                        spill_dir,
-                        p,
-                        hash_algo,
-                        anchor_bits,
-                        strip_bytes,
-                        record_bytes,
-                        keep_stage1,
-                        sync_writes,
-                    )?;
-                    local.push((p, st));
-                }
-                Ok(local)
-            }));
-        }
-        let mut all = Vec::with_capacity(FULL_NUM_PARTITIONS);
-        for h in handles {
-            let v = h
-                .join()
-                .map_err(|_| io::Error::other("BZTX02 finalize worker panicked"))??;
-            all.extend(v);
-        }
-        Ok(all)
-    })?;
+    let part_stats = std::thread::scope(
+        |scope| -> io::Result<Vec<(usize, PartitionFinalizeStats)>> {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(scope.spawn(
+                    || -> io::Result<Vec<(usize, PartitionFinalizeStats)>> {
+                        let mut local = Vec::new();
+                        loop {
+                            let p = next_part.fetch_add(1, Ordering::Relaxed);
+                            if p >= FULL_NUM_PARTITIONS {
+                                break;
+                            }
+                            let s_path = stage1_part_path(&stage1_dir, p);
+                            let l_path = l2_part_path(&l2_dir, p);
+                            let st = finalize_single_partition(
+                                &s_path,
+                                &l_path,
+                                spill_dir,
+                                p,
+                                hash_algo,
+                                anchor_bits,
+                                strip_bytes,
+                                record_bytes,
+                                keep_stage1,
+                                sync_writes,
+                            )?;
+                            local.push((p, st));
+                        }
+                        Ok(local)
+                    },
+                ));
+            }
+            let mut all = Vec::with_capacity(FULL_NUM_PARTITIONS);
+            for h in handles {
+                let v = h
+                    .join()
+                    .map_err(|_| io::Error::other("BZTX02 finalize worker panicked"))??;
+                all.extend(v);
+            }
+            Ok(all)
+        },
+    )?;
 
     let mut total_entries = 0u64;
     let mut total_file_bytes = 0u64;
@@ -1643,7 +1657,9 @@ impl ShardFdPool {
         {
             guard.entries.remove(&evict_id);
         }
-        guard.entries.insert(partition_id, (Arc::clone(&opened), ts));
+        guard
+            .entries
+            .insert(partition_id, (Arc::clone(&opened), ts));
         Ok(opened)
     }
 }
@@ -1729,7 +1745,11 @@ fn load_full_partition_file(
     Ok(FullPartitionShard {
         partition_id: expected_partition as u8,
         path: path.to_path_buf(),
-        file: if keep_open { Some(Arc::new(file)) } else { None },
+        file: if keep_open {
+            Some(Arc::new(file))
+        } else {
+            None
+        },
         entries,
         anchor_bits: expected_anchor_bits,
         local_anchor_bits: local_bits,
@@ -1865,12 +1885,8 @@ impl FullMsgIndexReader {
 
         loop {
             let margin = if is_first { ADAPTIVE_8K_MARGIN } else { 0 };
-            let (win_start, win_end) = choose_window_for_width(
-                target_rec,
-                shard.record_bytes,
-                total_bytes,
-                margin,
-            );
+            let (win_start, win_end) =
+                choose_window_for_width(target_rec, shard.record_bytes, total_bytes, margin);
             let read_len = (win_end - win_start) as usize;
             read_exact_at(
                 &shard_file,
@@ -1893,7 +1909,13 @@ impl FullMsgIndexReader {
                 return Ok(());
             }
 
-            let first_suf = rec_suffix_slice(&buf, win_start, shard.record_bytes, shard.suffix_len, rec_lo);
+            let first_suf = rec_suffix_slice(
+                &buf,
+                win_start,
+                shard.record_bytes,
+                shard.suffix_len,
+                rec_lo,
+            );
             if target_suffix < first_suf {
                 if rec_lo <= lo_bound {
                     self.counters.misses.fetch_add(1, Ordering::Relaxed);
@@ -1908,8 +1930,13 @@ impl FullMsgIndexReader {
                 continue;
             }
 
-            let last_suf =
-                rec_suffix_slice(&buf, win_start, shard.record_bytes, shard.suffix_len, rec_hi - 1);
+            let last_suf = rec_suffix_slice(
+                &buf,
+                win_start,
+                shard.record_bytes,
+                shard.suffix_len,
+                rec_hi - 1,
+            );
             if target_suffix > last_suf {
                 if rec_hi >= hi_bound {
                     self.counters.misses.fetch_add(1, Ordering::Relaxed);
@@ -1998,7 +2025,9 @@ impl FullMsgIndexReader {
                         .extra_boundary_reads
                         .fetch_add(1, Ordering::Relaxed);
                     if &rec_raw[..shard.suffix_len] == target_suffix {
-                        out.push(decode_loc_from_tail(&rec_raw[shard.suffix_len..shard.record_bytes]));
+                        out.push(decode_loc_from_tail(
+                            &rec_raw[shard.suffix_len..shard.record_bytes],
+                        ));
                         right_cur += 1;
                     } else {
                         break;
@@ -2209,11 +2238,7 @@ impl SignatureArchivePool {
     }
 
     pub fn stats(&self) -> SignatureArchivePoolStats {
-        let open_files = self
-            .inner
-            .lock()
-            .map(|g| g.entries.len())
-            .unwrap_or(0);
+        let open_files = self.inner.lock().map(|g| g.entries.len()).unwrap_or(0);
         SignatureArchivePoolStats {
             max_open_files: self.max_open_files,
             open_files,
@@ -2345,7 +2370,9 @@ impl CatalogSource {
     ) -> io::Result<Self> {
         let meta_path = root.join(META_FILE);
         let (loaded_mtime, reader) = if meta_path.exists() {
-            let mtime = fs::metadata(&meta_path).ok().and_then(|m| m.modified().ok());
+            let mtime = fs::metadata(&meta_path)
+                .ok()
+                .and_then(|m| m.modified().ok());
             let r = FullMsgIndexReader::open_with_max_open_fds(&root, max_open_fds)?;
             if let Some(exp) = expected_hash_algo
                 && r.meta().hash_algo != exp
@@ -2382,7 +2409,9 @@ impl CatalogSource {
 
     fn current_reader(&self) -> io::Result<Option<Arc<FullMsgIndexReader>>> {
         if self.hot_reload {
-            let cur_mtime = fs::metadata(&self.meta_path).ok().and_then(|m| m.modified().ok());
+            let cur_mtime = fs::metadata(&self.meta_path)
+                .ok()
+                .and_then(|m| m.modified().ok());
             let needs_reload = {
                 let g = self
                     .state
@@ -2531,10 +2560,9 @@ impl FullMsgIndexCatalog {
                 reader.locate_exact_into(message_hash, &mut scratch)?;
                 for &loc in &scratch {
                     // Prefer ArchiveEpoch over ShredChunk if the same (slot, tx_index) exists in both during handoff.
-                    if let Some(pos) = out
-                        .iter()
-                        .position(|&(existing, _)| existing.slot == loc.slot && existing.tx_index == loc.tx_index)
-                    {
+                    if let Some(pos) = out.iter().position(|&(existing, _)| {
+                        existing.slot == loc.slot && existing.tx_index == loc.tx_index
+                    }) {
                         if out[pos].1 == SignatureSourceMode::ShredChunk
                             && src.source_mode == SignatureSourceMode::ArchiveEpoch
                         {
@@ -2576,10 +2604,9 @@ impl FullMsgIndexCatalog {
                 scratch.clear();
                 reader.locate_exact_into(message_hash, &mut scratch)?;
                 for &loc in &scratch {
-                    if !out
-                        .iter()
-                        .any(|&(existing, _)| existing.slot == loc.slot && existing.tx_index == loc.tx_index)
-                    {
+                    if !out.iter().any(|&(existing, _)| {
+                        existing.slot == loc.slot && existing.tx_index == loc.tx_index
+                    }) {
                         out.push((loc, src.source_mode));
                     }
                 }
@@ -2655,7 +2682,14 @@ impl FullMsgIndexCatalog {
         if pending.is_empty() {
             return Ok(results);
         }
-        pending.sort_unstable_by_key(|&(_, loc, mode)| (mode, loc.epoch(), loc.slot / SHRED_CHUNK_SLOTS, loc.sig_ordinal));
+        pending.sort_unstable_by_key(|&(_, loc, mode)| {
+            (
+                mode,
+                loc.epoch(),
+                loc.slot / SHRED_CHUNK_SLOTS,
+                loc.sig_ordinal,
+            )
+        });
         for (req_idx, loc, mode) in pending {
             let sig = pool.read_signature_in_mode(loc, mode)?;
             results[req_idx].push((loc, sig));
@@ -2968,7 +3002,8 @@ mod tests {
             let committed_len = fs::metadata(&p0).unwrap().len();
             {
                 let mut f = OpenOptions::new().append(true).open(&p0).unwrap();
-                f.write_all(b"CRASH_GARBAGE_TRAILING_BYTES_1234567890").unwrap();
+                f.write_all(b"CRASH_GARBAGE_TRAILING_BYTES_1234567890")
+                    .unwrap();
             }
             assert!(fs::metadata(&p0).unwrap().len() > committed_len);
 
@@ -2982,15 +3017,9 @@ mod tests {
             assert!(!w_reopen.is_epoch_completed(3));
             drop(w_reopen);
 
-            let meta = finalize_full_msg_index(
-                &root.0,
-                Some(&spill.0),
-                anchor_bits,
-                4,
-                false,
-                false,
-            )
-            .unwrap();
+            let meta =
+                finalize_full_msg_index(&root.0, Some(&spill.0), anchor_bits, 4, false, false)
+                    .unwrap();
             assert_eq!(meta.total_entries, 12_000);
             assert_eq!(meta.record_bytes, if anchor_bits == 12 { 41 } else { 39 });
 
@@ -3055,8 +3084,9 @@ mod tests {
             sig_ordinal: 19,
         };
 
-        let mut w = FullMsgStage1Writer::open_or_create(&root.0, Some(spill.0.clone()), 10_000, false)
-            .unwrap();
+        let mut w =
+            FullMsgStage1Writer::open_or_create(&root.0, Some(spill.0.clone()), 10_000, false)
+                .unwrap();
         w.begin_epoch(2).unwrap();
         w.push_batch(&[FullMsgEntry {
             message_hash: shared_hash,
@@ -3136,10 +3166,16 @@ mod tests {
             .copy_from_slice(&sig_late);
         fs::write(archive.0.join("epoch-2/signatures.bin"), &ep2).unwrap();
 
-        let matches = reader.get_signatures_from_archive(&archive.0, &shared_hash).unwrap();
+        let matches = reader
+            .get_signatures_from_archive(&archive.0, &shared_hash)
+            .unwrap();
         assert_eq!(
             matches,
-            vec![(loc_early, sig_early), (loc_mid, sig_mid), (loc_late, sig_late)]
+            vec![
+                (loc_early, sig_early),
+                (loc_mid, sig_mid),
+                (loc_late, sig_late)
+            ]
         );
     }
 
@@ -3404,7 +3440,8 @@ mod tests {
 
         // Reopen as --resume would do and verify all 6 epochs are recorded.
         let reopened =
-            FullMsgStage1Writer::open_or_create(&root.0, Some(spill.0.clone()), 500, false).unwrap();
+            FullMsgStage1Writer::open_or_create(&root.0, Some(spill.0.clone()), 500, false)
+                .unwrap();
         assert_eq!(reopened.completed_epochs().len(), 6);
         for ep in 0u64..6 {
             assert!(reopened.is_epoch_completed(ep));
@@ -3486,11 +3523,8 @@ mod tests {
             )
             .unwrap();
 
-        let pool = SignatureArchivePool::new_with_shred_root(
-            &archive_dir.0,
-            Some(shred_dir.0.clone()),
-            4,
-        );
+        let pool =
+            SignatureArchivePool::new_with_shred_root(&archive_dir.0, Some(shred_dir.0.clone()), 4);
         assert_eq!(
             catalog.get_signatures_with_pool(&pool, &h_base).unwrap(),
             vec![(
@@ -3502,7 +3536,12 @@ mod tests {
                 sig_base
             )]
         );
-        assert!(catalog.get_signatures_with_pool(&pool, &h_live).unwrap().is_empty());
+        assert!(
+            catalog
+                .get_signatures_with_pool(&pool, &h_live)
+                .unwrap()
+                .is_empty()
+        );
 
         // Now materialize live BZTX02 and verify automatic hot-reload + ShredChunk sig resolution!
         {
@@ -3724,7 +3763,10 @@ mod tests {
 
         let reader = FullMsgIndexReader::open(&root.0).unwrap();
         for e in &all_entries {
-            assert_eq!(reader.locate_exact(&e.message_hash).unwrap(), vec![e.location()]);
+            assert_eq!(
+                reader.locate_exact(&e.message_hash).unwrap(),
+                vec![e.location()]
+            );
         }
     }
 }

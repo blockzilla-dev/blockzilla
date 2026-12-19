@@ -24,7 +24,10 @@ pub fn encode_wire_transaction(
     wire_message: &[u8],
     is_v1: bool,
 ) -> Result<Vec<u8>> {
-    ensure!(!signatures.is_empty(), "transaction must have at least one signature");
+    ensure!(
+        !signatures.is_empty(),
+        "transaction must have at least one signature"
+    );
     let mut out = Vec::with_capacity(2 + signatures.len() * 64 + wire_message.len());
     if is_v1 {
         out.extend_from_slice(wire_message);
@@ -242,7 +245,10 @@ fn parse_v1_v2_message_len(bytes: &[u8]) -> Result<(u8, u8, usize)> {
     let headers_end = cursor
         .checked_add(num_instructions * 4)
         .context("v1/v2 instruction headers overflow")?;
-    ensure!(headers_end <= bytes.len(), "truncated v1/v2 instruction headers");
+    ensure!(
+        headers_end <= bytes.len(),
+        "truncated v1/v2 instruction headers"
+    );
 
     let mut payloads_len = 0usize;
     for i in 0..num_instructions {
@@ -257,7 +263,10 @@ fn parse_v1_v2_message_len(bytes: &[u8]) -> Result<(u8, u8, usize)> {
     let msg_end = headers_end
         .checked_add(payloads_len)
         .context("v1/v2 message end overflow")?;
-    ensure!(msg_end <= bytes.len(), "truncated v1/v2 instruction payloads");
+    ensure!(
+        msg_end <= bytes.len(),
+        "truncated v1/v2 instruction payloads"
+    );
     Ok((version_byte, num_required_signatures, msg_end))
 }
 

@@ -632,7 +632,10 @@ impl SystemProgramLog {
                 requested,
                 max_allowed,
             } => {
-                let _ = write!(out, "Allocate: requested {requested}, max allowed {max_allowed}");
+                let _ = write!(
+                    out,
+                    "Allocate: requested {requested}, max allowed {max_allowed}"
+                );
             }
 
             Self::TransferFromMustNotCarryData => {

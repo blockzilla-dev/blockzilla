@@ -1124,7 +1124,13 @@ mod tests {
                 .collect();
             let reference_entries: Vec<(TxLocator, bool, Option<i64>)> = case
                 .iter()
-                .map(|&(sr, ti, err)| (TxLocator::try_new(base + u64::from(sr), ti).unwrap(), err, None))
+                .map(|&(sr, ti, err)| {
+                    (
+                        TxLocator::try_new(base + u64::from(sr), ti).unwrap(),
+                        err,
+                        None,
+                    )
+                })
                 .collect();
 
             let mut ref_bytes = Vec::new();
@@ -1135,10 +1141,16 @@ mod tests {
                 encode_bzax02_packed_chunk_append(base, &packed, &mut scratch, &mut fast_bytes)
                     .unwrap();
             assert_eq!(written as usize, fast_bytes.len());
-            assert_eq!(fast_bytes, ref_bytes, "mismatch for case len={}", case.len());
+            assert_eq!(
+                fast_bytes,
+                ref_bytes,
+                "mismatch for case len={}",
+                case.len()
+            );
 
             // Also verify round-trip decoding via `decode_bzax_skip_block`!
-            let decoded = crate::decode_bzax_skip_block(&fast_bytes, Some(case.len() as u32)).unwrap();
+            let decoded =
+                crate::decode_bzax_skip_block(&fast_bytes, Some(case.len() as u32)).unwrap();
             assert_eq!(decoded.len(), case.len());
             for (got, &(sr, ti, err)) in decoded.iter().zip(case.iter()) {
                 assert_eq!(got.locator.slot(), base + u64::from(sr));

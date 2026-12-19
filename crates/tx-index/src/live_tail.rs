@@ -113,7 +113,8 @@ impl LiveSignatureStore {
 
         let payload_bytes = len - LIVE_TAIL_MAGIC.len() as u64;
         let complete_recs = payload_bytes / LIVE_TAIL_RECORD_BYTES as u64;
-        let valid_len = LIVE_TAIL_MAGIC.len() as u64 + complete_recs * LIVE_TAIL_RECORD_BYTES as u64;
+        let valid_len =
+            LIVE_TAIL_MAGIC.len() as u64 + complete_recs * LIVE_TAIL_RECORD_BYTES as u64;
         if valid_len != len {
             file.set_len(valid_len)?;
         }
@@ -164,7 +165,9 @@ impl LiveSignatureStore {
                 }
             }
         }
-        kept.sort_unstable_by_key(|e| (e.location.slot, e.location.tx_index, e.location.sig_ordinal));
+        kept.sort_unstable_by_key(|e| {
+            (e.location.slot, e.location.tx_index, e.location.sig_ordinal)
+        });
         let removed = before.saturating_sub(kept.len() as u64) as usize;
         if removed == 0 {
             return Ok(0);
@@ -172,9 +175,8 @@ impl LiveSignatureStore {
         guard.by_msg.clear();
         guard.by_sig.clear();
         guard.entries = 0;
-        let mut raw_buf = Vec::with_capacity(
-            LIVE_TAIL_MAGIC.len() + kept.len() * LIVE_TAIL_RECORD_BYTES,
-        );
+        let mut raw_buf =
+            Vec::with_capacity(LIVE_TAIL_MAGIC.len() + kept.len() * LIVE_TAIL_RECORD_BYTES);
         raw_buf.extend_from_slice(LIVE_TAIL_MAGIC);
         for item in &kept {
             insert_in_memory(&mut guard, item.message_hash, item.signature, item.location);
@@ -217,7 +219,12 @@ impl LiveSignatureStore {
             let Some(ref p) = guard.wal_path else {
                 return Ok(false);
             };
-            (p.clone(), guard.file_bytes, guard.wal_mtime, guard.sync_writes)
+            (
+                p.clone(),
+                guard.file_bytes,
+                guard.wal_mtime,
+                guard.sync_writes,
+            )
         };
         let Ok(meta) = fs::metadata(&wal_path) else {
             return Ok(false);
@@ -346,16 +353,24 @@ fn insert_in_memory(
     }
     msg_list.push((loc, sig));
     msg_list.sort_unstable_by(|a, b| {
-        (a.0.slot, a.0.tx_index, a.0.sig_ordinal, a.1)
-            .cmp(&(b.0.slot, b.0.tx_index, b.0.sig_ordinal, b.1))
+        (a.0.slot, a.0.tx_index, a.0.sig_ordinal, a.1).cmp(&(
+            b.0.slot,
+            b.0.tx_index,
+            b.0.sig_ordinal,
+            b.1,
+        ))
     });
 
     let sig_list = inner.by_sig.entry(sig).or_default();
     if !sig_list.contains(&(loc, mh)) {
         sig_list.push((loc, mh));
         sig_list.sort_unstable_by(|a, b| {
-            (a.0.slot, a.0.tx_index, a.0.sig_ordinal, a.1)
-                .cmp(&(b.0.slot, b.0.tx_index, b.0.sig_ordinal, b.1))
+            (a.0.slot, a.0.tx_index, a.0.sig_ordinal, a.1).cmp(&(
+                b.0.slot,
+                b.0.tx_index,
+                b.0.sig_ordinal,
+                b.1,
+            ))
         });
     }
 
@@ -378,8 +393,11 @@ mod tests {
     impl TempFile {
         fn new(name: &str) -> Self {
             let n = LIVE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir()
-                .join(format!("bzlv01-test-{}-{}-{name}.wal", std::process::id(), n));
+            let p = std::env::temp_dir().join(format!(
+                "bzlv01-test-{}-{}-{name}.wal",
+                std::process::id(),
+                n
+            ));
             Self(p)
         }
     }
@@ -428,17 +446,17 @@ mod tests {
 
         {
             let store = LiveSignatureStore::open_or_create(&wal.0, false).unwrap();
-            assert_eq!(store.insert_batch(&[e_late, e_early, e_early, e2]).unwrap(), 3);
+            assert_eq!(
+                store.insert_batch(&[e_late, e_early, e_early, e2]).unwrap(),
+                3
+            );
             assert_eq!(store.insert_batch(&[e_late]).unwrap(), 0);
             let st = store.stats();
             assert_eq!(st.entries, 3);
             assert_eq!(st.unique_message_hashes, 2);
             assert_eq!(st.unique_signatures, 3);
             assert!(st.persisted);
-            assert_eq!(
-                st.file_bytes,
-                8 + 3 * LIVE_TAIL_RECORD_BYTES as u64
-            );
+            assert_eq!(st.file_bytes, 8 + 3 * LIVE_TAIL_RECORD_BYTES as u64);
         }
 
         // Simulate crash mid-write by appending 17 trailing garbage bytes.
@@ -457,11 +475,11 @@ mod tests {
             reopened.get_signatures(&mh1),
             vec![(e_early.location, sig1), (e_late.location, sig1_dup)]
         );
-        assert_eq!(reopened.locate_message_hash(&mh1), vec![e_early.location, e_late.location]);
         assert_eq!(
-            reopened.get_message_hashes(&sig2),
-            vec![(e2.location, mh2)]
+            reopened.locate_message_hash(&mh1),
+            vec![e_early.location, e_late.location]
         );
+        assert_eq!(reopened.get_message_hashes(&sig2), vec![(e2.location, mh2)]);
         assert_eq!(reopened.locate_signature(&sig1), vec![e_early.location]);
 
         // Prune slots <= 450_000_010 and verify atomic WAL rewrite + reopen + cross-handle reload.
