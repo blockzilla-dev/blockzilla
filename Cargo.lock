@@ -396,6 +396,7 @@ name = "blockzilla-dump-examples"
 version = "0.3.0"
 dependencies = [
  "blockzilla-compact-v2-reader",
+ "blockzilla-model",
  "five8",
  "serde_json",
 ]
