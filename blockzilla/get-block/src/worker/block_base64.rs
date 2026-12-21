@@ -34,6 +34,11 @@ pub(super) async fn stream_full_value_into(
     let full_access = access
         .full()
         .ok_or("Base64 getBlock requires full block access")?;
+    if let Some(v3) = fetched.v3_frames.as_ref()
+        && full_access.pubkey_count() == v3.frame0.block_pubkey_ids.len()
+    {
+        return stream_full_v3_direct_into(source, fetched, v3, access, full_access, config, writer, started, start_len).await;
+    }
     let mut resolver = Resolver::new(source, Some(full_access));
     write_block_header_fields(writer, fetched, access);
     if config.rewards {
@@ -46,7 +51,7 @@ pub(super) async fn stream_full_value_into(
     let mut scratch = WireScratch {
         static_keys: Vec::with_capacity(64),
         lookup_keys: Vec::with_capacity(8),
-        reconstructed_ix: Vec::new(),
+        reconstructed_ix: Vec::with_capacity(128),
         wire_message: Vec::with_capacity(1232),
         tx_wire: Vec::with_capacity(1536),
     };
@@ -54,30 +59,86 @@ pub(super) async fn stream_full_value_into(
         .block
         .take_predecoded(fetched.message_schema, fetched.metadata_schema)
         .map(IntoIterator::into_iter);
+    let use_zero_alloc_msg =
+        predecoded_iter.is_none() && fetched.message_schema == MessageSchema::Current;
+    let use_zero_alloc_meta =
+        predecoded_iter.is_none() && fetched.metadata_schema == MetadataSchema::Current;
+    let mut msg_scratch = crate::wire_decode::MessageScratch::default();
+    let mut meta_scratch = crate::wire_decode::MetaScratch::default();
+
     for (index, row) in fetched.block.tx_rows.iter().enumerate() {
         if index != 0 {
             writer.raw(b",");
         }
         let signatures = transaction_signature_bytes(fetched, &row, signature_index)?;
-        let (message, pre_meta) = match predecoded_iter.as_mut().and_then(Iterator::next) {
-            Some((msg, meta)) => (msg, Some(meta)),
-            None => (
-                decode_message(&fetched.block, &row, fetched.message_schema)?,
+        let (required, is_v1, msg_version_kind, pre_meta) = if use_zero_alloc_msg {
+            if row.flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK != 0 {
+                return Err(format!(
+                    "tx_index {} has an unsupported raw transaction",
+                    row.tx_index
+                ));
+            }
+            let msg_slice = region_slice(
+                &fetched.block.message_bytes,
+                row.message_offset,
+                row.message_len,
+                "message",
+                row.tx_index,
+            )?;
+            msg_scratch
+                .decode_current(msg_slice)
+                .map_err(|err| format!("decode message tx_index {}: {err}", row.tx_index))?;
+            let required = if !fetched.tower_sync_canonical && msg_scratch.has_ambiguous_tower_sync {
+                let message = decode_message(&fetched.block, &row, fetched.message_schema)?;
+                match vote_proof::resolve_message_wire(
+                    &message,
+                    &mut resolver,
+                    signatures,
+                    &mut scratch.static_keys,
+                    &mut scratch.lookup_keys,
+                    &mut scratch.wire_message,
+                )? {
+                    Some(req) => req,
+                    None => fill_message_scratch_wire_bytes(&msg_scratch, &mut resolver, &mut scratch)?,
+                }
+            } else {
+                fill_message_scratch_wire_bytes(&msg_scratch, &mut resolver, &mut scratch)?
+            };
+            (
+                required,
+                msg_scratch.kind == crate::wire_decode::MessageKind::V1,
+                msg_scratch.kind,
                 None,
-            ),
-        };
-        let required = match vote_proof::resolve_message_wire(
-            &message,
-            &mut resolver,
-            signatures,
-            &mut scratch.static_keys,
-            &mut scratch.lookup_keys,
-            &mut scratch.wire_message,
-        )
-        .await?
-        {
-            Some(required) => required,
-            None => fill_message_wire_bytes(&message, &mut resolver, &mut scratch).await?,
+            )
+        } else {
+            let (message, pre_meta) = match predecoded_iter.as_mut().and_then(Iterator::next) {
+                Some((msg, meta)) => (msg, Some(meta)),
+                None => (
+                    decode_message(&fetched.block, &row, fetched.message_schema)?,
+                    None,
+                ),
+            };
+            let required = if !fetched.tower_sync_canonical {
+                match vote_proof::resolve_message_wire(
+                    &message,
+                    &mut resolver,
+                    signatures,
+                    &mut scratch.static_keys,
+                    &mut scratch.lookup_keys,
+                    &mut scratch.wire_message,
+                )? {
+                    Some(required) => required,
+                    None => fill_message_wire_bytes(&message, &mut resolver, &mut scratch)?,
+                }
+            } else {
+                fill_message_wire_bytes(&message, &mut resolver, &mut scratch)?
+            };
+            let kind = match message {
+                ArchiveV2HotMessagePayload::Legacy(_) => crate::wire_decode::MessageKind::Legacy,
+                ArchiveV2HotMessagePayload::V0(_) => crate::wire_decode::MessageKind::V0,
+                ArchiveV2HotMessagePayload::V1(_) => crate::wire_decode::MessageKind::V1,
+            };
+            (required, kind == crate::wire_decode::MessageKind::V1, kind, pre_meta)
         };
         if usize::from(required) != usize::from(row.signature_count) {
             return Err(format!(
@@ -91,17 +152,43 @@ pub(super) async fn stream_full_value_into(
             signatures,
             required,
             &scratch.wire_message,
-            matches!(message, ArchiveV2HotMessagePayload::V1(_)),
+            is_v1,
             &mut scratch.tx_wire,
         )?;
         writer.raw(b"\",\"base64\"],\"meta\":");
-        let metadata = match pre_meta {
-            Some(meta) => meta,
-            None => decode_metadata(&fetched.block, &row, fetched.metadata_schema)?,
-        };
-        stream_metadata_value(writer, &mut resolver, metadata.as_ref(), config.rewards).await?;
+        if let Some(meta) = pre_meta {
+            stream_metadata_value(writer, &mut resolver, meta.as_ref(), config.rewards)?;
+        } else if use_zero_alloc_meta {
+            if row.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0 {
+                writer.raw(b"null");
+            } else if row.flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK != 0 {
+                return Err(format!(
+                    "tx_index {} has unsupported raw execution metadata",
+                    row.tx_index
+                ));
+            } else {
+                let meta_slice = region_slice(
+                    &fetched.block.metadata_bytes,
+                    row.metadata_offset,
+                    row.metadata_len,
+                    "metadata",
+                    row.tx_index,
+                )?;
+                meta_scratch
+                    .decode_current(meta_slice)
+                    .map_err(|err| format!("decode metadata tx_index {}: {err}", row.tx_index))?;
+                stream_metadata_scratch_value(writer, &mut resolver, &meta_scratch, config.rewards)?;
+            }
+        } else {
+            let metadata = decode_metadata(&fetched.block, &row, fetched.metadata_schema)?;
+            stream_metadata_value(writer, &mut resolver, metadata.as_ref(), config.rewards)?;
+        }
         writer.raw(b",\"version\":");
-        stream_message_version_value(writer, &message);
+        match msg_version_kind {
+            crate::wire_decode::MessageKind::Legacy => writer.raw(br#""legacy""#),
+            crate::wire_decode::MessageKind::V0 => writer.raw(b"0"),
+            crate::wire_decode::MessageKind::V1 => writer.raw(b"1"),
+        }
         writer.raw(b"}");
         signature_index = signature_index
             .checked_add(usize::from(row.signature_count))
@@ -119,6 +206,126 @@ pub(super) async fn stream_full_value_into(
         started,
         writer.len().saturating_sub(start_len) as u64,
         "full",
+        None,
+    );
+    Ok(())
+}
+
+/// Zero-V2-reserialization V3 direct streaming JSON renderer:
+/// decodes Frames 1..3 directly into reusable scratch buffers keeping local Frame-0
+/// pubkey IDs intact so every pubkey resolves via O(1) direct array indexing with zero
+/// hash-table construction or probing.
+#[allow(clippy::too_many_arguments)]
+async fn stream_full_v3_direct_into(
+    source: &WorkerSource,
+    fetched: &FetchedHotBlock,
+    v3: &V3DecodedFrames,
+    access: &FetchedAccess,
+    full_access: &FullAccessData,
+    config: GetBlockConfig,
+    writer: &mut JsonByteWriter,
+    started: f64,
+    start_len: usize,
+) -> std::result::Result<(), String> {
+    struct ScratchGuard(Option<blockzilla_archive_v2::V3DecodeScratch>);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            if let Some(s) = self.0.take() {
+                super::put_v3_scratch(s);
+            }
+        }
+    }
+
+    let mut scratch_guard = ScratchGuard(Some(super::take_v3_scratch()));
+    let v3_scratch = scratch_guard.0.as_mut().expect("checked");
+    let (mut cursor, block_rewards) = blockzilla_archive_v2::V3DirectCursor::open(
+        &v3.frame0,
+        &v3.frame1_raw,
+        v3.frame2_raw.as_deref(),
+        v3.frame3_raw.as_deref(),
+        v3_scratch,
+    )?;
+
+    let mut resolver = Resolver::new_v3_local(source, full_access, &v3.frame0.block_pubkey_raws);
+    write_block_header_fields(writer, fetched, access);
+    if config.rewards {
+        writer.raw(b",\"rewards\":");
+        stream_rewards_value(writer, &mut resolver, block_rewards.as_ref()).await?;
+        stream_reward_partitions(writer, block_rewards.as_ref());
+    }
+    writer.raw(b",\"transactions\":[");
+
+    let mut wire_scratch = WireScratch {
+        static_keys: Vec::with_capacity(64),
+        lookup_keys: Vec::with_capacity(8),
+        reconstructed_ix: Vec::with_capacity(128),
+        wire_message: Vec::with_capacity(1232),
+        tx_wire: Vec::with_capacity(1536),
+    };
+    let mut msg_scratch = crate::wire_decode::MessageScratch::default();
+    let mut meta_scratch = crate::wire_decode::MetaScratch::default();
+    let mut signature_index = 0usize;
+    let all_sigs = access.signatures();
+
+    while let Some((tx_index, _flags, has_meta)) =
+        cursor.next_tx_into(&mut msg_scratch, &mut meta_scratch)?
+    {
+        if tx_index != 0 {
+            writer.raw(b",");
+        }
+        let required = msg_scratch.header.num_required_signatures;
+        let sig_start = signature_index
+            .checked_mul(SIGNATURE_BYTES as usize)
+            .ok_or("Base64 signature offset overflows")?;
+        let sig_end = sig_start
+            .checked_add(usize::from(required) * SIGNATURE_BYTES as usize)
+            .ok_or("Base64 signature window overflows")?;
+        let signatures = all_sigs
+            .get(sig_start..sig_end)
+            .ok_or("Base64 signature window exceeds fetched signatures")?;
+
+        writer.raw(b"{\"transaction\":[\"");
+        write_message_scratch_tx_base64(
+            writer,
+            &msg_scratch,
+            &mut resolver,
+            signatures,
+            &mut wire_scratch,
+        )?;
+        writer.raw(b"\",\"base64\"],\"meta\":");
+        if has_meta {
+            stream_metadata_scratch_value(writer, &mut resolver, &meta_scratch, config.rewards)?;
+        } else {
+            writer.raw(b"null");
+        }
+        writer.raw(b",\"version\":");
+        match msg_scratch.kind {
+            crate::wire_decode::MessageKind::Legacy => writer.raw(br#""legacy""#),
+            crate::wire_decode::MessageKind::V0 => writer.raw(b"0"),
+            crate::wire_decode::MessageKind::V1 => writer.raw(b"1"),
+        }
+        writer.raw(b"}");
+
+        signature_index = signature_index
+            .checked_add(usize::from(required))
+            .ok_or("Base64 signature ordinal overflows")?;
+        if writer.pending_bytes() >= JSON_STREAM_CHUNK_BYTES {
+            writer.flush_chunk_async().await?;
+        }
+    }
+    cursor.finish()?;
+    if signature_index != fetched.row.signature_count as usize {
+        return Err("V3 direct signature count differs from hot index".into());
+    }
+    if signature_index.checked_mul(SIGNATURE_BYTES as usize) != Some(all_sigs.len()) {
+        return Err("Base64 signature window has trailing bytes".into());
+    }
+    writer.raw(b"]}");
+    source.record_elapsed(
+        "render_base64_get_block",
+        started,
+        writer.len().saturating_sub(start_len) as u64,
+        "v3_direct",
         None,
     );
     Ok(())
@@ -142,7 +349,473 @@ impl VoteHashResolver for VoteHashes<'_, '_> {
     }
 }
 
-async fn fill_message_wire_bytes(
+/// Single-pass transaction wire serializer + Base64 encoder for Legacy & V0 messages:
+/// writes `[short_vec(sigs) | signatures | wire_message]` straight into `scratch.tx_wire`
+/// without copying static keys, lookup keys, or `wire_message` through intermediate Vecs.
+fn write_message_scratch_tx_base64(
+    writer: &mut JsonByteWriter,
+    msg: &crate::wire_decode::MessageScratch<'_>,
+    resolver: &mut Resolver<'_>,
+    signatures: &[u8],
+    scratch: &mut WireScratch,
+) -> std::result::Result<(), String> {
+    use crate::wire_decode::{MessageKind, ScratchIxData};
+
+    if msg.kind == MessageKind::V1 {
+        let required = fill_message_scratch_wire_bytes(msg, resolver, scratch)?;
+        return write_transaction_base64(
+            writer,
+            signatures,
+            required,
+            &scratch.wire_message,
+            true,
+            &mut scratch.tx_wire,
+        );
+    }
+
+    let header = msg.header;
+    let is_v0 = msg.kind == MessageKind::V0;
+    let fmt_err = |e: SignedMessageError| format!("serialize transaction message: {e}");
+    let required = header.num_required_signatures;
+    if signatures.len() != usize::from(required) * SIGNATURE_BYTES as usize {
+        return Err("Base64 transaction signature window has an invalid byte length".into());
+    }
+    let static_len = msg.account_keys.len();
+    if !is_v0 && required & VERSIONED_MESSAGE_PREFIX != 0 {
+        return Err(fmt_err(
+            SignedMessageError::LegacyRequiredSignaturesSetVersionBit { required },
+        ));
+    }
+    if usize::from(required) > static_len {
+        return Err(fmt_err(
+            SignedMessageError::RequiredSignaturesExceedStaticKeys {
+                required,
+                static_keys: static_len,
+            },
+        ));
+    }
+    let readonly_signed = header.num_readonly_signed_accounts;
+    if readonly_signed > required {
+        return Err(fmt_err(SignedMessageError::ReadonlySignedExceedRequired {
+            readonly: readonly_signed,
+            required,
+        }));
+    }
+    if readonly_signed == required {
+        return Err(fmt_err(SignedMessageError::NoWritableFeePayer {
+            readonly: readonly_signed,
+            required,
+        }));
+    }
+    let unsigned_static = static_len.saturating_sub(usize::from(required));
+    let readonly_unsigned = header.num_readonly_unsigned_accounts;
+    if usize::from(readonly_unsigned) > unsigned_static {
+        return Err(fmt_err(
+            SignedMessageError::ReadonlyUnsignedExceedUnsignedStatic {
+                readonly: readonly_unsigned,
+                unsigned_static,
+            },
+        ));
+    }
+    let loaded = if is_v0 {
+        msg.lookups
+            .iter()
+            .enumerate()
+            .try_fold(0usize, |count, (idx, lookup)| {
+                if lookup.writable_indexes.is_empty() && lookup.readonly_indexes.is_empty() {
+                    return Err(SignedMessageError::EmptyAddressTableLookup { lookup: idx });
+                }
+                count
+                    .checked_add(lookup.writable_indexes.len())
+                    .and_then(|n| n.checked_add(lookup.readonly_indexes.len()))
+                    .ok_or(SignedMessageError::MessageAccountCountOverflow)
+            })
+            .map_err(fmt_err)?
+    } else {
+        0
+    };
+    let account_count = static_len
+        .checked_add(loaded)
+        .ok_or_else(|| fmt_err(SignedMessageError::MessageAccountCountOverflow))?;
+    if account_count > usize::from(u8::MAX) + 1 {
+        return Err(fmt_err(
+            SignedMessageError::MessageAccountCountExceedsIndexRange {
+                actual: account_count,
+            },
+        ));
+    }
+
+    let out = &mut scratch.tx_wire;
+    out.clear();
+    let count_u16 = u16::from(required);
+    if count_u16 >= 128 {
+        out.push(((count_u16 & 0x7f) as u8) | 0x80);
+        out.push((count_u16 >> 7) as u8);
+    } else {
+        out.push(count_u16 as u8);
+    }
+    out.extend_from_slice(signatures);
+    if is_v0 {
+        out.push(VERSIONED_MESSAGE_PREFIX | V0_MESSAGE_VERSION);
+    }
+    out.extend_from_slice(&[
+        header.num_required_signatures,
+        header.num_readonly_signed_accounts,
+        header.num_readonly_unsigned_accounts,
+    ]);
+    push_short_vec_len(out, static_len, "static account keys").map_err(fmt_err)?;
+    out.reserve(static_len * 32 + 64);
+    for &key in &msg.account_keys {
+        let pk = resolver.resolve_pubkey_bytes(key)?;
+        out.extend_from_slice(&pk);
+    }
+    let recent_blockhash = resolver.resolve_recent_blockhash_bytes(&msg.recent_blockhash)?;
+    out.extend_from_slice(&recent_blockhash);
+    push_short_vec_len(out, msg.instructions.len(), "instructions").map_err(fmt_err)?;
+
+    let mut cb_buf = [0u8; 9];
+    for (instruction_index, instruction) in msg.instructions.iter().enumerate() {
+        if usize::from(instruction.program_id_index) >= account_count {
+            return Err(fmt_err(
+                SignedMessageError::MessageAccountIndexOutOfBounds {
+                    instruction: instruction_index,
+                    field: "program",
+                    index: instruction.program_id_index,
+                    account_count,
+                },
+            ));
+        }
+        if instruction.program_id_index == 0 {
+            return Err(fmt_err(SignedMessageError::ProgramIdIsFeePayer {
+                instruction: instruction_index,
+            }));
+        }
+        if is_v0 && usize::from(instruction.program_id_index) >= static_len {
+            return Err(fmt_err(SignedMessageError::V0ProgramIdIsLoaded {
+                instruction: instruction_index,
+                index: instruction.program_id_index,
+                static_account_count: static_len,
+            }));
+        }
+        for &index in instruction.accounts {
+            if usize::from(index) >= account_count {
+                return Err(fmt_err(
+                    SignedMessageError::MessageAccountIndexOutOfBounds {
+                        instruction: instruction_index,
+                        field: "account",
+                        index,
+                        account_count,
+                    },
+                ));
+            }
+        }
+        let data_slice: &[u8] = match &instruction.data {
+            ScratchIxData::Raw(bytes)
+            | ScratchIxData::UnknownSystem(bytes)
+            | ScratchIxData::UnknownVote(bytes) => bytes,
+            ScratchIxData::ComputeBudget(cb) => encode_compute_budget_stack(cb, &mut cb_buf),
+            other => {
+                scratch.reconstructed_ix.clear();
+                reconstruct_scratch_ix_data_into(
+                    other,
+                    &msg.lockouts,
+                    resolver,
+                    &mut scratch.reconstructed_ix,
+                )?;
+                scratch.reconstructed_ix.as_slice()
+            }
+        };
+        out.push(instruction.program_id_index);
+        push_short_vec_len(out, instruction.accounts.len(), "instruction accounts")
+            .map_err(fmt_err)?;
+        out.extend_from_slice(instruction.accounts);
+        push_short_vec_len(out, data_slice.len(), "instruction data").map_err(fmt_err)?;
+        out.extend_from_slice(data_slice);
+    }
+
+    if is_v0 {
+        push_short_vec_len(out, msg.lookups.len(), "address-table lookups").map_err(fmt_err)?;
+        for lookup in &msg.lookups {
+            let lk = resolver.resolve_pubkey_bytes(lookup.account_key)?;
+            out.extend_from_slice(&lk);
+            push_short_vec_len(out, lookup.writable_indexes.len(), "writable lookup indexes")
+                .map_err(fmt_err)?;
+            out.extend_from_slice(lookup.writable_indexes);
+            push_short_vec_len(out, lookup.readonly_indexes.len(), "readonly lookup indexes")
+                .map_err(fmt_err)?;
+            out.extend_from_slice(lookup.readonly_indexes);
+        }
+    }
+    if out.len() > MAX_TRANSACTION_WIRE_BYTES {
+        return Err("Base64 transaction exceeds its 64 KiB wire limit".into());
+    }
+    writer.base64_bytes(out)
+}
+
+fn fill_message_scratch_wire_bytes(
+    msg: &crate::wire_decode::MessageScratch<'_>,
+    resolver: &mut Resolver<'_>,
+    scratch: &mut WireScratch,
+) -> std::result::Result<u8, String> {
+    use crate::wire_decode::{MessageKind, ScratchIxData};
+
+    let header = msg.header;
+    scratch.static_keys.clear();
+    scratch.static_keys.reserve(msg.account_keys.len());
+    for &key in &msg.account_keys {
+        scratch.static_keys.push(resolver.resolve_pubkey_bytes(key)?);
+    }
+    let recent_blockhash = resolver.resolve_recent_blockhash_bytes(&msg.recent_blockhash)?;
+
+    if msg.kind == MessageKind::V1 {
+        let cfg = msg.config.as_ref().ok_or("missing V1 config")?;
+        let mut owned_data: Vec<std::borrow::Cow<'_, [u8]>> = Vec::with_capacity(msg.instructions.len());
+        for ix in &msg.instructions {
+            match &ix.data {
+                ScratchIxData::Raw(b)
+                | ScratchIxData::UnknownSystem(b)
+                | ScratchIxData::UnknownVote(b) => owned_data.push(std::borrow::Cow::Borrowed(b)),
+                other => {
+                    let mut tmp = Vec::with_capacity(128);
+                    reconstruct_scratch_ix_data_into(other, &msg.lockouts, resolver, &mut tmp)?;
+                    owned_data.push(std::borrow::Cow::Owned(tmp));
+                }
+            }
+        }
+        let wire_instructions: Vec<_> = msg
+            .instructions
+            .iter()
+            .zip(&owned_data)
+            .map(|(ix, d)| vote_proof::signed_message::SignedInstruction {
+                program_id_index: ix.program_id_index,
+                accounts: ix.accounts,
+                data: d,
+            })
+            .collect();
+        scratch.wire_message = serialize_signed_message(&SignedMessage {
+            version: SignedMessageVersion::V1 {
+                config: SignedTransactionConfig {
+                    priority_fee: cfg.priority_fee,
+                    compute_unit_limit: cfg.compute_unit_limit,
+                    loaded_accounts_data_size_limit: cfg.loaded_accounts_data_size_limit,
+                    heap_size: cfg.heap_size,
+                },
+            },
+            header,
+            static_account_keys: &scratch.static_keys,
+            recent_blockhash,
+            instructions: &wire_instructions,
+        })
+        .map_err(|error| format!("serialize transaction message: {error}"))?;
+        return Ok(header.num_required_signatures);
+    }
+
+    let is_v0 = msg.kind == MessageKind::V0;
+    scratch.lookup_keys.clear();
+    if is_v0 {
+        scratch.lookup_keys.reserve(msg.lookups.len());
+        for lookup in &msg.lookups {
+            scratch
+                .lookup_keys
+                .push(resolver.resolve_pubkey_bytes(lookup.account_key)?);
+        }
+    }
+
+    let fmt_err = |e: SignedMessageError| format!("serialize transaction message: {e}");
+    let required = header.num_required_signatures;
+    if !is_v0 && required & VERSIONED_MESSAGE_PREFIX != 0 {
+        return Err(fmt_err(
+            SignedMessageError::LegacyRequiredSignaturesSetVersionBit { required },
+        ));
+    }
+    if usize::from(required) > scratch.static_keys.len() {
+        return Err(fmt_err(
+            SignedMessageError::RequiredSignaturesExceedStaticKeys {
+                required,
+                static_keys: scratch.static_keys.len(),
+            },
+        ));
+    }
+    let readonly_signed = header.num_readonly_signed_accounts;
+    if readonly_signed > required {
+        return Err(fmt_err(SignedMessageError::ReadonlySignedExceedRequired {
+            readonly: readonly_signed,
+            required,
+        }));
+    }
+    if readonly_signed == required {
+        return Err(fmt_err(SignedMessageError::NoWritableFeePayer {
+            readonly: readonly_signed,
+            required,
+        }));
+    }
+    let unsigned_static = scratch.static_keys.len().saturating_sub(usize::from(required));
+    let readonly_unsigned = header.num_readonly_unsigned_accounts;
+    if usize::from(readonly_unsigned) > unsigned_static {
+        return Err(fmt_err(
+            SignedMessageError::ReadonlyUnsignedExceedUnsignedStatic {
+                readonly: readonly_unsigned,
+                unsigned_static,
+            },
+        ));
+    }
+    let loaded = if is_v0 {
+        msg.lookups
+            .iter()
+            .enumerate()
+            .try_fold(0usize, |count, (idx, lookup)| {
+                if lookup.writable_indexes.is_empty() && lookup.readonly_indexes.is_empty() {
+                    return Err(SignedMessageError::EmptyAddressTableLookup { lookup: idx });
+                }
+                count
+                    .checked_add(lookup.writable_indexes.len())
+                    .and_then(|n| n.checked_add(lookup.readonly_indexes.len()))
+                    .ok_or(SignedMessageError::MessageAccountCountOverflow)
+            })
+            .map_err(fmt_err)?
+    } else {
+        0
+    };
+    let account_count = scratch
+        .static_keys
+        .len()
+        .checked_add(loaded)
+        .ok_or_else(|| fmt_err(SignedMessageError::MessageAccountCountOverflow))?;
+    if account_count > usize::from(u8::MAX) + 1 {
+        return Err(fmt_err(
+            SignedMessageError::MessageAccountCountExceedsIndexRange {
+                actual: account_count,
+            },
+        ));
+    }
+
+    let out = &mut scratch.wire_message;
+    out.clear();
+    if is_v0 {
+        out.push(VERSIONED_MESSAGE_PREFIX | V0_MESSAGE_VERSION);
+    }
+    out.extend_from_slice(&[
+        header.num_required_signatures,
+        header.num_readonly_signed_accounts,
+        header.num_readonly_unsigned_accounts,
+    ]);
+    push_short_vec_len(out, scratch.static_keys.len(), "static account keys").map_err(fmt_err)?;
+    for key in &scratch.static_keys {
+        out.extend_from_slice(key);
+    }
+    out.extend_from_slice(&recent_blockhash);
+    push_short_vec_len(out, msg.instructions.len(), "instructions").map_err(fmt_err)?;
+
+    let mut cb_buf = [0u8; 9];
+    for (instruction_index, instruction) in msg.instructions.iter().enumerate() {
+        if usize::from(instruction.program_id_index) >= account_count {
+            return Err(fmt_err(
+                SignedMessageError::MessageAccountIndexOutOfBounds {
+                    instruction: instruction_index,
+                    field: "program",
+                    index: instruction.program_id_index,
+                    account_count,
+                },
+            ));
+        }
+        if instruction.program_id_index == 0 {
+            return Err(fmt_err(SignedMessageError::ProgramIdIsFeePayer {
+                instruction: instruction_index,
+            }));
+        }
+        if is_v0 && usize::from(instruction.program_id_index) >= scratch.static_keys.len() {
+            return Err(fmt_err(SignedMessageError::V0ProgramIdIsLoaded {
+                instruction: instruction_index,
+                index: instruction.program_id_index,
+                static_account_count: scratch.static_keys.len(),
+            }));
+        }
+        for &index in instruction.accounts {
+            if usize::from(index) >= account_count {
+                return Err(fmt_err(
+                    SignedMessageError::MessageAccountIndexOutOfBounds {
+                        instruction: instruction_index,
+                        field: "account",
+                        index,
+                        account_count,
+                    },
+                ));
+            }
+        }
+        let data_slice: &[u8] = match &instruction.data {
+            ScratchIxData::Raw(bytes)
+            | ScratchIxData::UnknownSystem(bytes)
+            | ScratchIxData::UnknownVote(bytes) => bytes,
+            ScratchIxData::ComputeBudget(cb) => encode_compute_budget_stack(cb, &mut cb_buf),
+            other => {
+                scratch.reconstructed_ix.clear();
+                reconstruct_scratch_ix_data_into(
+                    other,
+                    &msg.lockouts,
+                    resolver,
+                    &mut scratch.reconstructed_ix,
+                )?;
+                scratch.reconstructed_ix.as_slice()
+            }
+        };
+        out.push(instruction.program_id_index);
+        push_short_vec_len(out, instruction.accounts.len(), "instruction accounts")
+            .map_err(fmt_err)?;
+        out.extend_from_slice(instruction.accounts);
+        push_short_vec_len(out, data_slice.len(), "instruction data").map_err(fmt_err)?;
+        out.extend_from_slice(data_slice);
+    }
+
+    if is_v0 {
+        push_short_vec_len(out, msg.lookups.len(), "address-table lookups").map_err(fmt_err)?;
+        for (lookup, key) in msg.lookups.iter().zip(&scratch.lookup_keys) {
+            out.extend_from_slice(key);
+            push_short_vec_len(out, lookup.writable_indexes.len(), "writable lookup indexes")
+                .map_err(fmt_err)?;
+            out.extend_from_slice(lookup.writable_indexes);
+            push_short_vec_len(out, lookup.readonly_indexes.len(), "readonly lookup indexes")
+                .map_err(fmt_err)?;
+            out.extend_from_slice(lookup.readonly_indexes);
+        }
+    }
+    Ok(header.num_required_signatures)
+}
+
+#[inline]
+fn encode_compute_budget_stack<'a>(
+    cb: &blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData,
+    buf: &'a mut [u8; 9],
+) -> &'a [u8] {
+    use blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData as Cb;
+    match cb {
+        Cb::Unused => {
+            buf[0] = 0;
+            &buf[..1]
+        }
+        Cb::RequestHeapFrame(bytes) => {
+            buf[0] = 1;
+            buf[1..5].copy_from_slice(&bytes.to_le_bytes());
+            &buf[..5]
+        }
+        Cb::SetComputeUnitLimit(units) => {
+            buf[0] = 2;
+            buf[1..5].copy_from_slice(&units.to_le_bytes());
+            &buf[..5]
+        }
+        Cb::SetComputeUnitPrice(price) => {
+            buf[0] = 3;
+            buf[1..9].copy_from_slice(&price.to_le_bytes());
+            &buf[..9]
+        }
+        Cb::SetLoadedAccountsDataSizeLimit(bytes) => {
+            buf[0] = 4;
+            buf[1..5].copy_from_slice(&bytes.to_le_bytes());
+            &buf[..5]
+        }
+    }
+}
+
+fn fill_message_wire_bytes(
     message: &ArchiveV2HotMessagePayload,
     resolver: &mut Resolver<'_>,
     scratch: &mut WireScratch,
@@ -175,9 +848,9 @@ async fn fill_message_wire_bytes(
     for key in keys {
         scratch
             .static_keys
-            .push(resolver.resolve_pubkey_bytes(*key).await?);
+            .push(resolver.resolve_pubkey_bytes(*key)?);
     }
-    let recent_blockhash = resolver.resolve_recent_blockhash_bytes(hash).await?;
+    let recent_blockhash = resolver.resolve_recent_blockhash_bytes(hash)?;
 
     if let ArchiveV2HotMessagePayload::V1(v1) = message {
         let vote_hashes = VoteHashes(resolver);
@@ -230,7 +903,7 @@ async fn fill_message_wire_bytes(
         for lookup in lookups {
             scratch
                 .lookup_keys
-                .push(resolver.resolve_pubkey_bytes(lookup.account_key).await?);
+                .push(resolver.resolve_pubkey_bytes(lookup.account_key)?);
         }
     }
 
@@ -346,7 +1019,6 @@ fn serialize_legacy_or_v0_into(
     out.extend_from_slice(&recent_blockhash);
     push_short_vec_len(out, instructions.len(), "instructions").map_err(fmt_err)?;
 
-    let vote_hashes = VoteHashes(resolver);
     for (instruction_index, instruction) in instructions.iter().enumerate() {
         if usize::from(instruction.program_id_index) >= account_count {
             return Err(fmt_err(
@@ -417,8 +1089,8 @@ fn serialize_legacy_or_v0_into(
                 }
             }
             value => {
-                *ix_scratch = reconstruct_instruction_data(value, Some(&vote_hashes))
-                    .map_err(|error| format!("reconstruct transaction instruction: {error}"))?;
+                ix_scratch.clear();
+                reconstruct_owned_ix_data_into(value, resolver, ix_scratch)?;
                 ix_scratch.as_slice()
             }
         };
@@ -527,6 +1199,7 @@ mod tests {
     fn source() -> WorkerSource {
         WorkerSource {
             archive_prefix: String::new(),
+            signatures_prefix: String::new(),
             backend: ArchiveBackend::S3(S3Source::default()),
             profile: None,
             backend_read: BackendReadTracker::default(),
@@ -543,6 +1216,7 @@ mod tests {
             slot_bundle: None,
             foundation_lookup: None,
             foundation_prepared: Rc::new(RefCell::new(None)),
+            prefetched_r2_block: Rc::new(RefCell::new(None)),
             index_mirror: None,
         }
     }
@@ -629,6 +1303,7 @@ mod tests {
         };
         FetchedHotBlock {
             epoch: 1,
+            tower_sync_canonical: false,
             index_row: ArchiveV2GetBlockIndexRow {
                 block_offset: 0,
                 block_len: 1,
@@ -637,6 +1312,7 @@ mod tests {
             },
             row,
             decoded_len: message_bytes.len() + metadata_bytes.len(),
+            v3_frames: None,
             block: HotBlockData::from(ArchiveV2HotBlockBlob {
                 consensus_block_id: None,
                 block_markers: Vec::new(),
@@ -765,6 +1441,27 @@ mod tests {
                 StorageSnapshot::default()
             );
         }
+
+        // Compact `header.rewards = None` renders as `[]` (not `null`) when
+        // rewards are requested, matching Solana RPC.
+        let source = source();
+        let fetched = fetched(1);
+        let mut writer = JsonByteWriter::with_capacity(4096);
+        stream_full_value_into(
+            &source,
+            &fetched,
+            GetBlockConfig {
+                transaction_details: TransactionDetails::Full,
+                rewards: true,
+            },
+            &mut writer,
+        )
+        .now_or_never()
+        .expect("local renderer completes without I/O")
+        .unwrap();
+        let json: Value = serde_json::from_slice(&writer.into_inner()).unwrap();
+        assert_eq!(json["rewards"], json!([]));
+        assert_eq!(json["numRewardPartitions"], Value::Null);
     }
 
     #[test]

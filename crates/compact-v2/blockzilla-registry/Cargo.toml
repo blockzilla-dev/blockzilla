@@ -11,17 +11,18 @@ description = "Pubkey registry, MPHF key index and blockhash registry"
 
 [features]
 default = ["native-registry"]
-native-registry = ["dep:gxhash", "dep:ph"]
+native-registry = ["dep:gxhash", "dep:memmap2", "dep:ph", "dep:rayon"]
 portable-registry = []
 
 [dependencies]
 blockzilla-primitives = { path = "../../blockzilla-primitives", version = "0.3.0" }
 anyhow = "1.0.104"
-memmap2 = "0.9.11"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 gxhash = { version = "3.5.0", optional = true }
+memmap2 = { version = "0.9.11", optional = true }
 ph = { version = "=0.11.0", default-features = false, optional = true }
+rayon = { version = "1.12.0", optional = true }
 
 [lints]
 workspace = true

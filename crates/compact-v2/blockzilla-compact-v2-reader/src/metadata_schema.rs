@@ -6,9 +6,14 @@
 //! decoder must not infer the grammar from an individual metadata record:
 //! records with `err == None` have the same bytes in both grammars.
 
+use std::borrow::Cow;
+
 use blockzilla_archive_v2::{
-    CURRENT_TYPED_ERRORS_MARKER_BYTES, CURRENT_TYPED_ERRORS_MARKER_FILE,
-    CURRENT_TYPED_ERRORS_MARKER_SHA256, CURRENT_TYPED_ERRORS_MARKER_SIZE,
+    ArchiveV2WireIdentityVisitor, ArchiveV2WireRewriteLimits, CURRENT_TYPED_ERRORS_MARKER_BYTES,
+    CURRENT_TYPED_ERRORS_MARKER_FILE, CURRENT_TYPED_ERRORS_MARKER_SHA256,
+    CURRENT_TYPED_ERRORS_MARKER_SIZE,
+    archive_v2_historical_source_metadata_can_try_current_only,
+    normalize_archive_v2_historical_source_metadata_owned, rewrite_archive_v2_metadata_wire,
 };
 use blockzilla_compact::{
     CompactInnerInstructions, CompactLogStream, CompactMetaV1, CompactReturnData, CompactReward,
@@ -115,6 +120,9 @@ pub enum CompactV2MetadataSchemaError {
 
     #[error("cannot decode the stored transaction error in legacy Compact V2 metadata: {0}")]
     LegacyTransactionError(String),
+
+    #[error("cannot normalize historical Compact V2 metadata bytes: {0}")]
+    NormalizeHistorical(String),
 }
 
 /// Select one metadata grammar from a published generation manifest.
@@ -128,6 +136,9 @@ pub fn select_compact_v2_metadata_schema<S: RangeSource>(
     manifest
         .validate()
         .map_err(|error| CompactV2MetadataSchemaError::InvalidManifest(error.to_string()))?;
+    if manifest.is_canonical_v3() {
+        return Ok(CompactV2MetadataSchema::CurrentTypedError);
+    }
     select_metadata_schema(source, Some(manifest))
 }
 
@@ -313,6 +324,44 @@ pub fn decode_compact_v2_metadata(
     }
 }
 
+const MAX_NORMALIZED_HISTORICAL_METADATA_BYTES: usize = 1 << 20;
+
+/// Normalize legacy-format or padded historical Compact V2 metadata bytes
+/// into canonical `CurrentTypedError` metadata bytes using reusable scratch storage.
+pub fn normalize_historical_metadata_bytes<'a>(
+    input: &'a [u8],
+    scratch: &'a mut Vec<u8>,
+) -> Result<Cow<'a, [u8]>, CompactV2MetadataSchemaError> {
+    if input.first() != Some(&1)
+        || (input.len() <= MAX_NORMALIZED_HISTORICAL_METADATA_BYTES
+            && archive_v2_historical_source_metadata_can_try_current_only(input))
+    {
+        return Ok(Cow::Borrowed(input));
+    }
+    if scratch.capacity() > MAX_NORMALIZED_HISTORICAL_METADATA_BYTES {
+        *scratch = Vec::new();
+    }
+    scratch.clear();
+    if rewrite_archive_v2_metadata_wire(
+        input,
+        scratch,
+        &mut ArchiveV2WireIdentityVisitor,
+        ArchiveV2WireRewriteLimits {
+            max_input_bytes: MAX_NORMALIZED_HISTORICAL_METADATA_BYTES,
+            max_output_bytes: MAX_NORMALIZED_HISTORICAL_METADATA_BYTES,
+            max_sequence_items: 32 << 10,
+            ..ArchiveV2WireRewriteLimits::default()
+        },
+    )
+    .is_ok()
+    {
+        return Ok(Cow::Borrowed(scratch));
+    }
+    normalize_archive_v2_historical_source_metadata_owned(input)
+        .map(|(bytes, _)| Cow::Owned(bytes))
+        .map_err(|error| CompactV2MetadataSchemaError::NormalizeHistorical(error.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -330,12 +379,17 @@ mod tests {
     fn manifest(marker: Option<GenerationFile>) -> GenerationManifest {
         let mut manifest = GenerationManifest {
             schema_version: 1,
+            format_version: None,
             cluster_id: "mainnet-beta".to_owned(),
             epoch: 900,
             generation_id: "test".to_owned(),
             generation_digest: "0".repeat(64),
             slots_per_epoch: 432_000,
             complete: true,
+            zstd_level: None,
+            registry_order: None,
+            tower_sync_canonical: None,
+            replay_metadata_provenance: None,
             files: marker.into_iter().collect(),
         };
         manifest.generation_digest = compute_generation_digest(&manifest).unwrap();
@@ -627,5 +681,30 @@ mod tests {
         assert!(
             decode_compact_v2_metadata(CompactV2MetadataSchema::LegacyRawError, &bytes).is_err()
         );
+    }
+
+    #[test]
+    fn historical_metadata_normalization_borrows_current_and_rewrites_legacy() {
+        let none_bytes = wincode::config::serialize(&legacy_metadata(None), wincode_leb128_config())
+            .unwrap();
+        let mut scratch = Vec::new();
+        let fast = normalize_historical_metadata_bytes(&none_bytes, &mut scratch).unwrap();
+        assert!(matches!(fast, Cow::Borrowed(_)));
+        assert_eq!(fast.as_ref(), none_bytes.as_slice());
+
+        // Legacy raw error `TransactionError::AccountNotFound` (tag 2u32 LE = [2, 0, 0, 0]).
+        let legacy_err =
+            wincode::config::serialize(&legacy_metadata(Some(vec![2, 0, 0, 0])), wincode_leb128_config())
+                .unwrap();
+        let normalized = normalize_historical_metadata_bytes(&legacy_err, &mut scratch).unwrap();
+        let decoded = decode_compact_v2_metadata(
+            CompactV2MetadataSchema::CurrentTypedError,
+            normalized.as_ref(),
+        )
+        .unwrap();
+        assert!(matches!(
+            decoded.err,
+            Some(CompactTransactionError::AccountNotFound)
+        ));
     }
 }

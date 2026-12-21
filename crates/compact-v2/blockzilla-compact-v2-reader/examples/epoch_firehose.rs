@@ -55,7 +55,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 inner_instructions: summary.inner_instructions,
                 decoded_bytes: summary.decoded_bytes,
                 checksum: summary.checksum,
-                value: borrowed.block.header.parent_slot,
+                value: borrowed.block.header().parent_slot,
             })
         },
         // Runs in strict global ascending slot order on the consumer thread.

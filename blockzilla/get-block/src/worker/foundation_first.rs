@@ -11,6 +11,7 @@ use super::*;
 pub(super) use crate::foundation_protocol::PendingLocatorV1;
 use crate::foundation_protocol::ResolveRequestV1;
 use crate::slot_resolution::{self, CheckedResolution, LocatorV1};
+use crate::v3_resolution::{V3_RESOLUTION_CONTENT_TYPE, V3SlotResolutionV1};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::time::Duration;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -25,8 +26,8 @@ pub(super) const BUNDLE_TYPE: &str = "application/vnd.blockzilla.get-block-bundl
 pub(super) const RESOLUTION_TYPE: &str = "application/vnd.blockzilla.slot-resolution.wincode";
 pub(super) const RESOLVE_REQUEST_TYPE: &str = "application/vnd.blockzilla.resolve-ids+json";
 pub(super) const HOT_REQUEST_TYPE: &str = "application/vnd.blockzilla.compact-v2-hot.zstd";
-const MAX_RESOLVE_REQUEST_BYTES: usize = 4 * 1024 * 1024;
-const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESOLVE_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BUNDLE_BYTES: usize = 48 * 1024 * 1024;
 const MAX_UNAVAILABLE_BYTES: usize = 4096;
 const MAX_LOCATOR_HEADER_BYTES: usize = 4096;
 const DEFAULT_HEADER_TIMEOUT_MS: u32 = 500;
@@ -87,12 +88,41 @@ pub(super) enum Outcome {
         checked: CheckedResolution,
         bytes: Vec<u8>,
     },
+    V3Resolution {
+        resolution: V3SlotResolutionV1,
+    },
     /// A cache miss is not evidence that an archive slot is absent.
     NotCached {
         source: Option<PendingLocatorV1>,
     },
     Unavailable(Unavailable),
     TransportFailure(TransportFailure),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PubkeyIdLookup {
+    /// Exact MPHF + `registry.bin` verified 1-based epoch pubkey ID.
+    Found(u32),
+    /// Proven absent from the entire epoch's `registry.bin` via `registry.mphf`.
+    Absent,
+    /// Epoch not covered by MPHF or resolver unavailable; caller falls back to top-65k prefix.
+    Unavailable,
+}
+
+pub(super) enum Frame0Lookup {
+    Found(Vec<u8>),
+    NotFound,
+    Unavailable,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PubkeyIdBody {
+    version: u16,
+    epoch: u64,
+    #[serde(rename = "pubkeyId")]
+    pubkey_id: Option<u32>,
+    coverage: String,
 }
 
 pub(super) enum ResolveOutcome {
@@ -169,6 +199,11 @@ enum Metadata {
         digest: [u8; 32],
     },
     Resolution {
+        locator: LocatorV1,
+        length: usize,
+        digest: [u8; 32],
+    },
+    V3Resolution {
         locator: LocatorV1,
         length: usize,
         digest: [u8; 32],
@@ -362,6 +397,560 @@ impl Config {
             .await
     }
 
+    /// Lookup preferring compact V3-native `BZV3RES1` packed resolution (`Accept: application/vnd.blockzilla.v3-slot-resolution`),
+    /// seamlessly falling back to `SlotResolutionV1` / `Complete` / `NotCached` when the resolver lacks `frame0.{index,zstd}`.
+    pub(super) async fn lookup_v3(
+        &self,
+        source: &WorkerSource,
+        slot: u64,
+    ) -> std::result::Result<Outcome, String> {
+        let (url, mut headers) = self.plan(slot, read_mode(source))?;
+        if let Some((_, accept)) = headers.iter_mut().find(|(name, _)| *name == "Accept") {
+            *accept = format!(
+                "{V3_RESOLUTION_CONTENT_TYPE}, {BUNDLE_TYPE}, {RESOLUTION_TYPE}, application/json"
+            );
+        }
+        self.execute(source, slot, url, headers, None, None, "lookup")
+            .await
+    }
+
+    /// Ultra-fast binary batch lookup of `(pubkey_ids, blockhash_ids, vote_ids)` directly
+    /// from the resolver's `mmap`ped epoch registries (`POST /v1/resolve-ids`, `BZID` -> `BZIR`).
+    /// Returns `None` on uncovered epochs or transport errors so callers transparently fall back to R2/S3.
+    pub(super) async fn resolve_ids_batch(
+        &self,
+        source: &WorkerSource,
+        epoch: u64,
+        pubkey_ids: &[u32],
+        blockhash_ids: &[i32],
+        vote_ids: &[u32],
+    ) -> Option<(Vec<[u8; 32]>, Vec<[u8; 32]>, Vec<[u8; 65]>)> {
+        if source.archive_prefix != self.prefix
+            || epoch > u32::MAX as u64
+            || pubkey_ids.len() > 4096
+            || blockhash_ids.len() > 512
+            || vote_ids.len() > 512
+        {
+            return None;
+        }
+        let n_pk = pubkey_ids.len();
+        let n_bh = blockhash_ids.len();
+        let n_vt = vote_ids.len();
+        let mut req_buf = Vec::with_capacity(20 + (n_pk + n_bh + n_vt) * 4);
+        req_buf.extend_from_slice(b"BZID\x01\x00\x00\x00");
+        req_buf.extend_from_slice(&(epoch as u32).to_le_bytes());
+        req_buf.extend_from_slice(&(n_pk as u16).to_le_bytes());
+        req_buf.extend_from_slice(&(n_bh as u16).to_le_bytes());
+        req_buf.extend_from_slice(&(n_vt as u16).to_le_bytes());
+        req_buf.extend_from_slice(&0u16.to_le_bytes());
+        for &id in pubkey_ids {
+            req_buf.extend_from_slice(&id.to_le_bytes());
+        }
+        for &id in blockhash_ids {
+            req_buf.extend_from_slice(&id.to_le_bytes());
+        }
+        for &id in vote_ids {
+            req_buf.extend_from_slice(&id.to_le_bytes());
+        }
+
+        let mut url = self.endpoint.clone();
+        url.set_path("/v1/resolve-ids");
+        url.set_query(None);
+        let headers = Headers::new();
+        for (name, value) in [
+            ("Authorization", format!("Bearer {}", self.secret)),
+            ("Content-Type", "application/octet-stream".into()),
+            ("Accept", "application/octet-stream".into()),
+            ("Accept-Encoding", "identity".into()),
+            ("Cache-Control", "no-store".into()),
+            ("X-BZ-Foundation-Protocol", PROTOCOL.into()),
+            ("X-BZ-Foundation-Generation", self.generation.clone()),
+            ("X-BZ-Foundation-Source-Prefix", self.prefix.clone()),
+        ] {
+            if headers.set(name, &value).is_err() {
+                return None;
+            }
+        }
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(js_sys::Uint8Array::from(req_buf.as_slice()).into()))
+            .with_redirect(worker::RequestRedirect::Manual);
+        let Ok(request) = Request::new_with_init(url.as_str(), &init) else {
+            return None;
+        };
+        let Ok(controller) = web_sys::AbortController::new() else {
+            return None;
+        };
+        let signal = worker::AbortSignal::from(controller.signal());
+        let started = now_ms();
+        let transport = Fetch::Request(request);
+        let fetch = transport.send_with_signal(&signal);
+        let fetched = future::select(
+            Box::pin(fetch),
+            Box::pin(worker::Delay::from(Duration::from_millis(
+                self.header_timeout_ms.into(),
+            ))),
+        )
+        .await;
+        let mut response = match fetched {
+            future::Either::Left((Ok(resp), _)) => resp,
+            _ => {
+                controller.abort();
+                return None;
+            }
+        };
+        let status = response.status_code();
+        source.record_elapsed(
+            "foundation_resolve_ids",
+            started,
+            req_buf.len() as u64,
+            "bz2_resolve_ids",
+            Some(status),
+        );
+        if status != 200 {
+            controller.abort();
+            return None;
+        }
+        let h = response.headers();
+        if h.get("X-BZ-Foundation-Protocol").ok().flatten().as_deref() != Some(PROTOCOL)
+            || h.get("X-BZ-Foundation-Generation").ok().flatten().as_deref()
+                != Some(self.generation.as_str())
+            || h.get("X-BZ-Foundation-Source-Prefix")
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(self.prefix.as_str())
+        {
+            controller.abort();
+            return None;
+        }
+        let Ok(bytes) = response.bytes().await else {
+            return None;
+        };
+        let expected_len = 8 + n_pk * 32 + n_bh * 32 + n_vt * 65;
+        if bytes.len() != expected_len || &bytes[0..8] != b"BZIR\x01\x00\x00\x00" {
+            return None;
+        }
+        let mut pos = 8usize;
+        let mut pks = Vec::with_capacity(n_pk);
+        for _ in 0..n_pk {
+            pks.push(bytes[pos..pos + 32].try_into().unwrap());
+            pos += 32;
+        }
+        let mut bhs = Vec::with_capacity(n_bh);
+        for _ in 0..n_bh {
+            bhs.push(bytes[pos..pos + 32].try_into().unwrap());
+            pos += 32;
+        }
+        let mut vts = Vec::with_capacity(n_vt);
+        for _ in 0..n_vt {
+            vts.push(bytes[pos..pos + 65].try_into().unwrap());
+            pos += 65;
+        }
+        Some((pks, bhs, vts))
+    }
+
+    /// Ultra-fast inline `mmap` read of the 256-row `archive-v2-blocks.index` page covering `slot`
+    /// (`GET /v1/index-page/{slot}`, `BZIP` v1 binary payload: `32 B` header + `page_rows * 52 B`).
+    /// Returns `None` on uncovered epochs or transport errors so callers fall back cleanly to R2/S3.
+    pub(super) async fn fetch_index_page(
+        &self,
+        source: &WorkerSource,
+        slot: u64,
+    ) -> Option<FetchedIndexPage> {
+        if source.archive_prefix != self.prefix {
+            return None;
+        }
+        let mut url = self.endpoint.clone();
+        url.set_path(&format!("/v1/index-page/{slot}"));
+        url.set_query(None);
+        let headers = Headers::new();
+        for (name, value) in [
+            ("Authorization", format!("Bearer {}", self.secret)),
+            ("Accept", "application/octet-stream".into()),
+            ("Accept-Encoding", "identity".into()),
+            ("Cache-Control", "no-store".into()),
+            ("X-BZ-Foundation-Protocol", PROTOCOL.into()),
+            ("X-BZ-Foundation-Generation", self.generation.clone()),
+            ("X-BZ-Foundation-Source-Prefix", self.prefix.clone()),
+        ] {
+            if headers.set(name, &value).is_err() {
+                return None;
+            }
+        }
+        let mut init = RequestInit::new();
+        init.with_method(Method::Get)
+            .with_headers(headers)
+            .with_redirect(worker::RequestRedirect::Manual);
+        let Ok(request) = Request::new_with_init(url.as_str(), &init) else {
+            return None;
+        };
+        let Ok(controller) = web_sys::AbortController::new() else {
+            return None;
+        };
+        let signal = worker::AbortSignal::from(controller.signal());
+        let started = now_ms();
+        let transport = Fetch::Request(request);
+        let fetch = transport.send_with_signal(&signal);
+        let fetched = future::select(
+            Box::pin(fetch),
+            Box::pin(worker::Delay::from(Duration::from_millis(
+                self.header_timeout_ms.into(),
+            ))),
+        )
+        .await;
+        let mut response = match fetched {
+            future::Either::Left((Ok(resp), _)) => resp,
+            _ => {
+                controller.abort();
+                return None;
+            }
+        };
+        let status = response.status_code();
+        source.record_elapsed(
+            "foundation_index_page",
+            started,
+            0,
+            "bz2_index_page",
+            Some(status),
+        );
+        if status != 200 {
+            controller.abort();
+            return None;
+        }
+        let h = response.headers();
+        if h.get("X-BZ-Foundation-Protocol").ok().flatten().as_deref() != Some(PROTOCOL)
+            || h.get("X-BZ-Foundation-Generation").ok().flatten().as_deref()
+                != Some(self.generation.as_str())
+            || h.get("X-BZ-Foundation-Source-Prefix")
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(self.prefix.as_str())
+        {
+            controller.abort();
+            return None;
+        }
+        let Ok(bytes) = response.bytes().await else {
+            return None;
+        };
+        if bytes.len() < 32 || &bytes[0..4] != b"BZIP" {
+            return None;
+        }
+        let version = bytes[4];
+        let message_schema = bytes[5];
+        let metadata_schema = bytes[6];
+        let flags = bytes[7];
+        match version {
+            1 => {
+                let row_count = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                let blocks_bytes = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+                let page_start = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+                let page_rows = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
+                let expected_len = 32usize.checked_add((page_rows as usize).checked_mul(52)?)?;
+                if bytes.len() != expected_len {
+                    return None;
+                }
+                Some(FetchedIndexPage::V1 {
+                    message_schema,
+                    metadata_schema,
+                    flags,
+                    row_count,
+                    blocks_bytes,
+                    page_start,
+                    page_rows,
+                    raw_rows: bytes[32..].to_vec(),
+                })
+            }
+            2 => {
+                if bytes.len() < 32 + crate::slot_index::SLOT_INDEX_HEADER_LEN {
+                    return None;
+                }
+                let prev_produced_slot = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                let blocks_bytes = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+                let page_start = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as u64;
+                let page_slots = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
+                let hdr_end = 32 + crate::slot_index::SLOT_INDEX_HEADER_LEN;
+                let expected_len =
+                    hdr_end.checked_add(page_slots.checked_mul(crate::slot_index::SLOT_INDEX_V3_ROW_LEN)?)?;
+                if bytes.len() != expected_len {
+                    return None;
+                }
+                let crate::slot_index::AnySlotIndexHeader::V3(header) =
+                    crate::slot_index::parse_any_header(&bytes[32..hdr_end]).ok()?
+                else {
+                    return None;
+                };
+                if header.blocks_bytes != blocks_bytes {
+                    return None;
+                }
+                Some(FetchedIndexPage::V2DenseV3 {
+                    message_schema,
+                    metadata_schema,
+                    flags,
+                    prev_produced_slot,
+                    page_start,
+                    header,
+                    raw_rows: bytes[hdr_end..].to_vec(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Zero-R2 Frame 0 metadata + optional exact MPHF `?pubkey=` / `?program=` / `?signatures=1` lookup
+    /// via `GET /v1/frame0/{slot}` backed by `mmap`ped `frame0.{index,zstd}` on the resolver.
+    pub(super) async fn lookup_frame0(
+        &self,
+        source: &WorkerSource,
+        slot: u64,
+        pubkey: Option<&str>,
+        program: Option<&str>,
+        include_signatures: bool,
+    ) -> Frame0Lookup {
+        if source.archive_prefix != self.prefix || slot > MAX_SAFE_INTEGER {
+            return Frame0Lookup::Unavailable;
+        }
+        let mut url = self.endpoint.clone();
+        url.set_path(&format!("/v1/frame0/{slot}"));
+        {
+            let mut qp = url.query_pairs_mut();
+            if let Some(pk) = pubkey {
+                qp.append_pair("pubkey", pk);
+            }
+            if let Some(pg) = program {
+                qp.append_pair("program", pg);
+            }
+            if include_signatures {
+                qp.append_pair("signatures", "1");
+            }
+        }
+        let headers = Headers::new();
+        for (name, value) in [
+            ("Authorization", format!("Bearer {}", self.secret)),
+            ("Accept", "application/json".into()),
+            ("Accept-Encoding", "identity".into()),
+            ("Cache-Control", "no-store".into()),
+            ("X-BZ-Foundation-Protocol", PROTOCOL.into()),
+            ("X-BZ-Foundation-Generation", self.generation.clone()),
+            ("X-BZ-Foundation-Source-Prefix", self.prefix.clone()),
+        ] {
+            if headers.set(name, &value).is_err() {
+                return Frame0Lookup::Unavailable;
+            }
+        }
+        let mut init = RequestInit::new();
+        init.with_method(Method::Get)
+            .with_headers(headers)
+            .with_redirect(worker::RequestRedirect::Manual);
+        let Ok(request) = Request::new_with_init(url.as_str(), &init) else {
+            return Frame0Lookup::Unavailable;
+        };
+        let Ok(controller) = web_sys::AbortController::new() else {
+            return Frame0Lookup::Unavailable;
+        };
+        let signal = worker::AbortSignal::from(controller.signal());
+        let started = now_ms();
+        let transport = Fetch::Request(request);
+        let fetch = transport.send_with_signal(&signal);
+        let fetched = future::select(
+            Box::pin(fetch),
+            Box::pin(worker::Delay::from(Duration::from_millis(
+                self.header_timeout_ms.into(),
+            ))),
+        )
+        .await;
+        let mut response = match fetched {
+            future::Either::Left((Ok(resp), _)) => resp,
+            _ => {
+                controller.abort();
+                return Frame0Lookup::Unavailable;
+            }
+        };
+        let status = response.status_code();
+        source.record_elapsed(
+            "foundation_frame0",
+            started,
+            0,
+            if include_signatures {
+                "bz2_frame0_sigs"
+            } else {
+                "bz2_frame0_zero_r2"
+            },
+            Some(status),
+        );
+        let h = response.headers();
+        if h.get("X-BZ-Foundation-Protocol").ok().flatten().as_deref() != Some(PROTOCOL)
+            || h.get("X-BZ-Foundation-Generation").ok().flatten().as_deref()
+                != Some(self.generation.as_str())
+            || h.get("X-BZ-Foundation-Source-Prefix")
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(self.prefix.as_str())
+        {
+            controller.abort();
+            return Frame0Lookup::Unavailable;
+        }
+        let result_tag = h.get("X-BZ-Foundation-Result").ok().flatten();
+        if status == 404 && result_tag.as_deref() == Some("unavailable") {
+            let Ok(bytes) = response.bytes().await else {
+                return Frame0Lookup::Unavailable;
+            };
+            if bytes.len() <= MAX_UNAVAILABLE_BYTES
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && val.get("reason").and_then(|v| v.as_str()) == Some("not_found")
+            {
+                return Frame0Lookup::NotFound;
+            }
+            return Frame0Lookup::Unavailable;
+        }
+        if status != 200 || result_tag.as_deref() != Some("frame0") {
+            controller.abort();
+            return Frame0Lookup::Unavailable;
+        }
+        let Some(expected_sha) = h
+            .get("X-BZ-Foundation-SHA256")
+            .ok()
+            .flatten()
+            .and_then(|s| digest(&s).ok())
+        else {
+            controller.abort();
+            return Frame0Lookup::Unavailable;
+        };
+        let Ok(bytes) = response.bytes().await else {
+            return Frame0Lookup::Unavailable;
+        };
+        if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+            return Frame0Lookup::Unavailable;
+        }
+        let Ok(actual_sha) = native_hash::sha256(&bytes).await else {
+            return Frame0Lookup::Unavailable;
+        };
+        if actual_sha != expected_sha {
+            return Frame0Lookup::Unavailable;
+        }
+        Frame0Lookup::Found(bytes)
+    }
+
+    /// Exact O(1) pubkey -> 1-based epoch registry ID lookup via `GET /v1/pubkey-id/{epoch}/{pubkey}`
+    /// backed by `registry.mphf` + 32-byte `registry.bin` verification on the resolver.
+    /// Fails soft (`PubkeyIdLookup::Unavailable`) on transport/coverage errors so `/v3/frame0`
+    /// degrades gracefully without breaking pure-R2 behavior.
+    pub(super) async fn lookup_pubkey_id(
+        &self,
+        source: &WorkerSource,
+        epoch: u64,
+        pubkey: &str,
+    ) -> PubkeyIdLookup {
+        if source.archive_prefix != self.prefix || pubkey.is_empty() || pubkey.len() > 64 {
+            return PubkeyIdLookup::Unavailable;
+        }
+        let mut url = self.endpoint.clone();
+        url.set_path(&format!("/v1/pubkey-id/{epoch}/{pubkey}"));
+        let headers = Headers::new();
+        for (name, value) in [
+            ("Authorization", format!("Bearer {}", self.secret)),
+            ("Accept", "application/json".into()),
+            ("Accept-Encoding", "identity".into()),
+            ("Cache-Control", "no-store".into()),
+            ("X-BZ-Foundation-Protocol", PROTOCOL.into()),
+            ("X-BZ-Foundation-Generation", self.generation.clone()),
+            ("X-BZ-Foundation-Source-Prefix", self.prefix.clone()),
+        ] {
+            if headers.set(name, &value).is_err() {
+                return PubkeyIdLookup::Unavailable;
+            }
+        }
+        let mut init = RequestInit::new();
+        init.with_method(Method::Get)
+            .with_headers(headers)
+            .with_redirect(worker::RequestRedirect::Manual);
+        let Ok(request) = Request::new_with_init(url.as_str(), &init) else {
+            return PubkeyIdLookup::Unavailable;
+        };
+        let Ok(controller) = web_sys::AbortController::new() else {
+            return PubkeyIdLookup::Unavailable;
+        };
+        let signal = worker::AbortSignal::from(controller.signal());
+        let started = now_ms();
+        let transport = Fetch::Request(request);
+        let fetch = transport.send_with_signal(&signal);
+        let fetched = future::select(
+            Box::pin(fetch),
+            Box::pin(worker::Delay::from(Duration::from_millis(
+                self.header_timeout_ms.into(),
+            ))),
+        )
+        .await;
+        let mut response = match fetched {
+            future::Either::Left((Ok(resp), _)) => resp,
+            _ => {
+                controller.abort();
+                return PubkeyIdLookup::Unavailable;
+            }
+        };
+        let status = response.status_code();
+        source.record_elapsed(
+            "foundation_pubkey_id",
+            started,
+            0,
+            "mphf_exact",
+            Some(status),
+        );
+        if status != 200 {
+            controller.abort();
+            return PubkeyIdLookup::Unavailable;
+        }
+        let h = response.headers();
+        if h.get("X-BZ-Foundation-Protocol").ok().flatten().as_deref() != Some(PROTOCOL)
+            || h.get("X-BZ-Foundation-Generation").ok().flatten().as_deref()
+                != Some(self.generation.as_str())
+            || h.get("X-BZ-Foundation-Source-Prefix")
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(self.prefix.as_str())
+            || h.get("X-BZ-Foundation-Result").ok().flatten().as_deref() != Some("pubkey_id")
+        {
+            controller.abort();
+            return PubkeyIdLookup::Unavailable;
+        }
+        let Some(expected_sha) = h
+            .get("X-BZ-Foundation-SHA256")
+            .ok()
+            .flatten()
+            .and_then(|s| digest(&s).ok())
+        else {
+            controller.abort();
+            return PubkeyIdLookup::Unavailable;
+        };
+        let Ok(bytes) = response.bytes().await else {
+            return PubkeyIdLookup::Unavailable;
+        };
+        if bytes.len() > MAX_UNAVAILABLE_BYTES {
+            return PubkeyIdLookup::Unavailable;
+        }
+        let Ok(actual_sha) = native_hash::sha256(&bytes).await else {
+            return PubkeyIdLookup::Unavailable;
+        };
+        if actual_sha != expected_sha {
+            return PubkeyIdLookup::Unavailable;
+        }
+        let Ok(body) = serde_json::from_slice::<PubkeyIdBody>(&bytes) else {
+            return PubkeyIdLookup::Unavailable;
+        };
+        if body.version != 1 || body.epoch != epoch || body.coverage != "exact_mphf" {
+            return PubkeyIdLookup::Unavailable;
+        }
+        match body.pubkey_id {
+            Some(id) if id > 0 => PubkeyIdLookup::Found(id),
+            None => PubkeyIdLookup::Absent,
+            Some(_) => PubkeyIdLookup::Unavailable,
+        }
+    }
+
     /// Resolve only IDs collected from the exact hot bytes read by the Worker.
     /// No hot payload or signature bytes are sent to the broker. The complete
     /// request digest binds the reply to its source row, hash and typed ID sets.
@@ -399,6 +988,7 @@ impl Config {
             Outcome::TransportFailure(reason) => Ok(ResolveOutcome::TransportFailure(reason)),
             Outcome::NotCached { .. }
             | Outcome::Complete { .. }
+            | Outcome::V3Resolution { .. }
             | Outcome::Native { .. }
             | Outcome::NativeArchive { .. }
             | Outcome::NativeUnavailable { .. }
@@ -449,6 +1039,7 @@ impl Config {
             Outcome::TransportFailure(reason) => Ok(ResolveOutcome::TransportFailure(reason)),
             Outcome::NotCached { .. }
             | Outcome::Complete { .. }
+            | Outcome::V3Resolution { .. }
             | Outcome::Native { .. }
             | Outcome::NativeArchive { .. }
             | Outcome::NativeUnavailable { .. }
@@ -593,7 +1184,12 @@ impl Config {
                 return Err(error);
             }
         };
-        let diagnostics = if matches!(operation, "resolve_ids" | "resolve_block") {
+        let diagnostics = if matches!(operation, "resolve_ids" | "resolve_block")
+            || matches!(
+                metadata,
+                Metadata::Resolution { .. } | Metadata::V3Resolution { .. }
+            )
+        {
             resolve_diagnostics(|name| response.headers().get(name).ok().flatten())
         } else {
             None
@@ -601,6 +1197,7 @@ impl Config {
         let length = match &metadata {
             Metadata::Complete { length, .. }
             | Metadata::Resolution { length, .. }
+            | Metadata::V3Resolution { length, .. }
             | Metadata::Unavailable { length, .. }
             | Metadata::NotCached { length, .. } => *length,
         };
@@ -631,12 +1228,15 @@ impl Config {
             Ok(value) => value,
             Err(error) => return body_error(&error.to_string()),
         };
-        let (digest, locator) = match &metadata {
+        let (digest, locator, is_v3_packed) = match &metadata {
             Metadata::Resolution {
                 digest, locator, ..
-            } => (*digest, Some(locator)),
+            } => (*digest, Some(locator), false),
+            Metadata::V3Resolution {
+                digest, locator, ..
+            } => (*digest, Some(locator), true),
             Metadata::Unavailable { digest, .. } | Metadata::NotCached { digest, .. } => {
-                (*digest, None)
+                (*digest, None, false)
             }
             Metadata::Complete { .. } => unreachable!(),
         };
@@ -644,6 +1244,37 @@ impl Config {
             return Err("Foundation delivered body differs from its SHA256 or length".into());
         }
         if let Some(locator) = locator {
+            if is_v3_packed {
+                let v3_res =
+                    V3SlotResolutionV1::decode_checked(&bytes, &self.prefix, &self.generation, slot)?;
+                if &v3_res.locator != locator {
+                    return Err("Foundation V3 resolution differs from its locator header".into());
+                }
+                source.record_elapsed(
+                    "foundation_lookup_resolution",
+                    started,
+                    bytes.len() as u64,
+                    "v3_packed_no_signatures",
+                    Some(status),
+                );
+                if let Some(diagnostics) = diagnostics {
+                    source.record_elapsed(
+                        "foundation_resolve_cache",
+                        now_ms(),
+                        diagnostics.pread_bytes,
+                        format!(
+                            "cache={};pread_calls={};resolve_us={}",
+                            diagnostics.cache,
+                            diagnostics.pread_calls,
+                            diagnostics
+                                .resolve_micros
+                                .map_or_else(|| "missing".into(), |n| n.to_string())
+                        ),
+                        Some(status),
+                    );
+                }
+                return Ok(Outcome::V3Resolution { resolution: v3_res });
+            }
             let payload = slot_resolution::payload_for_digest(&bytes)?;
             let payload_digest = native_hash::sha256(payload).await?;
             let checked =
@@ -759,14 +1390,18 @@ impl Config {
             blockzilla_primitives::bounded_wincode_leb128_config::<MAX_LOCATOR_HEADER_BYTES>(),
         )
         .map_err(|_| "invalid Foundation locator payload")?;
-        locator.validate(&self.prefix, &self.generation, slot)?;
+        let inline_signatures = result == "resolution"
+            && content_type == V3_RESOLUTION_CONTENT_TYPE
+            && locator.signatures.length == 0
+            && (locator.signatures.etag.is_empty() || locator.signatures.is_any_etag());
+        locator.validate_with_options(&self.prefix, &self.generation, slot, inline_signatures)?;
         ensure_js_safe_range(
             locator.hot.compressed_offset,
             locator.hot.compressed_len as usize,
         )?;
         let signature_bytes = locator.signature_bytes()?;
-        // A rewards-only block has no signature range to request.
-        if signature_bytes != 0 {
+        // A rewards-only block or inline-signature Definitive V3 block has no separate signature object range.
+        if signature_bytes != 0 && !inline_signatures {
             ensure_js_safe_range(locator.signature_offset()?, signature_bytes)?;
         }
         match result.as_str() {
@@ -786,6 +1421,17 @@ impl Config {
                     );
                 }
                 Ok(Metadata::Complete {
+                    locator,
+                    length,
+                    digest,
+                })
+            }
+            "resolution"
+                if content_type == V3_RESOLUTION_CONTENT_TYPE
+                    && (16..=slot_resolution::MAX_RESOLUTION_BYTES).contains(&length)
+                    && required(&mut get, "X-BZ-Foundation-Signatures")? == "archive" =>
+            {
+                Ok(Metadata::V3Resolution {
                     locator,
                     length,
                     digest,
@@ -852,6 +1498,8 @@ fn resolve_diagnostics(mut get: impl FnMut(&str) -> Option<String>) -> Option<Re
         "HIT" => "HIT",
         "MISS" => "MISS",
         "BYPASS" => "BYPASS",
+        "SLOT_REFS" => "SLOT_REFS",
+        "FRAME0" => "FRAME0",
         _ => return None,
     };
     let count = |value: String, maximum: u64| {
@@ -1020,6 +1668,28 @@ pub(super) async fn read_complete_verified(
     Ok(bytes)
 }
 
+pub(super) enum FetchedIndexPage {
+    V1 {
+        message_schema: u8,
+        metadata_schema: u8,
+        flags: u8,
+        row_count: u64,
+        blocks_bytes: u64,
+        page_start: u32,
+        page_rows: u32,
+        raw_rows: Vec<u8>,
+    },
+    V2DenseV3 {
+        message_schema: u8,
+        metadata_schema: u8,
+        flags: u8,
+        prev_produced_slot: u64,
+        page_start: u64,
+        header: crate::slot_index::SlotIndexHeaderV3,
+        raw_rows: Vec<u8>,
+    },
+}
+
 fn bounded_response(
     response: Response,
     length: usize,
@@ -1039,7 +1709,7 @@ fn bounded_response(
 // Only upstream read wait consumes the budget. Client backpressure does not.
 export function bzFoundationDeadlineBody(body, expected, budgetMs, abortController) {
     if (!body || typeof body.getReader !== 'function' || body.locked
-        || !Number.isSafeInteger(expected) || expected <= 0 || expected > 16 + 65536 + 16 * 1024 * 1024
+        || !Number.isSafeInteger(expected) || expected <= 0 || expected > 16 + 65536 + 48 * 1024 * 1024
         || !Number.isInteger(budgetMs) || budgetMs <= 0 || budgetMs > 10000) {
         throw new TypeError('BZ_FOUNDATION_BODY_CONFIG');
     }
@@ -1606,7 +2276,7 @@ mod tests {
             ("X-BZ-Foundation-Signatures", "archive"),
             ("Content-Length", "0500"),
             ("Content-Length", "1"),
-            ("Content-Length", "16777217"),
+            ("Content-Length", "50331649"),
             ("X-BZ-Foundation-SHA256", "bad"),
             ("Content-Encoding", "gzip"),
             ("Content-Type", "application/json"),

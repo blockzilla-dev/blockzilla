@@ -4,20 +4,28 @@
 //! forms. Use the same whole-message serializer and proof as the native reader
 //! before exposing either form as Solana JSON instruction data.
 #[allow(dead_code)]
-#[path = "../../../../crates/compact-v2/blockzilla-compact-v2-reader/src/signed_message.rs"]
-pub(super) mod signed_message;
+#[path = "../../../../crates/compact-v2/blockzilla-compact-v2-reader/src/signed_message_wire.rs"]
+pub(super) mod signed_message_wire;
+pub(super) use signed_message_wire as signed_message;
+#[cfg(feature = "ed25519")]
+#[allow(dead_code)]
+#[path = "../../../../crates/compact-v2/blockzilla-compact-v2-reader/src/signed_message_ed25519.rs"]
+mod signed_message_ed25519;
 
 use super::*;
 use blockzilla_archive_v2::ArchiveV2HotInstruction;
+#[cfg(feature = "ed25519")]
 use signed_message::{
     MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS, ResolvedAddressTableLookup, SelectedSignedMessage,
     SignedInstructionCandidates, SignedMessageCandidates, SignedMessageError, SignedMessageVersion,
     SignedTransactionConfig, VoteHashResolver, reconstruct_instruction_data_candidates,
-    select_signed_message_candidate_ed25519,
 };
+#[cfg(feature = "ed25519")]
+use signed_message_ed25519::select_signed_message_candidate_ed25519;
 
 /// Resolve a TowerSync message only when its erased wire form needs proof.
-pub(super) async fn resolve_message(
+#[cfg(feature = "ed25519")]
+pub(super) fn resolve_message(
     message: &mut ArchiveV2HotMessagePayload,
     resolver: &mut Resolver<'_>,
     signatures: &[u8],
@@ -53,13 +61,13 @@ pub(super) async fn resolve_message(
         }
         let mut resolved_keys = Vec::with_capacity(static_keys.len());
         for key in static_keys {
-            resolved_keys.push(resolver.resolve_pubkey_bytes(*key).await?);
+            resolved_keys.push(resolver.resolve_pubkey_bytes(*key)?);
         }
-        let recent_hash = resolver.resolve_recent_blockhash_bytes(recent_hash).await?;
+        let recent_hash = resolver.resolve_recent_blockhash_bytes(recent_hash)?;
         let mut resolved_lookups = Vec::with_capacity(lookups.len());
         for lookup in lookups {
             resolved_lookups.push(ResolvedAddressTableLookup {
-                account_key: resolver.resolve_pubkey_bytes(lookup.account_key).await?,
+                account_key: resolver.resolve_pubkey_bytes(lookup.account_key)?,
                 writable_indexes: &lookup.writable_indexes,
                 readonly_indexes: &lookup.readonly_indexes,
             });
@@ -79,7 +87,8 @@ pub(super) async fn resolve_message(
 /// Resolve an ambiguous `VoteTowerSync` message and return its already-verified
 /// serialized wire bytes directly so `block_base64` skips a second pass of key
 /// resolution and message serialization.
-pub(super) async fn resolve_message_wire(
+#[cfg(feature = "ed25519")]
+pub(super) fn resolve_message_wire(
     message: &ArchiveV2HotMessagePayload,
     resolver: &mut Resolver<'_>,
     signatures: &[u8],
@@ -118,13 +127,13 @@ pub(super) async fn resolve_message_wire(
     resolved_keys.clear();
     resolved_keys.reserve(static_keys.len());
     for key in static_keys {
-        resolved_keys.push(resolver.resolve_pubkey_bytes(*key).await?);
+        resolved_keys.push(resolver.resolve_pubkey_bytes(*key)?);
     }
-    let recent_hash = resolver.resolve_recent_blockhash_bytes(recent_hash).await?;
+    let recent_hash = resolver.resolve_recent_blockhash_bytes(recent_hash)?;
     lookup_keys.clear();
     lookup_keys.reserve(lookups.len());
     for lookup in lookups {
-        lookup_keys.push(resolver.resolve_pubkey_bytes(lookup.account_key).await?);
+        lookup_keys.push(resolver.resolve_pubkey_bytes(lookup.account_key)?);
     }
     let resolved_lookups: Vec<ResolvedAddressTableLookup<'_>> = lookups
         .iter()
@@ -147,6 +156,34 @@ pub(super) async fn resolve_message_wire(
     Ok(Some(header.num_required_signatures))
 }
 
+#[cfg(not(feature = "ed25519"))]
+pub(super) fn resolve_message(
+    message: &mut ArchiveV2HotMessagePayload,
+    _resolver: &mut Resolver<'_>,
+    _signatures: &[u8],
+) -> std::result::Result<(), String> {
+    if !instructions(message).iter().any(|ix| ambiguous(&ix.data)) {
+        return Ok(());
+    }
+    Err("ambiguous legacy TowerSync proof requires the ed25519 feature".into())
+}
+
+#[cfg(not(feature = "ed25519"))]
+pub(super) fn resolve_message_wire(
+    message: &ArchiveV2HotMessagePayload,
+    _resolver: &mut Resolver<'_>,
+    _signatures: &[u8],
+    _resolved_keys: &mut Vec<[u8; 32]>,
+    _lookup_keys: &mut Vec<[u8; 32]>,
+    _wire_message: &mut Vec<u8>,
+) -> std::result::Result<Option<u8>, String> {
+    if !instructions(message).iter().any(|ix| ambiguous(&ix.data)) {
+        return Ok(None);
+    }
+    Err("ambiguous legacy TowerSync proof requires the ed25519 feature".into())
+}
+
+#[cfg(feature = "ed25519")]
 fn checked_signatures(required: u8, bytes: &[u8]) -> std::result::Result<Vec<[u8; 64]>, String> {
     let expected = usize::from(required)
         .checked_mul(64)
@@ -167,8 +204,10 @@ fn checked_signatures(required: u8, bytes: &[u8]) -> std::result::Result<Vec<[u8
         .collect()
 }
 
+#[cfg(feature = "ed25519")]
 struct VoteResolver<'r, 's>(&'r Resolver<'s>);
 
+#[cfg(feature = "ed25519")]
 impl VoteHashResolver for VoteResolver<'_, '_> {
     fn resolve_vote_hash(
         &self,
@@ -185,6 +224,7 @@ impl VoteHashResolver for VoteResolver<'_, '_> {
     }
 }
 
+#[cfg(feature = "ed25519")]
 fn select_message(
     message: &ArchiveV2HotMessagePayload,
     static_keys: &[[u8; 32]],
@@ -249,6 +289,7 @@ fn select_message(
     .map_err(|error| format!("prove TowerSync instruction bytes: {error}"))
 }
 
+#[cfg(feature = "ed25519")]
 fn apply_selection(
     message: &mut ArchiveV2HotMessagePayload,
     selected: SelectedSignedMessage,
@@ -285,7 +326,7 @@ fn ambiguous(data: &ArchiveV2HotInstructionData) -> bool {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ed25519"))]
 mod tests {
     use super::*;
     use blockzilla_archive_v2::{ArchiveV2HotLegacyMessage, ArchiveV2VoteLockoutOffset};

@@ -1,0 +1,62 @@
+{
+  "name": "blockzilla-get-block-v3",
+  "main": "build/index.js",
+  "account_id": "35df772c5fff59d1c70af096c12d97ec",
+  "compatibility_date": "2026-11-21",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "keep_vars": true,
+  "routes": [
+    {
+      "pattern": "v3.blockzilla.dev",
+      "custom_domain": true
+    }
+  ],
+  "placement": {
+    "mode": "smart"
+  },
+  "limits": {
+    "cpu_ms": 30000,
+    "subrequests": 10000
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 0.01,
+    "redact_query_string": false,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 0.01,
+      "persist": true,
+      "invocation_logs": false
+    },
+    "traces": {
+      "enabled": true,
+      "persist": true,
+      "head_sampling_rate": 0.01
+    }
+  },
+  "r2_buckets": [
+    {
+      "binding": "BZ_ARCHIVE_BUCKET",
+      "bucket_name": "blockzilla-sample"
+    }
+  ],
+  "vars": {
+    "BZ_ARCHIVE_SOURCE": "r2",
+    "BZ_ARCHIVE_PREFIX": "compact-v3",
+    "BZ_SIGNATURES_PREFIX": "compact-v2",
+    "BZ_ARCHIVE_LAYOUT": "stored",
+    "BZ_ARCHIVE_GENERATION": "v3-sample-v10",
+    "BZ_SLOT_INDEX": "dense",
+    "BZ_GET_BLOCK_PUBLIC": "true",
+    "BZ_FOUNDATION_LOOKUP_URL": "https://v3-resolver.ferno.ag",
+    "BZ_FOUNDATION_LOOKUP_GENERATION": "personal-v3-resolver-20261221-sharded-v4",
+    "BZ_FOUNDATION_LOOKUP_MODE": "all",
+    "BZ_FOUNDATION_BINARY_RESOLVE_MODE": "block",
+    "BZ_FOUNDATION_LOOKUP_TIMEOUT_MS": "10000",
+    "BZ_FOUNDATION_LOOKUP_BODY_TIMEOUT_MS": "5000",
+    "BZ_TX_LIVE_ORIGIN_URL": "https://r2-resolver.ferno.ag",
+    "BZ_TX_INDEX_ORIGIN_URL": "https://tx-origin.blockzilla.dev"
+  }
+}

@@ -1337,3 +1337,417 @@ fn a_nonzero_result_cache_budget_is_rejected() {
     });
     assert!(router(catalog, TOKEN, 1, 1).is_err());
 }
+
+#[tokio::test]
+async fn v3_4frame_resolve_block_skips_frames_2_and_3_and_pubkey_id_endpoint_works() {
+    use blockzilla_archive_v2::{
+        ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD, ArchiveV2HotBlockBlob,
+        ArchiveV2HotBlockHeader, ArchiveV2HotBlockIndexRow, encode_v3_frames_from_hot_block,
+        write_archive_v3_hot_block_index,
+    };
+    use blockzilla_registry::registry::KeyIndex;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("epoch-1");
+    std::fs::create_dir(&dir).unwrap();
+    let block = ArchiveV2HotBlockBlob {
+        consensus_block_id: None,
+        block_markers: Vec::new(),
+        header: ArchiveV2HotBlockHeader {
+            slot: SLOT,
+            parent_slot: SLOT - 1,
+            blockhash_id: 1,
+            previous_blockhash_id: 0,
+            block_time: Some(1_700_000_000),
+            block_height: Some(10),
+            rewards: None,
+        },
+        tx_count: 0,
+        tx_rows: vec![],
+        message_bytes: vec![],
+        metadata_bytes: vec![],
+    };
+    let mut parts = encode_v3_frames_from_hot_block(&block).unwrap();
+    let f1_z = zstd::bulk::compress(&parts.frame1_bytes, 6).unwrap();
+    let f2_z = zstd::bulk::compress(&parts.frame2_bytes, 6).unwrap();
+    let f3_z = zstd::bulk::compress(&parts.frame3_bytes, 6).unwrap();
+    parts.frame0.slot_stored_lens = [f1_z.len() as u32, f2_z.len() as u32, f3_z.len() as u32];
+    let mut f0_raw = Vec::new();
+    parts.frame0.encode_into(&mut f0_raw).unwrap();
+    let f0_z = zstd::bulk::compress(&f0_raw, 6).unwrap();
+    let mut compressed = Vec::new();
+    compressed.extend_from_slice(&f0_z);
+    compressed.extend_from_slice(&f1_z);
+    compressed.extend_from_slice(&f2_z);
+    compressed.extend_from_slice(&f3_z);
+    let total_uncomp =
+        f0_raw.len() + parts.frame1_bytes.len() + parts.frame2_bytes.len() + parts.frame3_bytes.len();
+
+    let rows = [
+        ArchiveV2HotBlockIndexRow {
+            block_id: 0,
+            slot: SLOT - 1,
+            compressed_offset: 0,
+            compressed_len: 4,
+            uncompressed_len: 40,
+            tx_count: 0,
+            first_tx_ordinal: 0,
+            first_signature_ordinal: 0,
+            signature_count: 0,
+        },
+        ArchiveV2HotBlockIndexRow {
+            block_id: 1,
+            slot: SLOT,
+            compressed_offset: 4,
+            compressed_len: compressed.len() as u32,
+            uncompressed_len: total_uncomp as u32,
+            tx_count: 0,
+            first_tx_ordinal: 0,
+            first_signature_ordinal: 0,
+            signature_count: 0,
+        },
+    ];
+    let total_blob = 4u64 + compressed.len() as u64;
+    write_archive_v3_hot_block_index(
+        &dir.join("archive-v2-blocks.index"),
+        total_blob,
+        6,
+        ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD,
+        &rows,
+    )
+    .unwrap();
+    let target_pk = [0x42u8; 32];
+    let other_pk = [0x77u8; 32];
+    let keys = vec![[0x11u8; 32], target_pk];
+    std::fs::write(dir.join("registry.bin"), [keys[0], keys[1]].concat()).unwrap();
+    KeyIndex::build_from_slice_low_memory(&keys)
+        .write(&dir.join("registry.mphf"))
+        .unwrap();
+    std::fs::write(
+        dir.join("blockhash_registry.bin"),
+        [[0x01u8; 32], [0x02u8; 32]].concat(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("vote_hash_registry.bin"), [0u8; 130]).unwrap();
+    let mut objects = Vec::new();
+    for name in [
+        "archive-v2-blocks.index",
+        "registry.bin",
+        "registry.mphf",
+        "blockhash_registry.bin",
+        "vote_hash_registry.bin",
+    ] {
+        let p = dir.join(name);
+        let b = std::fs::read(&p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
+        objects.push(json!({
+            "name": name,
+            "identity": {"length": b.len(), "etag": format!("\"{name}\"")},
+            "relative_path": format!("epoch-1/{name}"),
+            "sha256": hex::encode(Sha256::digest(&b)),
+        }));
+    }
+    objects.push(json!({"name": "archive-v2-blocks.zstd", "identity": {"length": total_blob, "etag": "\"blocks\""}}));
+    objects.push(json!({"name": "signatures.bin", "identity": {"length": 0, "etag": "\"sigs\""}}));
+    let manifest_path = temp.path().join("catalog.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "source_prefix": PREFIX,
+            "generation": GEN,
+            "epochs": [{
+                "epoch": 1,
+                "message_schema": 0,
+                "metadata_schema": 0,
+                "tail_schema": "hash_and_slot40",
+                "objects": objects,
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let catalog = Arc::new(crate::catalog::Catalog::load(temp.path(), &manifest_path).unwrap());
+    let app = router(catalog, TOKEN, 0, 4).unwrap();
+
+    // 1. POST /v1/resolve-block/:slot on 4-frame V3 compressed payload succeeds via Frame-0/1 fast path
+    let resolved = app
+        .clone()
+        .oneshot(raw_request(compressed.clone(), SLOT))
+        .await
+        .unwrap();
+    assert_eq!(resolved.status(), StatusCode::OK);
+    assert_eq!(resolved.headers()["x-bz-foundation-result"], "resolution");
+
+    // 2. GET /v1/pubkey-id/{epoch}/{base58} -> exact hit (id=2)
+    let mut b58_buf = [0u8; 44];
+    let b58_len = five8::encode_32(&target_pk, &mut b58_buf) as usize;
+    let b58 = std::str::from_utf8(&b58_buf[..b58_len]).unwrap();
+    let hit = app
+        .clone()
+        .oneshot(get_request(&format!("/v1/pubkey-id/1/{b58}")))
+        .await
+        .unwrap();
+    assert_eq!(hit.status(), StatusCode::OK);
+    assert_eq!(hit.headers()["x-bz-foundation-result"], "pubkey_id");
+    let hit_json: serde_json::Value = serde_json::from_slice(&bytes(hit).await).unwrap();
+    assert_eq!(hit_json["pubkeyId"], 2);
+    assert_eq!(hit_json["coverage"], "exact_mphf");
+
+    // 3. GET /v1/pubkey-id/{epoch}/{hex} -> exact miss (null)
+    let miss = app
+        .clone()
+        .oneshot(get_request(&format!(
+            "/v1/pubkey-id/1/{}",
+            hex::encode(other_pk)
+        )))
+        .await
+        .unwrap();
+    assert_eq!(miss.status(), StatusCode::OK);
+    let miss_json: serde_json::Value = serde_json::from_slice(&bytes(miss).await).unwrap();
+    assert!(miss_json["pubkeyId"].is_null());
+
+    // 4. Uncovered epoch returns 404
+    let uncov = app
+        .clone()
+        .oneshot(get_request(&format!("/v1/pubkey-id/9/{b58}")))
+        .await
+        .unwrap();
+    assert_eq!(uncov.status(), StatusCode::NOT_FOUND);
+
+    // 5. Unauthorized request returns 401
+    let mut unauth = get_request(&format!("/v1/pubkey-id/1/{b58}"));
+    unauth.headers_mut().remove(header::AUTHORIZATION);
+    assert_eq!(
+        app.clone().oneshot(unauth).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 6. Add BZSR01 slot-refs sidecar and verify single-RTT GET /v1/block/:slot returns
+    //    200 OK SlotResolutionV1 with X-BZ-Foundation-Cache: SLOT_REFS and 0 preads!
+    use crate::slot_refs::{
+        SLOT_REFS_DATA, SLOT_REFS_INDEX, SlotRefsIndexRow, encode_frame, encode_index_header,
+        encode_index_row,
+    };
+    let refs_prev = SlotReferences {
+        slot: SLOT - 1,
+        parent_slot: SLOT - 2,
+        blockhash_id: 0,
+        previous_blockhash_id: 0,
+        signature_counts: vec![],
+        pubkeys: vec![],
+        blockhashes: vec![0],
+        votes: vec![],
+    };
+    let refs_cur = SlotReferences {
+        slot: SLOT,
+        parent_slot: SLOT - 1,
+        blockhash_id: 1,
+        previous_blockhash_id: 0,
+        signature_counts: vec![],
+        pubkeys: vec![1, 2],
+        blockhashes: vec![0, 1],
+        votes: vec![],
+    };
+    let mut sr_data = Vec::new();
+    let mut sr_rows = Vec::new();
+    let mut fbuf = Vec::new();
+    for r in [&refs_prev, &refs_cur] {
+        encode_frame(r, &mut fbuf).unwrap();
+        let comp = zstd::bulk::compress(&fbuf, 3).unwrap();
+        sr_rows.push(SlotRefsIndexRow {
+            offset: sr_data.len() as u64,
+            compressed_len: comp.len() as u32,
+            uncompressed_len: fbuf.len() as u32,
+        });
+        sr_data.extend_from_slice(&comp);
+    }
+    let mut sr_idx = encode_index_header(2, sr_data.len() as u64).to_vec();
+    for row in &sr_rows {
+        sr_idx.extend_from_slice(&encode_index_row(*row));
+    }
+    std::fs::write(dir.join(SLOT_REFS_DATA), &sr_data).unwrap();
+    std::fs::write(dir.join(SLOT_REFS_INDEX), &sr_idx).unwrap();
+
+    let direct_cat = Arc::new(crate::catalog::Catalog::load(temp.path(), &manifest_path).unwrap());
+    let direct_app = router(direct_cat, TOKEN, 0, 4).unwrap();
+
+    let mut direct_req = get_request(&format!("/v1/block/{SLOT}"));
+    direct_req.headers_mut().insert(
+        header::ACCEPT,
+        format!("{RESPONSE_TYPE}, application/json").parse().unwrap(),
+    );
+    let direct_resp = direct_app.clone().oneshot(direct_req).await.unwrap();
+    assert_eq!(direct_resp.status(), StatusCode::OK);
+    assert_eq!(direct_resp.headers()["x-bz-foundation-result"], "resolution");
+    assert_eq!(direct_resp.headers()["x-bz-foundation-cache"], "SLOT_REFS");
+    assert_eq!(direct_resp.headers()["x-bz-foundation-pread-calls"], "0");
+    assert_eq!(direct_resp.headers()[header::CONTENT_TYPE], RESPONSE_TYPE);
+    let direct_bytes = bytes(direct_resp).await;
+    let checked = slot_resolution::decode_checked(&direct_bytes).unwrap();
+    assert_eq!(checked.locator_ref().hot.slot, SLOT);
+    assert_eq!(checked.locator_ref().blockhash, [0x02u8; 32]);
+    assert_eq!(checked.locator_ref().previous_blockhash, [0x01u8; 32]);
+
+    // ?pending=1 forces standard 404 not_cached pending locator even when slot-refs exists
+    let mut pending_req = get_request(&format!("/v1/block/{SLOT}?pending=1"));
+    pending_req.headers_mut().insert(
+        header::ACCEPT,
+        format!("{RESPONSE_TYPE}, application/json").parse().unwrap(),
+    );
+    let pending_resp = direct_app.clone().oneshot(pending_req).await.unwrap();
+    assert_eq!(pending_resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        pending_resp.headers()["x-bz-foundation-result"],
+        "not_cached"
+    );
+
+    // Skipped slot in a slot-refs epoch returns 404 not_cached with source: null
+    let mut skip_req = get_request(&format!("/v1/block/{}", SLOT + 1));
+    skip_req.headers_mut().insert(
+        header::ACCEPT,
+        format!("{RESPONSE_TYPE}, application/json").parse().unwrap(),
+    );
+    let skip_resp = direct_app.oneshot(skip_req).await.unwrap();
+    assert_eq!(skip_resp.status(), StatusCode::NOT_FOUND);
+    let skip_json: serde_json::Value = serde_json::from_slice(&bytes(skip_resp).await).unwrap();
+    assert!(skip_json["source"].is_null());
+
+    // 7. Replace slot-refs with BZF001 frame0.{index,zstd} (exact compressed Frame 0 copy!)
+    //    and verify BOTH BZV3RES1, legacy SlotResolutionV1 (cache=FRAME0), and zero-R2 /v1/frame0!
+    use blockzilla_archive_v2::{
+        FRAME0_SIDECAR_DATA, FRAME0_SIDECAR_INDEX, Frame0IndexRow, encode_frame0_index_header,
+        encode_frame0_index_row,
+    };
+    use blockzilla_get_block::v3_resolution::{V3_RESOLUTION_CONTENT_TYPE, V3SlotResolutionV1};
+    std::fs::remove_file(dir.join(SLOT_REFS_DATA)).unwrap();
+    std::fs::remove_file(dir.join(SLOT_REFS_INDEX)).unwrap();
+    let f0_rows = [
+        Frame0IndexRow {
+            offset: 0,
+            compressed_len: 0,
+            uncompressed_len: 0,
+        },
+        Frame0IndexRow {
+            offset: 0,
+            compressed_len: f0_z.len() as u32,
+            uncompressed_len: f0_raw.len() as u32,
+        },
+    ];
+    let mut f0_idx = encode_frame0_index_header(2, f0_z.len() as u64).to_vec();
+    for r in &f0_rows {
+        f0_idx.extend_from_slice(&encode_frame0_index_row(*r));
+    }
+    std::fs::write(dir.join(FRAME0_SIDECAR_DATA), &f0_z).unwrap();
+    std::fs::write(dir.join(FRAME0_SIDECAR_INDEX), &f0_idx).unwrap();
+
+    let f0_cat = Arc::new(crate::catalog::Catalog::load(temp.path(), &manifest_path).unwrap());
+    let f0_app = router(f0_cat, TOKEN, 0, 4).unwrap();
+
+    // 7a. Content-negotiated BZV3RES1 packed resolution
+    let mut v3_req = get_request(&format!("/v1/block/{SLOT}"));
+    v3_req.headers_mut().insert(
+        header::ACCEPT,
+        format!("{V3_RESOLUTION_CONTENT_TYPE}, {RESPONSE_TYPE}, application/json")
+            .parse()
+            .unwrap(),
+    );
+    let v3_resp = f0_app.clone().oneshot(v3_req).await.unwrap();
+    assert_eq!(v3_resp.status(), StatusCode::OK);
+    assert_eq!(v3_resp.headers()["x-bz-foundation-result"], "resolution");
+    assert_eq!(v3_resp.headers()["x-bz-foundation-cache"], "FRAME0");
+    assert_eq!(v3_resp.headers()["x-bz-foundation-pread-calls"], "0");
+    assert_eq!(
+        v3_resp.headers()[header::CONTENT_TYPE],
+        V3_RESOLUTION_CONTENT_TYPE
+    );
+    let v3_bytes = bytes(v3_resp).await;
+    let v3_res = V3SlotResolutionV1::decode_checked(&v3_bytes, PREFIX, GEN, SLOT).unwrap();
+    assert_eq!(v3_res.frame0_compressed_len, f0_z.len() as u32);
+    assert_eq!(v3_res.slot_stored_lens, parts.frame0.slot_stored_lens);
+    v3_res
+        .verify_against_frame0(&parts.frame0, &parts.frame0.signature_counts)
+        .unwrap();
+
+    // 7b. Legacy SlotResolutionV1 also resolves directly from frame0.zstd (cache=FRAME0)
+    let mut leg_req = get_request(&format!("/v1/block/{SLOT}"));
+    leg_req.headers_mut().insert(
+        header::ACCEPT,
+        format!("{RESPONSE_TYPE}, application/json").parse().unwrap(),
+    );
+    let leg_resp = f0_app.clone().oneshot(leg_req).await.unwrap();
+    assert_eq!(leg_resp.status(), StatusCode::OK);
+    assert_eq!(leg_resp.headers()["x-bz-foundation-cache"], "FRAME0");
+    assert_eq!(leg_resp.headers()[header::CONTENT_TYPE], RESPONSE_TYPE);
+
+    // 7c. Zero-R2 GET /v1/frame0/{slot}?pubkey=<b58>&signatures=1
+    let f0_resp = f0_app
+        .clone()
+        .oneshot(get_request(&format!(
+            "/v1/frame0/{SLOT}?pubkey={b58}&signatures=1"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(f0_resp.status(), StatusCode::OK);
+    assert_eq!(f0_resp.headers()["x-bz-foundation-result"], "frame0");
+    assert_eq!(f0_resp.headers()["x-bz-foundation-cache"], "FRAME0");
+    let f0_json: serde_json::Value = serde_json::from_slice(&bytes(f0_resp).await).unwrap();
+    assert_eq!(f0_json["result"]["slot"], SLOT);
+    assert_eq!(f0_json["result"]["source"], "bz2_frame0_mmap");
+    assert_eq!(f0_json["result"]["filterCoverage"], "exact_mphf");
+    assert_eq!(f0_json["result"]["matchedPubkeyId"], 2);
+    assert_eq!(f0_json["result"]["containsPubkey"], false);
+    assert!(f0_json["result"]["blockhash"].is_string());
+    assert!(f0_json["result"]["previousBlockhash"].is_string());
+    assert!(f0_json["result"]["signatureCountsRle"].is_array());
+
+    // 7d. Zero-syscall binary POST /v1/resolve-ids (pubkeys + positive & negative blockhashes)
+    let mut bzid = Vec::new();
+    bzid.extend_from_slice(b"BZID\x01\x00\x00\x00");
+    bzid.extend_from_slice(&1u32.to_le_bytes()); // epoch 1
+    bzid.extend_from_slice(&2u16.to_le_bytes()); // 2 pubkeys
+    bzid.extend_from_slice(&2u16.to_le_bytes()); // 2 blockhashes (0 and -1)
+    bzid.extend_from_slice(&0u16.to_le_bytes()); // 0 votes
+    bzid.extend_from_slice(&0u16.to_le_bytes()); // pad
+    bzid.extend_from_slice(&1u32.to_le_bytes()); // pubkey id 1
+    bzid.extend_from_slice(&2u32.to_le_bytes()); // pubkey id 2
+    bzid.extend_from_slice(&0i32.to_le_bytes()); // blockhash id 0
+    bzid.extend_from_slice(&1i32.to_le_bytes()); // blockhash id 1
+    let ids_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/resolve-ids")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header("x-bz-foundation-protocol", "1")
+        .header("x-bz-foundation-generation", GEN)
+        .header("x-bz-foundation-source-prefix", PREFIX)
+        .body(Body::from(bzid))
+        .unwrap();
+    let ids_resp = f0_app.clone().oneshot(ids_req).await.unwrap();
+    assert_eq!(ids_resp.status(), StatusCode::OK);
+    let ids_body = bytes(ids_resp).await;
+    assert_eq!(ids_body.len(), 8 + 2 * 32 + 2 * 32);
+    assert_eq!(&ids_body[0..8], b"BZIR\x01\x00\x00\x00");
+    assert_eq!(&ids_body[8..8 + 32], &keys[0]);
+    assert_eq!(&ids_body[8 + 32..8 + 64], &keys[1]);
+    // Uncovered epoch returns 404 so Worker falls back to R2
+    let mut bzid_miss = Vec::new();
+    bzid_miss.extend_from_slice(b"BZID\x01\x00\x00\x00");
+    bzid_miss.extend_from_slice(&9u32.to_le_bytes()); // epoch 9 (uncovered)
+    bzid_miss.extend_from_slice(&0u16.to_le_bytes());
+    bzid_miss.extend_from_slice(&0u16.to_le_bytes());
+    bzid_miss.extend_from_slice(&0u16.to_le_bytes());
+    bzid_miss.extend_from_slice(&0u16.to_le_bytes());
+    let miss_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/resolve-ids")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header("x-bz-foundation-protocol", "1")
+        .header("x-bz-foundation-generation", GEN)
+        .header("x-bz-foundation-source-prefix", PREFIX)
+        .body(Body::from(bzid_miss))
+        .unwrap();
+    assert_eq!(f0_app.oneshot(miss_req).await.unwrap().status(), StatusCode::NOT_FOUND);
+}

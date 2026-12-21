@@ -70,9 +70,11 @@ pub(super) fn decode(
         row,
         decoded_len,
         block,
+        v3_frames: None,
         access: Some(FetchedAccess::Full(access)),
         message_schema: MessageSchema::Current,
         metadata_schema: MetadataSchema::Current,
+        tower_sync_canonical: false,
     })
 }
 
@@ -228,16 +230,14 @@ fn hot_bytes(
         }
         return Ok(wire.slice_ref(bytes));
     }
-    let mut decoder = StreamingDecoder::new_with_max_window_size(bytes, MAX_HOT_BYTES as u64)
-        .map_err(|error| format!("native zstd header is invalid: {error}"))?;
-    let mut decoded = Vec::with_capacity((row.uncompressed_len as usize).min(1024 * 1024));
-    std::io::Read::by_ref(&mut decoder)
-        .take(u64::from(row.uncompressed_len) + 1)
-        .read_to_end(&mut decoded)
-        .map_err(|error| format!("native zstd decode failed: {error}"))?;
-    if decoded.len() != row.uncompressed_len as usize || !decoder.into_inner().is_empty() {
-        return Err("native zstd length or trailing bytes differ from its index".into());
-    }
+    let decoded = decode_zstd_frame_reusable(
+        bytes,
+        MAX_HOT_BYTES,
+        MAX_HOT_BYTES,
+        Some(row.uncompressed_len as usize),
+        true,
+    )
+    .map_err(|error| format!("native zstd decode failed: {error}"))?;
     Ok(Bytes::from(decoded))
 }
 
@@ -400,7 +400,9 @@ fn access(
         previous_blockhash: bank.parent_blockhash,
         signature_counts: block.tx_rows.iter().map(|tx| tx.signature_count).collect(),
         signatures: payload.wire.slice_ref(signatures),
+        signatures_base_ordinal: 0,
         pubkeys,
+        v3_packed_pubkeys: Vec::new(),
         // Native produced-only registries use ID0 for this block and ID-1
         // for the one predecessor carried by the independent tail.
         blockhashes: vec![
@@ -432,6 +434,7 @@ mod tests {
     fn source() -> WorkerSource {
         WorkerSource {
             archive_prefix: String::new(),
+            signatures_prefix: String::new(),
             backend: ArchiveBackend::S3(S3Source::default()),
             profile: None,
             backend_read: BackendReadTracker::default(),
@@ -448,6 +451,7 @@ mod tests {
             slot_bundle: None,
             foundation_lookup: None,
             foundation_prepared: Rc::new(RefCell::new(None)),
+            prefetched_r2_block: Rc::new(RefCell::new(None)),
             index_mirror: None,
         }
     }

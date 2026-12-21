@@ -177,6 +177,7 @@ impl CompactV2MetadataProjector {
             bytes,
             limits,
             None,
+            None,
             LamportBalancePolicy::ResolvedMessageAccounts,
         )
     }
@@ -199,7 +200,29 @@ impl CompactV2MetadataProjector {
         bytes: &'de [u8],
         limits: CompactV2MetadataProjectionLimits,
     ) -> CompactV2MetadataProjectionResult<ProjectedCompactV2Metadata<'de>> {
-        self.project_impl(bytes, limits, None, LamportBalancePolicy::OpaqueHistorical)
+        self.project_impl(bytes, limits, None, None, LamportBalancePolicy::OpaqueHistorical)
+    }
+
+    /// Project execution status, CPI instructions, loaded addresses, and recorded
+    /// pre/post token balances in a single wire pass, reusing caller-owned
+    /// token-balance storage.
+    ///
+    /// Uses [`LamportBalancePolicy::OpaqueHistorical`] for lamport balances (same
+    /// as [`Self::project_for_activity`]) while validating and retaining every
+    /// pre- and post-token balance row.
+    pub fn project_for_activity_and_token_balances_reusing<'de>(
+        self,
+        bytes: &'de [u8],
+        limits: CompactV2MetadataProjectionLimits,
+        token_balances: &mut ProjectedCompactV2TokenBalances,
+    ) -> CompactV2MetadataProjectionResult<ProjectedCompactV2Metadata<'de>> {
+        self.project_impl(
+            bytes,
+            limits,
+            None,
+            Some(token_balances),
+            LamportBalancePolicy::OpaqueHistorical,
+        )
     }
 
     /// Test loaded keys and, when requested, token owners as compact
@@ -276,6 +299,7 @@ impl CompactV2MetadataProjector {
             bytes,
             limits,
             Some(&mut inner),
+            None,
             LamportBalancePolicy::ResolvedMessageAccounts,
         )?;
         Ok(MetadataCounts {
@@ -289,6 +313,7 @@ impl CompactV2MetadataProjector {
         bytes: &'de [u8],
         limits: CompactV2MetadataProjectionLimits,
         counts: Option<&mut Option<(u64, u64)>>,
+        token_balances: Option<&mut ProjectedCompactV2TokenBalances>,
         balance_policy: LamportBalancePolicy,
     ) -> CompactV2MetadataProjectionResult<ProjectedCompactV2Metadata<'de>> {
         let count_only = counts.is_some();
@@ -302,16 +327,33 @@ impl CompactV2MetadataProjector {
             read_inner_instruction_groups(&mut cursor, limits)?
         };
         skip_logs(&mut cursor, self.registry_entries)?;
-        skip_token_balances(
-            &mut cursor,
-            limits.total_message_accounts,
-            self.registry_entries,
-        )?;
-        skip_token_balances(
-            &mut cursor,
-            limits.total_message_accounts,
-            self.registry_entries,
-        )?;
+        if let Some(output) = token_balances {
+            output.pre.clear();
+            output.post.clear();
+            read_token_balances_into(
+                &mut cursor,
+                limits.total_message_accounts,
+                self.registry_entries,
+                &mut output.pre,
+            )?;
+            read_token_balances_into(
+                &mut cursor,
+                limits.total_message_accounts,
+                self.registry_entries,
+                &mut output.post,
+            )?;
+        } else {
+            skip_token_balances(
+                &mut cursor,
+                limits.total_message_accounts,
+                self.registry_entries,
+            )?;
+            skip_token_balances(
+                &mut cursor,
+                limits.total_message_accounts,
+                self.registry_entries,
+            )?;
+        }
         skip_rewards(&mut cursor, self.registry_entries)?;
 
         let loaded_writable_addresses = if count_only {
@@ -3861,5 +3903,49 @@ mod tests {
         assert!(skip_leb128_u64_n(&mut overflow, 1).is_err());
         let mut trunc = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80].as_slice();
         assert!(skip_leb128_u64_n(&mut trunc, 1).is_err());
+    }
+
+    #[test]
+    fn single_pass_activity_and_token_balances_matches_two_pass() {
+        let value = full_metadata(
+            None,
+            Some(vec![CompactInnerInstructions {
+                index: 0,
+                instructions: vec![CompactInnerInstruction {
+                    program_id_index: 1,
+                    accounts: vec![0, 2],
+                    data: vec![42],
+                    stack_height: Some(2),
+                }],
+            }]),
+        );
+        let bytes = current_bytes(&value);
+        let p = projector(CompactV2MetadataSchema::CurrentTypedError);
+        let expected_meta = p.project_for_activity(&bytes, LIMITS).unwrap();
+        let expected_tokens = p.project_token_balances(&bytes, LIMITS).unwrap();
+
+        let mut actual_tokens = ProjectedCompactV2TokenBalances {
+            pre: vec![CompactTokenBalance {
+                account_index: 3,
+                mint: None,
+                owner: None,
+                program_id: None,
+                amount: 999,
+                decimals: 1,
+            }],
+            post: vec![],
+        };
+        let actual_meta = p
+            .project_for_activity_and_token_balances_reusing(&bytes, LIMITS, &mut actual_tokens)
+            .unwrap();
+        assert_eq!(actual_meta, expected_meta);
+        assert_eq!(
+            format!("{:?}", actual_tokens.pre),
+            format!("{:?}", expected_tokens.pre)
+        );
+        assert_eq!(
+            format!("{:?}", actual_tokens.post),
+            format!("{:?}", expected_tokens.post)
+        );
     }
 }

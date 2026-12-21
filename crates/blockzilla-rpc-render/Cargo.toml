@@ -1,0 +1,25 @@
+[package]
+name = "blockzilla-rpc-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Shared zero-allocation WASM/native Solana RPC JSON, Base64, and Wincode renderer for Compact V2/V3"
+
+[dependencies]
+base64 = "0.23.1"
+blockzilla-archive-v2 = { path = "../compact-v2/blockzilla-archive-v2", default-features = false, features = ["known-program-logs"] }
+blockzilla-compact = { path = "../compact-v2/blockzilla-compact", default-features = false, features = ["known-program-logs"] }
+blockzilla-primitives = { path = "../blockzilla-primitives", default-features = false }
+blockzilla-program-logs = { path = "../parser/blockzilla-program-logs", default-features = false, features = ["known-program-logs"] }
+five8 = "1.0.0"
+itoa = "1.0.19"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["raw_value"] }
+tx-locator-wire = { path = "../tx-locator-wire" }
+wincode = "=0.6.1"
+
+[lints]
+workspace = true

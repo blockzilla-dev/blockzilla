@@ -37,6 +37,7 @@ pub const ARCHIVE_V2_BLOCKHASH_INDEX_V3_ROW_LEN: usize = 8 + 32 + 8;
 
 pub const ARCHIVE_V2_HOT_INDEX_MAGIC: &[u8; 8] = b"BZV2HIX1";
 pub const ARCHIVE_V2_HOT_INDEX_VERSION: u16 = 1;
+pub const ARCHIVE_V3_HOT_INDEX_VERSION: u16 = 2;
 pub const ARCHIVE_V2_HOT_INDEX_FLAG_DICTIONARY: u32 = 1 << 0;
 /// Index rows point at raw serialized block payloads, not independent zstd frames.
 ///
@@ -46,6 +47,8 @@ pub const ARCHIVE_V2_HOT_INDEX_FLAG_DICTIONARY: u32 = 1 << 0;
 pub const ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS: u32 = 1 << 1;
 const ARCHIVE_V2_HOT_INDEX_KNOWN_FLAGS: u32 =
     ARCHIVE_V2_HOT_INDEX_FLAG_DICTIONARY | ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS;
+pub const ARCHIVE_V3_HOT_INDEX_KNOWN_FLAGS: u32 =
+    crate::ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD;
 pub const ARCHIVE_V2_HOT_INDEX_HEADER_LEN: usize = 8 + 2 + 2 + 8 + 8 + 4 + 4;
 pub const ARCHIVE_V2_HOT_INDEX_ROW_LEN: usize = 4 + 8 + 8 + 4 + 4 + 4 + 8 + 8 + 4;
 
@@ -64,7 +67,7 @@ pub struct ArchiveV2HotBlockIndex {
     pub rows: Vec<ArchiveV2HotBlockIndexRow>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArchiveV2HotBlockIndexRow {
     pub block_id: u32,
     pub slot: u64,
@@ -158,6 +161,49 @@ pub fn write_archive_v2_hot_block_index(
     flags: u32,
     rows: &[ArchiveV2HotBlockIndexRow],
 ) -> Result<()> {
+    write_hot_block_index_with_version(
+        path,
+        ARCHIVE_V2_HOT_INDEX_VERSION,
+        blob_file_bytes,
+        level,
+        flags,
+        rows,
+    )
+}
+
+pub fn write_archive_v3_hot_block_index(
+    path: &Path,
+    blob_file_bytes: u64,
+    level: i32,
+    flags: u32,
+    rows: &[ArchiveV2HotBlockIndexRow],
+) -> Result<()> {
+    anyhow::ensure!(
+        super::is_valid_archive_v3_zstd_level(level),
+        "Canonical V3 hot-block index requires zstd level 3, 6, or -1, got {level}"
+    );
+    anyhow::ensure!(
+        flags & !ARCHIVE_V3_HOT_INDEX_KNOWN_FLAGS == 0,
+        "Canonical V3 hot-block index has unsupported flags {flags:#x}"
+    );
+    write_hot_block_index_with_version(
+        path,
+        ARCHIVE_V3_HOT_INDEX_VERSION,
+        blob_file_bytes,
+        level,
+        flags,
+        rows,
+    )
+}
+
+fn write_hot_block_index_with_version(
+    path: &Path,
+    version: u16,
+    blob_file_bytes: u64,
+    level: i32,
+    flags: u32,
+    rows: &[ArchiveV2HotBlockIndexRow],
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create output dir {}", parent.display()))?;
@@ -171,7 +217,7 @@ pub fn write_archive_v2_hot_block_index(
     let file = File::create(&tmp_path).with_context(|| format!("create {}", tmp_path.display()))?;
     let mut writer = BufWriter::with_capacity(8 << 20, file);
     writer.write_all(ARCHIVE_V2_HOT_INDEX_MAGIC)?;
-    writer.write_all(&ARCHIVE_V2_HOT_INDEX_VERSION.to_le_bytes())?;
+    writer.write_all(&version.to_le_bytes())?;
     writer.write_all(&0u16.to_le_bytes())?;
     writer.write_all(&(rows.len() as u64).to_le_bytes())?;
     writer.write_all(&blob_file_bytes.to_le_bytes())?;
@@ -397,11 +443,18 @@ pub fn write_archive_v2_get_block_index(
 }
 
 pub fn read_archive_v2_hot_block_index(path: &Path) -> Result<ArchiveV2HotBlockIndex> {
+    read_archive_hot_block_index_with_version(path).map(|(_, idx)| idx)
+}
+
+pub fn read_archive_hot_block_index_with_version(
+    path: &Path,
+) -> Result<(u16, ArchiveV2HotBlockIndex)> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    read_archive_v2_hot_block_index_file(file, path)
+    read_archive_hot_block_index_file_with_version(file, path)
 }
 
 struct HotIndexHeader {
+    version: u16,
     row_count: usize,
     blob_file_bytes: u64,
     level: i32,
@@ -415,8 +468,8 @@ fn parse_hot_index_header(header: &[u8; ARCHIVE_V2_HOT_INDEX_HEADER_LEN], actual
     );
     let version = u16::from_le_bytes(header[8..10].try_into().unwrap());
     anyhow::ensure!(
-        version == ARCHIVE_V2_HOT_INDEX_VERSION,
-        "{label} has unsupported Archive V2 hot-block index version {version}"
+        version == ARCHIVE_V2_HOT_INDEX_VERSION || version == ARCHIVE_V3_HOT_INDEX_VERSION,
+        "{label} has unsupported hot-block index version {version}"
     );
     anyhow::ensure!(
         header[10..12] == [0, 0],
@@ -426,11 +479,22 @@ fn parse_hot_index_header(header: &[u8; ARCHIVE_V2_HOT_INDEX_HEADER_LEN], actual
     let blob_file_bytes = u64::from_le_bytes(header[20..28].try_into().unwrap());
     let level = i32::from_le_bytes(header[28..32].try_into().unwrap());
     let flags = u32::from_le_bytes(header[32..36].try_into().unwrap());
-    anyhow::ensure!(
-        flags & !ARCHIVE_V2_HOT_INDEX_KNOWN_FLAGS == 0,
-        "{label} has unknown Archive V2 hot-block index flags {:#x}",
-        flags & !ARCHIVE_V2_HOT_INDEX_KNOWN_FLAGS
-    );
+    if version == ARCHIVE_V3_HOT_INDEX_VERSION {
+        anyhow::ensure!(
+            super::is_valid_archive_v3_zstd_level(level),
+            "{label} Canonical V3 hot-block index requires level 3, 6, or -1, got {level}"
+        );
+        anyhow::ensure!(
+            flags & !ARCHIVE_V3_HOT_INDEX_KNOWN_FLAGS == 0,
+            "{label} Canonical V3 hot-block index has unsupported flags {flags:#x}"
+        );
+    } else {
+        anyhow::ensure!(
+            flags & !ARCHIVE_V2_HOT_INDEX_KNOWN_FLAGS == 0,
+            "{label} has unknown Archive V2 hot-block index flags {:#x}",
+            flags & !ARCHIVE_V2_HOT_INDEX_KNOWN_FLAGS
+        );
+    }
     let row_count_usize = usize::try_from(row_count).context("index row count exceeds usize")?;
     let rows_len = row_count
         .checked_mul(ARCHIVE_V2_HOT_INDEX_ROW_LEN as u64)
@@ -443,6 +507,7 @@ fn parse_hot_index_header(header: &[u8; ARCHIVE_V2_HOT_INDEX_HEADER_LEN], actual
         "{label} has size {actual_len}, expected {expected_len} for {row_count} rows"
     );
     Ok(HotIndexHeader {
+        version,
         row_count: row_count_usize,
         blob_file_bytes,
         level,
@@ -464,8 +529,15 @@ fn parse_hot_index_row(row_buf: &[u8; ARCHIVE_V2_HOT_INDEX_ROW_LEN]) -> ArchiveV
     }
 }
 
-/// Parse an Archive V2 `BZV2HIX1` hot-block index directly from an in-memory byte slice.
+/// Parse an Archive V2/V3 `BZV2HIX1` hot-block index directly from an in-memory byte slice.
 pub fn parse_archive_v2_hot_block_index_bytes(bytes: &[u8]) -> Result<ArchiveV2HotBlockIndex> {
+    parse_archive_hot_block_index_bytes_with_version(bytes).map(|(_, idx)| idx)
+}
+
+/// Parse an Archive V2/V3 `BZV2HIX1` hot-block index and return its version header alongside rows.
+pub fn parse_archive_hot_block_index_bytes_with_version(
+    bytes: &[u8],
+) -> Result<(u16, ArchiveV2HotBlockIndex)> {
     anyhow::ensure!(
         bytes.len() >= ARCHIVE_V2_HOT_INDEX_HEADER_LEN,
         "truncated Archive V2 hot-block index header ({} bytes)",
@@ -481,12 +553,15 @@ pub fn parse_archive_v2_hot_block_index_bytes(bytes: &[u8]) -> Result<ArchiveV2H
         let row_buf: &[u8; ARCHIVE_V2_HOT_INDEX_ROW_LEN] = chunk.try_into().unwrap();
         rows.push(parse_hot_index_row(row_buf));
     }
-    Ok(ArchiveV2HotBlockIndex {
-        blob_file_bytes: header.blob_file_bytes,
-        level: header.level,
-        flags: header.flags,
-        rows,
-    })
+    Ok((
+        header.version,
+        ArchiveV2HotBlockIndex {
+            blob_file_bytes: header.blob_file_bytes,
+            level: header.level,
+            flags: header.flags,
+            rows,
+        },
+    ))
 }
 
 /// Read the hot-block index through an already pinned descriptor.
@@ -494,6 +569,14 @@ pub fn read_archive_v2_hot_block_index_file(
     file: File,
     label: &Path,
 ) -> Result<ArchiveV2HotBlockIndex> {
+    read_archive_hot_block_index_file_with_version(file, label).map(|(_, idx)| idx)
+}
+
+/// Read the hot-block index through an already pinned descriptor and return its header version.
+pub fn read_archive_hot_block_index_file_with_version(
+    file: File,
+    label: &Path,
+) -> Result<(u16, ArchiveV2HotBlockIndex)> {
     let actual_len = file
         .metadata()
         .with_context(|| format!("stat {}", label.display()))?
@@ -516,12 +599,15 @@ pub fn read_archive_v2_hot_block_index_file(
             .with_context(|| format!("read row from {}", label.display()))?;
         rows.push(parse_hot_index_row(&row_buf));
     }
-    Ok(ArchiveV2HotBlockIndex {
-        blob_file_bytes: header.blob_file_bytes,
-        level: header.level,
-        flags: header.flags,
-        rows,
-    })
+    Ok((
+        header.version,
+        ArchiveV2HotBlockIndex {
+            blob_file_bytes: header.blob_file_bytes,
+            level: header.level,
+            flags: header.flags,
+            rows,
+        },
+    ))
 }
 
 pub fn read_archive_v2_block_access_index(path: &Path) -> Result<ArchiveV2BlockAccessIndex> {

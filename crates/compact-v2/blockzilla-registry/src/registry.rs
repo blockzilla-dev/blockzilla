@@ -8,6 +8,16 @@ use blockzilla_primitives::{
 use memmap2::MmapOptions;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 use ph::fmph;
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+use rayon::prelude::*;
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "native-registry",
+    target_has_atomic = "64"
+))]
+use std::sync::atomic::AtomicU64;
 #[cfg(any(target_arch = "wasm32", not(feature = "native-registry")))]
 use std::collections::HashMap;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
@@ -22,8 +32,11 @@ use std::{
     path::Path,
 };
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 const KEY_INDEX_MAGIC: &[u8; 8] = b"BZKIDX1!";
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 const KEY_INDEX_VERSION: u16 = 2;
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 const KEY_INDEX_HEADER_LEN: usize = 8 + 2 + 2 + 8;
 const REGISTRY_IO_BUFFER_SIZE: usize = 8 << 20;
 
@@ -181,21 +194,162 @@ impl KeyIndex {
         }
     }
 
+    /// Build and self-verify an index directly from an immutable `registry.bin`
+    /// file using a read-only memory map (0 extra heap bytes for the `32 B/key`
+    /// key table) and parallel single-pass bijection verification.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+    pub fn build_from_registry_file_low_memory(path: &Path) -> Result<Self> {
+        Self::build_from_registry_file_low_memory_with_threads(path, None)
+    }
+
+    /// Build and self-verify an index directly from an immutable `registry.bin`
+    /// file, optionally pinning Rayon construction and parallel table
+    /// population/bijection verification to `threads` worker threads.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+    pub fn build_from_registry_file_low_memory_with_threads(
+        path: &Path,
+        threads: Option<usize>,
+    ) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let file_len = file
+            .metadata()
+            .with_context(|| format!("stat {}", path.display()))?
+            .len();
+        anyhow::ensure!(
+            file_len % 32 == 0,
+            "registry file {} length {file_len} is not a multiple of 32",
+            path.display()
+        );
+        if file_len == 0 {
+            return Ok(Self::build_from_slice_low_memory(&[]));
+        }
+        // SAFETY: Caller passes an immutable `registry.bin` file (e.g. freshly
+        // written in a private staging directory). The mapping is read-only.
+        let mmap = unsafe { MmapOptions::new().map(&file) }
+            .with_context(|| format!("mmap {}", path.display()))?;
+        anyhow::ensure!(
+            mmap.len() as u64 == file_len,
+            "registry file {} length changed during mmap",
+            path.display()
+        );
+        #[cfg(unix)]
+        let _ = mmap.advise(memmap2::Advice::WillNeed);
+
+        let n = mmap.len() / 32;
+        // SAFETY: `[u8; 32]` has alignment 1 and size 32; `mmap.len() == n * 32`.
+        let keys: &[[u8; 32]] =
+            unsafe { std::slice::from_raw_parts(mmap.as_ptr().cast::<[u8; 32]>(), n) };
+        let path_label = path.display().to_string();
+
+        let build_inner = || -> Result<Self> {
+            let prof = std::env::var_os("BZ_PROFILE").is_some_and(|v| !v.is_empty() && v != "0");
+            let t0 = std::time::Instant::now();
+            // Caching 8 B/key hashes during level construction avoids hashing
+            // every key 17x per level. The temporary hash buffer is dropped at
+            // the end of each level BEFORE `values` + `tags` (12 B/key) are
+            // allocated, so capping at DEFAULT_CACHE_THRESHOLD (128M = 1 GiB)
+            // never increases peak memory above the output tables themselves
+            // while producing bit-for-bit identical MPHF output.
+            let conf = fmph::GOBuildConf::new(fmph::GOConf::default());
+            let mphf = fmph::GOFunction::from_slice_with_conf(keys, conf);
+            let t1 = std::time::Instant::now();
+            let idx = Self::try_from_mphf_and_keys_verified(mphf, keys, &path_label)?;
+            let t2 = std::time::Instant::now();
+            if prof {
+                eprintln!(
+                    "[bz-profile] mphf_detail(n={n}, threads={}): fmph_build={:.2}s | populate_and_verify={:.2}s",
+                    rayon::current_num_threads(),
+                    (t1 - t0).as_secs_f64(),
+                    (t2 - t1).as_secs_f64(),
+                );
+            }
+            Ok(idx)
+        };
+
+        if let Some(num_threads) = threads {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(num_threads.max(1))
+                .build()
+                .context("build rayon pool for MPHF construction")?;
+            pool.install(build_inner)
+        } else {
+            build_inner()
+        }
+    }
+
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     fn from_mphf_and_keys(mphf: fmph::GOFunction, keys_in_file_order: &[[u8; 32]]) -> Self {
+        Self::try_from_mphf_and_keys_verified(mphf, keys_in_file_order, "<slice>")
+            .expect("MPHF bijection check failed for input key slice")
+    }
+
+    /// Populates `values` and `tags` while proving a 1-to-1 bijection in a
+    /// single parallel pass: every key `i in 0..n` must map to `idx < n` and
+    /// atomically transition `values[idx]` from `0` to `i + 1`. By the
+    /// pigeonhole principle, zero collisions across `n` keys proves bijectivity
+    /// onto `0..n` without a second lookup pass.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+    fn try_from_mphf_and_keys_verified(
+        mphf: fmph::GOFunction,
+        keys_in_file_order: &[[u8; 32]],
+        path_label: &str,
+    ) -> Result<Self> {
         let n = keys_in_file_order.len();
+        anyhow::ensure!(
+            n <= u32::MAX as usize,
+            "registry key count {n} exceeds compact u32 ID range in {path_label}"
+        );
         let mut values = vec![0u32; n];
         let mut tags = vec![0u64; n];
 
+        #[cfg(target_has_atomic = "64")]
+        if n >= 4096 && rayon::current_num_threads() > 1 {
+            let values_atom = AtomicU32::from_mut_slice(&mut values);
+            let tags_atom = AtomicU64::from_mut_slice(&mut tags);
+            keys_in_file_order
+                .par_iter()
+                .enumerate()
+                .try_for_each(|(i, k)| -> Result<()> {
+                    let id = (i + 1) as u32;
+                    let idx = mphf
+                        .get(k)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .filter(|&v| v < n)
+                        .with_context(|| {
+                            format!(
+                                "MPHF bijection self-check failed at index {i} in {path_label}"
+                            )
+                        })?;
+                    let prev = values_atom[idx].swap(id, Ordering::Relaxed);
+                    anyhow::ensure!(
+                        prev == 0,
+                        "MPHF bijection self-check failed (duplicate slot {idx} for keys {prev} and {id}) in {path_label}"
+                    );
+                    tags_atom[idx].store(key_tag(k), Ordering::Relaxed);
+                    Ok(())
+                })?;
+            return Ok(Self { mphf, values, tags });
+        }
+
         for (i, k) in keys_in_file_order.iter().enumerate() {
-            let id = i as u32 + 1;
-            let idx = mphf.get_or_panic(k) as usize;
-            debug_assert!(idx < n);
+            let id = (i + 1) as u32;
+            let idx = mphf
+                .get(k)
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v < n)
+                .with_context(|| {
+                    format!("MPHF bijection self-check failed at index {i} in {path_label}")
+                })?;
+            anyhow::ensure!(
+                values[idx] == 0,
+                "MPHF bijection self-check failed (duplicate slot {idx} for keys {} and {id}) in {path_label}",
+                values[idx]
+            );
             values[idx] = id;
             tags[idx] = key_tag(k);
         }
 
-        Self { mphf, values, tags }
+        Ok(Self { mphf, values, tags })
     }
 
     #[inline]
@@ -224,11 +378,33 @@ impl KeyIndex {
         writer.write_all(&KEY_INDEX_VERSION.to_le_bytes())?;
         writer.write_all(&(KEY_INDEX_HEADER_LEN as u16).to_le_bytes())?;
         writer.write_all(&(self.values.len() as u64).to_le_bytes())?;
-        for value in &self.values {
-            writer.write_all(&value.to_le_bytes())?;
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `u32` and `u64` have no padding bytes and match
+            // little-endian wire layout directly on little-endian targets.
+            let values_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    self.values.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(self.values.as_slice()),
+                )
+            };
+            writer.write_all(values_bytes)?;
+            let tags_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    self.tags.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(self.tags.as_slice()),
+                )
+            };
+            writer.write_all(tags_bytes)?;
         }
-        for tag in &self.tags {
-            writer.write_all(&tag.to_le_bytes())?;
+        #[cfg(not(target_endian = "little"))]
+        {
+            for value in &self.values {
+                writer.write_all(&value.to_le_bytes())?;
+            }
+            for tag in &self.tags {
+                writer.write_all(&tag.to_le_bytes())?;
+            }
         }
         self.mphf
             .write(&mut writer)
@@ -1048,12 +1224,14 @@ fn key_tag(key: &[u8; 32]) -> u64 {
     hash
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 fn read_u32_le(reader: &mut impl Read) -> Result<u32> {
     let mut buf = [0u8; 4];
     reader.read_exact(&mut buf)?;
     Ok(u32::from_le_bytes(buf))
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 fn read_u64_le(reader: &mut impl Read) -> Result<u64> {
     let mut buf = [0u8; 8];
     reader.read_exact(&mut buf)?;
@@ -1126,7 +1304,12 @@ impl PubkeyResolver for KeyStore {
 
 /// Write registry.bin (raw 32-byte pubkeys, no header)
 pub fn write_registry(path: &Path, keys: &[[u8; 32]]) -> Result<()> {
-    write_registry_iter(path, keys.iter().copied())
+    let f = File::create(path).with_context(|| format!("Failed to create {}", path.display()))?;
+    let mut w = BufWriter::with_capacity(REGISTRY_IO_BUFFER_SIZE, f);
+    w.write_all(keys.as_flattened())
+        .context("write pubkeys")?;
+    w.flush().context("flush registry")?;
+    Ok(())
 }
 
 /// Write registry.bin from a streaming key source.
@@ -1487,6 +1670,18 @@ mod tests {
         }
         assert_eq!(loaded.lookup(&[0xff; 32]), None);
         assert_eq!(file_backed.lookup(&[0xff; 32]).unwrap(), None);
+
+        // Verify file-backed parallel builder (n=10_000 > 4096 parallel cutoff)
+        // produces bit-for-bit identical bytes across thread counts.
+        let reg_bin_path = root.join("registry.bin");
+        write_registry(&reg_bin_path, &keys).unwrap();
+        let parallel_idx =
+            KeyIndex::build_from_registry_file_low_memory_with_threads(&reg_bin_path, Some(4))
+                .unwrap();
+        let parallel_path = root.join("parallel.mphf");
+        parallel_idx.write(&parallel_path).unwrap();
+        assert_eq!(std::fs::read(&parallel_path).unwrap(), default_bytes);
+
         drop(file_backed);
         std::fs::remove_dir_all(root).unwrap();
     }

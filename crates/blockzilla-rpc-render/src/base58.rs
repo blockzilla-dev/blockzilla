@@ -1,20 +1,82 @@
-//! Variable-length Bitcoin Base58 for Solana `UiCompiledInstruction.data`.
-//! Fixed 32/64-byte values use `five8` in the parent module.
+//! Fast Base58 encoders for Solana pubkeys, signatures, and arbitrary instruction payloads.
+//!
+//! - Fixed 32 B and 64 B values use SIMD `five8`.
+//! - 1..=31 B and 33..=63 B values left-pad with zeros and use `five8` (stripping the leading `'1'`s).
+//! - Arbitrary lengths >= 65 B use 32-bit big-endian chunks into base-`58^5` stack limbs (zero heap
+//!   allocations up to 64 non-zero bytes).
 
 const RADIX: u64 = 656_356_768; // 58^5
 const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const STACK_LIMB_CAPACITY: usize = 20;
 
-#[cfg(test)]
-pub(super) fn encode(bytes: &[u8]) -> String {
-    let mut output = Vec::with_capacity(bytes.len().saturating_mul(138) / 100 + 2);
-    encode_into(bytes, |chunk| output.extend_from_slice(chunk));
-    String::from_utf8(output).expect("Base58 alphabet is ASCII")
+/// Encode a 32-byte value as JSON-quoted Base58 (`"..."`) into `buf` and return the populated slice.
+#[inline]
+pub fn encode_quoted_32<'a>(
+    bytes: &[u8; 32],
+    buf: &'a mut [u8; five8::BASE58_ENCODED_32_MAX_LEN + 2],
+) -> &'a [u8] {
+    buf[0] = b'"';
+    let out: &mut [u8; five8::BASE58_ENCODED_32_MAX_LEN] = (&mut buf
+        [1..1 + five8::BASE58_ENCODED_32_MAX_LEN])
+        .try_into()
+        .expect("fixed b58 slice");
+    let len = five8::encode_32(bytes, out) as usize;
+    buf[1 + len] = b'"';
+    &buf[..len + 2]
+}
+
+/// Append unquoted Base58 of arbitrary `bytes` directly onto `out`.
+#[inline]
+pub fn encode_bytes_into_vec(bytes: &[u8], out: &mut Vec<u8>) {
+    match bytes.len() {
+        0 => {}
+        1..=31 => {
+            let pad = 32 - bytes.len();
+            let mut padded = [0u8; 32];
+            padded[pad..].copy_from_slice(bytes);
+            let mut buf = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+            let len = five8::encode_32(&padded, &mut buf) as usize;
+            out.extend_from_slice(&buf[pad..len]);
+        }
+        32 => {
+            let mut buf = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+            let arr: &[u8; 32] = bytes.try_into().expect("checked 32 bytes");
+            let len = five8::encode_32(arr, &mut buf) as usize;
+            out.extend_from_slice(&buf[..len]);
+        }
+        33..=63 => {
+            let pad = 64 - bytes.len();
+            let mut padded = [0u8; 64];
+            padded[pad..].copy_from_slice(bytes);
+            let mut buf = [0u8; five8::BASE58_ENCODED_64_MAX_LEN];
+            let len = five8::encode_64(&padded, &mut buf) as usize;
+            out.extend_from_slice(&buf[pad..len]);
+        }
+        64 => {
+            let mut buf = [0u8; five8::BASE58_ENCODED_64_MAX_LEN];
+            let arr: &[u8; 64] = bytes.try_into().expect("checked 64 bytes");
+            let len = five8::encode_64(arr, &mut buf) as usize;
+            out.extend_from_slice(&buf[..len]);
+        }
+        _ => encode_into(bytes, |chunk| out.extend_from_slice(chunk)),
+    }
+}
+
+/// Encode arbitrary `bytes` into an owned Base58 `String`.
+#[inline]
+pub fn encode_to_string(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut out = Vec::with_capacity(bytes.len() * 11 / 8 + 4);
+    encode_bytes_into_vec(bytes, &mut out);
+    // SAFETY: Base58 alphabet is strictly ASCII.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// Stream variable-length Base58 bytes into `write`. Inputs up to 64 non-zero bytes
 /// stay completely on the stack with zero heap allocations.
-pub(super) fn encode_into(bytes: &[u8], mut write: impl FnMut(&[u8])) {
+pub fn encode_into(bytes: &[u8], mut write: impl FnMut(&[u8])) {
     let zeros = bytes.iter().take_while(|byte| **byte == 0).count();
     let mut rem_zeros = zeros;
     const ONES: [u8; 64] = [b'1'; 64];
@@ -72,6 +134,8 @@ fn fill_limbs(significant: &[u8], limbs: &mut [u32]) -> usize {
 }
 
 fn emit_limbs(limbs: &[u32], write: &mut impl FnMut(&[u8])) {
+    let mut stack = [0u8; 256];
+    let mut pos = 0usize;
     let mut first = true;
     for &limb_val in limbs.iter().rev() {
         let mut limb = limb_val;
@@ -80,16 +144,25 @@ fn emit_limbs(limbs: &[u32], write: &mut impl FnMut(&[u8])) {
             *digit = ALPHABET[(limb % 58) as usize];
             limb /= 58;
         }
-        if first {
+        let slice = if first {
             let start = digits
                 .iter()
                 .position(|digit| *digit != b'1')
                 .expect("nonzero top limb");
-            write(&digits[start..]);
             first = false;
+            &digits[start..]
         } else {
-            write(&digits);
+            &digits[..]
+        };
+        if pos + slice.len() > stack.len() {
+            write(&stack[..pos]);
+            pos = 0;
         }
+        stack[pos..pos + slice.len()].copy_from_slice(slice);
+        pos += slice.len();
+    }
+    if pos > 0 {
+        write(&stack[..pos]);
     }
 }
 
@@ -140,7 +213,7 @@ mod tests {
                 "USm3fpXnKG5EUBx2ndxBDMPVciP5hGey2Jh4NDv6gmeo1LkMeiKrLJUUBk6Z",
             ),
         ] {
-            assert_eq!(encode(input), expected);
+            assert_eq!(encode_to_string(input), expected);
             assert_eq!(decode_base58_reference(expected), input);
         }
 
@@ -148,12 +221,12 @@ mod tests {
             let key = [marker; 32];
             let mut buf32 = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
             let len32 = five8::encode_32(&key, &mut buf32) as usize;
-            assert_eq!(encode(&key).as_bytes(), &buf32[..len32]);
+            assert_eq!(encode_to_string(&key).as_bytes(), &buf32[..len32]);
 
             let sig = [marker; 64];
             let mut buf64 = [0u8; five8::BASE58_ENCODED_64_MAX_LEN];
             let len64 = five8::encode_64(&sig, &mut buf64) as usize;
-            assert_eq!(encode(&sig).as_bytes(), &buf64[..len64]);
+            assert_eq!(encode_to_string(&sig).as_bytes(), &buf64[..len64]);
         }
 
         let mut random = 0x83ab_f019_29d4_c807u64;
@@ -169,7 +242,7 @@ mod tests {
                     random ^= random << 17;
                     random as u8
                 }));
-                let encoded = encode(&bytes);
+                let encoded = encode_to_string(&bytes);
                 assert_eq!(
                     decode_base58_reference(&encoded),
                     bytes,

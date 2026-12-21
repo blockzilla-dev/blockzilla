@@ -65,6 +65,8 @@ const OPTIONAL_COMPACT_V2_OBJECTS: &[&str] = &[
     blockzilla_archive_v2::ARCHIVE_V2_BLOCK_ACCESS_FILE,
     blockzilla_archive_v2::ARCHIVE_V2_BLOCK_ACCESS_INDEX_FILE,
     blockzilla_archive_v2::ARCHIVE_V2_GET_BLOCK_INDEX_FILE,
+    blockzilla_archive_v2::ARCHIVE_V2_SKIPPED_SLOTS_FILE,
+    blockzilla_archive_v2::BLOCK_TIME_GAP_FILE,
 ];
 
 /// Every format object the local reader may probe. It must hold each entry of
@@ -75,6 +77,9 @@ const LOCAL_COMPACT_V2_OBJECTS: &[&str] = &[
     blockzilla_archive_v2::ARCHIVE_V2_BLOCK_INDEX_FILE,
     blockzilla_archive_v2::ARCHIVE_V2_META_FILE,
     blockzilla_archive_v2::ARCHIVE_V2_PUBKEY_REGISTRY_FILE,
+    blockzilla_archive_v2::ARCHIVE_V3_BLOCKS_FILE,
+    blockzilla_archive_v2::ARCHIVE_V3_SLOT_OFFSETS_FILE,
+    blockzilla_archive_v2::FRAME0_SIDECAR_DATA,
     blockzilla_archive_v2::CAR_SLOT_META_FILE,
     blockzilla_archive_v2::ARCHIVE_V2_SIGNATURES_FILE,
     blockzilla_archive_v2::ARCHIVE_V2_GENESIS_BIN_FILE,
@@ -91,7 +96,32 @@ const LOCAL_COMPACT_V2_OBJECTS: &[&str] = &[
     blockzilla_archive_v2::ARCHIVE_V2_BLOCK_ACCESS_FILE,
     blockzilla_archive_v2::ARCHIVE_V2_BLOCK_ACCESS_INDEX_FILE,
     blockzilla_archive_v2::ARCHIVE_V2_GET_BLOCK_INDEX_FILE,
+    blockzilla_archive_v2::ARCHIVE_V2_SKIPPED_SLOTS_FILE,
+    blockzilla_archive_v2::BLOCK_TIME_GAP_FILE,
 ];
+
+/// If `root` contains a sharded Definitive V3 `slot_offsets.bin` (`BZSLOF3!` with
+/// `FLAG_SHARDED_BLOCKS`), return its canonical `blocks-000.zstd .. blocks-{shard_count-1:03}.zstd`
+/// filenames so `PinnedLocalRangeSource::new_anchored` pins every shard.
+fn discover_local_v3_block_shard_names(root: &Path) -> Vec<String> {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(root.join(blockzilla_archive_v2::ARCHIVE_V3_SLOT_OFFSETS_FILE)) else {
+        return Vec::new();
+    };
+    let mut hdr_bytes = [0u8; blockzilla_archive_v2::ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN];
+    if file.read_exact(&mut hdr_bytes).is_err() {
+        return Vec::new();
+    }
+    let Ok(hdr) = blockzilla_archive_v2::decode_slot_offsets_v3_header(&hdr_bytes) else {
+        return Vec::new();
+    };
+    if !hdr.sharded_blocks() {
+        return Vec::new();
+    }
+    (0..hdr.shard_count)
+        .map(blockzilla_archive_v2::archive_v3_blocks_shard_file_name)
+        .collect()
+}
 
 /// Network options for [`CompactV2Archive::open_with_options`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -457,6 +487,71 @@ impl CompactV2Archive {
                     .source()
                     .size(HASHES)?
                     .ok_or_else(|| anyhow::anyhow!("Blockhash registry is absent"))?;
+                let block_count = reader.index().rows.len() as u64;
+                let merged_hdr = if length
+                    >= blockzilla_archive_v2::ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN as u64
+                {
+                    let head = reader.source().read_range(
+                        HASHES,
+                        0,
+                        blockzilla_archive_v2::ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN,
+                    )?;
+                    if blockzilla_archive_v2::is_merged_blockhash_registry_v3(&head) {
+                        let hdr = blockzilla_archive_v2::decode_merged_blockhash_registry_header_v3(
+                            &head,
+                            Some(epoch),
+                            reader.slots_per_epoch(),
+                        )?;
+                        anyhow::ensure!(
+                            hdr.expected_file_bytes(block_count) == Some(length),
+                            "Merged BZBHR001 blockhash registry size mismatch"
+                        );
+                        Some(hdr)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(hdr) = merged_hdr {
+                    let offset = usize::from(hdr.has_boundary_id_zero());
+                    anyhow::ensure!(
+                        header.blockhash_id as usize == row + offset,
+                        "Header blockhash ID differs from the archive row"
+                    );
+                    let hash = |id: u32| -> anyhow::Result<[u8; 32]> {
+                        let id_i32 = i32::try_from(id)?;
+                        let byte_off = hdr
+                            .byte_offset_for_id(id_i32, block_count)
+                            .map_err(anyhow::Error::msg)?;
+                        let bytes = reader.source().read_range(HASHES, byte_off, 32)?;
+                        Ok(bytes
+                            .try_into()
+                            .map_err(|_| anyhow::anyhow!("Invalid blockhash record"))?)
+                    };
+                    let previous = if header.blockhash_id == 0 && header.previous_blockhash_id == 0
+                    {
+                        if epoch == 0 && row == 0 {
+                            None
+                        } else if let Some(last_off) = hdr.prev_last_hash_byte_offset() {
+                            anyhow::ensure!(
+                                hdr.prev_last_slot == header.parent_slot,
+                                "Previous hash tail slot differs from the parent"
+                            );
+                            let bytes = reader.source().read_range(HASHES, last_off, 32)?;
+                            Some(
+                                bytes
+                                    .try_into()
+                                    .map_err(|_| anyhow::anyhow!("Invalid blockhash record"))?,
+                            )
+                        } else {
+                            anyhow::bail!("Previous blockhash is absent");
+                        }
+                    } else {
+                        Some(hash(header.previous_blockhash_id)?)
+                    };
+                    return Ok((header.parent_slot, hash(header.blockhash_id)?, previous));
+                }
                 let offset = crate::blockhash::blockhash_registry_offset(
                     usize::try_from(length)?,
                     reader.index().rows.len(),
@@ -474,12 +569,33 @@ impl CompactV2Archive {
                 let previous = if header.blockhash_id == 0 && header.previous_blockhash_id == 0 {
                     match reader.source().size(TAIL)? {
                         Some(bytes) => {
-                            anyhow::ensure!(bytes <= 300 * 40, "Previous hash tail is too large");
+                            let max_tail =
+                                (blockzilla_archive_v2::ARCHIVE_V3_PREV_BLOCKHASH_TAIL_HEADER_LEN
+                                    + 300 * 40) as u64;
+                            anyhow::ensure!(bytes <= max_tail, "Previous hash tail is too large");
                             let bytes = reader.source().read_range(TAIL, 0, bytes as usize)?;
-                            let tail = crate::parse_previous_blockhash_tail(
-                                &bytes,
-                                crate::PreviousBlockhashTailSchema::CurrentHashAndSlot,
-                            )?;
+                            let tail = if blockzilla_archive_v2::is_prev_blockhash_tail_v3(&bytes) {
+                                let entries = blockzilla_archive_v2::decode_prev_blockhash_tail_v3(
+                                    &bytes,
+                                    epoch,
+                                    reader.slots_per_epoch(),
+                                )?;
+                                crate::PreviousBlockhashTail {
+                                    schema: crate::PreviousBlockhashTailSchema::CurrentHashAndSlot,
+                                    entries: entries
+                                        .into_iter()
+                                        .map(|e| crate::PreviousBlockhash {
+                                            hash: e.hash,
+                                            slot: Some(e.slot),
+                                        })
+                                        .collect(),
+                                }
+                            } else {
+                                crate::parse_previous_blockhash_tail(
+                                    &bytes,
+                                    crate::PreviousBlockhashTailSchema::CurrentHashAndSlot,
+                                )?
+                            };
                             let last = tail
                                 .entries
                                 .last()
@@ -687,9 +803,18 @@ impl CompactV2Archive {
                 "local root must be an absolute path".into(),
             ));
         }
-        let pinned = PinnedLocalRangeSource::new_anchored(root, LOCAL_COMPACT_V2_OBJECTS)
-            .map_err(Error::RangeSource)?
-            .with_read_concurrency(readers);
+        let shard_names = discover_local_v3_block_shard_names(root);
+        let pinned = if shard_names.is_empty() {
+            PinnedLocalRangeSource::new_anchored(root, LOCAL_COMPACT_V2_OBJECTS)
+        } else {
+            let mut all_names: Vec<&str> =
+                Vec::with_capacity(LOCAL_COMPACT_V2_OBJECTS.len() + shard_names.len());
+            all_names.extend_from_slice(LOCAL_COMPACT_V2_OBJECTS);
+            all_names.extend(shard_names.iter().map(String::as_str));
+            PinnedLocalRangeSource::new_anchored(root, &all_names)
+        }
+        .map_err(Error::RangeSource)?
+        .with_read_concurrency(readers);
         let reader = ArchiveReader::open_pinned_with_schemas(
             pinned,
             ArchiveIdentity {

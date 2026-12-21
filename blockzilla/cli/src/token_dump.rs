@@ -783,8 +783,8 @@ fn run_firehose_token_events(args: &TokenDumpArgs) -> Result<()> {
                 borrowed.registry_entries,
                 borrowed.row.slot,
                 borrowed.block.tx_rows(),
-                borrowed.block.message_bytes,
-                borrowed.block.metadata_bytes,
+                borrowed.block.message_bytes(),
+                borrowed.block.metadata_bytes(),
             )?;
             let checksum = tx_count ^ ((ops.ops.len() as u64) << 17) ^ borrowed.row.slot;
             Ok(FirehoseProjectedBlock {

@@ -188,7 +188,7 @@ fn ledger_metadata_rejects_wrong_slot_missing_root_bad_hash_and_unbounded_rows()
             "length" => metadata["length"] = json!(body.len() + 1),
             "parent" => metadata["parent_slot"] = json!(100),
             "schema" => metadata["metadata_schema"] = json!(1),
-            "hot" => metadata["hot"]["uncompressed_len"] = json!(32 * 1024 * 1024 + 1),
+            "hot" => metadata["hot"]["uncompressed_len"] = json!(64 * 1024 * 1024 + 1),
             "unknown" => metadata["source_session"] = json!("not-a-stream-source"),
             _ => unreachable!(),
         }

@@ -1,8 +1,8 @@
 use super::*;
 pub fn source() -> SourceIdentity {
     SourceIdentity {
-        genesis_hash: bs58::encode([2; 32]).into_string(),
-        node_identity: bs58::encode([3; 32]).into_string(),
+        genesis_hash: encode_hash(&[2; 32]),
+        node_identity: encode_hash(&[3; 32]),
         agave_revision: "fixture-revision".into(),
         session_id: "fixture-session".into(),
     }
@@ -94,7 +94,7 @@ pub fn control(payload: &Frame, sequence: u64, kind: &str, observed: u64) -> Fra
                 .into(),
             );
             e.recent_blockhash = Some(RecentBlockhash {
-                blockhash: bs58::encode(e.bank.blockhash).into_string(),
+                blockhash: encode_hash(&e.bank.blockhash),
                 context_slot: e.bank.slot,
                 last_valid_block_height: e.block_height.unwrap() + 150,
             });

@@ -911,7 +911,8 @@ fn read_ancestor(blockstore: &Blockstore, slot: u64) -> Result<Option<AncestorBl
     if !blockstore.is_root(slot) || !meta.is_full() {
         return Ok(None);
     }
-    let Some(hash) = blockhash_from_shreds(blockstore, slot)? else {
+    let Some(hash) = blockhash_from_shreds(blockstore, slot, u64::from(meta.replay_fec_set_index))?
+    else {
         return Ok(None);
     };
     Ok(Some(AncestorBlock {
@@ -920,19 +921,33 @@ fn read_ancestor(blockstore: &Blockstore, slot: u64) -> Result<Option<AncestorBl
     }))
 }
 
-fn blockhash_from_shreds(blockstore: &Blockstore, slot: u64) -> Result<Option<[u8; 32]>> {
+fn blockhash_from_shreds(
+    blockstore: &Blockstore,
+    slot: u64,
+    start_index: u64,
+) -> Result<Option<[u8; 32]>> {
     let (components, _, is_full) = blockstore
-        .get_slot_components_with_shred_info(slot, 0, false)
+        .get_slot_components_with_shred_info(slot, start_index, false)
         .with_context(|| format!("read shreds for slot {slot}"))?;
     if !is_full {
         return Ok(None);
     }
+    last_effective_entry_hash(&components)
+}
+
+fn last_effective_entry_hash(components: &[BlockComponent]) -> Result<Option<[u8; 32]>> {
     let mut hash = None;
     for component in components {
-        if let BlockComponent::EntryBatch(entries) = component
-            && let Some(entry) = entries.last()
-        {
-            hash = Some(copy32(entry.hash.as_ref())?);
+        match component {
+            BlockComponent::EntryBatch(entries) => {
+                if let Some(entry) = entries.last() {
+                    hash = Some(copy32(entry.hash.as_ref())?);
+                }
+            }
+            BlockComponent::BlockMarker(marker) if marker.is_update_parent() => {
+                hash = None;
+            }
+            BlockComponent::BlockMarker(_) => {}
         }
     }
     Ok(hash)
@@ -2135,5 +2150,35 @@ mod tests {
         out.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_le_bytes());
         out.extend(payload);
         out
+    }
+
+    #[test]
+    fn last_effective_entry_hash_ignores_entries_before_update_parent() {
+        use solana_entry::block_component::{UpdateParentV1, VersionedBlockMarker};
+        use solana_entry::entry::Entry;
+        use solana_hash::Hash;
+
+        let abandoned = Entry::new(&Hash::new_from_array([0x11; 32]), 1, Vec::new());
+        let kept = Entry::new(&Hash::new_from_array([0x22; 32]), 1, Vec::new());
+        let update_parent = VersionedBlockMarker::from_update_parent(UpdateParentV1 {
+            new_parent_slot: 10,
+            new_parent_block_id: Hash::new_from_array([0x33; 32]),
+        });
+
+        let only_abandoned = vec![
+            BlockComponent::EntryBatch(vec![abandoned.clone()]),
+            BlockComponent::BlockMarker(update_parent.clone()),
+        ];
+        assert_eq!(last_effective_entry_hash(&only_abandoned).unwrap(), None);
+
+        let with_kept = vec![
+            BlockComponent::EntryBatch(vec![abandoned]),
+            BlockComponent::BlockMarker(update_parent),
+            BlockComponent::EntryBatch(vec![kept.clone()]),
+        ];
+        assert_eq!(
+            last_effective_entry_hash(&with_kept).unwrap(),
+            Some(kept.hash.to_bytes())
+        );
     }
 }

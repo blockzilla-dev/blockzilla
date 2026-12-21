@@ -117,6 +117,9 @@ pub enum SignedMessageStreamMode {
     FastUnambiguous,
     /// Emit a single candidate form when `<= 1` `VoteTowerSync*` instructions are present.
     SingleTowerSync { historical: bool },
+    /// Canonical V3 mode: every `VoteTowerSync*` instruction uses the canonical wire form,
+    /// so any number of `VoteTowerSync*` instructions stream directly with zero Ed25519 proof.
+    CanonicalTowerSync,
 }
 
 /// Result of streaming one Compact V2 transaction message.
@@ -305,10 +308,14 @@ fn stream_const<const MAY24: bool, R: PubkeySliceResolver, S: SignedMessageSink>
                             return Ok(SignedMessageStreamOutcome::MultiTowerSync);
                         }
                     }
+                    SignedMessageStreamMode::CanonicalTowerSync => {
+                        tower_sync_count += 1;
+                    }
                 }
             }
             let historical = match mode {
-                SignedMessageStreamMode::FastUnambiguous => false,
+                SignedMessageStreamMode::FastUnambiguous
+                | SignedMessageStreamMode::CanonicalTowerSync => false,
                 SignedMessageStreamMode::SingleTowerSync { historical } => historical,
             };
             let mut stack_buf = [0u8; 64];
@@ -518,10 +525,14 @@ fn stream_v1<'a, const MAY24: bool, R: PubkeySliceResolver, S: SignedMessageSink
                                 return Ok(SignedMessageStreamOutcome::MultiTowerSync);
                             }
                         }
+                        SignedMessageStreamMode::CanonicalTowerSync => {
+                            tower_sync_count += 1;
+                        }
                     }
                 }
                 let historical = match mode {
-                    SignedMessageStreamMode::FastUnambiguous => false,
+                    SignedMessageStreamMode::FastUnambiguous
+                    | SignedMessageStreamMode::CanonicalTowerSync => false,
                     SignedMessageStreamMode::SingleTowerSync { historical } => historical,
                 };
                 if let Some(len) =
@@ -1646,5 +1657,152 @@ mod tests {
                 }
             ));
         }
+
+        // CanonicalTowerSync emits canonical bytes for 1 and 2+ TowerSync instructions across Legacy/V0/V1.
+        let canonical_expected = reference_wire(&tower, &reg, &bh, &vh, false);
+        sink_buf.clear();
+        let out = stream_compact_v2_signed_message(
+            CompactV2MessageSchema::Current,
+            &tower_encoded,
+            &reg,
+            &bh,
+            Some(&vh),
+            SignedMessageStreamMode::CanonicalTowerSync,
+            true,
+            &mut scratch,
+            &mut sink_buf,
+        )
+        .unwrap();
+        assert_eq!(sink_buf, canonical_expected);
+        assert!(matches!(
+            out,
+            SignedMessageStreamOutcome::Emitted {
+                had_tower_sync: true,
+                is_v1: false,
+                ..
+            }
+        ));
+
+        let make_tower_ix = || ArchiveV2HotInstruction {
+            program_id_index: 1,
+            accounts: vec![0, 1],
+            data: ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
+                tower: ArchiveV2VoteTowerSync {
+                    update: ArchiveV2VoteStateUpdate {
+                        root: Some(100),
+                        lockout_offsets: vec![
+                            ArchiveV2VoteLockoutOffset {
+                                offset: 1,
+                                confirmation_count: 2,
+                            },
+                            ArchiveV2VoteLockoutOffset {
+                                offset: 3,
+                                confirmation_count: 1,
+                            },
+                        ],
+                        hash: ArchiveV2VoteHashRef::Block(0),
+                        timestamp: Some(1_700_000_000),
+                    },
+                    block_id_hash: ArchiveV2VoteHashRef::Block(0),
+                },
+                switch_proof_hash: ArchiveV2VoteHashRef::Raw([0xaa; 32]),
+            },
+        };
+
+        let multi_tower_legacy = ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![CompactPubkey::Id(6), CompactPubkey::Id(7)],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(0),
+            instructions: vec![make_tower_ix(), make_tower_ix()],
+        });
+        let multi_encoded =
+            wincode::config::serialize(&multi_tower_legacy, wincode_leb128_config()).unwrap();
+        sink_buf.clear();
+        assert_eq!(
+            stream_compact_v2_signed_message(
+                CompactV2MessageSchema::Current,
+                &multi_encoded,
+                &reg,
+                &bh,
+                Some(&vh),
+                SignedMessageStreamMode::SingleTowerSync { historical: false },
+                false,
+                &mut scratch,
+                &mut sink_buf,
+            )
+            .unwrap(),
+            SignedMessageStreamOutcome::MultiTowerSync
+        );
+        sink_buf.clear();
+        let multi_out = stream_compact_v2_signed_message(
+            CompactV2MessageSchema::Current,
+            &multi_encoded,
+            &reg,
+            &bh,
+            Some(&vh),
+            SignedMessageStreamMode::CanonicalTowerSync,
+            true,
+            &mut scratch,
+            &mut sink_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            sink_buf,
+            reference_wire(&multi_tower_legacy, &reg, &bh, &vh, false)
+        );
+        assert!(matches!(
+            multi_out,
+            SignedMessageStreamOutcome::Emitted {
+                had_tower_sync: true,
+                ..
+            }
+        ));
+
+        let v1_tower = ArchiveV2HotMessagePayload::V1(blockzilla_archive_v2::ArchiveV2HotV1Message {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            config: blockzilla_compact::CompactTransactionConfig {
+                priority_fee: Some(42),
+                compute_unit_limit: None,
+                loaded_accounts_data_size_limit: None,
+                heap_size: None,
+            },
+            account_keys: vec![CompactPubkey::Id(6), CompactPubkey::Id(7)],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(0),
+            instructions: vec![make_tower_ix(), make_tower_ix()],
+        });
+        let v1_encoded = wincode::config::serialize(&v1_tower, wincode_leb128_config()).unwrap();
+        sink_buf.clear();
+        let v1_out = stream_compact_v2_signed_message(
+            CompactV2MessageSchema::Current,
+            &v1_encoded,
+            &reg,
+            &bh,
+            Some(&vh),
+            SignedMessageStreamMode::CanonicalTowerSync,
+            true,
+            &mut scratch,
+            &mut sink_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            sink_buf,
+            reference_wire(&v1_tower, &reg, &bh, &vh, false)
+        );
+        assert!(matches!(
+            v1_out,
+            SignedMessageStreamOutcome::Emitted {
+                had_tower_sync: true,
+                is_v1: true,
+                ..
+            }
+        ));
     }
 }

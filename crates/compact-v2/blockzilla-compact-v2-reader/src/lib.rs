@@ -38,7 +38,12 @@ pub mod query_keys;
 mod reader;
 mod registry_filter_cache;
 pub mod retained_poh;
-pub mod signed_message;
+mod signed_message_ed25519;
+mod signed_message_wire;
+pub mod signed_message {
+    pub use crate::signed_message_ed25519::*;
+    pub use crate::signed_message_wire::*;
+}
 pub mod signed_message_stream;
 mod source;
 pub mod source_decode;
@@ -132,14 +137,14 @@ pub use metadata_schema::{
     COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_BYTES, COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_FILE,
     COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_SHA256, COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_SIZE,
     CompactV2MetadataSchema, CompactV2MetadataSchemaError, decode_compact_v2_metadata,
-    detect_compact_v2_metadata_schema, select_compact_v2_metadata_schema,
-    select_unpublished_compact_v2_metadata_schema,
+    detect_compact_v2_metadata_schema, normalize_historical_metadata_bytes,
+    select_compact_v2_metadata_schema, select_unpublished_compact_v2_metadata_schema,
 };
 pub use reader::{
-    ArchiveGenerationDescriptor, ArchiveReader, ArchiveReaderSourceKind, BlockIterator,
-    BorrowedBlockStream, BorrowedBlockStreamIoStats, BorrowedDecodedBlock,
+    ArchiveFormatVersion, ArchiveGenerationDescriptor, ArchiveReader, ArchiveReaderSourceKind,
+    BlockIterator, BorrowedBlockStream, BorrowedBlockStreamIoStats, BorrowedDecodedBlock,
     BorrowedDecodedTxRowIter, BorrowedTransaction, CompiledPubkeyFilter, DecodedBlock,
-    GenerationBinding, HashVerification, IndeterminateReason, MAX_NETWORK_INPUT_BUFFER_BYTES,
+    DefinitiveV3SlotIndex, GenerationBinding, HashVerification, IndeterminateReason, MAX_NETWORK_INPUT_BUFFER_BYTES,
     MAX_NETWORK_INPUT_WORKERS, MAX_ORDERED_PARALLEL_BLOCKS_PER_BATCH,
     MAX_ORDERED_PARALLEL_COMPRESSED_BUFFERS, MAX_ORDERED_PARALLEL_DECODE_WORKERS,
     MAX_ORDERED_PARALLEL_RETAINED_DECOMPRESSED_BYTES, MAX_ORDERED_PARALLEL_TRANSACTIONS_PER_BATCH,
@@ -157,8 +162,9 @@ pub use signed_message::{
     SignedInstruction, SignedInstructionCandidates, SignedMessage, SignedMessageCandidates,
     SignedMessageError, SignedMessageVersion, SignedTransactionConfig, VOTE_HASH_RECORD_LEN,
     VoteHashKind, VoteHashRegistry, VoteHashResolver, reconstruct_instruction_data,
-    reconstruct_instruction_data_candidates, select_signed_message_candidate,
-    select_signed_message_candidate_ed25519, serialize_signed_message, verify_ed25519_signatures,
+    reconstruct_instruction_data_candidates, reconstruct_instruction_data_canonical,
+    select_signed_message_candidate, select_signed_message_candidate_ed25519,
+    serialize_signed_message, verify_ed25519_signatures,
 };
 pub use source::{
     LocalRangeSource, OverlayRangeSource, PinnedLocalObjectIdentity, PinnedLocalRangeSource,

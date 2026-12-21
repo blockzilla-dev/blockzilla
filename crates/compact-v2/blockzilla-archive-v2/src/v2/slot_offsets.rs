@@ -1,0 +1,1134 @@
+//! Definitive Alpenglow-ready V3 dense slot offsets index (`BZSLOF3!`, `slot_offsets.bin`).
+//!
+//! Fixed `128 B` header (2 CPU cachelines) + `slot_count × 32 B` rows (`13.18 MiB` at `432,000` slots;
+//! 2 rows/cacheline, 128 rows/4 KiB page, 2,048 rows/64 KiB Edge page, 0 split rows):
+//! - Replaces `archive-v2-blocks.index`, `archive-v2-meta.wincode`, `blockhash_index_v3.bin`,
+//!   `skipped_slots.bin`, and `block-time-gaps.bin`.
+//! - Pairs with `blocks.zstd` (`[F0 v4][F1][F2][F3][raw_sigs]`) — eliminating `signatures.bin`!
+//! - Naturally aligned little-endian integers throughout; all reserved bytes fail closed if non-zero.
+
+use crate::{
+    ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO,
+    ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN, ARCHIVE_V3_BLOCKHASH_REGISTRY_MAX_TAIL_ROWS,
+    ARCHIVE_V3_REWARD_COUNT_DEFERRED, ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN,
+    ArchiveV2HotBlockIndexRow, ArchiveV3BlockhashRegistryHeader, ArchiveV3Frame0Context,
+};
+
+/// Canonical Definitive V3 monolithic block store filename (`[F0 v4][F1][F2][F3][raw_sigs]`).
+pub const ARCHIVE_V3_BLOCKS_FILE: &str = "blocks.zstd";
+/// Canonical Definitive V3 dense slot offsets index filename (`BZSLOF3!`).
+pub const ARCHIVE_V3_SLOT_OFFSETS_FILE: &str = "slot_offsets.bin";
+
+/// Canonical filename for a `4 GiB` (`2^32`) single-part Definitive V3 block shard (`blocks-000.zstd ..`).
+#[inline]
+pub fn archive_v3_blocks_shard_file_name(shard_id: u16) -> String {
+    format!("blocks-{shard_id:03}.zstd")
+}
+
+/// Parse a canonical `blocks-NNN.zstd` shard filename strictly, returning its shard ID (`0..1024`).
+/// Rejects malformed padding (e.g. `blocks-01.zstd`, `blocks-0000.zstd`) and out-of-range IDs.
+pub fn parse_archive_v3_blocks_shard_file_name(name: &str) -> Option<u16> {
+    let middle = name.strip_prefix("blocks-")?.strip_suffix(".zstd")?;
+    if middle.len() < 3 || !middle.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id = middle.parse::<u16>().ok()?;
+    if id >= ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS {
+        return None;
+    }
+    if archive_v3_blocks_shard_file_name(id) != name {
+        return None;
+    }
+    Some(id)
+}
+
+/// Resolve the Definitive V3 block store filename (`blocks-NNN.zstd` when sharded, else `blocks.zstd`).
+#[inline]
+pub fn archive_v3_blocks_file_name(shard_id: Option<u16>) -> std::borrow::Cow<'static, str> {
+    match shard_id {
+        Some(id) => std::borrow::Cow::Owned(archive_v3_blocks_shard_file_name(id)),
+        None => std::borrow::Cow::Borrowed(ARCHIVE_V3_BLOCKS_FILE),
+    }
+}
+
+pub const ARCHIVE_V3_SLOT_OFFSETS_MAGIC: [u8; 8] = *b"BZSLOF3!";
+pub const ARCHIVE_V3_SLOT_OFFSETS_VERSION: u16 = 3;
+pub const ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN: usize = 128;
+pub const ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN: usize = 32;
+
+pub const ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3: u16 = 1 << 0;
+pub const ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD: u16 = 1 << 1;
+pub const ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES: u16 = 1 << 2;
+pub const ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V4: u16 = 1 << 3;
+pub const ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO: u16 = 1 << 4;
+pub const ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY: u16 = 1 << 5;
+pub const ARCHIVE_V3_SLOT_OFFSETS_FLAG_HAS_REPLAY_BACKFILLED_METADATA: u16 = 1 << 6;
+/// Signals power-of-two `4 GiB` (`2^32`) single-part block shards (`blocks-000.zstd ..`):
+/// inside each row's 42-bit `compressed_offset`, low 32 bits (`bytes[0..4]`) are the intra-shard
+/// byte offset (`0..=u32::MAX`) and high 10 bits (`>> 32`) are `shard_id: u16` (`0..1024`).
+/// Each shard is strictly `<= 4,294,967,295 B` (`< 4 GiB < 5 GiB` R2 single-part PUT ceiling).
+pub const ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS: u16 = 1 << 7;
+pub const ARCHIVE_V3_SLOT_OFFSETS_KNOWN_FLAGS: u16 = ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3
+    | ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD
+    | ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES
+    | ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V4
+    | ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO
+    | ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY
+    | ARCHIVE_V3_SLOT_OFFSETS_FLAG_HAS_REPLAY_BACKFILLED_METADATA
+    | ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS;
+
+/// Alpenglow-safe `BZSLOF3!` slot/block ceiling (`(1 << 22) - 1 = 4,194,303`).
+pub const ARCHIVE_V3_SLOT_OFFSETS_MAX_SLOT_COUNT: u64 = (1 << 22) - 1;
+pub const ARCHIVE_V3_SLOT_OFFSETS_MAX_OFFSET: u64 = (1u64 << 42) - 1;
+pub const ARCHIVE_V3_SLOT_OFFSETS_SHARD_OFFSET_BITS: u32 = 32;
+pub const ARCHIVE_V3_SLOT_OFFSETS_SHARD_OFFSET_MASK: u64 =
+    (1u64 << ARCHIVE_V3_SLOT_OFFSETS_SHARD_OFFSET_BITS) - 1;
+pub const ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS: u16 = 1024;
+/// Exact `< 4 GiB` single-part shard ceiling (`u32::MAX` = `4,294,967,295 B`), safely below
+/// Cloudflare R2's `5 GiB` single-part PUT limit.
+pub const ARCHIVE_V3_SLOT_OFFSETS_SHARD_MAX_BYTES: u64 = u32::MAX as u64;
+pub const ARCHIVE_V3_SLOT_OFFSETS_MAX_BLOCK_ID: u32 = (1u32 << 22) - 1;
+pub const ARCHIVE_V3_SLOT_OFFSETS_MAX_SIG_COUNT: u32 = (1u32 << 24) - 1;
+
+pub const ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE: u8 = 0;
+pub const ARCHIVE_V3_SLOT_OFFSETS_REWARDS_EMPTY: u8 = 1;
+pub const ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY: u8 = 2;
+
+pub const ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS: u8 = 1 << 0;
+pub const ARCHIVE_V3_SLOT_OFFSETS_KNOWN_ROW_FLAGS: u8 =
+    ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS;
+
+/// Sentinel `block_time_delta` encoding `None` (`-2,147,483,648`).
+pub const ARCHIVE_V3_SLOT_OFFSETS_BLOCK_TIME_NONE: i32 = i32::MIN;
+pub const ARCHIVE_V3_SLOT_OFFSETS_MAX_COMPRESSED_BLOCK_BYTES: u64 = 48 * 1024 * 1024;
+pub const ARCHIVE_V3_SLOT_OFFSETS_MAX_SIGNATURE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Definitive Alpenglow-ready `BZSLOF3!` header (`128 B` = 2 CPU cachelines).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveV3SlotOffsetsHeader {
+    pub flags: u16,
+    pub epoch: u32,
+    pub slot_count: u32,
+    pub first_slot: u64,
+    pub block_count: u32,
+    pub registry_pubkey_count: u32,
+    pub blocks_bytes: u64,
+    /// `0` for epoch 0; else `prev_last_slot = first_slot - prev_last_slot_delta`.
+    pub prev_last_slot_delta: u32,
+    /// First `block_id` carrying `Some(block_height)` (`u32::MAX` if all `None`; `0` on modern epochs).
+    pub first_block_height_block_id: u32,
+    /// Block height of `first_block_height_block_id` (`0` when `first_block_height_block_id == u32::MAX`).
+    pub first_block_height: u64,
+    /// Anchor Unix timestamp in seconds for `row.block_time_delta: i32` (`0` if all `None`).
+    pub base_block_time: i64,
+    /// Mirrored `BZBHR001` `tail_count` (`0..=300`), enabling 0-RTT Wave-2 blockhash window prefetches.
+    pub blockhash_tail_count: u16,
+    /// `vote_hash_registry.bin` stride: `0` = file omitted, `32` = bank-only `BZVHR002`,
+    /// `64` = dual `BZVHR002`, `65` = legacy unaligned compat.
+    pub vote_hash_row_len: u8,
+    /// Zstd compression level (`3`, `6`, or `-1`).
+    pub zstd_level: i8,
+    /// Number of `4 GiB` single-part block shards (`0` = monolithic `blocks.zstd`;
+    /// `1..=1024` = sharded `blocks-000.zstd .. blocks-{shard_count-1:03}.zstd`).
+    pub shard_count: u16,
+}
+
+impl ArchiveV3SlotOffsetsHeader {
+    #[inline]
+    pub const fn canonical_v3(&self) -> bool {
+        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3) != 0
+    }
+
+    #[inline]
+    pub const fn compact_hot_payload(&self) -> bool {
+        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD) != 0
+    }
+
+    #[inline]
+    pub const fn inline_signatures(&self) -> bool {
+        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES) != 0
+    }
+
+    #[inline]
+    pub const fn sharded_blocks(&self) -> bool {
+        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS) != 0
+    }
+
+    #[inline]
+    pub const fn frame0_v4(&self) -> bool {
+        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V4) != 0
+    }
+
+    #[inline]
+    pub const fn hash_prefix(&self) -> u32 {
+        if (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO) != 0 {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub const fn first_seen_registry(&self) -> bool {
+        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY) != 0
+    }
+
+    #[inline]
+    pub const fn has_replay_backfilled_metadata(&self) -> bool {
+        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_HAS_REPLAY_BACKFILLED_METADATA) != 0
+    }
+
+    #[inline]
+    pub const fn prev_last_slot(&self) -> u64 {
+        if self.epoch == 0 || self.prev_last_slot_delta == 0 {
+            0
+        } else {
+            self.first_slot - self.prev_last_slot_delta as u64
+        }
+    }
+
+    #[inline]
+    pub const fn registry_bytes(&self) -> u64 {
+        (self.registry_pubkey_count as u64) * 32
+    }
+
+    #[inline]
+    pub const fn blockhash_registry_bytes(&self) -> u64 {
+        ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN as u64
+            + (self.blockhash_tail_count as u64 + self.block_count as u64) * 32
+    }
+
+    #[inline]
+    pub const fn vote_hash_registry_bytes(&self) -> u64 {
+        match self.vote_hash_row_len {
+            0 => 0,
+            32 | 64 => {
+                ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN as u64
+                    + (self.block_count as u64) * (self.vote_hash_row_len as u64)
+            }
+            65 => (self.block_count as u64) * 65,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub const fn bzbhr001_header(&self) -> ArchiveV3BlockhashRegistryHeader {
+        ArchiveV3BlockhashRegistryHeader {
+            epoch: self.epoch as u64,
+            tail_count: self.blockhash_tail_count,
+            flags: if (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO) != 0 {
+                ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO
+            } else {
+                0
+            },
+            prev_last_slot: self.prev_last_slot(),
+        }
+    }
+
+    #[inline]
+    pub const fn block_height_for(&self, block_id: u32) -> Option<u64> {
+        if self.first_block_height_block_id == u32::MAX
+            || block_id < self.first_block_height_block_id
+        {
+            None
+        } else {
+            Some(self.first_block_height + (block_id - self.first_block_height_block_id) as u64)
+        }
+    }
+
+    #[inline]
+    pub const fn block_time_for(&self, delta: i32) -> Option<i64> {
+        if delta == ARCHIVE_V3_SLOT_OFFSETS_BLOCK_TIME_NONE {
+            None
+        } else {
+            Some(self.base_block_time + delta as i64)
+        }
+    }
+
+    #[inline]
+    pub fn encode_block_time_delta(&self, block_time: Option<i64>) -> Result<i32, String> {
+        match block_time {
+            None => Ok(ARCHIVE_V3_SLOT_OFFSETS_BLOCK_TIME_NONE),
+            Some(ts) => {
+                let diff = ts
+                    .checked_sub(self.base_block_time)
+                    .ok_or("BZSLOF3! block_time delta overflows i64")?;
+                let delta = i32::try_from(diff)
+                    .map_err(|_| "BZSLOF3! block_time delta exceeds i32 (±68 years)")?;
+                if delta == ARCHIVE_V3_SLOT_OFFSETS_BLOCK_TIME_NONE {
+                    return Err("BZSLOF3! block_time delta collides with i32::MIN sentinel".into());
+                }
+                Ok(delta)
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.flags & !ARCHIVE_V3_SLOT_OFFSETS_KNOWN_FLAGS != 0 {
+            return Err(format!("BZSLOF3! header has unknown flags {:#x}", self.flags));
+        }
+        if !self.inline_signatures() {
+            return Err("BZSLOF3! requires INLINE_SIGNATURES flag".into());
+        }
+        if self.slot_count == 0 || u64::from(self.slot_count) > ARCHIVE_V3_SLOT_OFFSETS_MAX_SLOT_COUNT
+        {
+            return Err("BZSLOF3! header has invalid slot_count".into());
+        }
+        self.first_slot
+            .checked_add(u64::from(self.slot_count) - 1)
+            .ok_or("BZSLOF3! slot range overflows u64")?;
+        if self.block_count == 0 || self.block_count > self.slot_count {
+            return Err("BZSLOF3! header has invalid block_count".into());
+        }
+        if self.blocks_bytes == 0 || self.blocks_bytes > ARCHIVE_V3_SLOT_OFFSETS_MAX_OFFSET {
+            return Err("BZSLOF3! blocks_bytes exceeds 42-bit offset limit".into());
+        }
+        if self.first_block_height_block_id == u32::MAX {
+            if self.first_block_height != 0 {
+                return Err(
+                    "BZSLOF3! with absent block_height must set first_block_height == 0".into(),
+                );
+            }
+        } else if self.first_block_height_block_id >= self.block_count {
+            return Err("BZSLOF3! first_block_height_block_id out of bounds".into());
+        }
+        if self.epoch == 0 {
+            if self.prev_last_slot_delta != 0 {
+                return Err("epoch 0 BZSLOF3! cannot have prev_last_slot_delta".into());
+            }
+        } else if self.prev_last_slot_delta != 0
+            && (u64::from(self.prev_last_slot_delta) > self.first_slot
+                || u64::from(self.prev_last_slot_delta) > ARCHIVE_V3_SLOT_OFFSETS_MAX_SLOT_COUNT)
+        {
+            return Err("BZSLOF3! prev_last_slot_delta outside previous epoch".into());
+        }
+        if self.blockhash_tail_count > ARCHIVE_V3_BLOCKHASH_REGISTRY_MAX_TAIL_ROWS {
+            return Err("BZSLOF3! blockhash_tail_count exceeds 300".into());
+        }
+        if self.hash_prefix() == 1 && self.blockhash_tail_count == 0 {
+            return Err("BZSLOF3! BOUNDARY_ID_ZERO requires blockhash_tail_count >= 1".into());
+        }
+        if !matches!(self.vote_hash_row_len, 0 | 32 | 64 | 65) {
+            return Err(format!(
+                "BZSLOF3! invalid vote_hash_row_len {}",
+                self.vote_hash_row_len
+            ));
+        }
+        if !matches!(self.zstd_level, -1 | 3 | 6) {
+            return Err(format!("BZSLOF3! invalid zstd_level {}", self.zstd_level));
+        }
+        if self.sharded_blocks() {
+            if self.shard_count == 0 || self.shard_count > ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS {
+                return Err(format!(
+                    "BZSLOF3! sharded_blocks requires 1..={} shards, got {}",
+                    ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS, self.shard_count
+                ));
+            }
+        } else if self.shard_count != 0 {
+            return Err("BZSLOF3! non-sharded header must have shard_count == 0".into());
+        }
+        Ok(())
+    }
+
+    pub fn file_len(&self) -> Result<u64, String> {
+        self.validate()?;
+        u64::from(self.slot_count)
+            .checked_mul(ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN as u64)
+            .and_then(|n| n.checked_add(ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN as u64))
+            .ok_or_else(|| "BZSLOF3! file length overflows".into())
+    }
+}
+
+/// Fixed `32 B` row in `BZSLOF3!` `slot_offsets.bin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveV3SlotOffsetsRow {
+    pub block_id: u32,
+    pub compressed_offset: u64,
+    pub block_time_delta: i32,
+    pub f0_len: u32,
+    pub f1_len: u32,
+    pub f2_len: u32,
+    pub f3_len: u32,
+    pub signature_count: u32,
+    pub rewards_kind: u8,
+    pub row_flags: u8,
+}
+
+impl ArchiveV3SlotOffsetsRow {
+    #[inline]
+    pub const fn block_time_opt(&self, header: &ArchiveV3SlotOffsetsHeader) -> Option<i64> {
+        header.block_time_for(self.block_time_delta)
+    }
+
+    #[inline]
+    pub const fn has_rewards_envelope(&self) -> bool {
+        self.rewards_kind != ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE
+    }
+
+    #[inline]
+    pub const fn reward_count_for_frame0(&self) -> u32 {
+        if self.rewards_kind == ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY {
+            ARCHIVE_V3_REWARD_COUNT_DEFERRED
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub const fn has_alpenglow_markers(&self) -> bool {
+        (self.row_flags & ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS) != 0
+    }
+
+    #[inline]
+    pub const fn signature_bytes(&self) -> u64 {
+        (self.signature_count as u64) * 64
+    }
+
+    #[inline]
+    pub const fn slot_stored_lens(&self) -> [u32; 3] {
+        [self.f1_len, self.f2_len, self.f3_len]
+    }
+
+    pub fn frames_len(&self) -> Result<u32, String> {
+        let total = u64::from(self.f0_len)
+            .checked_add(u64::from(self.f1_len))
+            .and_then(|n| n.checked_add(u64::from(self.f2_len)))
+            .and_then(|n| n.checked_add(u64::from(self.f3_len)))
+            .ok_or("BZSLOF3! frames_len overflows")?;
+        u32::try_from(total).map_err(|_| "BZSLOF3! frames_len overflows u32".into())
+    }
+
+    pub fn compressed_len(&self) -> Result<u32, String> {
+        let total = u64::from(self.frames_len()?)
+            .checked_add(self.signature_bytes())
+            .filter(|&n| n > 0 && n <= ARCHIVE_V3_SLOT_OFFSETS_MAX_COMPRESSED_BLOCK_BYTES)
+            .ok_or("BZSLOF3! block span exceeds bounds")?;
+        u32::try_from(total).map_err(|_| "BZSLOF3! compressed_len overflows u32".into())
+    }
+
+    pub fn to_frame0_context(
+        &self,
+        header: &ArchiveV3SlotOffsetsHeader,
+        slot: u64,
+        parent_slot: u64,
+    ) -> Result<ArchiveV3Frame0Context, String> {
+        let blockhash_id = self
+            .block_id
+            .checked_add(header.hash_prefix())
+            .ok_or("BZSLOF3! blockhash_id overflows")?;
+        let previous_blockhash_id = blockhash_id.saturating_sub(1);
+        Ok(ArchiveV3Frame0Context {
+            slot,
+            parent_slot,
+            blockhash_id,
+            previous_blockhash_id,
+            block_time: self.block_time_opt(header),
+            block_height: header.block_height_for(self.block_id),
+            reward_count: self.reward_count_for_frame0(),
+            has_rewards_envelope: self.has_rewards_envelope(),
+            slot_stored_lens: self.slot_stored_lens(),
+        })
+    }
+
+    /// Pack `(shard_id, shard_offset)` into the 42-bit `compressed_offset` field:
+    /// low 32 bits = `shard_offset`, high 10 bits = `shard_id`.
+    #[inline]
+    pub fn pack_sharded_offset(shard_id: u16, shard_offset: u32) -> Result<u64, String> {
+        if shard_id >= ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS {
+            return Err(format!(
+                "BZSLOF3! shard_id {shard_id} exceeds {}",
+                ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS - 1
+            ));
+        }
+        Ok((u64::from(shard_id) << ARCHIVE_V3_SLOT_OFFSETS_SHARD_OFFSET_BITS)
+            | u64::from(shard_offset))
+    }
+
+    /// Shard ID when `header.sharded_blocks()` is set (`None` for monolithic `blocks.zstd`).
+    #[inline]
+    pub const fn shard_id(&self, header: &ArchiveV3SlotOffsetsHeader) -> Option<u16> {
+        if header.sharded_blocks() {
+            Some((self.compressed_offset >> ARCHIVE_V3_SLOT_OFFSETS_SHARD_OFFSET_BITS) as u16)
+        } else {
+            None
+        }
+    }
+
+    /// True intra-file byte offset inside `blocks.zstd` or `blocks-{shard:03}.zstd`.
+    #[inline]
+    pub const fn byte_offset(&self, header: &ArchiveV3SlotOffsetsHeader) -> u64 {
+        if header.sharded_blocks() {
+            self.compressed_offset & ARCHIVE_V3_SLOT_OFFSETS_SHARD_OFFSET_MASK
+        } else {
+            self.compressed_offset
+        }
+    }
+
+    /// Project into `ArchiveV2HotBlockIndexRow` using `byte_offset(header)` (always true intra-file offset).
+    pub fn to_hot_row_for_header(
+        &self,
+        header: &ArchiveV3SlotOffsetsHeader,
+        slot: u64,
+        tx_count: u32,
+        first_tx_ordinal: u64,
+        first_signature_ordinal: u64,
+    ) -> Result<ArchiveV2HotBlockIndexRow, String> {
+        Ok(ArchiveV2HotBlockIndexRow {
+            block_id: self.block_id,
+            slot,
+            compressed_offset: self.byte_offset(header),
+            compressed_len: self.compressed_len()?,
+            uncompressed_len: 0,
+            tx_count,
+            first_tx_ordinal,
+            first_signature_ordinal,
+            signature_count: self.signature_count,
+        })
+    }
+
+    pub fn to_hot_row(
+        &self,
+        slot: u64,
+        tx_count: u32,
+        first_tx_ordinal: u64,
+        first_signature_ordinal: u64,
+    ) -> Result<ArchiveV2HotBlockIndexRow, String> {
+        Ok(ArchiveV2HotBlockIndexRow {
+            block_id: self.block_id,
+            slot,
+            compressed_offset: self.compressed_offset,
+            compressed_len: self.compressed_len()?,
+            uncompressed_len: 0,
+            tx_count,
+            first_tx_ordinal,
+            first_signature_ordinal,
+            signature_count: self.signature_count,
+        })
+    }
+}
+
+#[inline]
+pub fn is_slot_offsets_v3(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && bytes[..8] == ARCHIVE_V3_SLOT_OFFSETS_MAGIC
+}
+
+pub fn encode_slot_offsets_v3_header(
+    header: &ArchiveV3SlotOffsetsHeader,
+) -> Result<[u8; ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN], String> {
+    header.validate()?;
+    let mut out = [0u8; ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN];
+    // Cacheline 0 [0..64)
+    out[0..8].copy_from_slice(&ARCHIVE_V3_SLOT_OFFSETS_MAGIC);
+    out[8..10].copy_from_slice(&ARCHIVE_V3_SLOT_OFFSETS_VERSION.to_le_bytes());
+    out[10..12].copy_from_slice(&(ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN as u16).to_le_bytes());
+    out[12..14].copy_from_slice(&(ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN as u16).to_le_bytes());
+    out[14..16].copy_from_slice(&header.flags.to_le_bytes());
+    out[16..20].copy_from_slice(&header.epoch.to_le_bytes());
+    out[20..24].copy_from_slice(&header.slot_count.to_le_bytes());
+    out[24..32].copy_from_slice(&header.first_slot.to_le_bytes());
+    out[32..36].copy_from_slice(&header.block_count.to_le_bytes());
+    out[36..40].copy_from_slice(&header.registry_pubkey_count.to_le_bytes());
+    out[40..48].copy_from_slice(&header.blocks_bytes.to_le_bytes());
+    out[48..52].copy_from_slice(&header.prev_last_slot_delta.to_le_bytes());
+    out[52..56].copy_from_slice(&header.first_block_height_block_id.to_le_bytes());
+    out[56..64].copy_from_slice(&header.first_block_height.to_le_bytes());
+    // Cacheline 1 [64..128): base_block_time + aux geometry + shard_count + 50 B reserved zero
+    out[64..72].copy_from_slice(&header.base_block_time.to_le_bytes());
+    out[72..74].copy_from_slice(&header.blockhash_tail_count.to_le_bytes());
+    out[74] = header.vote_hash_row_len;
+    out[75] = header.zstd_level as u8;
+    out[76..78].copy_from_slice(&header.shard_count.to_le_bytes());
+    Ok(out)
+}
+
+pub fn decode_slot_offsets_v3_header(bytes: &[u8]) -> Result<ArchiveV3SlotOffsetsHeader, String> {
+    if bytes.len() < ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN {
+        return Err("BZSLOF3! header is truncated".into());
+    }
+    if bytes[..8] != ARCHIVE_V3_SLOT_OFFSETS_MAGIC
+        || u16_at(bytes, 8) != ARCHIVE_V3_SLOT_OFFSETS_VERSION
+        || u16_at(bytes, 10) != ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN as u16
+        || u16_at(bytes, 12) != ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN as u16
+    {
+        return Err("unsupported BZSLOF3! header".into());
+    }
+    if bytes[78..128].iter().any(|&b| b != 0) {
+        return Err("BZSLOF3! header has nonzero reserved bytes".into());
+    }
+    let header = ArchiveV3SlotOffsetsHeader {
+        flags: u16_at(bytes, 14),
+        epoch: u32_at(bytes, 16),
+        slot_count: u32_at(bytes, 20),
+        first_slot: u64_at(bytes, 24),
+        block_count: u32_at(bytes, 32),
+        registry_pubkey_count: u32_at(bytes, 36),
+        blocks_bytes: u64_at(bytes, 40),
+        prev_last_slot_delta: u32_at(bytes, 48),
+        first_block_height_block_id: u32_at(bytes, 52),
+        first_block_height: u64_at(bytes, 56),
+        base_block_time: i64_at(bytes, 64),
+        blockhash_tail_count: u16_at(bytes, 72),
+        vote_hash_row_len: bytes[74],
+        zstd_level: bytes[75] as i8,
+        shard_count: u16_at(bytes, 76),
+    };
+    header.validate()?;
+    Ok(header)
+}
+
+#[inline]
+pub fn slot_offsets_v3_row_offset(
+    header: &ArchiveV3SlotOffsetsHeader,
+    slot: u64,
+) -> Result<u64, String> {
+    let index = slot
+        .checked_sub(header.first_slot)
+        .filter(|&n| n < u64::from(header.slot_count))
+        .ok_or("requested slot is outside BZSLOF3! range")?;
+    index
+        .checked_mul(ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN as u64)
+        .and_then(|n| n.checked_add(ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN as u64))
+        .ok_or_else(|| "BZSLOF3! row offset overflows".into())
+}
+
+pub fn encode_slot_offsets_v3_row(
+    row: &ArchiveV3SlotOffsetsRow,
+) -> Result<[u8; ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN], String> {
+    if row.compressed_offset > ARCHIVE_V3_SLOT_OFFSETS_MAX_OFFSET {
+        return Err("BZSLOF3! compressed_offset exceeds 42 bits".into());
+    }
+    if row.block_id > ARCHIVE_V3_SLOT_OFFSETS_MAX_BLOCK_ID {
+        return Err("BZSLOF3! block_id exceeds 22 bits".into());
+    }
+    if row.f0_len == 0 {
+        return Err("BZSLOF3! produced row f0_len cannot be zero".into());
+    }
+    if row.signature_count > ARCHIVE_V3_SLOT_OFFSETS_MAX_SIG_COUNT {
+        return Err("BZSLOF3! signature_count exceeds 24 bits".into());
+    }
+    if row.rewards_kind > ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY {
+        return Err(format!("BZSLOF3! invalid rewards_kind {}", row.rewards_kind));
+    }
+    if (row.row_flags & !ARCHIVE_V3_SLOT_OFFSETS_KNOWN_ROW_FLAGS) != 0 {
+        return Err(format!("BZSLOF3! unknown row_flags {:#x}", row.row_flags));
+    }
+    let offset_and_id = row.compressed_offset | (u64::from(row.block_id) << 42);
+    let sig_count_and_flags = row.signature_count
+        | (u32::from(row.rewards_kind) << 24)
+        | (u32::from(row.row_flags) << 26);
+    let mut bytes = [0u8; ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN];
+    bytes[0..8].copy_from_slice(&offset_and_id.to_le_bytes());
+    bytes[8..12].copy_from_slice(&row.block_time_delta.to_le_bytes());
+    bytes[12..16].copy_from_slice(&row.f0_len.to_le_bytes());
+    bytes[16..20].copy_from_slice(&row.f1_len.to_le_bytes());
+    bytes[20..24].copy_from_slice(&row.f2_len.to_le_bytes());
+    bytes[24..28].copy_from_slice(&row.f3_len.to_le_bytes());
+    bytes[28..32].copy_from_slice(&sig_count_and_flags.to_le_bytes());
+    Ok(bytes)
+}
+
+#[inline]
+pub fn decode_slot_offsets_v3_row(
+    bytes: &[u8],
+) -> Result<Option<ArchiveV3SlotOffsetsRow>, String> {
+    if bytes.len() != ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN {
+        return Err("BZSLOF3! row length differs".into());
+    }
+    let f0_len = u32_at(bytes, 12);
+    if f0_len == 0 {
+        return if bytes.iter().all(|&b| b == 0) {
+            Ok(None)
+        } else {
+            Err("absent BZSLOF3! row is not all zeros".into())
+        };
+    }
+    let offset_and_id = u64_at(bytes, 0);
+    let compressed_offset = offset_and_id & ARCHIVE_V3_SLOT_OFFSETS_MAX_OFFSET;
+    let block_id = (offset_and_id >> 42) as u32;
+    let block_time_delta = i32_at(bytes, 8);
+    let f1_len = u32_at(bytes, 16);
+    let f2_len = u32_at(bytes, 20);
+    let f3_len = u32_at(bytes, 24);
+    let sig_count_and_flags = u32_at(bytes, 28);
+    let signature_count = sig_count_and_flags & ARCHIVE_V3_SLOT_OFFSETS_MAX_SIG_COUNT;
+    let rewards_kind = ((sig_count_and_flags >> 24) & 0x03) as u8;
+    if rewards_kind > ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY {
+        return Err(format!("BZSLOF3! invalid rewards_kind {rewards_kind}"));
+    }
+    let row_flags = (sig_count_and_flags >> 26) as u8;
+    if (row_flags & !ARCHIVE_V3_SLOT_OFFSETS_KNOWN_ROW_FLAGS) != 0 {
+        return Err(format!("BZSLOF3! unknown row_flags {row_flags:#x}"));
+    }
+    Ok(Some(ArchiveV3SlotOffsetsRow {
+        block_id,
+        compressed_offset,
+        block_time_delta,
+        f0_len,
+        f1_len,
+        f2_len,
+        f3_len,
+        signature_count,
+        rewards_kind,
+        row_flags,
+    }))
+}
+
+pub fn validate_slot_offsets_v3_row(
+    header: &ArchiveV3SlotOffsetsHeader,
+    slot: u64,
+    row: &ArchiveV3SlotOffsetsRow,
+) -> Result<(), String> {
+    slot_offsets_v3_row_offset(header, slot)?;
+    if row.block_id >= header.block_count {
+        return Err("BZSLOF3! row block_id out of bounds".into());
+    }
+    if row.signature_bytes() > ARCHIVE_V3_SLOT_OFFSETS_MAX_SIGNATURE_BYTES {
+        return Err("BZSLOF3! signature window exceeds 8 MiB limit".into());
+    }
+    let comp_len = row.compressed_len()?;
+    if let Some(shard_id) = row.shard_id(header) {
+        if shard_id >= header.shard_count {
+            return Err("BZSLOF3! row shard_id out of bounds".into());
+        }
+        let off = row.byte_offset(header);
+        if off
+            .checked_add(u64::from(comp_len))
+            .is_none_or(|end| end > ARCHIVE_V3_SLOT_OFFSETS_SHARD_MAX_BYTES)
+        {
+            return Err("BZSLOF3! sharded row exceeds 4 GiB shard ceiling".into());
+        }
+    } else if row
+        .compressed_offset
+        .checked_add(u64::from(comp_len))
+        .is_none_or(|end| end > header.blocks_bytes)
+    {
+        return Err("BZSLOF3! row exceeds blocks_bytes".into());
+    }
+    Ok(())
+}
+
+/// Derive exact per-shard byte lengths for a validated `BZSLOF3!` index.
+/// Returns `Vec::new()` when `!header.sharded_blocks()`, else `len == header.shard_count`.
+pub fn slot_offsets_v3_shard_lengths(
+    header: &ArchiveV3SlotOffsetsHeader,
+    entries: &[ArchiveV3SlotOffsetsEntry],
+) -> Result<Vec<u64>, String> {
+    if !header.sharded_blocks() {
+        return Ok(Vec::new());
+    }
+    let mut lengths = vec![0u64; usize::from(header.shard_count)];
+    let mut cur_shard = 0u16;
+    let mut cur_offset = 0u64;
+    let mut total_bytes = 0u64;
+    for entry in entries {
+        let sid = entry
+            .row
+            .shard_id(header)
+            .ok_or("BZSLOF3! sharded row missing shard_id")?;
+        let off = entry.row.byte_offset(header);
+        let comp_len = u64::from(entry.row.compressed_len()?);
+        if sid != cur_shard {
+            if sid != cur_shard + 1 || cur_offset == 0 || off != 0 {
+                return Err(format!(
+                    "BZSLOF3! shard transition discontinuity at slot {} (prev shard {cur_shard} len {cur_offset}, next shard {sid} off {off})",
+                    entry.slot
+                ));
+            }
+            lengths[usize::from(cur_shard)] = cur_offset;
+            cur_shard = sid;
+            cur_offset = 0;
+        }
+        if off != cur_offset {
+            return Err(format!(
+                "BZSLOF3! intra-shard offset discontinuity at slot {} (shard {sid}: {off} != {cur_offset})",
+                entry.slot
+            ));
+        }
+        cur_offset = cur_offset
+            .checked_add(comp_len)
+            .filter(|&end| end <= ARCHIVE_V3_SLOT_OFFSETS_SHARD_MAX_BYTES)
+            .ok_or("BZSLOF3! shard offset exceeds 4 GiB ceiling")?;
+        total_bytes = total_bytes
+            .checked_add(comp_len)
+            .ok_or("BZSLOF3! total sharded bytes overflow")?;
+    }
+    if cur_shard + 1 != header.shard_count || cur_offset == 0 {
+        return Err(format!(
+            "BZSLOF3! final shard {} disagrees with header shard_count {}",
+            cur_shard + 1,
+            header.shard_count
+        ));
+    }
+    lengths[usize::from(cur_shard)] = cur_offset;
+    if total_bytes != header.blocks_bytes {
+        return Err(format!(
+            "BZSLOF3! total sharded bytes {total_bytes} != header blocks_bytes {}",
+            header.blocks_bytes
+        ));
+    }
+    Ok(lengths)
+}
+
+/// One produced block entry parsed from a full `BZSLOF3!` `slot_offsets.bin` scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveV3SlotOffsetsEntry {
+    pub slot: u64,
+    pub parent_slot: u64,
+    pub row: ArchiveV3SlotOffsetsRow,
+}
+
+/// Parse and exhaustively validate an entire `BZSLOF3!` `slot_offsets.bin` file in one linear pass.
+///
+/// Enforces exact file length, all-zero skipped-slot canaries, strictly sequential `block_id`,
+/// strict byte contiguity (monolithic or per-shard `blocks-000.zstd ..`), `last.end == header.blocks_bytes`,
+/// and derives exact `parent_slot` for every produced block.
+pub fn parse_slot_offsets_v3_file(
+    bytes: &[u8],
+) -> Result<(ArchiveV3SlotOffsetsHeader, Vec<ArchiveV3SlotOffsetsEntry>), String> {
+    let header = decode_slot_offsets_v3_header(bytes)?;
+    let expected_len = header.file_len()?;
+    if bytes.len() as u64 != expected_len {
+        return Err(format!(
+            "BZSLOF3! file length {} != expected {expected_len}",
+            bytes.len()
+        ));
+    }
+    let mut entries = Vec::with_capacity(header.block_count as usize);
+    let mut expected_block_id = 0u32;
+    let mut expected_offset = 0u64;
+    let mut cur_shard = 0u16;
+    let mut total_bytes = 0u64;
+    let mut prev_produced_slot = header.prev_last_slot();
+
+    let body = &bytes[ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN..];
+    for (idx, chunk) in body
+        .chunks_exact(ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN)
+        .enumerate()
+    {
+        let Some(row) = decode_slot_offsets_v3_row(chunk)? else {
+            continue;
+        };
+        let slot = header.first_slot + idx as u64;
+        validate_slot_offsets_v3_row(&header, slot, &row)?;
+        if row.block_id != expected_block_id {
+            return Err(format!(
+                "BZSLOF3! slot {slot} block_id {} != expected {expected_block_id}",
+                row.block_id
+            ));
+        }
+        let comp_len = u64::from(row.compressed_len()?);
+        if let Some(sid) = row.shard_id(&header) {
+            let off = row.byte_offset(&header);
+            if sid != cur_shard {
+                if sid != cur_shard + 1 || expected_offset == 0 || off != 0 {
+                    return Err(format!(
+                        "BZSLOF3! slot {slot} shard transition discontinuity (prev shard {cur_shard} len {expected_offset}, next shard {sid} off {off})"
+                    ));
+                }
+                cur_shard = sid;
+                expected_offset = 0;
+            }
+            if off != expected_offset {
+                return Err(format!(
+                    "BZSLOF3! slot {slot} shard {sid} offset {off} != expected {expected_offset}"
+                ));
+            }
+            expected_offset = expected_offset
+                .checked_add(comp_len)
+                .filter(|&end| end <= ARCHIVE_V3_SLOT_OFFSETS_SHARD_MAX_BYTES)
+                .ok_or("BZSLOF3! intra-shard offset exceeds 4 GiB ceiling")?;
+            total_bytes = total_bytes
+                .checked_add(comp_len)
+                .ok_or("BZSLOF3! total sharded blocks_bytes overflow")?;
+        } else {
+            if row.compressed_offset != expected_offset {
+                return Err(format!(
+                    "BZSLOF3! slot {slot} compressed_offset {} != expected {expected_offset}",
+                    row.compressed_offset
+                ));
+            }
+            expected_offset = expected_offset
+                .checked_add(comp_len)
+                .ok_or("BZSLOF3! compressed_offset overflow")?;
+            total_bytes = expected_offset;
+        }
+        let parent_slot = if expected_block_id == 0 {
+            if header.epoch == 0 {
+                0
+            } else {
+                header.prev_last_slot()
+            }
+        } else {
+            prev_produced_slot
+        };
+        expected_block_id += 1;
+        prev_produced_slot = slot;
+        entries.push(ArchiveV3SlotOffsetsEntry {
+            slot,
+            parent_slot,
+            row,
+        });
+    }
+
+    if expected_block_id != header.block_count {
+        return Err(format!(
+            "BZSLOF3! produced block count {expected_block_id} != header {}",
+            header.block_count
+        ));
+    }
+    if header.sharded_blocks() && (cur_shard + 1 != header.shard_count || expected_offset == 0) {
+        return Err(format!(
+            "BZSLOF3! final shard {} disagrees with header shard_count {}",
+            cur_shard + 1,
+            header.shard_count
+        ));
+    }
+    if total_bytes != header.blocks_bytes {
+        return Err(format!(
+            "BZSLOF3! final compressed bytes {total_bytes} != header blocks_bytes {}",
+            header.blocks_bytes
+        ));
+    }
+    Ok((header, entries))
+}
+
+#[inline]
+fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+}
+#[inline]
+fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+#[inline]
+fn i32_at(bytes: &[u8], offset: usize) -> i32 {
+    i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+#[inline]
+fn u64_at(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+#[inline]
+fn i64_at(bytes: &[u8], offset: usize) -> i64 {
+    i64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bzslof3_header_row_and_full_file_roundtrip() {
+        let hdr = ArchiveV3SlotOffsetsHeader {
+            flags: ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3
+                | ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD
+                | ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES
+                | ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V4
+                | ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO
+                | ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY,
+            epoch: 100,
+            slot_count: 64,
+            first_slot: 6400,
+            block_count: 2,
+            registry_pubkey_count: 50,
+            blocks_bytes: (100 + 200 + 300 + 400 + 2 * 64) + (110 + 210 + 310 + 410 + 3 * 64),
+            prev_last_slot_delta: 2,
+            first_block_height_block_id: 0,
+            first_block_height: 5000,
+            base_block_time: 1_700_000_000,
+            blockhash_tail_count: 150,
+            vote_hash_row_len: 32,
+            zstd_level: 6,
+            shard_count: 0,
+        };
+        let enc_hdr = encode_slot_offsets_v3_header(&hdr).unwrap();
+        assert!(is_slot_offsets_v3(&enc_hdr));
+        assert_eq!(decode_slot_offsets_v3_header(&enc_hdr).unwrap(), hdr);
+        assert_eq!(hdr.prev_last_slot(), 6398);
+        assert_eq!(hdr.registry_bytes(), 50 * 32);
+        assert_eq!(hdr.blockhash_registry_bytes(), 32 + 152 * 32);
+        assert_eq!(hdr.vote_hash_registry_bytes(), 64 + 2 * 32);
+
+        let r0 = ArchiveV3SlotOffsetsRow {
+            block_id: 0,
+            compressed_offset: 0,
+            block_time_delta: 0,
+            f0_len: 100,
+            f1_len: 200,
+            f2_len: 300,
+            f3_len: 400,
+            signature_count: 2,
+            rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY,
+            row_flags: ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS,
+        };
+        let c0 = r0.compressed_len().unwrap();
+        let r1 = ArchiveV3SlotOffsetsRow {
+            block_id: 1,
+            compressed_offset: u64::from(c0),
+            block_time_delta: hdr.encode_block_time_delta(Some(1_699_999_995)).unwrap(),
+            f0_len: 110,
+            f1_len: 210,
+            f2_len: 310,
+            f3_len: 410,
+            signature_count: 3,
+            rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_EMPTY,
+            row_flags: 0,
+        };
+
+        let mut file = vec![0u8; hdr.file_len().unwrap() as usize];
+        file[..ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN].copy_from_slice(&enc_hdr);
+        let p0 = slot_offsets_v3_row_offset(&hdr, 6400).unwrap() as usize;
+        let p1 = slot_offsets_v3_row_offset(&hdr, 6403).unwrap() as usize;
+        file[p0..p0 + ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN]
+            .copy_from_slice(&encode_slot_offsets_v3_row(&r0).unwrap());
+        file[p1..p1 + ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN]
+            .copy_from_slice(&encode_slot_offsets_v3_row(&r1).unwrap());
+
+        let (dec_hdr, entries) = parse_slot_offsets_v3_file(&file).unwrap();
+        assert_eq!(dec_hdr, hdr);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].slot, 6400);
+        assert_eq!(entries[0].parent_slot, 6398);
+        assert_eq!(entries[0].row, r0);
+        assert_eq!(entries[1].slot, 6403);
+        assert_eq!(entries[1].parent_slot, 6400);
+        assert_eq!(entries[1].row, r1);
+        assert_eq!(entries[1].row.block_time_opt(&dec_hdr), Some(1_699_999_995));
+        assert_eq!(
+            entries[0]
+                .row
+                .to_frame0_context(&dec_hdr, 6400, 6398)
+                .unwrap()
+                .block_height,
+            Some(5000)
+        );
+        assert_eq!(
+            entries[1]
+                .row
+                .to_frame0_context(&dec_hdr, 6403, 6400)
+                .unwrap()
+                .block_height,
+            Some(5001)
+        );
+
+        // Corrupt skipped-slot canary must fail closed
+        let mut bad = file.clone();
+        bad[ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN + ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN] = 1;
+        assert!(parse_slot_offsets_v3_file(&bad).is_err());
+    }
+
+    #[test]
+    fn bzslof3_sharded_4gib_roundtrip_and_invariants() {
+        assert_eq!(archive_v3_blocks_shard_file_name(0), "blocks-000.zstd");
+        assert_eq!(archive_v3_blocks_shard_file_name(25), "blocks-025.zstd");
+        assert_eq!(archive_v3_blocks_shard_file_name(1023), "blocks-1023.zstd");
+        assert_eq!(parse_archive_v3_blocks_shard_file_name("blocks-000.zstd"), Some(0));
+        assert_eq!(parse_archive_v3_blocks_shard_file_name("blocks-025.zstd"), Some(25));
+        assert_eq!(parse_archive_v3_blocks_shard_file_name("blocks-1023.zstd"), Some(1023));
+        assert_eq!(parse_archive_v3_blocks_shard_file_name("blocks-1024.zstd"), None);
+        assert_eq!(parse_archive_v3_blocks_shard_file_name("blocks-01.zstd"), None);
+        assert_eq!(parse_archive_v3_blocks_shard_file_name("blocks-0000.zstd"), None);
+        assert_eq!(parse_archive_v3_blocks_shard_file_name("blocks.zstd"), None);
+
+        let r0 = ArchiveV3SlotOffsetsRow {
+            block_id: 0,
+            compressed_offset: ArchiveV3SlotOffsetsRow::pack_sharded_offset(0, 0).unwrap(),
+            block_time_delta: 0,
+            f0_len: 100,
+            f1_len: 200,
+            f2_len: 300,
+            f3_len: 400,
+            signature_count: 2,
+            rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE,
+            row_flags: 0,
+        };
+        let c0 = r0.compressed_len().unwrap();
+        let r1 = ArchiveV3SlotOffsetsRow {
+            block_id: 1,
+            compressed_offset: ArchiveV3SlotOffsetsRow::pack_sharded_offset(1, 0).unwrap(),
+            block_time_delta: 1,
+            f0_len: 120,
+            f1_len: 220,
+            f2_len: 320,
+            f3_len: 420,
+            signature_count: 3,
+            rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_EMPTY,
+            row_flags: ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS,
+        };
+        let c1 = r1.compressed_len().unwrap();
+        let r2 = ArchiveV3SlotOffsetsRow {
+            block_id: 2,
+            compressed_offset: ArchiveV3SlotOffsetsRow::pack_sharded_offset(1, c1).unwrap(),
+            block_time_delta: 2,
+            f0_len: 80,
+            f1_len: 90,
+            f2_len: 100,
+            f3_len: 110,
+            signature_count: 1,
+            rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE,
+            row_flags: 0,
+        };
+        let c2 = r2.compressed_len().unwrap();
+
+        let hdr = ArchiveV3SlotOffsetsHeader {
+            flags: ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3
+                | ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD
+                | ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES
+                | ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V4
+                | ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO
+                | ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY
+                | ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS,
+            epoch: 813,
+            slot_count: 16,
+            first_slot: 813 * 16,
+            block_count: 3,
+            registry_pubkey_count: 10,
+            blocks_bytes: u64::from(c0) + u64::from(c1) + u64::from(c2),
+            prev_last_slot_delta: 1,
+            first_block_height_block_id: 0,
+            first_block_height: 1000,
+            base_block_time: 1_700_000_000,
+            blockhash_tail_count: 1,
+            vote_hash_row_len: 0,
+            zstd_level: 6,
+            shard_count: 2,
+        };
+        let enc_hdr = encode_slot_offsets_v3_header(&hdr).unwrap();
+        assert_eq!(decode_slot_offsets_v3_header(&enc_hdr).unwrap(), hdr);
+
+        let mut file = vec![0u8; hdr.file_len().unwrap() as usize];
+        file[..ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN].copy_from_slice(&enc_hdr);
+        for (idx, row) in [(0u64, r0), (2u64, r1), (3u64, r2)] {
+            let p = slot_offsets_v3_row_offset(&hdr, hdr.first_slot + idx).unwrap() as usize;
+            file[p..p + ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN]
+                .copy_from_slice(&encode_slot_offsets_v3_row(&row).unwrap());
+        }
+        let (dec_hdr, entries) = parse_slot_offsets_v3_file(&file).unwrap();
+        assert!(dec_hdr.sharded_blocks());
+        assert_eq!(dec_hdr.shard_count, 2);
+        assert_eq!(entries[0].row.shard_id(&dec_hdr), Some(0));
+        assert_eq!(entries[0].row.byte_offset(&dec_hdr), 0);
+        assert_eq!(entries[1].row.shard_id(&dec_hdr), Some(1));
+        assert_eq!(entries[1].row.byte_offset(&dec_hdr), 0);
+        assert_eq!(entries[2].row.shard_id(&dec_hdr), Some(1));
+        assert_eq!(entries[2].row.byte_offset(&dec_hdr), u64::from(c1));
+        assert_eq!(
+            slot_offsets_v3_shard_lengths(&dec_hdr, &entries).unwrap(),
+            vec![u64::from(c0), u64::from(c1) + u64::from(c2)]
+        );
+
+        // Non-zero shard_count without SHARDED_BLOCKS flag must fail
+        let mut bad_hdr = hdr.clone();
+        bad_hdr.flags &= !ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS;
+        assert!(bad_hdr.validate().is_err());
+
+        // Shard skip (0 -> 2) must fail
+        let mut gap_file = file.clone();
+        let mut bad_r1 = r1;
+        bad_r1.compressed_offset = ArchiveV3SlotOffsetsRow::pack_sharded_offset(2, 0).unwrap();
+        let p1 = slot_offsets_v3_row_offset(&hdr, hdr.first_slot + 2).unwrap() as usize;
+        gap_file[p1..p1 + ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN]
+            .copy_from_slice(&encode_slot_offsets_v3_row(&bad_r1).unwrap());
+        assert!(parse_slot_offsets_v3_file(&gap_file).is_err());
+    }
+}

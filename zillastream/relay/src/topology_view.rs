@@ -565,7 +565,7 @@ mod tests {
         let banks = BankStore::open_memory(src.clone(), base.clone(), v2::MAX_FRAME).unwrap();
         let api = Api {
             store: Store::open(base, v2::MAX_FRAME, None).unwrap(),
-            token: Arc::new("k".repeat(32)),
+            tokens: crate::server::TokenSet::single("k".repeat(32)),
             cors: None,
             requests: Arc::new(tokio::sync::Semaphore::new(16)),
             allow_query_api_key: false,

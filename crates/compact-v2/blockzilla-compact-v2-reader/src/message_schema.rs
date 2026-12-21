@@ -69,7 +69,8 @@ pub fn detect_compact_v2_message_schema<S: RangeSource>(
 ) -> Result<CompactV2MessageSchema, CompactV2MessageSchemaError> {
     let may24_size = source.size(COMPACT_V2_MAY24_MESSAGE_SCHEMA_MARKER_FILE)?;
     let current_size = source.size(COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE)?;
-    if may24_size.is_some() && current_size.is_some() {
+    let post_size = source.size(ARCHIVE_V2_POST_UNKNOWN_FALLBACKS_MARKER_FILE)?;
+    if may24_size.is_some() && (current_size.is_some() || post_size.is_some()) {
         return Err(CompactV2MessageSchemaError::MessageSchemaMarkerConflict);
     }
     if let Some(actual) = may24_size {
@@ -89,6 +90,16 @@ pub fn detect_compact_v2_message_schema<S: RangeSource>(
             actual,
             COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_SIZE,
             COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_BYTES,
+        )?;
+        return Ok(CompactV2MessageSchema::Current);
+    }
+    if let Some(actual) = post_size {
+        validate_marker_bytes(
+            source,
+            ARCHIVE_V2_POST_UNKNOWN_FALLBACKS_MARKER_FILE,
+            actual,
+            ARCHIVE_V2_POST_UNKNOWN_FALLBACKS_MARKER_BYTES.len() as u64,
+            ARCHIVE_V2_POST_UNKNOWN_FALLBACKS_MARKER_BYTES,
         )?;
         return Ok(CompactV2MessageSchema::Current);
     }
@@ -203,6 +214,9 @@ pub fn select_compact_v2_message_schema<S: RangeSource>(
     manifest
         .validate()
         .map_err(|error| CompactV2MessageSchemaError::InvalidManifest(error.to_string()))?;
+    if manifest.is_canonical_v3() {
+        return Ok(CompactV2MessageSchema::Current);
+    }
     select_message_schema(source, Some(manifest), manifest.epoch, &manifest.cluster_id)
 }
 
@@ -547,12 +561,17 @@ mod tests {
     fn manifest(cluster_id: &str, epoch: u64, files: Vec<GenerationFile>) -> GenerationManifest {
         let mut manifest = GenerationManifest {
             schema_version: 1,
+            format_version: None,
             cluster_id: cluster_id.to_owned(),
             epoch,
             generation_id: "test".to_owned(),
             generation_digest: "0".repeat(64),
             slots_per_epoch: 432_000,
             complete: true,
+            zstd_level: None,
+            registry_order: None,
+            tower_sync_canonical: None,
+            replay_metadata_provenance: None,
             files,
         };
         manifest.generation_digest = compute_generation_digest(&manifest).unwrap();

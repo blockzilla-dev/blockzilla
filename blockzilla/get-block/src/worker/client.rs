@@ -58,6 +58,7 @@ pub fn inspect_resolution_parts_workload(
         locator.hot.slot,
         &locator.hot.into(),
         compressed,
+        false,
     )?;
     let schema = match locator.message_schema {
         slot_resolution::MESSAGE_CURRENT => MessageSchema::Current,
@@ -188,7 +189,7 @@ pub async fn render_resolution_parts_json_profiled(
     let source = offline_source();
     let row: ArchiveV2HotBlockIndexRow = locator.hot.into();
     let stage = StepTimer::start();
-    let (decoded_len, block) = stored::decode_block(&source, locator.hot.slot, &row, compressed)?;
+    let (decoded_len, block) = stored::decode_block(&source, locator.hot.slot, &row, compressed, false)?;
     if block.header.parent_slot != locator.parent_slot {
         return Err("parts block parent differs from the resolution".into());
     }
@@ -217,6 +218,7 @@ pub async fn render_resolution_parts_json_profiled(
         row,
         decoded_len,
         block,
+        v3_frames: None,
         access: Some(FetchedAccess::Full(access)),
         message_schema: match locator.message_schema {
             slot_resolution::MESSAGE_CURRENT => MessageSchema::Current,
@@ -228,6 +230,7 @@ pub async fn render_resolution_parts_json_profiled(
             slot_resolution::METADATA_LEGACY => MetadataSchema::Legacy,
             _ => return Err("unsupported client metadata schema".into()),
         },
+        tower_sync_canonical: false,
     };
     let stage = StepTimer::start();
     let full_access = fetched
@@ -304,6 +307,7 @@ fn validated_parts<'a>(
 pub(super) fn offline_source() -> WorkerSource {
     WorkerSource {
         archive_prefix: String::new(),
+        signatures_prefix: String::new(),
         backend: ArchiveBackend::S3(S3Source::default()),
         profile: None,
         backend_read: BackendReadTracker::default(),
@@ -320,6 +324,7 @@ pub(super) fn offline_source() -> WorkerSource {
         slot_bundle: None,
         foundation_lookup: None,
         foundation_prepared: Rc::new(RefCell::new(None)),
+        prefetched_r2_block: Rc::new(RefCell::new(None)),
         index_mirror: None,
     }
 }

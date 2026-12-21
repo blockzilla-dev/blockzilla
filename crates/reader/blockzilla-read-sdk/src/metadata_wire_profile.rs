@@ -68,6 +68,9 @@ impl ArchiveV2MetadataWireProfile {
         admission: ArchiveV2MetadataProfileAdmission,
     ) -> Result<Self> {
         manifest.validate()?;
+        if manifest.is_canonical_v3() {
+            return Ok(Self::CurrentTypedErrorsV1);
+        }
         if let Some(unknown) = manifest.files.iter().find(|file| {
             is_metadata_schema_marker_name(&file.name)
                 && file.name != CURRENT_TYPED_ERRORS_MARKER_FILE
@@ -700,12 +703,17 @@ mod tests {
     fn manifest() -> GenerationManifest {
         let mut manifest = GenerationManifest {
             schema_version: 1,
+            format_version: None,
             cluster_id: "mainnet-beta".into(),
             epoch: 900,
             generation_id: "metadata-profile-test".into(),
             generation_digest: "00".repeat(32),
             slots_per_epoch: 432_000,
             complete: true,
+            zstd_level: None,
+            registry_order: None,
+            tower_sync_canonical: None,
+            replay_metadata_provenance: None,
             files: [BLOCKS_FILE, BLOCK_INDEX_FILE, META_FILE, REGISTRY_FILE]
                 .into_iter()
                 .map(|name| GenerationFile {

@@ -3062,10 +3062,7 @@ fn parse_hot_vote_instruction_data(
         return Ok(parsed);
     }
 
-    match try_parse_historical_tower_sync_instruction_data(data, slot_to_block_id, vote_hashes) {
-        Ok(Some(parsed)) => Ok(parsed),
-        Ok(None) | Err(_) => Ok(ArchiveV2HotInstructionData::UnknownVote(data.to_vec())),
-    }
+    Ok(ArchiveV2HotInstructionData::UnknownVote(data.to_vec()))
 }
 
 struct CompactVoteStateUpdateWire {
@@ -3191,100 +3188,6 @@ fn try_parse_compact_vote_instruction_data(
         _ => return Ok(None),
     };
     Ok(Some(parsed))
-}
-
-fn try_parse_historical_tower_sync_instruction_data(
-    data: &[u8],
-    slot_to_block_id: &GxHashMap<u64, u32>,
-    vote_hashes: &mut VoteHashRegistryBuilder,
-) -> Result<Option<ArchiveV2HotInstructionData>> {
-    if data.len() < 4 {
-        return Ok(None);
-    }
-    let mut cursor = VoteInstructionCursor::new(data);
-    let variant = cursor.read_u32_le()?;
-    let parsed = match variant {
-        14 => {
-            let tower = read_historical_tower_sync(&mut cursor)?;
-            cursor.ensure_eof()?;
-            ArchiveV2HotInstructionData::VoteTowerSync(compact_historical_tower_sync(
-                tower,
-                slot_to_block_id,
-                vote_hashes,
-            )?)
-        }
-        15 => {
-            let tower = read_historical_tower_sync(&mut cursor)?;
-            let switch_proof_hash = cursor.read_pubkey()?;
-            cursor.ensure_eof()?;
-            ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
-                tower: compact_historical_tower_sync(tower, slot_to_block_id, vote_hashes)?,
-                switch_proof_hash: vote_hashes.ref_aux_hash(switch_proof_hash),
-            }
-        }
-        _ => return Ok(None),
-    };
-    Ok(Some(parsed))
-}
-
-struct HistoricalTowerSync {
-    root: Option<u64>,
-    lockouts: Vec<(u64, u8)>,
-    hash: [u8; 32],
-    timestamp: Option<i64>,
-    block_id: [u8; 32],
-}
-
-fn read_historical_tower_sync(
-    cursor: &mut VoteInstructionCursor<'_>,
-) -> Result<HistoricalTowerSync> {
-    let lockout_len = cursor.read_u64_le()?;
-    anyhow::ensure!(
-        lockout_len <= 31,
-        "historical tower sync lockout history length {} exceeds MAX_LOCKOUT_HISTORY",
-        lockout_len
-    );
-    let mut lockouts = Vec::with_capacity(lockout_len as usize);
-    for _ in 0..lockout_len {
-        let slot = cursor.read_u64_le()?;
-        let confirmation_count = cursor.read_u32_le()?;
-        let confirmation_count = u8::try_from(confirmation_count)
-            .context("historical vote confirmation count exceeds u8::MAX")?;
-        lockouts.push((slot, confirmation_count));
-    }
-    let root = cursor.read_option_u64_le()?;
-    let hash = cursor.read_pubkey()?;
-    let timestamp = cursor.read_option_i64_le()?;
-    let block_id = cursor.read_pubkey()?;
-
-    Ok(HistoricalTowerSync {
-        root,
-        lockouts,
-        hash,
-        timestamp,
-        block_id,
-    })
-}
-
-fn compact_historical_tower_sync(
-    tower: HistoricalTowerSync,
-    slot_to_block_id: &GxHashMap<u64, u32>,
-    vote_hashes: &mut VoteHashRegistryBuilder,
-) -> Result<ArchiveV2VoteTowerSync> {
-    let (update, last_slot) = archive_vote_state_update_from_parts(
-        tower.root,
-        tower.lockouts.into_iter().map(Ok),
-        tower.hash,
-        tower.timestamp,
-        slot_to_block_id,
-        vote_hashes,
-    )?;
-    let block_id_hash =
-        vote_hashes.ref_block_id_hash(last_slot, tower.block_id, slot_to_block_id)?;
-    Ok(ArchiveV2VoteTowerSync {
-        update,
-        block_id_hash,
-    })
 }
 
 fn hex_prefix(data: &[u8], max_len: usize) -> String {
@@ -3525,49 +3428,6 @@ fn try_parse_hot_system_instruction_data_inner(
     Ok(Some(parsed))
 }
 
-fn archive_vote_state_update_from_parts<I>(
-    root: Option<u64>,
-    lockouts: I,
-    hash: [u8; 32],
-    timestamp: Option<i64>,
-    slot_to_block_id: &GxHashMap<u64, u32>,
-    vote_hashes: &mut VoteHashRegistryBuilder,
-) -> Result<(ArchiveV2VoteStateUpdate, Option<u64>)>
-where
-    I: IntoIterator<Item = Result<(u64, u8)>>,
-{
-    let lockouts = lockouts.into_iter().collect::<Result<Vec<_>>>()?;
-    anyhow::ensure!(
-        lockouts.len() <= 31,
-        "vote lockout history length {} exceeds MAX_LOCKOUT_HISTORY",
-        lockouts.len()
-    );
-    let mut lockout_offsets = Vec::with_capacity(lockouts.len());
-    let mut slot = root.unwrap_or_default();
-    let mut last_slot = None;
-    for (next_slot, confirmation_count) in lockouts {
-        let offset = next_slot
-            .checked_sub(slot)
-            .context("vote lockout slots are not monotonic")?;
-        slot = next_slot;
-        lockout_offsets.push(ArchiveV2VoteLockoutOffset {
-            offset,
-            confirmation_count,
-        });
-        last_slot = Some(slot);
-    }
-    let hash = vote_hashes.ref_bank_hash(last_slot, hash, slot_to_block_id)?;
-    Ok((
-        ArchiveV2VoteStateUpdate {
-            root,
-            lockout_offsets,
-            hash,
-            timestamp,
-        },
-        last_slot,
-    ))
-}
-
 struct VoteInstructionCursor<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -3644,14 +3504,6 @@ impl<'a> VoteInstructionCursor<'a> {
     fn read_i64_le(&mut self) -> Result<i64> {
         let bytes = self.read_array::<8>()?;
         Ok(i64::from_le_bytes(bytes))
-    }
-
-    fn read_option_u64_le(&mut self) -> Result<Option<u64>> {
-        match self.read_option_tag()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.read_u64_le()?)),
-            tag => anyhow::bail!("invalid bincode Option<u64> tag {tag}"),
-        }
     }
 
     fn read_option_i64_le(&mut self) -> Result<Option<i64>> {
@@ -4698,7 +4550,7 @@ mod vote_parser_tests {
     }
 
     #[test]
-    fn parses_historical_tower_sync_and_rejects_trailing_or_noncanonical_bytes() {
+    fn preserves_historical_tower_sync_and_rejects_trailing_or_noncanonical_bytes() {
         let expected = ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
             tower: ArchiveV2VoteTowerSync {
                 update: ArchiveV2VoteStateUpdate {
@@ -4727,10 +4579,13 @@ mod vote_parser_tests {
             &mut vote_hashes,
         )
         .unwrap();
-        assert_eq!(
-            wincode::serialize(&parsed).unwrap(),
-            wincode::serialize(&expected).unwrap()
-        );
+        assert!(matches!(
+            parsed,
+            ArchiveV2HotInstructionData::UnknownVote(ref raw) if raw == historical.bytes.as_ref()
+        ));
+        assert_eq!(vote_hashes.bank_hash_raw, 0);
+        assert_eq!(vote_hashes.block_id_raw, 0);
+        assert!(vote_hashes.rows.is_empty());
 
         // Trailing byte must preserve raw bytes as UnknownVote without mutating vote_hashes.
         let mut with_trailing = candidates[0].bytes.to_vec();

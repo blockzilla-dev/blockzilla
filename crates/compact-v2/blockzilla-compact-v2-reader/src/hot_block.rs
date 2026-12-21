@@ -8,11 +8,12 @@
 use std::{borrow::Cow, io::Read};
 
 use blockzilla_archive_v2::{
-    ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS, ArchiveV2BlockAccessBlob, ArchiveV2BlockAccessBlockhash,
-    ArchiveV2BlockAccessPubkey, ArchiveV2HotBlockIndex, ArchiveV2HotBlockIndexRow,
-    ArchiveV2HotInstructionData, ArchiveV2HotMessagePayload, BlockzillaGetBlockBlobEncoding,
-    BlockzillaGetBlockBundleV1, BorrowedArchiveV2HotBlockBlob,
-    WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION, WINCODE_BLOCKZILLA_GET_BLOCK_BUNDLE_VERSION,
+    ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS, ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD,
+    ArchiveV2BlockAccessBlob, ArchiveV2BlockAccessBlockhash, ArchiveV2BlockAccessPubkey,
+    ArchiveV2HotBlockIndex, ArchiveV2HotBlockIndexRow, ArchiveV2HotInstructionData,
+    ArchiveV2HotMessagePayload, BlockzillaGetBlockBlobEncoding, BlockzillaGetBlockBundleV1,
+    BorrowedArchiveV2HotBlockBlob, WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
+    WINCODE_BLOCKZILLA_GET_BLOCK_BUNDLE_VERSION,
     deserialize_archive_v2_hot_block_blob_borrowed_current_with_preallocation_limit,
     parse_archive_v2_hot_block_index_bytes,
 };
@@ -172,7 +173,10 @@ pub fn parse_hot_block_index(
 ) -> Result<ArchiveV2HotBlockIndex, HotBlockDecodeError> {
     let index = parse_archive_v2_hot_block_index_bytes(index_bytes)
         .map_err(|error| HotBlockDecodeError::InvalidIndex(error.to_string()))?;
-    if index.flags != 0 && index.flags != ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS {
+    if index.flags != 0
+        && index.flags != ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS
+        && index.flags != ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD
+    {
         return Err(HotBlockDecodeError::UnsupportedFlags(index.flags));
     }
     if index.blob_file_bytes != expected_blob_len as u64 {
@@ -244,7 +248,10 @@ pub fn hot_block_payload_bytes<'a>(
     flags: u32,
     row: &ArchiveV2HotBlockIndexRow,
 ) -> Result<Cow<'a, [u8]>, HotBlockDecodeError> {
-    if flags != 0 && flags != ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS {
+    if flags != 0
+        && flags != ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS
+        && flags != ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD
+    {
         return Err(HotBlockDecodeError::UnsupportedFlags(flags));
     }
     let offset = usize::try_from(row.compressed_offset)
@@ -280,21 +287,53 @@ pub fn hot_block_payload_bytes<'a>(
         return Ok(Cow::Borrowed(slice));
     }
 
-    let first_frame_len =
-        zstd::zstd_safe::find_frame_compressed_size(slice).map_err(|code| {
-            HotBlockDecodeError::ZstdFrame {
+    if flags == ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD {
+        let mut offset = 0usize;
+        for frame_idx in 0..4 {
+            let rem = slice.get(offset..).filter(|s| !s.is_empty()).ok_or_else(|| {
+                HotBlockDecodeError::ZstdFrame {
+                    slot: row.slot,
+                    message: format!("truncated 4-frame V3 block before frame {frame_idx}"),
+                }
+            })?;
+            let flen =
+                zstd::zstd_safe::find_frame_compressed_size(rem).map_err(|code| {
+                    HotBlockDecodeError::ZstdFrame {
+                        slot: row.slot,
+                        message: zstd::zstd_safe::get_error_name(code).to_string(),
+                    }
+                })?;
+            offset = offset.checked_add(flen).ok_or_else(|| HotBlockDecodeError::ZstdFrame {
                 slot: row.slot,
-                message: zstd::zstd_safe::get_error_name(code).to_string(),
-            }
-        })?;
-    if first_frame_len != slice.len() {
-        return Err(HotBlockDecodeError::ZstdFrame {
-            slot: row.slot,
-            message: format!(
-                "first zstd frame is {first_frame_len} bytes; index row contains {} bytes",
-                slice.len()
-            ),
-        });
+                message: "4-frame V3 frame offset overflow".into(),
+            })?;
+        }
+        if offset != slice.len() {
+            return Err(HotBlockDecodeError::ZstdFrame {
+                slot: row.slot,
+                message: format!(
+                    "4-frame V3 payload consumes {offset} bytes; index row contains {} bytes",
+                    slice.len()
+                ),
+            });
+        }
+    } else {
+        let first_frame_len =
+            zstd::zstd_safe::find_frame_compressed_size(slice).map_err(|code| {
+                HotBlockDecodeError::ZstdFrame {
+                    slot: row.slot,
+                    message: zstd::zstd_safe::get_error_name(code).to_string(),
+                }
+            })?;
+        if first_frame_len != slice.len() {
+            return Err(HotBlockDecodeError::ZstdFrame {
+                slot: row.slot,
+                message: format!(
+                    "first zstd frame is {first_frame_len} bytes; index row contains {} bytes",
+                    slice.len()
+                ),
+            });
+        }
     }
     let decoded = zstd::bulk::decompress(slice, expected).map_err(|error| {
         HotBlockDecodeError::ZstdFrame {

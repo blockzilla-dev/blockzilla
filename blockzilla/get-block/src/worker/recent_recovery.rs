@@ -4,7 +4,7 @@ use foundation_first::{RecentOutcome, RecentRequest, RecentSource};
 
 pub(super) async fn handle(
     req: Request,
-    env: worker::Env,
+    env: &worker::Env,
     ctx: Rc<worker::Context>,
     profile: Option<ProfileHandle>,
     api_key: RpcApiKeyRecord,
@@ -30,7 +30,7 @@ pub(super) async fn handle(
             );
         }
     };
-    let expected_source = match optional_var(&env, "BZ_FOUNDATION_RECENT_SOURCE")
+    let expected_source = match optional_var(env, "BZ_FOUNDATION_RECENT_SOURCE")
         .ok_or_else(|| "recent source is not configured".to_owned())
         .and_then(|text| RecentSource::parse(&text))
     {
@@ -52,7 +52,7 @@ pub(super) async fn handle(
         }
     };
     // Do not attach ArchiveCache. This route creates no result or range copy.
-    let source = match WorkerSource::from_env(&env, profile.clone()) {
+    let source = match WorkerSource::from_env(env, profile.clone()) {
         Ok(value) => value,
         Err(_) => {
             return finish(

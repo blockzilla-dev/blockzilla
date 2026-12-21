@@ -19,7 +19,6 @@ use crate::{
     Error as ReaderError, OrderedParallelBlockConfig, RangeSource, SourceError,
     archive_integrity::IntegrityReaderReport,
     ed25519_batch::{Ed25519BatchItem, Ed25519BatchScratch, ValidatorPointCache, verify_ed25519_batch},
-    manifest::SIGNATURES_FILE,
     signed_message::{
         MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS, ResolvedAddressTableLookup, SignedInstruction,
         SignedInstructionCandidates, SignedMessage, SignedMessageCandidates, SignedMessageError,
@@ -270,24 +269,16 @@ fn verify_signature_block<S: RangeSource>(
             "block {sequence} declares {signature_len} signature bytes, above admitted bound {admitted}"
         )));
     }
-    let signature_offset = block
-        .index_row
-        .first_signature_ordinal
-        .checked_mul(SIGNATURE_BYTES as u64)
-        .ok_or_else(|| {
-            ArchiveSignatureError::Invalid(format!(
-                "block {sequence} signature byte offset overflow"
-            ))
-        })?;
     if signature_len == 0 {
         worker.signature_bytes.clear();
     } else {
-        reader.source().read_range_into(
-            SIGNATURES_FILE,
-            signature_offset,
-            signature_len,
-            &mut worker.signature_bytes,
-        )?;
+        reader.read_block_signatures_into(sequence, &mut worker.signature_bytes)?;
+        if worker.signature_bytes.len() != signature_len {
+            return Err(ArchiveSignatureError::Invalid(format!(
+                "block {sequence} read {} signature bytes, expected {signature_len}",
+                worker.signature_bytes.len()
+            )));
+        }
     }
 
     worker.batch_wire.clear();

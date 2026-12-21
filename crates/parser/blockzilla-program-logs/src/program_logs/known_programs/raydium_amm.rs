@@ -1,4 +1,4 @@
-use data_encoding::BASE64;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use wincode::{SchemaRead, SchemaWrite};
 
@@ -78,10 +78,7 @@ pub struct SwapBaseOutLog {
 impl RaydiumAmmLog {
     pub fn parse(payload: &str) -> Option<Self> {
         let encoded = payload.strip_prefix("ray_log: ")?.trim();
-        let decoded_len = BASE64.decode_len(encoded.len()).ok()?;
-        let mut bytes = vec![0; decoded_len];
-        let used = BASE64.decode_mut(encoded.as_bytes(), &mut bytes).ok()?;
-        bytes.truncate(used);
+        let bytes = BASE64.decode(encoded).ok()?;
 
         let mut reader = Reader::new(&bytes);
         let log_type = reader.u8()?;
@@ -144,72 +141,82 @@ impl RaydiumAmmLog {
         reader.finished().then_some(log)
     }
 
-    pub fn as_str(&self) -> String {
-        let mut bytes = Vec::new();
-        self.write_bincode_bytes(&mut bytes);
-        format!("ray_log: {}", BASE64.encode(&bytes))
+    #[inline]
+    pub fn write_to(&self, out: &mut String) {
+        let mut buf = [0u8; 105];
+        let len = self.write_bincode_bytes(&mut buf);
+        out.push_str("ray_log: ");
+        BASE64.encode_string(&buf[..len], out);
     }
 
-    fn write_bincode_bytes(&self, out: &mut Vec<u8>) {
+    pub fn as_str(&self) -> String {
+        let mut out = String::with_capacity(152);
+        self.write_to(&mut out);
+        out
+    }
+
+    fn write_bincode_bytes(&self, buf: &mut [u8; 105]) -> usize {
+        let mut pos = 0usize;
         match self {
             Self::Init(log) => {
-                out.push(0);
-                put_u64(out, log.time);
-                out.push(log.pc_decimals);
-                out.push(log.coin_decimals);
-                put_u64(out, log.pc_lot_size);
-                put_u64(out, log.coin_lot_size);
-                put_u64(out, log.pc_amount);
-                put_u64(out, log.coin_amount);
-                out.extend_from_slice(&log.market);
+                put_u8(buf, &mut pos, 0);
+                put_u64(buf, &mut pos, log.time);
+                put_u8(buf, &mut pos, log.pc_decimals);
+                put_u8(buf, &mut pos, log.coin_decimals);
+                put_u64(buf, &mut pos, log.pc_lot_size);
+                put_u64(buf, &mut pos, log.coin_lot_size);
+                put_u64(buf, &mut pos, log.pc_amount);
+                put_u64(buf, &mut pos, log.coin_amount);
+                put_slice(buf, &mut pos, &log.market);
             }
             Self::Deposit(log) => {
-                out.push(1);
-                put_u64(out, log.max_coin);
-                put_u64(out, log.max_pc);
-                put_u64(out, log.base);
-                put_u64(out, log.pool_coin);
-                put_u64(out, log.pool_pc);
-                put_u64(out, log.pool_lp);
-                put_u128(out, log.calc_pnl_x);
-                put_u128(out, log.calc_pnl_y);
-                put_u64(out, log.deduct_coin);
-                put_u64(out, log.deduct_pc);
-                put_u64(out, log.mint_lp);
+                put_u8(buf, &mut pos, 1);
+                put_u64(buf, &mut pos, log.max_coin);
+                put_u64(buf, &mut pos, log.max_pc);
+                put_u64(buf, &mut pos, log.base);
+                put_u64(buf, &mut pos, log.pool_coin);
+                put_u64(buf, &mut pos, log.pool_pc);
+                put_u64(buf, &mut pos, log.pool_lp);
+                put_u128(buf, &mut pos, log.calc_pnl_x);
+                put_u128(buf, &mut pos, log.calc_pnl_y);
+                put_u64(buf, &mut pos, log.deduct_coin);
+                put_u64(buf, &mut pos, log.deduct_pc);
+                put_u64(buf, &mut pos, log.mint_lp);
             }
             Self::Withdraw(log) => {
-                out.push(2);
-                put_u64(out, log.withdraw_lp);
-                put_u64(out, log.user_lp);
-                put_u64(out, log.pool_coin);
-                put_u64(out, log.pool_pc);
-                put_u64(out, log.pool_lp);
-                put_u128(out, log.calc_pnl_x);
-                put_u128(out, log.calc_pnl_y);
-                put_u64(out, log.out_coin);
-                put_u64(out, log.out_pc);
+                put_u8(buf, &mut pos, 2);
+                put_u64(buf, &mut pos, log.withdraw_lp);
+                put_u64(buf, &mut pos, log.user_lp);
+                put_u64(buf, &mut pos, log.pool_coin);
+                put_u64(buf, &mut pos, log.pool_pc);
+                put_u64(buf, &mut pos, log.pool_lp);
+                put_u128(buf, &mut pos, log.calc_pnl_x);
+                put_u128(buf, &mut pos, log.calc_pnl_y);
+                put_u64(buf, &mut pos, log.out_coin);
+                put_u64(buf, &mut pos, log.out_pc);
             }
             Self::SwapBaseIn(log) => {
-                out.push(3);
-                put_u64(out, log.amount_in);
-                put_u64(out, log.minimum_out);
-                put_u64(out, log.direction);
-                put_u64(out, log.user_source);
-                put_u64(out, log.pool_coin);
-                put_u64(out, log.pool_pc);
-                put_u64(out, log.out_amount);
+                put_u8(buf, &mut pos, 3);
+                put_u64(buf, &mut pos, log.amount_in);
+                put_u64(buf, &mut pos, log.minimum_out);
+                put_u64(buf, &mut pos, log.direction);
+                put_u64(buf, &mut pos, log.user_source);
+                put_u64(buf, &mut pos, log.pool_coin);
+                put_u64(buf, &mut pos, log.pool_pc);
+                put_u64(buf, &mut pos, log.out_amount);
             }
             Self::SwapBaseOut(log) => {
-                out.push(4);
-                put_u64(out, log.max_in);
-                put_u64(out, log.amount_out);
-                put_u64(out, log.direction);
-                put_u64(out, log.user_source);
-                put_u64(out, log.pool_coin);
-                put_u64(out, log.pool_pc);
-                put_u64(out, log.deduct_in);
+                put_u8(buf, &mut pos, 4);
+                put_u64(buf, &mut pos, log.max_in);
+                put_u64(buf, &mut pos, log.amount_out);
+                put_u64(buf, &mut pos, log.direction);
+                put_u64(buf, &mut pos, log.user_source);
+                put_u64(buf, &mut pos, log.pool_coin);
+                put_u64(buf, &mut pos, log.pool_pc);
+                put_u64(buf, &mut pos, log.deduct_in);
             }
         }
+        pos
     }
 }
 
@@ -255,12 +262,27 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn put_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&value.to_le_bytes());
+#[inline]
+fn put_u8(buf: &mut [u8], pos: &mut usize, value: u8) {
+    buf[*pos] = value;
+    *pos += 1;
 }
 
-fn put_u128(out: &mut Vec<u8>, value: u128) {
-    out.extend_from_slice(&value.to_le_bytes());
+#[inline]
+fn put_slice(buf: &mut [u8], pos: &mut usize, bytes: &[u8]) {
+    let end = *pos + bytes.len();
+    buf[*pos..end].copy_from_slice(bytes);
+    *pos = end;
+}
+
+#[inline]
+fn put_u64(buf: &mut [u8], pos: &mut usize, value: u64) {
+    put_slice(buf, pos, &value.to_le_bytes());
+}
+
+#[inline]
+fn put_u128(buf: &mut [u8], pos: &mut usize, value: u128) {
+    put_slice(buf, pos, &value.to_le_bytes());
 }
 
 #[cfg(test)]

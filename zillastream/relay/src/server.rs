@@ -38,9 +38,52 @@ use tokio::{
 };
 
 #[derive(Clone)]
+pub struct TokenSet {
+    tokens: Arc<std::sync::RwLock<Vec<String>>>,
+}
+
+impl TokenSet {
+    pub fn single(token: impl Into<String>) -> Self {
+        Self {
+            tokens: Arc::new(std::sync::RwLock::new(vec![token.into()])),
+        }
+    }
+
+    pub fn new(tokens: Vec<String>) -> Result<Self> {
+        ensure!(!tokens.is_empty(), "empty_token_set");
+        Ok(Self {
+            tokens: Arc::new(std::sync::RwLock::new(tokens)),
+        })
+    }
+
+    pub fn replace(&self, tokens: Vec<String>) -> Result<()> {
+        ensure!(!tokens.is_empty(), "empty_token_set");
+        *self.tokens.write().unwrap_or_else(|e| e.into_inner()) = tokens;
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.tokens.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn matches(&self, candidate: &str) -> bool {
+        let guard = self.tokens.read().unwrap_or_else(|e| e.into_inner());
+        let mut matched = false;
+        for token in guard.iter() {
+            matched |= key_matches(candidate, token);
+        }
+        matched
+    }
+}
+
+#[derive(Clone)]
 pub struct Api {
     pub store: Arc<Store>,
-    pub token: Arc<String>,
+    pub tokens: TokenSet,
     pub cors: Option<String>,
     pub requests: Arc<Semaphore>,
     pub allow_query_api_key: bool,
@@ -91,15 +134,15 @@ fn authorized(req: &Request, api: &Api) -> bool {
                 .ok()
                 .and_then(|s| s.strip_prefix("Bearer "))
                 .is_some_and(|value| {
-                    key_matches(value, &api.token)
+                    api.tokens.matches(value)
                         && p.api_key
                             .as_deref()
-                            .is_none_or(|key| key_matches(key, &api.token))
+                            .is_none_or(|key| key_matches(key, value))
                 });
     }
     p.api_key
         .as_deref()
-        .is_some_and(|key| key_matches(key, &api.token))
+        .is_some_and(|key| api.tokens.matches(key))
 }
 async fn access(State(api): State<Api>, req: Request, next: Next) -> Response {
     let public_route = match req.uri().path() {
@@ -814,7 +857,7 @@ mod tests {
                 None,
             )
             .unwrap(),
-            token: Arc::new("abc+/?#%=".into()),
+            tokens: TokenSet::single("abc+/?#%="),
             cors: None,
             requests: Arc::new(Semaphore::new(2)),
             allow_query_api_key: false,
@@ -1311,6 +1354,67 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         drop(held);
         task.abort();
+    }
+    #[test]
+    fn multi_token_auth_and_live_revocation_fail_closed() {
+        let mut a = test_api();
+        let primary = "p".repeat(32);
+        let dev_a = "a".repeat(32);
+        let dev_b = "b".repeat(32);
+        a.tokens = TokenSet::new(vec![primary.clone(), dev_a.clone()]).unwrap();
+        a.allow_query_api_key = true;
+
+        assert!(authorized(
+            &request(None, Some(&format!("Bearer {primary}"))),
+            &a
+        ));
+        assert!(authorized(
+            &request(None, Some(&format!("Bearer {dev_a}"))),
+            &a
+        ));
+        assert!(!authorized(
+            &request(None, Some(&format!("Bearer {dev_b}"))),
+            &a
+        ));
+        // Two different valid tokens in Bearer header and query param must fail closed.
+        assert!(!authorized(
+            &request(
+                Some(&format!("api_key={dev_a}")),
+                Some(&format!("Bearer {primary}"))
+            ),
+            &a
+        ));
+        assert!(authorized(
+            &request(
+                Some(&format!("api_key={dev_a}")),
+                Some(&format!("Bearer {dev_a}"))
+            ),
+            &a
+        ));
+
+        // Empty replacement must fail closed and retain existing tokens.
+        assert!(a.tokens.replace(Vec::new()).is_err());
+        assert!(authorized(
+            &request(None, Some(&format!("Bearer {dev_a}"))),
+            &a
+        ));
+
+        // Hot-reload revokes dev_a and admits dev_b while preserving primary.
+        a.tokens
+            .replace(vec![primary.clone(), dev_b.clone()])
+            .unwrap();
+        assert!(authorized(
+            &request(None, Some(&format!("Bearer {primary}"))),
+            &a
+        ));
+        assert!(!authorized(
+            &request(None, Some(&format!("Bearer {dev_a}"))),
+            &a
+        ));
+        assert!(authorized(
+            &request(None, Some(&format!("Bearer {dev_b}"))),
+            &a
+        ));
     }
     #[test]
     fn origin_tls_cannot_disable_client_verification() {

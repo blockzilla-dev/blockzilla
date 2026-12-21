@@ -43,6 +43,63 @@ impl BlockhashResolver {
         current_registry: &[u8],
         previous_tail: PreviousBlockhashTail,
     ) -> Result<Self, BlockhashResolverError> {
+        Self::from_bytes_for_epoch(current_registry, previous_tail, None, 432_000)
+    }
+
+    pub fn from_bytes_for_epoch(
+        current_registry: &[u8],
+        previous_tail: PreviousBlockhashTail,
+        expected_epoch: Option<u64>,
+        slots_per_epoch: u64,
+    ) -> Result<Self, BlockhashResolverError> {
+        if blockzilla_archive_v2::is_merged_blockhash_registry_v3(current_registry) {
+            let hdr = blockzilla_archive_v2::decode_merged_blockhash_registry_header_v3(
+                current_registry,
+                expected_epoch,
+                slots_per_epoch,
+            )
+            .map_err(|_| BlockhashResolverError::BlockhashRegistryLength {
+                actual: current_registry.len(),
+            })?;
+            let block_count = hdr
+                .block_count_from_file_bytes(current_registry.len() as u64)
+                .map_err(|_| BlockhashResolverError::BlockhashRegistryLength {
+                    actual: current_registry.len(),
+                })? as usize;
+            let tail_count = usize::from(hdr.tail_count);
+            let body =
+                &current_registry[blockzilla_archive_v2::ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN..];
+            let entries = if hdr.epoch == 0 {
+                // Epoch 0 has no previous-epoch negative blockhash IDs even when
+                // `tail_count == 1` stores `genesis_hash` for `id == 0`.
+                Vec::new()
+            } else {
+                let mut entries = Vec::with_capacity(tail_count);
+                for (i, chunk) in body[..tail_count * 32].chunks_exact(32).enumerate() {
+                    let slot = (i + 1 == tail_count && hdr.prev_last_slot != 0)
+                        .then_some(hdr.prev_last_slot);
+                    entries.push(PreviousBlockhash {
+                        hash: chunk.try_into().unwrap(),
+                        slot,
+                    });
+                }
+                entries
+            };
+            let current_start = if hdr.has_boundary_id_zero() && tail_count > 0 {
+                (tail_count - 1) * 32
+            } else {
+                tail_count * 32
+            };
+            let current = parse_blockhash_registry(&body[current_start..])?;
+            let _ = block_count;
+            return Ok(Self {
+                current,
+                previous: PreviousBlockhashTail {
+                    schema: PreviousBlockhashTailSchema::CurrentHashAndSlot,
+                    entries,
+                },
+            });
+        }
         Ok(Self {
             current: parse_blockhash_registry(current_registry)?,
             previous: previous_tail,
@@ -191,6 +248,24 @@ pub fn detect_previous_blockhash_tail(
     }
     if bytes.is_empty() {
         return Err(BlockhashResolverError::PreviousTailNoValidSchema { actual: 0, epoch });
+    }
+    if blockzilla_archive_v2::is_prev_blockhash_tail_v3(bytes) {
+        let entries =
+            blockzilla_archive_v2::decode_prev_blockhash_tail_v3(bytes, epoch, slots_per_epoch)
+                .map_err(|_| BlockhashResolverError::PreviousTailNoValidSchema {
+                    actual: bytes.len(),
+                    epoch,
+                })?;
+        return Ok(PreviousBlockhashTail {
+            schema: PreviousBlockhashTailSchema::CurrentHashAndSlot,
+            entries: entries
+                .into_iter()
+                .map(|entry| PreviousBlockhash {
+                    hash: entry.hash,
+                    slot: Some(entry.slot),
+                })
+                .collect(),
+        });
     }
     let previous_epoch_start = epoch
         .checked_sub(1)
@@ -442,5 +517,37 @@ mod tests {
         let tail = detect_previous_blockhash_tail(&bytes, 1, 10).unwrap();
         assert_eq!(tail.schema, PreviousBlockhashTailSchema::CurrentHashAndSlot);
         assert_eq!(tail.entries[0].slot, Some(5));
+    }
+
+    #[test]
+    fn detects_v3_self_describing_prev_blockhash_tail_even_at_160_byte_multiples() {
+        use blockzilla_archive_v2::{
+            ArchiveV3PrevBlockhashTailEntry, encode_prev_blockhash_tail_v3,
+        };
+
+        let entries: Vec<_> = (0..4)
+            .map(|i| ArchiveV3PrevBlockhashTailEntry {
+                hash: [i as u8 + 1; 32],
+                slot: 10 + i as u64,
+            })
+            .collect();
+        let encoded = encode_prev_blockhash_tail_v3(1, &entries, 100).unwrap();
+        let tail = detect_previous_blockhash_tail(&encoded, 1, 100).unwrap();
+        assert_eq!(tail.schema, PreviousBlockhashTailSchema::CurrentHashAndSlot);
+        assert_eq!(tail.entries.len(), 4);
+        assert_eq!(tail.entries[3].slot, Some(13));
+        assert_eq!(tail.entries[3].hash, [4; 32]);
+
+        let full_entries: Vec<_> = (0..300)
+            .map(|i| ArchiveV3PrevBlockhashTailEntry {
+                hash: [(i & 0xff) as u8; 32],
+                slot: i as u64,
+            })
+            .collect();
+        let encoded_full = encode_prev_blockhash_tail_v3(1, &full_entries, 432_000).unwrap();
+        assert_eq!(encoded_full.len(), 24 + 300 * 40);
+        let parsed_full = detect_previous_blockhash_tail(&encoded_full, 1, 432_000).unwrap();
+        assert_eq!(parsed_full.entries.len(), 300);
+        assert_eq!(parsed_full.entries[299].slot, Some(299));
     }
 }

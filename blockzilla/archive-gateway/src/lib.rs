@@ -966,12 +966,17 @@ pub fn generate_manifest(options: GenerateManifestOptions) -> Result<PathBuf> {
 
     let mut manifest = GenerationManifest {
         schema_version: GENERATION_MANIFEST_SCHEMA_VERSION,
+        format_version: None,
         cluster_id: options.cluster_id,
         epoch: options.epoch,
         generation_id: options.generation_id,
         generation_digest: "0".repeat(64),
         slots_per_epoch: options.slots_per_epoch,
         complete: true,
+        zstd_level: None,
+        registry_order: None,
+        tower_sync_canonical: None,
+        replay_metadata_provenance: None,
         files,
     };
     manifest.generation_digest =

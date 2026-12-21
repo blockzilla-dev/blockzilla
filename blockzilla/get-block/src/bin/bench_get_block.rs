@@ -25,7 +25,8 @@ use blockzilla_get_block::{
     worker::bench_support::{
         decode_hot_block_zero_copy, plan_registry_ranges_32, plan_registry_ranges_32_s3,
         render_base64_json_buffered, render_base64_json_streamed,
-        render_base64_json_streamed_after_collect,
+        render_base64_json_streamed_after_collect, render_lite_json_streamed,
+        render_v3_direct_json_buffered, render_v3_lite_direct_json_buffered,
     },
 };
 use blockzilla_primitives::{CompactPubkey, wincode_leb128_config};
@@ -924,7 +925,229 @@ fn main() {
         v_med
     );
     println!(
-        "| **Total Foundation cold resolve (`collect` + `resolve` + `encode`)** | **{:.2} ms** | End-to-end native service CPU/local I/O |",
+        "| **Total Foundation cold resolve (`collect` + `resolve` + `encode`)** | **{:.2} ms** | End-to-end native service CPU/local I/O |\n",
         (c_zc + r_med + e_med) / 1000.0
+    );
+
+    // 5. Canonical Compact V3 vs V2 End-to-End (Zstd + Decode + Render + Selective Frame Skip)
+    let mut parts =
+        blockzilla_archive_v2::encode_v3_frames_from_v2_blob(&fixture.hot_bytes).unwrap();
+    let f1_z = zstd::bulk::compress(&parts.frame1_bytes, 6).unwrap();
+    let f2_z = zstd::bulk::compress(&parts.frame2_bytes, 6).unwrap();
+    let f3_z = zstd::bulk::compress(&parts.frame3_bytes, 6).unwrap();
+    parts.frame0.slot_stored_lens = [f1_z.len() as u32, f2_z.len() as u32, f3_z.len() as u32];
+    let f0_raw = parts.frame0.encode().unwrap();
+    let f0_z = zstd::bulk::compress(&f0_raw, 6).unwrap();
+    let mut v3_compressed = Vec::with_capacity(f0_z.len() + f1_z.len() + f2_z.len() + f3_z.len());
+    v3_compressed.extend_from_slice(&f0_z);
+    v3_compressed.extend_from_slice(&f1_z);
+    v3_compressed.extend_from_slice(&f2_z);
+    v3_compressed.extend_from_slice(&f3_z);
+    let v3_uncompressed_len =
+        f0_raw.len() + parts.frame1_bytes.len() + parts.frame2_bytes.len() + parts.frame3_bytes.len();
+    let v2_compressed_l3 = zstd::bulk::compress(&fixture.hot_bytes, 3).unwrap();
+    let v2_compressed_l6 = zstd::bulk::compress(&fixture.hot_bytes, 6).unwrap();
+
+    let mut v3_row = fixture.hot_row;
+    v3_row.compressed_len = v3_compressed.len() as u32;
+    v3_row.uncompressed_len = v3_uncompressed_len as u32;
+
+    // Build access blob whose pubkeys align 1:1 with Frame 0 block_pubkey_ids (exact Worker R2 order).
+    let mut v3_access = clone_access(&fixture.access);
+    let pk_map: std::collections::HashMap<u32, [u8; 32]> = fixture
+        .access
+        .pubkeys
+        .iter()
+        .map(|p| (p.id, p.pubkey))
+        .collect();
+    v3_access.pubkeys = parts
+        .frame0
+        .block_pubkey_ids
+        .iter()
+        .map(|&id| ArchiveV2BlockAccessPubkey {
+            id,
+            pubkey: *pk_map.get(&id).expect("fixture pubkey"),
+        })
+        .collect();
+
+    // 100.000% byte-for-byte SHA-256 parity gate between V2 and V3-Direct!
+    let (v3_json_bytes, _, _, v3_sha) =
+        render_v3_direct_json_buffered(&v3_compressed, v3_row, clone_access(&v3_access)).unwrap();
+    assert_eq!(
+        buf_bytes, v3_json_bytes,
+        "V3-Direct JSON byte length must equal V2"
+    );
+    assert_eq!(
+        buf_sha, v3_sha,
+        "V3-Direct JSON SHA-256 MUST equal V2 byte-for-byte!"
+    );
+
+    // Verify 100.000% byte-for-byte SHA-256 parity between V2 Lite and V3-Lite-Direct!
+    let v2_lite_stats = render_lite_json_streamed(
+        fixture.hot_bytes.clone(),
+        fixture.hot_row,
+        clone_access(&fixture.access),
+    )
+    .unwrap();
+    let (v3_lite_bytes, v3_lite_pks, _, _, v3_lite_sha) =
+        render_v3_lite_direct_json_buffered(&v3_compressed, v3_row, clone_access(&v3_access))
+            .unwrap();
+    assert_eq!(
+        v2_lite_stats.total_bytes, v3_lite_bytes,
+        "V3-Lite-Direct JSON byte length must equal V2 Lite"
+    );
+    assert_eq!(
+        v2_lite_stats.sha256, v3_lite_sha,
+        "V3-Lite-Direct JSON SHA-256 MUST equal V2 Lite byte-for-byte!"
+    );
+
+    // Verify Frame-1-only sig-count extraction parity!
+    let sig_counts_v3 =
+        blockzilla_archive_v2::extract_v3_frame1_sig_counts(&parts.frame0, &parts.frame1_bytes)
+            .unwrap();
+    assert_eq!(
+        sig_counts_v3, fixture.access.signature_counts,
+        "V3 Frame-1-only sig counts must equal V2"
+    );
+
+    // Benchmark V2 (ruzstd + decode + render) vs V3-Direct (4-frame ruzstd + direct cursor + O(1) render)
+    // vs V3-Frame0-only (/v3/header) vs V3-Frame0+1 (/v3/signatures / /block.bin).
+    let mut v2_e2e_ms = Vec::with_capacity(20);
+    let mut v2_zstd_ms = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        let mut dec = ruzstd::decoding::StreamingDecoder::new(&v2_compressed_l3[..]).unwrap();
+        let mut raw = Vec::with_capacity(fixture.hot_bytes.len());
+        std::io::Read::read_to_end(&mut dec, &mut raw).unwrap();
+        v2_zstd_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        let res = render_base64_json_buffered(
+            Bytes::from(raw),
+            fixture.hot_row,
+            clone_access(&fixture.access),
+        )
+        .unwrap();
+        black_box(res);
+        v2_e2e_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+
+    let mut v3_dec_ms = Vec::with_capacity(20);
+    let mut v3_ren_ms = Vec::with_capacity(20);
+    let mut v3_e2e_ms = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let (bytes, d_ms, r_ms, sha) =
+            render_v3_direct_json_buffered(&v3_compressed, v3_row, clone_access(&v3_access))
+                .unwrap();
+        black_box((bytes, sha));
+        v3_dec_ms.push(d_ms);
+        v3_ren_ms.push(r_ms);
+        v3_e2e_ms.push(d_ms + r_ms);
+    }
+
+    let mut v3_lite_dec_ms = Vec::with_capacity(20);
+    let mut v3_lite_ren_ms = Vec::with_capacity(20);
+    let mut v3_lite_e2e_ms = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let (bytes, pks, d_ms, r_ms, sha) = render_v3_lite_direct_json_buffered(
+            &v3_compressed,
+            v3_row,
+            clone_access(&v3_access),
+        )
+        .unwrap();
+        black_box((bytes, pks, sha));
+        v3_lite_dec_ms.push(d_ms);
+        v3_lite_ren_ms.push(r_ms);
+        v3_lite_e2e_ms.push(d_ms + r_ms);
+    }
+
+    let mut v3_f0_only_ms = Vec::with_capacity(40);
+    for _ in 0..40 {
+        let t0 = Instant::now();
+        let mut dec = ruzstd::decoding::StreamingDecoder::new(&f0_z[..]).unwrap();
+        let mut raw = Vec::with_capacity(f0_raw.len());
+        std::io::Read::read_to_end(&mut dec, &mut raw).unwrap();
+        let f0 = blockzilla_archive_v2::decode_v3_frame0(&raw).unwrap();
+        black_box(f0);
+        v3_f0_only_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+
+    let mut v3_f01_ms = Vec::with_capacity(40);
+    for _ in 0..40 {
+        let t0 = Instant::now();
+        let mut d0 = ruzstd::decoding::StreamingDecoder::new(&f0_z[..]).unwrap();
+        let mut r0 = Vec::with_capacity(f0_raw.len());
+        std::io::Read::read_to_end(&mut d0, &mut r0).unwrap();
+        let f0 = blockzilla_archive_v2::decode_v3_frame0(&r0).unwrap();
+        let mut d1 = ruzstd::decoding::StreamingDecoder::new(&f1_z[..]).unwrap();
+        let mut r1 = Vec::with_capacity(parts.frame1_bytes.len());
+        std::io::Read::read_to_end(&mut d1, &mut r1).unwrap();
+        let sc = blockzilla_archive_v2::extract_v3_frame1_sig_counts(&f0, &r1).unwrap();
+        black_box(sc);
+        v3_f01_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+
+    let v2_z_med = median_us(v2_zstd_ms);
+    let v2_e2e_med = median_us(v2_e2e_ms);
+    let v3_d_med = median_us(v3_dec_ms);
+    let v3_r_med = median_us(v3_ren_ms);
+    let v3_e2e_med = median_us(v3_e2e_ms);
+    let v3_lite_d_med = median_us(v3_lite_dec_ms);
+    let v3_lite_r_med = median_us(v3_lite_ren_ms);
+    let v3_lite_e2e_med = median_us(v3_lite_e2e_ms);
+    let v3_f0_med = median_us(v3_f0_only_ms);
+    let v3_f01_med = median_us(v3_f01_ms);
+
+    println!(
+        "## 5. Canonical Compact V3-Direct vs V2 End-to-End (100.000% SHA-256 Verified!)"
+    );
+    println!(
+        "- Compressed sizes: V2-L3 = **{:.1} KiB**, V2-L6 = {:.1} KiB, **V3-L6 = {:.1} KiB** ({:+.1}% vs V2-L3; F0={:.1} KiB, F1={:.1} KiB, F2={:.1} KiB, F3={:.1} KiB)",
+        v2_compressed_l3.len() as f64 / 1024.0,
+        v2_compressed_l6.len() as f64 / 1024.0,
+        v3_compressed.len() as f64 / 1024.0,
+        ((v3_compressed.len() as f64 / v2_compressed_l3.len() as f64) - 1.0) * 100.0,
+        f0_z.len() as f64 / 1024.0,
+        f1_z.len() as f64 / 1024.0,
+        f2_z.len() as f64 / 1024.0,
+        f3_z.len() as f64 / 1024.0,
+    );
+    println!(
+        "- V3-Lite Frame-1 pubkey pruning: **{} / {}** pubkeys fetched ({:+.1}% vs full block)",
+        v3_lite_pks,
+        parts.frame0.block_pubkey_ids.len(),
+        ((v3_lite_pks as f64 / parts.frame0.block_pubkey_ids.len() as f64) - 1.0) * 100.0
+    );
+    println!("| Path | Zstd/Decode | Render | Total CPU | Speedup vs V2 |");
+    println!("|---|---:|---:|---:|---:|");
+    println!(
+        "| V2 Full `getBlock` (ruzstd L3 + zero-copy + hash resolver) | {:.2} ms | {:.2} ms | {:.2} ms | 1.00x |",
+        v2_z_med,
+        v2_e2e_med - v2_z_med,
+        v2_e2e_med
+    );
+    println!(
+        "| **V3-Direct Full `getBlock` (ruzstd L6 4-frame + direct cursor + O(1) resolver)** | **{:.2} ms** | **{:.2} ms** | **{:.2} ms** | **{:.2}x** |",
+        v3_d_med,
+        v3_r_med,
+        v3_e2e_med,
+        v2_e2e_med / v3_e2e_med
+    );
+    println!(
+        "| **V3-Lite Direct `/block-lite` (Frame 0+1 only, sparse O(1) resolver, 0 Frame 3)** | **{:.2} ms** | **{:.2} ms** | **{:.2} ms** | **{:.2}x** |",
+        v3_lite_d_med,
+        v3_lite_r_med,
+        v3_lite_e2e_med,
+        v2_e2e_med / v3_lite_e2e_med
+    );
+    println!(
+        "| **V3 Frame-0+1 (`/v3/signatures`, `/block/:slot.bin`)** | **{:.2} ms** | — | **{:.2} ms** | **{:.1}x** |",
+        v3_f01_med,
+        v3_f01_med,
+        v2_z_med / v3_f01_med
+    );
+    println!(
+        "| **V3 Frame-0 Only (`/v3/header`, `/v3/frame0`, 0%-FP addr filter)** | **{:.3} ms** | — | **{:.3} ms** | **{:.1}x** |",
+        v3_f0_med,
+        v3_f0_med,
+        v2_z_med / v3_f0_med
     );
 }

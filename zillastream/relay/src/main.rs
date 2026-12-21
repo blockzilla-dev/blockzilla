@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use hivezilla_stream::{
-    server::{Api, Tls},
+    server::{Api, Tls, TokenSet},
     source::{Source, bounded_file},
     store::Store,
     upstream::Upstream,
@@ -131,6 +131,10 @@ struct Http {
     unix_socket: Option<PathBuf>,
     #[arg(long)]
     token_file: PathBuf,
+    /// Optional newline-delimited file of additional accepted Bearer tokens
+    /// (blank lines and `#` comments ignored). Reloaded on SIGHUP.
+    #[arg(long)]
+    tokens_file: Option<PathBuf>,
     #[arg(long)]
     tls_cert: Option<PathBuf>,
     #[arg(long)]
@@ -144,14 +148,43 @@ struct Http {
     #[arg(long, default_value_t = 32)]
     max_requests: usize,
 }
-fn token(p: &std::path::Path) -> Result<String> {
-    let value = String::from_utf8(bounded_file(p, 4096)?)?.trim().to_owned();
+const MAX_EXTRA_TOKENS: usize = 256;
+
+fn validate_token(value: &str, err: &'static str) -> Result<()> {
     ensure!(
         (32..=256).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic()),
-        "invalid_token_file"
+        err
     );
+    Ok(())
+}
+
+fn token(p: &std::path::Path) -> Result<String> {
+    let value = String::from_utf8(bounded_file(p, 4096)?)?.trim().to_owned();
+    validate_token(&value, "invalid_token_file")?;
     Ok(value)
 }
+
+fn load_tokens(primary: &std::path::Path, extra: Option<&std::path::Path>) -> Result<Vec<String>> {
+    let mut out = vec![token(primary)?];
+    if let Some(path) = extra {
+        let text = String::from_utf8(bounded_file(path, 65536)?)?;
+        let mut extra_count = 0usize;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            validate_token(line, "invalid_tokens_file")?;
+            extra_count += 1;
+            ensure!(extra_count <= MAX_EXTRA_TOKENS, "too_many_tokens");
+            if !out.iter().any(|existing| existing == line) {
+                out.push(line.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn api(http: &Http, store: Arc<Store>) -> Result<Api> {
     ensure!(
         (1..=1024).contains(&http.max_requests),
@@ -164,9 +197,10 @@ fn api(http: &Http, store: Arc<Store>) -> Result<Api> {
             "cors_requires_one_exact_origin"
         );
     }
+    let tokens = TokenSet::new(load_tokens(&http.token_file, http.tokens_file.as_deref())?)?;
     Ok(Api {
         store,
-        token: Arc::new(token(&http.token_file)?),
+        tokens,
         cors: http.cors_origin.clone(),
         requests: Arc::new(Semaphore::new(http.max_requests)),
         allow_query_api_key: false,
@@ -176,7 +210,46 @@ fn api(http: &Http, store: Arc<Store>) -> Result<Api> {
         bank_only: false,
     })
 }
+
+#[cfg(unix)]
+fn spawn_token_reloader(
+    primary: PathBuf,
+    extra: Option<PathBuf>,
+    tokens: TokenSet,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(sig) => sig,
+        Err(err) => {
+            eprintln!("failed to register SIGHUP token reloader: {err:#}");
+            return None;
+        }
+    };
+    Some(tokio::spawn(async move {
+        while hup.recv().await.is_some() {
+            match load_tokens(&primary, extra.as_deref()) {
+                Ok(new_tokens) => {
+                    let count = new_tokens.len();
+                    if let Err(err) = tokens.replace(new_tokens) {
+                        eprintln!("failed to replace auth tokens on SIGHUP: {err:#}");
+                    } else {
+                        eprintln!("reloaded {count} auth token(s) on SIGHUP");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("failed to reload auth tokens on SIGHUP (keeping previous set): {err:#}");
+                }
+            }
+        }
+    }))
+}
+
 async fn serve(http: Http, api: Api, origin: bool) -> Result<()> {
+    #[cfg(unix)]
+    let _reloader = spawn_token_reloader(
+        http.token_file.clone(),
+        http.tokens_file.clone(),
+        api.tokens.clone(),
+    );
     if let Some(socket) = http.unix_socket {
         return tokio::select! {
             r=hivezilla_stream::server::serve_unix(socket,api)=>r,
@@ -603,5 +676,55 @@ mod transport_tests {
             "/tmp/cert",
         ]);
         assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn load_tokens_supports_comments_dedup_and_rejects_invalid_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("consumer.token");
+        let extra = dir.path().join("consumers.tokens");
+        let t_primary = "p".repeat(64);
+        let t_dev1 = "a".repeat(64);
+        let t_dev2 = "b".repeat(64);
+        std::fs::write(&primary, format!("{t_primary}\n")).unwrap();
+        std::fs::write(
+            &extra,
+            format!(
+                "# Revocable dev keys\n\n  # dev: alice\n{t_dev1}\n{t_primary}\n\n# dev: bob\n  {t_dev2}  \n"
+            ),
+        )
+        .unwrap();
+
+        let loaded = load_tokens(&primary, Some(&extra)).unwrap();
+        assert_eq!(loaded, vec![t_primary.clone(), t_dev1.clone(), t_dev2]);
+
+        // Empty / comments-only extra file is valid (all extra keys revoked).
+        std::fs::write(&extra, "# all dev keys revoked\n\n").unwrap();
+        assert_eq!(
+            load_tokens(&primary, Some(&extra)).unwrap(),
+            vec![t_primary.clone()]
+        );
+
+        // Short token in extra file fails closed.
+        std::fs::write(&extra, "too-short\n").unwrap();
+        assert!(load_tokens(&primary, Some(&extra)).is_err());
+
+        // Whitespace / inline comment inside a token line fails closed.
+        std::fs::write(&extra, format!("{t_dev1} # inline comment not allowed\n")).unwrap();
+        assert!(load_tokens(&primary, Some(&extra)).is_err());
+
+        // Missing extra file fails closed.
+        assert!(load_tokens(&primary, Some(&dir.path().join("missing.tokens"))).is_err());
+
+        // CLI parses --tokens-file cleanly.
+        let mut args = arguments();
+        args.extend(["--tokens-file", "/tmp/consumers.tokens"]);
+        let Mode::BankOrigin { http, .. } = Cli::try_parse_from(args).unwrap().command else {
+            panic!()
+        };
+        assert_eq!(
+            http.tokens_file,
+            Some(PathBuf::from("/tmp/consumers.tokens"))
+        );
     }
 }

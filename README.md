@@ -32,10 +32,11 @@ Use `--help` to see the commands, or start with the [small examples](examples).
 | Component | Purpose |
 | --- | --- |
 | [CLI](blockzilla/cli) | Stream, inspect, dump tokens, wallets and programs, and build archives |
-| [Compact V2](crates/compact-v2) | Block format, archive layout and readers |
+| [Compact V2 / V3](crates/compact-v2) | Block format (Compact V2 and 4-frame Canonical V3), archive layout and readers |
+| [Canonical V3 Tooling](blockzilla/canonical-v3) | Audit, parallel NAS-safe V2→V3 upgrade, deferred sealing, and strict verification |
 | [Zillastream](zillastream) | Capture Agave blocks and deliver a live stream |
-| [getBlock](blockzilla/get-block) | Serve recent and archived blocks |
-| [Reader SDK](crates/reader/blockzilla-read-sdk) | Read block data in your application |
+| [getBlock](blockzilla/get-block) | Serve recent and archived V2/V3 blocks and client WASM bundles |
+| [Reader SDK](crates/reader/blockzilla-read-sdk) | Read V2 and Canonical V3 block data in your application |
 | [Sample benchmark](bench/sample-block) | Reproduce format and performance checks |
 
 The [status page](https://status.blockzilla.dev) shows archive coverage. The public
@@ -51,7 +52,9 @@ https://pub-97348740d6ef467aa2f1b4b62daa98dc.r2.dev/compact-v2/blockzilla-202610
 
 The 1.0 release is in preparation. [Release requirements](RELEASE.md) track the
 remaining checks. The combined live token dump and archive backfill is still a
-development target. Experimental V3 work stays on [its own branch](https://github.com/blockzilla-dev/blockzilla/tree/format/v3).
+development target. Canonical Compact V3 (4-frame `V3-LocalIdx v2`, selective
+frame decoding, and `first-seen` / `usage-sorted` registry parity) is specified
+in [`docs/canonical-archive-v3-spec.md`](docs/canonical-archive-v3-spec.md).
 
 For validator setup and upgrade checks, read the [Agave compatibility guide](zillastream/agave-compatibility/README.md).
 

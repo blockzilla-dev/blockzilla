@@ -18,14 +18,18 @@ members = [
     "crates/compact-v2/blockzilla-archive-v2",
     "crates/compact-v2/blockzilla-compact-v2-reader",
     "crates/reader/blockzilla-read-sdk",
+    "crates/tx-locator-wire",
+    "crates/blockzilla-rpc-render",
     "blockzilla/cli",
     "blockzilla/archive-gateway",
-    "blockzilla/get-block"
+    "blockzilla/get-block",
+    "blockzilla/canonical-v3"
 ]
 exclude = [
     "blockzilla/builder",
     "blockzilla/ledger-archive",
     "blockzilla/get-block/resolver",
+    "blockzilla/get-block/client/wasm",
     "crates/blockzilla-account-bridge-protocol",
     "crates/blockzilla-account-client",
     "crates/blockzilla-bank-client",

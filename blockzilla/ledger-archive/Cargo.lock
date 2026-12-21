@@ -913,6 +913,7 @@ dependencies = [
  "blockzilla-program-logs",
  "blockzilla-solana-wire",
  "serde",
+ "serde_json",
  "sha2 0.11.2",
  "wincode",
 ]
@@ -922,12 +923,12 @@ name = "blockzilla-compact"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "blockzilla-log-parser",
  "blockzilla-primitives",
  "blockzilla-program-logs",
  "blockzilla-registry",
  "blockzilla-solana-wire",
- "data-encoding",
  "heapless",
  "serde",
  "wincode",
@@ -951,8 +952,8 @@ dependencies = [
 name = "blockzilla-program-logs"
 version = "0.3.0"
 dependencies = [
+ "base64 0.23.1",
  "blockzilla-primitives",
- "data-encoding",
  "serde",
  "wincode",
 ]
@@ -966,6 +967,7 @@ dependencies = [
  "gxhash",
  "memmap2 0.9.12",
  "ph",
+ "rayon",
 ]
 
 [[package]]
@@ -1701,12 +1703,6 @@ dependencies = [
  "parking_lot_core 0.9.12",
  "rayon",
 ]
-
-[[package]]
-name = "data-encoding"
-version = "2.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "der"

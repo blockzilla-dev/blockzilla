@@ -54,7 +54,7 @@ use crate::{
     PreviousBlockhashTail, PreviousBlockhashTailSchema, ProjectedCompactV2Message,
     ProjectedCompactV2MessageVersion, RangeSource, SignedInstructionCandidates,
     SignedMessageCandidates, SignedMessageError, SignedMessageVersion, VoteHashRegistry,
-    VoteHashResolver, parse_previous_blockhash_tail,
+    VoteHashResolver,
 };
 
 const REGISTRY_KEY_BYTES: usize = 32;
@@ -2223,6 +2223,26 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
                 SignedMessageVersion::V1 { config: *config }
             }
         };
+        if reader.tower_sync_canonical() {
+            return message
+                .instructions()
+                .iter()
+                .enumerate()
+                .map(|(index, instruction)| {
+                    let candidates = instruction.data_candidates().ok_or_else(|| {
+                        CompactV2InstructionSourceError::Invalid(format!(
+                            "full signature projection omitted instruction {index} data"
+                        ))
+                    })?;
+                    let first = candidates.first().ok_or_else(|| {
+                        CompactV2InstructionSourceError::Invalid(format!(
+                            "instruction {index} has no reconstructed data candidate"
+                        ))
+                    })?;
+                    Ok(first.bytes.to_vec())
+                })
+                .collect();
+        }
         let candidates = message
             .instructions()
             .iter()
@@ -3543,11 +3563,23 @@ impl ExactContext {
                     purpose: "ambiguous signed-message recent blockhash",
                 },
             )?;
-            let maximum = reader
+            let legacy_maximum = reader
                 .index()
                 .rows
                 .len()
                 .checked_add(1)
+                .and_then(|count| count.checked_mul(crate::BLOCKHASH_RECORD_LEN))
+                .ok_or_else(|| {
+                    CompactV2InstructionSourceError::Invalid(
+                        "blockhash registry bound overflow".into(),
+                    )
+                })?
+                .min(MAX_BLOCKHASH_REGISTRY_BYTES);
+            let merged_maximum = reader
+                .index()
+                .rows
+                .len()
+                .checked_add(1 + PREVIOUS_BLOCKHASH_RECORDS)
                 .and_then(|count| count.checked_mul(crate::BLOCKHASH_RECORD_LEN))
                 .ok_or_else(|| {
                     CompactV2InstructionSourceError::Invalid(
@@ -3560,11 +3592,9 @@ impl ExactContext {
                     "blockhash registry size exceeds address space".into(),
                 )
             })?;
-            let registry_offset =
-                blockhash_registry_offset(current_size, reader.index().rows.len())?;
-            if current_size > maximum {
+            if current_size > merged_maximum {
                 return Err(CompactV2InstructionSourceError::Invalid(format!(
-                    "blockhash registry is {current_size} bytes, above the {maximum}-byte block bound"
+                    "blockhash registry is {current_size} bytes, above the {merged_maximum}-byte block bound"
                 )));
             }
             let current =
@@ -3573,46 +3603,96 @@ impl ExactContext {
                     .read_range(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE, 0, current_size)?;
             self.io.record(current.len())?;
 
-            let previous = if reader.epoch() == 0 || registry_offset == 1 {
-                PreviousBlockhashTail {
-                    schema: PreviousBlockhashTailSchema::CurrentHashAndSlot,
-                    entries: Vec::new(),
-                }
-            } else {
-                let binding_size = reader
-                    .file_size(ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE)
-                    .ok_or(CompactV2InstructionSourceError::MissingSidecar {
-                        object: ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE,
-                        purpose: "ambiguous signed-message previous blockhash",
-                    })?;
-                let expected = PREVIOUS_BLOCKHASH_RECORDS
-                    .checked_mul(crate::PREVIOUS_BLOCKHASH_CURRENT_RECORD_LEN)
-                    .ok_or_else(|| {
-                        CompactV2InstructionSourceError::Invalid(
-                            "previous blockhash tail bound overflow".into(),
-                        )
-                    })?;
-                let size = usize::try_from(binding_size).map_err(|_| {
-                    CompactV2InstructionSourceError::Invalid(
-                        "previous blockhash tail size exceeds address space".into(),
-                    )
+            if blockzilla_archive_v2::is_merged_blockhash_registry_v3(&current) {
+                let hdr = blockzilla_archive_v2::decode_merged_blockhash_registry_header_v3(
+                    &current,
+                    Some(reader.epoch()),
+                    reader.slots_per_epoch(),
+                )
+                .map_err(|err| {
+                    CompactV2InstructionSourceError::Invalid(format!(
+                        "invalid BZBHR001 blockhash registry: {err}"
+                    ))
                 })?;
-                if size != expected {
+                if hdr.expected_file_bytes(reader.index().rows.len() as u64)
+                    != Some(current_size as u64)
+                {
                     return Err(CompactV2InstructionSourceError::Invalid(format!(
-                        "previous blockhash tail is {size} bytes, expected {expected} current-schema bytes"
+                        "BZBHR001 blockhash registry size {current_size} mismatches block count {}",
+                        reader.index().rows.len()
                     )));
                 }
-                let bytes =
-                    reader
-                        .source()
-                        .read_range(ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE, 0, size)?;
-                self.io.record(bytes.len())?;
-                parse_previous_blockhash_tail(
-                    &bytes,
-                    PreviousBlockhashTailSchema::CurrentHashAndSlot,
-                )?
-            };
-            self.blockhashes = Some(BlockhashResolver::from_bytes(&current, previous)?);
+                let empty_previous = PreviousBlockhashTail {
+                    schema: PreviousBlockhashTailSchema::CurrentHashAndSlot,
+                    entries: Vec::new(),
+                };
+                self.blockhashes = Some(BlockhashResolver::from_bytes_for_epoch(
+                    &current,
+                    empty_previous,
+                    Some(reader.epoch()),
+                    reader.slots_per_epoch(),
+                )?);
+            } else {
+                let registry_offset =
+                    blockhash_registry_offset(current_size, reader.index().rows.len())?;
+                if current_size > legacy_maximum {
+                    return Err(CompactV2InstructionSourceError::Invalid(format!(
+                        "blockhash registry is {current_size} bytes, above the {legacy_maximum}-byte block bound"
+                    )));
+                }
+
+                let tail_size = reader.file_size(ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE);
+                let previous = if reader.epoch() == 0
+                    || (registry_offset == 1 && tail_size.is_none())
+                {
+                    PreviousBlockhashTail {
+                        schema: PreviousBlockhashTailSchema::CurrentHashAndSlot,
+                        entries: Vec::new(),
+                    }
+                } else {
+                    let binding_size = tail_size.ok_or(
+                        CompactV2InstructionSourceError::MissingSidecar {
+                            object: ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE,
+                            purpose: "ambiguous signed-message previous blockhash",
+                        },
+                    )?;
+                    let expected_max =
+                        blockzilla_archive_v2::ARCHIVE_V3_PREV_BLOCKHASH_TAIL_HEADER_LEN
+                            + PREVIOUS_BLOCKHASH_RECORDS
+                                .checked_mul(crate::PREVIOUS_BLOCKHASH_CURRENT_RECORD_LEN)
+                                .ok_or_else(|| {
+                                    CompactV2InstructionSourceError::Invalid(
+                                        "previous blockhash tail bound overflow".into(),
+                                    )
+                                })?;
+                    let size = usize::try_from(binding_size).map_err(|_| {
+                        CompactV2InstructionSourceError::Invalid(
+                            "previous blockhash tail size exceeds address space".into(),
+                        )
+                    })?;
+                    if size == 0 || size > expected_max {
+                        return Err(CompactV2InstructionSourceError::Invalid(format!(
+                            "previous blockhash tail is {size} bytes, outside 1..={expected_max}"
+                        )));
+                    }
+                    let bytes =
+                        reader
+                            .source()
+                            .read_range(ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE, 0, size)?;
+                    self.io.record(bytes.len())?;
+                    crate::detect_previous_blockhash_tail(
+                        &bytes,
+                        reader.epoch(),
+                        reader.slots_per_epoch(),
+                    )?
+                };
+                self.blockhashes = Some(BlockhashResolver::from_bytes_for_epoch(
+                    &current,
+                    previous,
+                    Some(reader.epoch()),
+                    reader.slots_per_epoch(),
+                )?);
+            }
         }
         self.blockhashes.as_ref().ok_or_else(|| {
             CompactV2InstructionSourceError::Invalid(
@@ -4477,12 +4557,17 @@ pub(crate) mod tests {
         }
         let mut manifest = GenerationManifest {
             schema_version: 1,
+            format_version: None,
             cluster_id: "testnet".into(),
             epoch: EPOCH,
             generation_id: "published-compact-query-fixture".into(),
             generation_digest: "0".repeat(64),
             slots_per_epoch: SLOTS_PER_EPOCH,
             complete: true,
+            zstd_level: None,
+            registry_order: None,
+            tower_sync_canonical: None,
+            replay_metadata_provenance: None,
             files,
         };
         manifest.generation_digest = compute_generation_digest(&manifest).unwrap();

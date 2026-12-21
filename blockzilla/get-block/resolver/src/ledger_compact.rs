@@ -18,7 +18,7 @@ use std::{
 };
 
 pub const CONTENT_TYPE: &str = "application/vnd.blockzilla.get-block-bundle.wincode";
-pub const MAX_BUNDLE: usize = 16 * 1024 * 1024;
+pub const MAX_BUNDLE: usize = 48 * 1024 * 1024;
 const MAX_META: usize = 4096;
 const MAX_STDERR: usize = 16384;
 const MAX_STDOUT: usize = 12 + MAX_META + MAX_BUNDLE;
@@ -307,7 +307,7 @@ fn parse(output: Bytes, slot: u64, generation: String) -> Result<Block> {
             && row.first_signature_ordinal == 0
             && row.compressed_len > 0
             && row.compressed_len as usize <= MAX_BUNDLE
-            && (1..=32 * 1024 * 1024).contains(&row.uncompressed_len)
+            && (1..=64 * 1024 * 1024).contains(&row.uncompressed_len)
             && row.signature_count <= 131072,
         "ledger_metadata_identity_invalid"
     );

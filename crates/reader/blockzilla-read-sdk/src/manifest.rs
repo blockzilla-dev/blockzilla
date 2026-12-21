@@ -1,12 +1,25 @@
 use std::collections::HashSet;
 
+use blockzilla_archive_v2::{
+    ARCHIVE_V3_BLOCKS_FILE, ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE,
+    ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION,
+    ARCHIVE_V3_GENERATION_FORMAT_VERSION, ARCHIVE_V3_GENERATION_MANIFEST_SCHEMA_VERSION,
+    ARCHIVE_V3_SLOT_OFFSETS_FILE, ArchiveV2GenerationFile, ArchiveV3GenerationManifest,
+    ReplayOverlayProvenance, compute_archive_v3_generation_digest,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{ArchiveV2MetadataWireProfile, ArchiveV2WireProfile, Error, Result};
 
 pub const GENERATION_MANIFEST_FILE: &str = "archive-v2-generation.json";
+pub const DEFINITIVE_V3_GENERATION_MANIFEST_FILE: &str =
+    ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE;
 pub const GENERATION_MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const CANONICAL_V3_GENERATION_MANIFEST_SCHEMA_VERSION: u32 =
+    ARCHIVE_V3_GENERATION_MANIFEST_SCHEMA_VERSION;
+pub const DEFINITIVE_V3_GENERATION_MANIFEST_SCHEMA_VERSION: u32 =
+    ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION;
 pub const GENERATION_DIGEST_DOMAIN: &[u8] = b"blockzilla/archive-v2-generation\0";
 const TRUSTED_FILE_SIZE_BINDING_DOMAIN: &[u8] =
     b"blockzilla/archive-v2-trusted-local-file-size-binding\0";
@@ -18,6 +31,8 @@ pub const GENESIS_BIN_FILE: &str = blockzilla_archive_v2::ARCHIVE_V2_GENESIS_BIN
 pub const REGISTRY_FILE: &str = blockzilla_archive_v2::ARCHIVE_V2_PUBKEY_REGISTRY_FILE;
 pub const REGISTRY_INDEX_FILE: &str = blockzilla_archive_v2::ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE;
 pub const SIGNATURES_FILE: &str = blockzilla_archive_v2::ARCHIVE_V2_SIGNATURES_FILE;
+pub const V3_BLOCKS_FILE: &str = ARCHIVE_V3_BLOCKS_FILE;
+pub const V3_SLOT_OFFSETS_FILE: &str = ARCHIVE_V3_SLOT_OFFSETS_FILE;
 
 pub const REQUIRED_GENERATION_FILES: [&str; 4] =
     [BLOCKS_FILE, BLOCK_INDEX_FILE, META_FILE, REGISTRY_FILE];
@@ -26,12 +41,22 @@ pub const REQUIRED_GENERATION_FILES: [&str; 4] =
 #[serde(deny_unknown_fields)]
 pub struct GenerationManifest {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_version: Option<u32>,
     pub cluster_id: String,
     pub epoch: u64,
     pub generation_id: String,
     pub generation_digest: String,
     pub slots_per_epoch: u64,
     pub complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zstd_level: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_order: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tower_sync_canonical: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_metadata_provenance: Option<ReplayOverlayProvenance>,
     pub files: Vec<GenerationFile>,
 }
 
@@ -51,12 +76,90 @@ impl GenerationManifest {
         Ok(manifest)
     }
 
+    pub const fn is_canonical_v3(&self) -> bool {
+        self.schema_version == CANONICAL_V3_GENERATION_MANIFEST_SCHEMA_VERSION
+            || self.schema_version == DEFINITIVE_V3_GENERATION_MANIFEST_SCHEMA_VERSION
+    }
+
+    pub const fn is_definitive_v3(&self) -> bool {
+        self.schema_version == DEFINITIVE_V3_GENERATION_MANIFEST_SCHEMA_VERSION
+    }
+
+    pub const fn has_replay_metadata_provenance(&self) -> bool {
+        self.replay_metadata_provenance.is_some()
+    }
+
+    pub fn to_v3_manifest(&self) -> Result<ArchiveV3GenerationManifest> {
+        if !self.is_canonical_v3() {
+            return Err(Error::InvalidManifest(format!(
+                "manifest schema_version {} is not Canonical V3 ({})",
+                self.schema_version, CANONICAL_V3_GENERATION_MANIFEST_SCHEMA_VERSION
+            )));
+        }
+        let format_version = self.format_version.ok_or_else(|| {
+            Error::InvalidManifest("Canonical V3 manifest missing format_version".into())
+        })?;
+        let zstd_level = self.zstd_level.ok_or_else(|| {
+            Error::InvalidManifest("Canonical V3 manifest missing zstd_level".into())
+        })?;
+        let registry_order = self.registry_order.clone().ok_or_else(|| {
+            Error::InvalidManifest("Canonical V3 manifest missing registry_order".into())
+        })?;
+        let tower_sync_canonical = self.tower_sync_canonical.ok_or_else(|| {
+            Error::InvalidManifest("Canonical V3 manifest missing tower_sync_canonical".into())
+        })?;
+        if format_version != ARCHIVE_V3_GENERATION_FORMAT_VERSION {
+            return Err(Error::InvalidManifest(format!(
+                "unsupported Canonical V3 format_version {format_version}"
+            )));
+        }
+        Ok(ArchiveV3GenerationManifest {
+            schema_version: self.schema_version,
+            format_version,
+            cluster_id: self.cluster_id.clone(),
+            epoch: self.epoch,
+            generation_id: self.generation_id.clone(),
+            generation_digest: self.generation_digest.clone(),
+            slots_per_epoch: self.slots_per_epoch,
+            complete: self.complete,
+            zstd_level,
+            registry_order,
+            tower_sync_canonical,
+            replay_metadata_provenance: self.replay_metadata_provenance.clone(),
+            files: self
+                .files
+                .iter()
+                .map(|file| ArchiveV2GenerationFile {
+                    name: file.name.clone(),
+                    size: file.size,
+                    sha256: file.sha256.clone(),
+                })
+                .collect(),
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if self.is_canonical_v3() {
+            let v3 = self.to_v3_manifest()?;
+            return v3
+                .validate()
+                .map_err(|error| Error::InvalidManifest(error.to_string()));
+        }
         if self.schema_version != GENERATION_MANIFEST_SCHEMA_VERSION {
             return Err(Error::InvalidManifest(format!(
                 "unsupported schema_version {}",
                 self.schema_version
             )));
+        }
+        if self.format_version.is_some()
+            || self.zstd_level.is_some()
+            || self.registry_order.is_some()
+            || self.tower_sync_canonical.is_some()
+            || self.replay_metadata_provenance.is_some()
+        {
+            return Err(Error::InvalidManifest(
+                "schema_version 1 manifest cannot carry Canonical V3 fields".into(),
+            ));
         }
         validate_identity("cluster_id", &self.cluster_id)?;
         validate_identity("generation_id", &self.generation_id)?;
@@ -136,6 +239,11 @@ impl GenerationManifest {
 ///
 /// `generation_digest` itself is deliberately excluded.
 pub fn compute_generation_digest(manifest: &GenerationManifest) -> Result<String> {
+    if manifest.is_canonical_v3() {
+        let v3 = manifest.to_v3_manifest()?;
+        return compute_archive_v3_generation_digest(&v3)
+            .map_err(|error| Error::InvalidManifest(error.to_string()));
+    }
     validate_identity("cluster_id", &manifest.cluster_id)?;
     validate_identity("generation_id", &manifest.generation_id)?;
     let file_count = u32::try_from(manifest.files.len())
@@ -210,12 +318,17 @@ pub(crate) fn synthesize_trusted_manifest(
     let placeholder = "0".repeat(64);
     let mut manifest = GenerationManifest {
         schema_version: GENERATION_MANIFEST_SCHEMA_VERSION,
+        format_version: None,
         cluster_id: identity.cluster_id,
         epoch: identity.epoch,
         generation_id: identity.generation_id,
         generation_digest: placeholder,
         slots_per_epoch: identity.slots_per_epoch,
         complete: true,
+        zstd_level: None,
+        registry_order: None,
+        tower_sync_canonical: None,
+        replay_metadata_provenance: None,
         files,
     };
     manifest.generation_digest = compute_generation_digest(&manifest)?;
@@ -331,12 +444,17 @@ mod tests {
     fn generation_digest_is_file_order_independent_and_non_circular() {
         let mut manifest = GenerationManifest {
             schema_version: 1,
+            format_version: None,
             cluster_id: "mainnet-beta".into(),
             epoch: 999,
             generation_id: "generation-a".into(),
             generation_digest: "0".repeat(64),
             slots_per_epoch: 432_000,
             complete: true,
+            zstd_level: None,
+            registry_order: None,
+            tower_sync_canonical: None,
+            replay_metadata_provenance: None,
             files: vec![
                 GenerationFile {
                     name: "z".into(),
@@ -367,12 +485,17 @@ mod tests {
     fn manifest_rejects_circular_manifest_file_entry() {
         let mut manifest = GenerationManifest {
             schema_version: 1,
+            format_version: None,
             cluster_id: "mainnet-beta".into(),
             epoch: 1,
             generation_id: "generation-a".into(),
             generation_digest: "0".repeat(64),
             slots_per_epoch: 432_000,
             complete: true,
+            zstd_level: None,
+            registry_order: None,
+            tower_sync_canonical: None,
+            replay_metadata_provenance: None,
             files: vec![GenerationFile {
                 name: GENERATION_MANIFEST_FILE.into(),
                 size: 1,
@@ -381,5 +504,43 @@ mod tests {
         };
         manifest.generation_digest = compute_generation_digest(&manifest).unwrap();
         assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn v3_manifest_roundtrip_and_tamper_rejection() {
+        use blockzilla_archive_v2::canonical_v3_required_files;
+
+        let files: Vec<GenerationFile> = canonical_v3_required_files(0)
+            .into_iter()
+            .map(|name| GenerationFile {
+                name: name.to_owned(),
+                size: 16,
+                sha256: "ab".repeat(32),
+            })
+            .collect();
+        let mut manifest = GenerationManifest {
+            schema_version: CANONICAL_V3_GENERATION_MANIFEST_SCHEMA_VERSION,
+            format_version: Some(ARCHIVE_V3_GENERATION_FORMAT_VERSION),
+            cluster_id: "mainnet-beta".into(),
+            epoch: 0,
+            generation_id: "v3-epoch-0".into(),
+            generation_digest: "0".repeat(64),
+            slots_per_epoch: 432_000,
+            complete: true,
+            zstd_level: Some(3),
+            registry_order: Some("usage-sorted".into()),
+            tower_sync_canonical: Some(true),
+            replay_metadata_provenance: None,
+            files,
+        };
+        manifest.generation_digest = compute_generation_digest(&manifest).unwrap();
+        let json = serde_json::to_vec(&manifest).unwrap();
+        let parsed = GenerationManifest::parse(&json).unwrap();
+        assert!(parsed.is_canonical_v3());
+        assert_eq!(parsed, manifest);
+
+        let mut tampered = parsed;
+        tampered.tower_sync_canonical = Some(false);
+        assert!(tampered.validate().is_err());
     }
 }

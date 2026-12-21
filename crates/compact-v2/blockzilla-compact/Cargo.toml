@@ -10,24 +10,26 @@ autobins = false
 description = "Compact record model: blocks, transactions, metadata and logs"
 
 [features]
-default = ["known-program-logs", "protobuf", "native-registry"]
+default = ["known-program-logs", "protobuf", "native-registry", "log-parser"]
 known-program-logs = ["blockzilla-program-logs/known-program-logs"]
-protobuf = ["dep:prost", "blockzilla-solana-wire/protobuf"]
-native-registry = ["blockzilla-registry/native-registry"]
-portable-registry = ["blockzilla-registry/portable-registry"]
+log-parser = ["dep:blockzilla-log-parser"]
+registry = ["dep:blockzilla-registry"]
+protobuf = ["dep:prost", "registry", "log-parser", "blockzilla-solana-wire/protobuf"]
+native-registry = ["registry", "log-parser", "blockzilla-registry/native-registry"]
+portable-registry = ["registry", "log-parser", "blockzilla-registry/portable-registry"]
 
 [dependencies]
 blockzilla-primitives = { path = "../../blockzilla-primitives", version = "0.3.0" }
-blockzilla-registry = { path = "../blockzilla-registry", version = "0.3.0", default-features = false }
+blockzilla-registry = { path = "../blockzilla-registry", version = "0.3.0", default-features = false, optional = true }
 blockzilla-program-logs = { path = "../../parser/blockzilla-program-logs", default-features = false, version = "0.3.0" }
 anyhow = "1.0.104"
-data-encoding = "2.11.1"
+base64 = "0.23.1"
 heapless = { version = "0.9.3", features = ["serde"] }
 prost = { version = "0.14.4", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 wincode = { version = "=0.6.1", features = ["derive"] }
 blockzilla-solana-wire = { path = "../../blockzilla-solana-wire", version = "0.3.0", default-features = false }
-blockzilla-log-parser = { path = "../../parser/blockzilla-log-parser", version = "0.3.0" }
+blockzilla-log-parser = { path = "../../parser/blockzilla-log-parser", version = "0.3.0", optional = true }
 
 [lints]
 workspace = true

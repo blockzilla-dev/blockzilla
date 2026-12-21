@@ -219,6 +219,11 @@ pub trait ArchiveV2WireRewriteVisitor {
         Ok(())
     }
 
+    fn rewrite_recent_blockhash_id(&mut self, id: i32) -> anyhow::Result<i32> {
+        self.recent_blockhash_id(id)?;
+        Ok(id)
+    }
+
     /// Called for vote-state hashes and TowerSync block-id hashes. Switch-proof hashes are parsed
     /// and preserved but are intentionally not emitted.
     fn vote_hash_block_id(&mut self, _block_id: u32) -> anyhow::Result<()> {
@@ -1388,10 +1393,33 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
         match variant {
             0 => self.message_body::<PRE_UNKNOWN_FALLBACKS, TRANSCODE_PRE_TO_POST>(false),
             1 => self.message_body::<PRE_UNKNOWN_FALLBACKS, TRANSCODE_PRE_TO_POST>(true),
+            2 if !PRE_UNKNOWN_FALLBACKS => self.message_v1_body(),
             tag => Err(ArchiveV2WireRewriteError::fallback(
                 ArchiveV2WireFallbackReason::UnsupportedMessageVariant(tag),
             )),
         }
+    }
+
+    fn message_v1_body(&mut self) -> ArchiveV2WireRewriteResult<()> {
+        self.scalar::<u8>("message v1 required signature count")?;
+        self.scalar::<u8>("message v1 readonly signed account count")?;
+        self.scalar::<u8>("message v1 readonly unsigned account count")?;
+        self.copy_owned::<blockzilla_compact::CompactTransactionConfig>(
+            "message v1 transaction config",
+        )?;
+
+        let account_count = self.sequence_len::<CompactPubkey>("message v1 account-key count")?;
+        for _ in 0..account_count {
+            self.pubkey(ArchiveV2WireReferenceClass::Eligible)?;
+        }
+        self.recent_blockhash()?;
+
+        let instruction_count =
+            self.sequence_len::<crate::ArchiveV2HotInstruction>("message v1 instruction count")?;
+        for _ in 0..instruction_count {
+            self.instruction::<false, false>()?;
+        }
+        Ok(())
     }
 
     fn message_body<const PRE_UNKNOWN_FALLBACKS: bool, const TRANSCODE_PRE_TO_POST: bool>(
@@ -1431,10 +1459,12 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
     fn recent_blockhash(&mut self) -> ArchiveV2WireRewriteResult<()> {
         match self.enum_tag("recent blockhash variant")? {
             0 => {
-                let id = self.scalar::<i32>("recent blockhash id")?;
-                self.visitor
-                    .recent_blockhash_id(id)
+                let id = self.get::<i32>("recent blockhash id")?;
+                let rewritten = self
+                    .visitor
+                    .rewrite_recent_blockhash_id(id)
                     .map_err(ArchiveV2WireRewriteError::visitor)?;
+                self.put_small(&rewritten, "recent blockhash id")?;
                 self.stats.recent_blockhash_ids += 1;
                 Ok(())
             }
@@ -4602,5 +4632,79 @@ mod tests {
             .sequence_len::<LogEvent>("test log-event count")
             .unwrap_err();
         assert_eq!(error.kind(), ArchiveV2WireRewriteErrorKind::LimitExceeded);
+    }
+
+    #[test]
+    fn rewrites_v1_message_and_shifts_non_negative_blockhash_ids() {
+        use crate::ArchiveV2HotV1Message;
+        use blockzilla_compact::CompactTransactionConfig;
+
+        struct ShiftingVisitor;
+        impl ArchiveV2WireRewriteVisitor for ShiftingVisitor {
+            type Checkpoint = ();
+            fn checkpoint(&mut self) {}
+            fn rewrite_pubkey(
+                &mut self,
+                pubkey: CompactPubkey,
+                _class: ArchiveV2WireReferenceClass,
+            ) -> anyhow::Result<CompactPubkey> {
+                Ok(match pubkey {
+                    CompactPubkey::Id(id) => CompactPubkey::Id(id + 100),
+                    raw => raw,
+                })
+            }
+            fn rewrite_recent_blockhash_id(&mut self, id: i32) -> anyhow::Result<i32> {
+                Ok(if id >= 0 { id + 1 } else { id })
+            }
+            fn rollback(&mut self, _checkpoint: ()) {}
+        }
+
+        let msg = ArchiveV2HotMessagePayload::V1(ArchiveV2HotV1Message {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            config: CompactTransactionConfig {
+                priority_fee: Some(42),
+                compute_unit_limit: Some(200_000),
+                loaded_accounts_data_size_limit: None,
+                heap_size: Some(65_536),
+            },
+            account_keys: vec![CompactPubkey::Id(1), CompactPubkey::Id(2)],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(7),
+            instructions: vec![ArchiveV2HotInstruction {
+                program_id_index: 1,
+                accounts: vec![0],
+                data: ArchiveV2HotInstructionData::Raw(vec![9, 8, 7]),
+            }],
+        });
+
+        let input = wincode::config::serialize(&msg, wincode_leb128_config()).unwrap();
+        let mut output = Vec::new();
+        let stats = rewrite_archive_v2_hot_message_wire(
+            &input,
+            &mut output,
+            &mut ShiftingVisitor,
+            ArchiveV2WireRewriteLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(stats.recent_blockhash_ids, 1);
+        assert_eq!(stats.eligible_pubkey_references, 2);
+
+        let decoded: ArchiveV2HotMessagePayload =
+            wincode::config::deserialize_exact(&output, wincode_leb128_config()).unwrap();
+        let ArchiveV2HotMessagePayload::V1(v1) = decoded else {
+            panic!("expected V1 message");
+        };
+        assert_eq!(v1.config.priority_fee, Some(42));
+        assert_eq!(v1.config.compute_unit_limit, Some(200_000));
+        assert_eq!(v1.config.loaded_accounts_data_size_limit, None);
+        assert_eq!(v1.config.heap_size, Some(65_536));
+        assert_eq!(
+            v1.account_keys,
+            vec![CompactPubkey::Id(101), CompactPubkey::Id(102)]
+        );
+        assert!(matches!(v1.recent_blockhash, OwnedCompactRecentBlockhash::Id(8)));
     }
 }

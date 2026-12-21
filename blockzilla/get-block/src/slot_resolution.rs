@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use wincode::{SchemaRead, SchemaWrite, config::Config, io::Reader, len::SeqLen};
 
 pub const HEADER_LEN: usize = 96;
-pub const MAX_RESOLUTION_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_RESOLUTION_BYTES: usize = 48 * 1024 * 1024;
 pub const VERSION: u16 = 1;
 pub const MESSAGE_CURRENT: u8 = 0;
 pub const MESSAGE_MAY24: u8 = 1;
@@ -104,6 +104,19 @@ pub struct LocatorV1 {
 
 impl LocatorV1 {
     pub fn validate(&self, prefix: &str, generation: &str, slot: u64) -> Result<(), String> {
+        self.validate_with_options(prefix, generation, slot, false)
+    }
+
+    /// Validate locator invariants. When `inline_signatures == true` (`BZSLOF3!` epochs where
+    /// raw signatures are appended inside `blocks.zstd`), `signatures.length == 0` and
+    /// `hot.uncompressed_len == 0` are permitted while enforcing total block & signature bounds.
+    pub fn validate_with_options(
+        &self,
+        prefix: &str,
+        generation: &str,
+        slot: u64,
+        inline_signatures: bool,
+    ) -> Result<(), String> {
         if self.version != VERSION
             || self.source_prefix != prefix
             || self.generation != generation
@@ -127,14 +140,21 @@ impl LocatorV1 {
         }
         self.blocks.validate()?;
         self.signatures.validate()?;
-        if self.blocks.length == 0 || !self.signatures.length.is_multiple_of(64) {
+        if self.blocks.length == 0 {
+            return Err("resolution source object length is invalid".into());
+        }
+        if inline_signatures {
+            if self.signatures.length != 0 {
+                return Err("inline-signatures locator must have zero signatures length".into());
+            }
+        } else if !self.signatures.length.is_multiple_of(64) {
             return Err("resolution source object length is invalid".into());
         }
         let row = &self.hot;
         if row.compressed_len == 0
-            || row.compressed_len > 16 * 1024 * 1024
-            || row.uncompressed_len == 0
-            || row.uncompressed_len > 32 * 1024 * 1024
+            || row.compressed_len > 48 * 1024 * 1024
+            || (!inline_signatures && row.uncompressed_len == 0)
+            || row.uncompressed_len > 64 * 1024 * 1024
             || u64::from(row.block_id) > slot % 432_000
         {
             return Err("resolution hot row exceeds the block bounds".into());
@@ -146,14 +166,22 @@ impl LocatorV1 {
         {
             return Err("resolution hot row exceeds the source blocks object".into());
         }
-        let signature_end = row
-            .first_signature_ordinal
-            .checked_add(u64::from(row.signature_count))
-            .and_then(|end| end.checked_mul(64));
-        if signature_end.is_none_or(|end| end > self.signatures.length)
-            || self.signature_bytes()? > 8 * 1024 * 1024
-        {
+        let sig_bytes = self.signature_bytes()?;
+        if sig_bytes > 8 * 1024 * 1024 {
             return Err("resolution signature window exceeds its bounds".into());
+        }
+        if inline_signatures {
+            if u64::from(row.compressed_len) < sig_bytes as u64 {
+                return Err("inline-signatures compressed_len smaller than signature bytes".into());
+            }
+        } else {
+            let signature_end = row
+                .first_signature_ordinal
+                .checked_add(u64::from(row.signature_count))
+                .and_then(|end| end.checked_mul(64));
+            if signature_end.is_none_or(|end| end > self.signatures.length) {
+                return Err("resolution signature window exceeds its bounds".into());
+            }
         }
         if self.blockhash == [0; 32]
             || (slot != 0 && self.previous_blockhash == [0; 32])
@@ -191,6 +219,16 @@ impl LocatorV1 {
 }
 
 impl SourceObjectIdentity {
+    /// Wildcard ETag used when the resolver serves directly from a local
+    /// mirror directory without remote bucket ETags; the Worker still enforces
+    /// exact object byte length and range geometry.
+    pub const ANY_ETAG: &'static str = "\"*\"";
+
+    #[inline]
+    pub fn is_any_etag(&self) -> bool {
+        self.etag == Self::ANY_ETAG
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let bytes = self.etag.as_bytes();
         if bytes.len() < 3
@@ -289,13 +327,55 @@ impl CheckedResolution {
         hashes: &[i32],
         votes: &[(u32, bool, bool)],
     ) -> Result<(), String> {
+        self.validate_exact_membership_iter(pubkeys, hashes, votes.iter().copied())
+    }
+
+    pub fn validate_exact_membership_iter(
+        &self,
+        pubkeys: &[u32],
+        hashes: &[i32],
+        votes: impl ExactSizeIterator<Item = (u32, bool, bool)>,
+    ) -> Result<(), String> {
         if self.suffix.pubkeys.len() != pubkeys.len()
             || self.suffix.blockhashes.len() != hashes.len()
             || self.suffix.vote_hashes.len() != votes.len()
         {
             return Err("resolution dictionary IDs differ from the requested set".into());
         }
-        self.validate_membership(pubkeys, hashes, votes)
+        // Fast O(N) linear lockstep check (both sides are strictly sorted unique slices!).
+        if self
+            .suffix
+            .pubkeys
+            .iter()
+            .zip(pubkeys.iter())
+            .all(|(a, &b)| a.id == b)
+            && self
+                .suffix
+                .blockhashes
+                .iter()
+                .zip(hashes.iter())
+                .all(|(a, &b)| a.id == b)
+        {
+            for (entry, (id, bank, block)) in self.suffix.vote_hashes.iter().zip(votes) {
+                if entry.block_id != id {
+                    return Err(format!("resolution is missing vote-hash block {id}"));
+                }
+                if (bank && entry.bank_hash.is_none()) || (block && entry.block_id_hash.is_none()) {
+                    return Err(format!(
+                        "resolution vote-hash block {id} is missing a required column"
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        validate_resolved_table_membership(
+            &self.suffix.pubkeys,
+            &self.suffix.blockhashes,
+            &self.suffix.vote_hashes,
+            pubkeys,
+            hashes,
+            votes,
+        )
     }
 
     /// Bind checked table values to the decoded hot header and signature rows.
@@ -413,10 +493,11 @@ impl ResolutionV1 {
             access_prefix,
             access_suffix,
         };
-        result.validate_envelope(
+        result.validate_envelope_inner(
             &result.locator.source_prefix,
             &result.locator.generation,
             result.locator.hot.slot,
+            false,
         )?;
         Ok(result)
     }
@@ -448,6 +529,16 @@ impl ResolutionV1 {
     }
 
     fn validate_envelope(&self, prefix: &str, generation: &str, slot: u64) -> Result<(), String> {
+        self.validate_envelope_inner(prefix, generation, slot, true)
+    }
+
+    fn validate_envelope_inner(
+        &self,
+        prefix: &str,
+        generation: &str,
+        slot: u64,
+        check_access_prefix: bool,
+    ) -> Result<(), String> {
         self.locator.validate(prefix, generation, slot)?;
         if self.source_objects.len() < 2 || self.source_objects.len() > 32 {
             return Err("resolution source object count is outside its bound".into());
@@ -488,7 +579,9 @@ impl ResolutionV1 {
         {
             return Err("resolution signature counts differ from the source hot row".into());
         }
-        if self.access_prefix != access_prefix_bytes(&self.locator, &self.signature_counts)? {
+        if check_access_prefix
+            && self.access_prefix != access_prefix_bytes(&self.locator, &self.signature_counts)?
+        {
             return Err("resolution access prefix differs from its checked identity".into());
         }
         if self
@@ -562,7 +655,10 @@ fn validate_suffix_slices(
     vote_hashes: &[ArchiveV2BlockAccessVoteHash],
     source_objects: &[NamedSourceObject],
 ) -> Result<(), String> {
-    if pubkeys.len() > 65_536 || blockhashes.len() > 65_536 || vote_hashes.len() > 65_536 {
+    if pubkeys.len() > crate::slot_references::MAX_FAMILY_IDS
+        || blockhashes.len() > crate::slot_references::MAX_FAMILY_IDS
+        || vote_hashes.len() > crate::slot_references::MAX_FAMILY_IDS
+    {
         return Err("resolution has too many dictionary entries".into());
     }
     if pubkeys.iter().any(|v| v.id == 0)
@@ -653,7 +749,10 @@ fn validate_suffix_bytes(bytes: &[u8], source_objects: &[NamedSourceObject]) -> 
             wincode::error::trailing_bytes()
         ));
     }
-    if pubkey_count > 65_536 || hash_count > 65_536 || vote_count > 65_536 {
+    if pubkey_count > crate::slot_references::MAX_FAMILY_IDS
+        || hash_count > crate::slot_references::MAX_FAMILY_IDS
+        || vote_count > crate::slot_references::MAX_FAMILY_IDS
+    {
         return Err("resolution has too many dictionary entries".into());
     }
     Ok(())
@@ -667,22 +766,67 @@ pub(crate) fn validate_resolved_table_membership(
     hashes: &[i32],
     votes: impl IntoIterator<Item = (u32, bool, bool)>,
 ) -> Result<(), String> {
-    for id in pubkeys {
-        if resolved_pubkeys.binary_search_by_key(id, |v| v.id).is_err() {
-            return Err(format!("resolution is missing pubkey ID {id}"));
+    // O(N + M) lockstep scan when requested IDs are ascending (always true for SlotReferences),
+    // with binary-search fallback if a caller passes unsorted IDs.
+    let mut r_idx = 0usize;
+    let mut prev_pk = None::<u32>;
+    for &id in pubkeys {
+        if prev_pk.is_some_and(|p| id <= p) {
+            if resolved_pubkeys.binary_search_by_key(&id, |v| v.id).is_err() {
+                return Err(format!("resolution is missing pubkey ID {id}"));
+            }
+        } else {
+            while r_idx < resolved_pubkeys.len() && resolved_pubkeys[r_idx].id < id {
+                r_idx += 1;
+            }
+            if r_idx >= resolved_pubkeys.len() || resolved_pubkeys[r_idx].id != id {
+                return Err(format!("resolution is missing pubkey ID {id}"));
+            }
+            r_idx += 1;
         }
+        prev_pk = Some(id);
     }
-    for id in hashes {
-        if resolved_hashes.binary_search_by_key(id, |v| v.id).is_err() {
-            return Err(format!("resolution is missing blockhash ID {id}"));
+
+    let mut h_idx = 0usize;
+    let mut prev_h = None::<i32>;
+    for &id in hashes {
+        if prev_h.is_some_and(|p| id <= p) {
+            if resolved_hashes.binary_search_by_key(&id, |v| v.id).is_err() {
+                return Err(format!("resolution is missing blockhash ID {id}"));
+            }
+        } else {
+            while h_idx < resolved_hashes.len() && resolved_hashes[h_idx].id < id {
+                h_idx += 1;
+            }
+            if h_idx >= resolved_hashes.len() || resolved_hashes[h_idx].id != id {
+                return Err(format!("resolution is missing blockhash ID {id}"));
+            }
+            h_idx += 1;
         }
+        prev_h = Some(id);
     }
+
+    let mut v_idx = 0usize;
+    let mut prev_v = None::<u32>;
     for (id, bank, block) in votes {
-        let entry = resolved_votes
-            .binary_search_by_key(&id, |v| v.block_id)
-            .ok()
-            .map(|n| &resolved_votes[n])
-            .ok_or_else(|| format!("resolution is missing vote-hash block {id}"))?;
+        let entry = if prev_v.is_some_and(|p| id <= p) {
+            resolved_votes
+                .binary_search_by_key(&id, |v| v.block_id)
+                .ok()
+                .map(|n| &resolved_votes[n])
+                .ok_or_else(|| format!("resolution is missing vote-hash block {id}"))?
+        } else {
+            while v_idx < resolved_votes.len() && resolved_votes[v_idx].block_id < id {
+                v_idx += 1;
+            }
+            if v_idx >= resolved_votes.len() || resolved_votes[v_idx].block_id != id {
+                return Err(format!("resolution is missing vote-hash block {id}"));
+            }
+            let e = &resolved_votes[v_idx];
+            v_idx += 1;
+            e
+        };
+        prev_v = Some(id);
         if (bank && entry.bank_hash.is_none()) || (block && entry.block_id_hash.is_none()) {
             return Err(format!(
                 "resolution vote-hash block {id} is missing a required column"
@@ -729,6 +873,16 @@ pub fn encode(value: &ResolutionV1) -> Result<Vec<u8>, String> {
         &value.locator.generation,
         value.locator.hot.slot,
     )?;
+    encode_prevalidated(value, None)
+}
+
+/// Encode a `ResolutionV1` that was just constructed and validated in-process by
+/// `ResolutionV1::from_resolved_tables`, avoiding a redundant 120+ KiB LEB128 suffix
+/// re-deserialization and a duplicate `access_prefix_bytes` allocation.
+pub fn encode_prevalidated(
+    value: &ResolutionV1,
+    known_locator_len: Option<usize>,
+) -> Result<Vec<u8>, String> {
     let payload_len = usize::try_from(
         wincode::config::serialized_size(value, wincode_leb128_config())
             .map_err(|e| e.to_string())?,
@@ -742,7 +896,10 @@ pub fn encode(value: &ResolutionV1) -> Result<Vec<u8>, String> {
         value.access_prefix.len(),
         value.access_suffix.len(),
     )?;
-    let locator_len = value.locator.wincode_len()?;
+    let locator_len = match known_locator_len {
+        Some(len) => len,
+        None => value.locator.wincode_len()?,
+    };
     let mut output = Vec::with_capacity(HEADER_LEN + payload_len);
     output.resize(HEADER_LEN, 0);
     wincode::config::serialize_into(&mut output, value, wincode_leb128_config())

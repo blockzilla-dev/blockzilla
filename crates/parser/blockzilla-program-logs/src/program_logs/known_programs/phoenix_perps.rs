@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use wincode::{SchemaRead, SchemaWrite};
 
-use super::generic_base64::{parse_canonical_base64, render_base64};
+use super::generic_base64::{parse_canonical_base64, write_base64};
 
 pub const PERPS_STR_ID: &str = "phDEVv4w6BcfkLrLNeXr8HhhgQxnxziVGXpGPcaadMf";
 pub const ETERNAL_STR_ID: &str = "EtrnLzgbS7nMMy5fbD42kXiUzGg8XQzJ972Xtk1cjWih";
@@ -64,12 +64,22 @@ impl PhoenixPerpsLog {
         parse_canonical_base64(payload).map(Self::Event)
     }
 
-    pub fn as_str(&self) -> String {
+    #[inline]
+    pub fn write_to(&self, out: &mut String) {
+        use core::fmt::Write as _;
         match self {
-            Self::Event(bytes) => render_base64(bytes),
-            Self::Static(log) => log.as_str().to_string(),
-            Self::BidPlacedSuccessfully(index) => format!("Bid {index} placed successfully"),
+            Self::Event(bytes) => write_base64(bytes, out),
+            Self::Static(log) => out.push_str(log.as_str()),
+            Self::BidPlacedSuccessfully(index) => {
+                let _ = write!(out, "Bid {index} placed successfully");
+            }
         }
+    }
+
+    pub fn as_str(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out);
+        out
     }
 }
 

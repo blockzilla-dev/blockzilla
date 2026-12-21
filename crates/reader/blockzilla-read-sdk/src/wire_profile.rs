@@ -99,6 +99,9 @@ impl ArchiveV2WireProfile {
     /// Resolve a published generation's profile from authenticated manifest
     /// bindings. This is generation-wide and never probes message bytes.
     pub fn for_published_manifest(manifest: &GenerationManifest) -> Result<Self> {
+        if manifest.is_canonical_v3() {
+            return Ok(Self::PostUnknownInstructionFallbacksV1);
+        }
         let pre_marker = manifest.file(PRE_UNKNOWN_INSTRUCTION_FALLBACKS_MARKER_FILE);
         let post_marker = manifest.file(POST_UNKNOWN_INSTRUCTION_FALLBACKS_MARKER_FILE);
         if pre_marker.is_some() && post_marker.is_some() {
@@ -188,12 +191,17 @@ mod tests {
     ) -> GenerationManifest {
         let mut manifest = GenerationManifest {
             schema_version: 1,
+            format_version: None,
             cluster_id: cluster_id.to_owned(),
             epoch,
             generation_id: "test".to_owned(),
             generation_digest: "00".repeat(32),
             slots_per_epoch: 432_000,
             complete: true,
+            zstd_level: None,
+            registry_order: None,
+            tower_sync_canonical: None,
+            replay_metadata_provenance: None,
             files: vec![
                 GenerationFile {
                     name: BLOCKS_FILE.to_owned(),

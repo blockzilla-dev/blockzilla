@@ -5,7 +5,10 @@ use blockzilla_archive_v2::{
     ARCHIVE_V2_HOT_INDEX_FLAG_DICTIONARY, ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS,
     ARCHIVE_V2_HOT_INDEX_HEADER_LEN, ARCHIVE_V2_HOT_INDEX_MAGIC, ARCHIVE_V2_HOT_INDEX_ROW_LEN,
     ARCHIVE_V2_HOT_INDEX_VERSION, ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE,
-    ARCHIVE_V2_PUBKEY_REGISTRY_FILE, ARCHIVE_V2_SIGNATURES_FILE, ArchiveV2HotBlockIndexRow,
+    ARCHIVE_V2_PUBKEY_REGISTRY_FILE, ARCHIVE_V2_SIGNATURES_FILE, ARCHIVE_V3_HOT_INDEX_KNOWN_FLAGS,
+    ARCHIVE_V3_HOT_INDEX_VERSION, ARCHIVE_V3_PREV_BLOCKHASH_TAIL_HEADER_LEN,
+    ArchiveV2HotBlockIndexRow, decode_prev_blockhash_tail_v3, is_prev_blockhash_tail_v3,
+    is_valid_archive_v3_zstd_level,
 };
 use blockzilla_get_block::slot_index::{
     MAX_BLOCK_BYTES, MAX_COMPRESSED_BLOCK_BYTES, MAX_SLOT_COUNT, SLOT_INDEX_FILE, SlotIndexHeader,
@@ -180,9 +183,11 @@ fn build(args: Args) -> Result<()> {
     };
     let mut source_header = [0; ARCHIVE_V2_HOT_INDEX_HEADER_LEN];
     index.range(0, &mut source_header)?;
+    let version = u16_at(&source_header, 8);
+    let level = i32::from_le_bytes(source_header[28..32].try_into().unwrap());
     ensure!(
         &source_header[..8] == ARCHIVE_V2_HOT_INDEX_MAGIC
-            && u16_at(&source_header, 8) == ARCHIVE_V2_HOT_INDEX_VERSION
+            && (version == ARCHIVE_V2_HOT_INDEX_VERSION || version == ARCHIVE_V3_HOT_INDEX_VERSION)
             && source_header[10..12] == [0, 0],
         "unsupported source hot index header"
     );
@@ -195,7 +200,18 @@ fn build(args: Args) -> Result<()> {
         flags & ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS == 0,
         "raw-block archives are unsupported"
     );
-    ensure!(flags == 0, "unknown source hot index flags {flags:#x}");
+    if version == ARCHIVE_V3_HOT_INDEX_VERSION {
+        ensure!(
+            flags & !ARCHIVE_V3_HOT_INDEX_KNOWN_FLAGS == 0,
+            "unknown Canonical V3 source hot index flags {flags:#x}"
+        );
+        ensure!(
+            is_valid_archive_v3_zstd_level(level),
+            "Canonical V3 hot index requires zstd level 3, 6, or -1, got {level}"
+        );
+    } else {
+        ensure!(flags == 0, "unknown source hot index flags {flags:#x}");
+    }
     ensure!(
         u64_at(&source_header, 20) == blocks.identity.len(),
         "source index blocks length differs"
@@ -221,7 +237,9 @@ fn build(args: Args) -> Result<()> {
         Some(read_tail_last(
             source,
             args.previous_tail_schema,
+            args.epoch,
             first_slot,
+            slot_count,
         )?)
     } else {
         None
@@ -387,14 +405,24 @@ fn build(args: Args) -> Result<()> {
 fn read_tail_last(
     source: &mut SourceFile,
     schema: Option<TailSchema>,
+    epoch: u64,
     first_slot: u64,
+    slot_count: u64,
 ) -> Result<([u8; 32], Option<u64>)> {
+    let max_len = (ARCHIVE_V3_PREV_BLOCKHASH_TAIL_HEADER_LEN + 300 * 40) as u64;
     ensure!(
-        source.identity.len() > 0 && source.identity.len() <= 300 * 40,
+        source.identity.len() > 0 && source.identity.len() <= max_len,
         "predecessor tail length is outside its bound"
     );
     let mut bytes = vec![0; source.identity.len() as usize];
     source.range(0, &mut bytes)?;
+    if is_prev_blockhash_tail_v3(&bytes) {
+        let entries = decode_prev_blockhash_tail_v3(&bytes, epoch, slot_count)?;
+        let last = entries
+            .last()
+            .ok_or_else(|| anyhow!("empty BZPHT001 predecessor tail"))?;
+        return Ok((last.hash, Some(last.slot)));
+    }
     let current = || -> Option<([u8; 32], Option<u64>)> {
         if !bytes.len().is_multiple_of(40) || bytes.len() / 40 > 300 {
             return None;

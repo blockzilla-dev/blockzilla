@@ -46,7 +46,11 @@ pub(crate) enum StreamDecodeLevel {
     /// Decompress zstd, parse wincode, and decode every transaction message,
     /// typed metadata, top-level instruction, and inner CPI instruction.
     Full,
-    /// Decompress zstd, parse wincode, and iterate every transaction row.
+    /// On 4-frame Canonical V3, decode Ledger + State (Frames 0+1+2), skipping Frame 3 CPI+Logs.
+    State,
+    /// On 4-frame Canonical V3, decode Ledger only (Frames 0+1), skipping Frames 2+3.
+    Ledger,
+    /// Decompress zstd (Frames 0+1 on V3), parse wincode, and iterate every transaction row.
     Block,
 }
 
@@ -379,6 +383,8 @@ fn build_firehose_config(args: &StreamArgs, is_tty: bool) -> Result<FirehoseConf
     };
     config.decode_level = match args.decode.unwrap_or(default_decode) {
         StreamDecodeLevel::Full => FirehoseDecodeLevel::Full,
+        StreamDecodeLevel::State => FirehoseDecodeLevel::State,
+        StreamDecodeLevel::Ledger => FirehoseDecodeLevel::Ledger,
         StreamDecodeLevel::Block => FirehoseDecodeLevel::Block,
     };
     config.first_block = args.scan.first_block;
@@ -399,6 +405,8 @@ fn run_direct_https_stream(args: &StreamArgs) -> Result<()> {
     if is_summary {
         let level_label = match config.decode_level {
             FirehoseDecodeLevel::Full => "full (zstd + wincode + every tx msg/meta/ix/cpi)",
+            FirehoseDecodeLevel::State => "state (V3 Frames 0+1+2: ledger + balances, skip CPI+logs)",
+            FirehoseDecodeLevel::Ledger => "ledger (V3 Frames 0+1: tx messages only, skip state+trace)",
             FirehoseDecodeLevel::Block => "block (zstd + wincode + every tx row)",
         };
         if is_tty {

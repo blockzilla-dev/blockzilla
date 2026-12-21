@@ -22,14 +22,18 @@ use std::{
 };
 
 use blockzilla_archive_v2::{
-    ArchiveV2HotBlockIndexRow, BorrowedArchiveV2HotBlockBlobWithoutRewards,
+    ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD, ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader,
+    ArchiveV2HotBlockIndexRow, ArchiveV3Frame0Header, BorrowedArchiveV2HotBlockBlobWithoutRewards,
+    V3DecodeScratch, decode_v3_concat_uncompressed_with_scratch, decode_v3_frame0,
+    decode_v3_frames_to_hot_block_with_scratch,
     deserialize_archive_v2_hot_block_blob_borrowed_current_without_rewards,
 };
 use blockzilla_model::BlockCounts;
 
 use crate::{
-    CompactV2MessageSchema, CompactV2MetadataSchema, HttpObjectPathLayout, HttpRangeSource,
-    HttpRangeSourceOptions, HttpRequestSigner, OpenOptions, RangeSource, SourceError,
+    BorrowedDecodedTxRowIter, CompactV2MessageSchema, CompactV2MetadataSchema,
+    HttpObjectPathLayout, HttpRangeSource, HttpRangeSourceOptions, HttpRequestSigner, OpenOptions,
+    RangeSource, SourceError,
     count_projection::{CountMetadata, count_transaction},
     manifest::{BLOCK_INDEX_FILE, BLOCKS_FILE, REGISTRY_FILE},
     reader::parse_and_validate_index,
@@ -43,15 +47,21 @@ pub const DEFAULT_FOUNDATION_ARCHIVE_BASE: &str =
 
 const MAINNET_SLOTS_PER_EPOCH: u64 = 432_000;
 
-/// How deeply each block is decoded by [`run_epoch_firehose`].
+/// How deeply each block is decoded by [`run_epoch_firehose`] / [`stream_epoch_firehose`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirehoseDecodeLevel {
     /// Decompress zstd, parse the wincode block blob, and decode every
     /// transaction's Legacy/V0 message, typed metadata, top-level instructions,
-    /// and inner CPI instructions.
+    /// and inner CPI instructions (all 4 frames on Canonical V3).
     Full,
-    /// Decompress zstd, parse the wincode block blob, and iterate every
-    /// transaction row without decoding inner message/metadata lanes.
+    /// On 4-frame Canonical V3, decompress and decode Frames 0 + 1 + 2 (Ledger + State),
+    /// skipping Frame 3 (CPI + Logs, ~41% of compressed bytes). Falls back to full block on V2.
+    State,
+    /// On 4-frame Canonical V3, decompress and decode Frames 0 + 1 (Ledger only),
+    /// skipping Frames 2 + 3 (~60% of compressed bytes). Falls back to full block on V2.
+    Ledger,
+    /// Decompress zstd (Frames 0 + 1 only on 4-frame Canonical V3), parse the block blob,
+    /// and iterate every transaction row without decoding inner message/metadata lanes.
     Block,
 }
 
@@ -170,14 +180,67 @@ pub struct FirehoseIndexInfo {
     pub elapsed: Duration,
 }
 
-/// Borrowed Compact V2 block passed to a parallel projector in [`stream_epoch_firehose`].
+/// Decoded Compact V2 or 4-Frame Canonical V3 block payload passed inside [`FirehoseBorrowedBlock`].
+pub enum FirehoseBlockPayload<'a> {
+    V2Borrowed(BorrowedArchiveV2HotBlockBlobWithoutRewards<'a>),
+    V3Compact {
+        frame0: Box<ArchiveV3Frame0Header>,
+        block: ArchiveV2HotBlockBlob,
+    },
+}
+
+impl FirehoseBlockPayload<'_> {
+    #[inline]
+    pub fn header(&self) -> &ArchiveV2HotBlockHeader {
+        match self {
+            Self::V2Borrowed(b) => &b.header,
+            Self::V3Compact { block, .. } => &block.header,
+        }
+    }
+
+    #[inline]
+    pub fn tx_rows(&self) -> BorrowedDecodedTxRowIter<'_> {
+        match self {
+            Self::V2Borrowed(b) => BorrowedDecodedTxRowIter::Current(b.tx_rows()),
+            Self::V3Compact { block, .. } => {
+                BorrowedDecodedTxRowIter::OwnedFallback(block.tx_rows.iter().copied())
+            }
+        }
+    }
+
+    #[inline]
+    pub fn message_bytes(&self) -> &[u8] {
+        match self {
+            Self::V2Borrowed(b) => b.message_bytes,
+            Self::V3Compact { block, .. } => &block.message_bytes,
+        }
+    }
+
+    #[inline]
+    pub fn metadata_bytes(&self) -> &[u8] {
+        match self {
+            Self::V2Borrowed(b) => b.metadata_bytes,
+            Self::V3Compact { block, .. } => &block.metadata_bytes,
+        }
+    }
+
+    #[inline]
+    pub fn v3_frame0(&self) -> Option<&ArchiveV3Frame0Header> {
+        match self {
+            Self::V2Borrowed(_) => None,
+            Self::V3Compact { frame0, .. } => Some(frame0),
+        }
+    }
+}
+
+/// Borrowed Compact V2 / Canonical V3 block passed to a parallel projector in [`stream_epoch_firehose`].
 ///
 /// The underlying decompression buffer is reused by the decode worker once the
 /// projector returns; extract any owned data into `T` inside [`FirehoseProjectedBlock`].
 pub struct FirehoseBorrowedBlock<'a> {
     pub block_ordinal: u32,
     pub row: &'a ArchiveV2HotBlockIndexRow,
-    pub block: BorrowedArchiveV2HotBlockBlobWithoutRewards<'a>,
+    pub block: FirehoseBlockPayload<'a>,
     pub registry_entries: u32,
 }
 
@@ -856,25 +919,32 @@ pub fn project_block_summary(
     decode_level: FirehoseDecodeLevel,
 ) -> Result<FirehoseBlockSummary, SourceError> {
     let row = borrowed.row;
-    let msg_lane = borrowed.block.message_bytes;
-    let meta_lane = borrowed.block.metadata_bytes;
+    let msg_lane = borrowed.block.message_bytes();
+    let meta_lane = borrowed.block.metadata_bytes();
     let mut blk_txs = 0u64;
     let mut blk_ixs = 0u64;
     let mut blk_inner = 0u64;
     let mut chk = 0u64;
 
     match decode_level {
-        FirehoseDecodeLevel::Full => {
+        FirehoseDecodeLevel::Full | FirehoseDecodeLevel::State | FirehoseDecodeLevel::Ledger => {
             let mut counts = BlockCounts::default();
             for tx_row in borrowed.block.tx_rows() {
                 let msg = lane_slice(msg_lane, tx_row.message_offset, tx_row.message_len)?;
                 let meta = lane_slice(meta_lane, tx_row.metadata_offset, tx_row.metadata_len)?;
+                let count_meta = if matches!(decode_level, FirehoseDecodeLevel::Ledger)
+                    && borrowed.block.v3_frame0().is_some()
+                {
+                    CountMetadata::Unavailable
+                } else {
+                    CountMetadata::Full(meta)
+                };
                 count_transaction(
                     &mut counts,
                     tx_row.flags,
                     usize::from(tx_row.signature_count),
                     msg,
-                    CountMetadata::Full(meta),
+                    count_meta,
                     CompactV2MessageSchema::Current,
                     CompactV2MetadataSchema::CurrentTypedError,
                     borrowed.registry_entries,
@@ -1029,7 +1099,7 @@ where
         .epoch
         .checked_mul(MAINNET_SLOTS_PER_EPOCH)
         .ok_or_else(|| SourceError::Protocol("epoch first slot overflows u64".into()))?;
-    let (index, _total_signatures) = parse_and_validate_index(
+    let (index, _total_signatures, _format_version) = parse_and_validate_index(
         &index_raw,
         blocks_id.length,
         config.epoch,
@@ -1038,6 +1108,8 @@ where
         &OpenOptions::default(),
     )
     .map_err(|e| SourceError::Protocol(format!("invalid block index: {e}")))?;
+    let compact_hot_payload = (index.flags & ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD) != 0;
+    let decode_level = config.decode_level;
 
     let first_block_ordinal = config.first_block;
     let start_row = first_block_ordinal as usize;
@@ -1243,6 +1315,10 @@ where
                         let mut decompressor = zstd::bulk::Decompressor::new()
                             .map_err(|e| SourceError::Protocol(format!("zstd decompressor: {e}")))?;
                         let mut decompressed: Vec<u8> = Vec::with_capacity(8 * 1024 * 1024);
+                        let mut v3_f0_buf: Vec<u8> = Vec::new();
+                        let mut v3_f1_buf: Vec<u8> = Vec::new();
+                        let mut v3_f2_buf: Vec<u8> = Vec::new();
+                        let mut v3_scratch = V3DecodeScratch::default();
                         let mut worker_state = init_worker_ref(w, setup_ref);
                         while let Some((sub_id, compressed_buf)) =
                             decode_queue_ref.pop(global_cancelled)
@@ -1262,36 +1338,199 @@ where
                                 let rel = (row.compressed_offset - sub.offset) as usize;
                                 let frame = &compressed_buf[rel..rel + row.compressed_len as usize];
                                 let unc_len = row.uncompressed_len as usize;
-                                if decompressed.len() < unc_len {
-                                    decompressed.resize(unc_len, 0);
-                                }
-                                let actual = decompressor
-                                    .decompress_to_buffer(frame, &mut decompressed[..unc_len])
-                                    .map_err(|e| {
-                                        SourceError::Protocol(format!("slot {} zstd: {e}", row.slot))
-                                    })?;
-                                if actual != unc_len {
-                                    return Err(SourceError::Protocol(format!(
-                                        "slot {} zstd len {} != expected {}",
-                                        row.slot, actual, unc_len
-                                    )));
-                                }
-                                let block = deserialize_archive_v2_hot_block_blob_borrowed_current_without_rewards(
-                                    &decompressed[..unc_len],
-                                )
-                                .map_err(|e| {
-                                    SourceError::Protocol(format!("slot {} wincode: {e}", row.slot))
-                                })?;
-                                if block.header.slot != row.slot {
+                                let payload = if compact_hot_payload {
+                                    let f0_zlen = zstd::zstd_safe::find_frame_compressed_size(frame)
+                                        .map_err(|code| {
+                                            SourceError::Protocol(format!(
+                                                "slot {} V3 frame0 zstd: {}",
+                                                row.slot,
+                                                zstd::zstd_safe::get_error_name(code)
+                                            ))
+                                        })?;
+                                    match decode_level {
+                                        FirehoseDecodeLevel::Full => {
+                                            if decompressed.len() < unc_len {
+                                                decompressed.resize(unc_len, 0);
+                                            }
+                                            let actual = decompressor
+                                                .decompress_to_buffer(frame, &mut decompressed[..unc_len])
+                                                .map_err(|e| {
+                                                    SourceError::Protocol(format!(
+                                                        "slot {} V3 zstd: {e}",
+                                                        row.slot
+                                                    ))
+                                                })?;
+                                            if actual != unc_len {
+                                                return Err(SourceError::Protocol(format!(
+                                                    "slot {} zstd len {} != expected {}",
+                                                    row.slot, actual, unc_len
+                                                )));
+                                            }
+                                            let (f0, mut block) =
+                                                decode_v3_concat_uncompressed_with_scratch(
+                                                    &decompressed[..unc_len],
+                                                    true,
+                                                    true,
+                                                    &mut v3_scratch,
+                                                )
+                                                .map_err(|e| {
+                                                    SourceError::Protocol(format!(
+                                                        "slot {} V3 decode: {e}",
+                                                        row.slot
+                                                    ))
+                                                })?;
+                                            let expected_zlen = f0_zlen
+                                                + f0.slot_stored_lens[0] as usize
+                                                + f0.slot_stored_lens[1] as usize
+                                                + f0.slot_stored_lens[2] as usize;
+                                            if expected_zlen != frame.len() {
+                                                return Err(SourceError::Protocol(format!(
+                                                    "slot {} V3 slot_stored_lens sum {} != {}",
+                                                    row.slot,
+                                                    expected_zlen,
+                                                    frame.len()
+                                                )));
+                                            }
+                                            block.header.rewards = None;
+                                            FirehoseBlockPayload::V3Compact {
+                                                frame0: Box::new(f0),
+                                                block,
+                                            }
+                                        }
+                                        FirehoseDecodeLevel::State
+                                        | FirehoseDecodeLevel::Ledger
+                                        | FirehoseDecodeLevel::Block => {
+                                            let include_state =
+                                                matches!(decode_level, FirehoseDecodeLevel::State);
+                                            let f0_cap = unc_len.min(16 * 1024 * 1024);
+                                            if v3_f0_buf.len() < f0_cap {
+                                                v3_f0_buf.resize(f0_cap, 0);
+                                            }
+                                            let f0_raw_len = decompressor
+                                                .decompress_to_buffer(
+                                                    &frame[..f0_zlen],
+                                                    &mut v3_f0_buf[..f0_cap],
+                                                )
+                                                .map_err(|e| {
+                                                    SourceError::Protocol(format!(
+                                                        "slot {} V3 frame0 decomp: {e}",
+                                                        row.slot
+                                                    ))
+                                                })?;
+                                            let f0 = decode_v3_frame0(&v3_f0_buf[..f0_raw_len])
+                                                .map_err(|e| {
+                                                    SourceError::Protocol(format!(
+                                                        "slot {} V3 frame0 decode: {e}",
+                                                        row.slot
+                                                    ))
+                                                })?;
+                                            let o1 = f0_zlen;
+                                            let o2 = o1 + f0.slot_stored_lens[0] as usize;
+                                            let o3 = o2 + f0.slot_stored_lens[1] as usize;
+                                            let end = o3 + f0.slot_stored_lens[2] as usize;
+                                            if end != frame.len() {
+                                                return Err(SourceError::Protocol(format!(
+                                                    "slot {} V3 slot_stored_lens sum {} != {}",
+                                                    row.slot,
+                                                    end,
+                                                    frame.len()
+                                                )));
+                                            }
+                                            if v3_f1_buf.len() < unc_len {
+                                                v3_f1_buf.resize(unc_len, 0);
+                                            }
+                                            let f1_raw_len = decompressor
+                                                .decompress_to_buffer(
+                                                    &frame[o1..o2],
+                                                    &mut v3_f1_buf[..unc_len],
+                                                )
+                                                .map_err(|e| {
+                                                    SourceError::Protocol(format!(
+                                                        "slot {} V3 frame1 decomp: {e}",
+                                                        row.slot
+                                                    ))
+                                                })?;
+                                            let f2_slice = if include_state {
+                                                if v3_f2_buf.len() < unc_len {
+                                                    v3_f2_buf.resize(unc_len, 0);
+                                                }
+                                                let f2_raw_len = decompressor
+                                                    .decompress_to_buffer(
+                                                        &frame[o2..o3],
+                                                        &mut v3_f2_buf[..unc_len],
+                                                    )
+                                                    .map_err(|e| {
+                                                        SourceError::Protocol(format!(
+                                                            "slot {} V3 frame2 decomp: {e}",
+                                                            row.slot
+                                                        ))
+                                                    })?;
+                                                Some(&v3_f2_buf[..f2_raw_len])
+                                            } else {
+                                                None
+                                            };
+                                            let mut block =
+                                                decode_v3_frames_to_hot_block_with_scratch(
+                                                    &f0,
+                                                    &v3_f1_buf[..f1_raw_len],
+                                                    f2_slice,
+                                                    None,
+                                                    &mut v3_scratch,
+                                                )
+                                                .map_err(|e| {
+                                                    SourceError::Protocol(format!(
+                                                        "slot {} V3 selective decode: {e}",
+                                                        row.slot
+                                                    ))
+                                                })?;
+                                            block.header.rewards = None;
+                                            FirehoseBlockPayload::V3Compact {
+                                                frame0: Box::new(f0),
+                                                block,
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    if decompressed.len() < unc_len {
+                                        decompressed.resize(unc_len, 0);
+                                    }
+                                    let actual = decompressor
+                                        .decompress_to_buffer(frame, &mut decompressed[..unc_len])
+                                        .map_err(|e| {
+                                            SourceError::Protocol(format!(
+                                                "slot {} zstd: {e}",
+                                                row.slot
+                                            ))
+                                        })?;
+                                    if actual != unc_len {
+                                        return Err(SourceError::Protocol(format!(
+                                            "slot {} zstd len {} != expected {}",
+                                            row.slot, actual, unc_len
+                                        )));
+                                    }
+                                    let block =
+                                        deserialize_archive_v2_hot_block_blob_borrowed_current_without_rewards(
+                                            &decompressed[..unc_len],
+                                        )
+                                        .map_err(|e| {
+                                            SourceError::Protocol(format!(
+                                                "slot {} wincode: {e}",
+                                                row.slot
+                                            ))
+                                        })?;
+                                    FirehoseBlockPayload::V2Borrowed(block)
+                                };
+                                if payload.header().slot != row.slot {
                                     return Err(SourceError::Protocol(format!(
                                         "slot mismatch {} != {}",
-                                        block.header.slot, row.slot
+                                        payload.header().slot,
+                                        row.slot
                                     )));
                                 }
                                 let borrowed = FirehoseBorrowedBlock {
                                     block_ordinal,
                                     row,
-                                    block,
+                                    block: payload,
                                     registry_entries,
                                 };
                                 let projected =
@@ -1767,7 +2006,7 @@ mod tests {
             raw.extend_from_slice(&(idx as u64 * 3).to_le_bytes());
             raw.extend_from_slice(&3u32.to_le_bytes());
         }
-        let (parsed, total_sigs) = parse_and_validate_index(
+        let (parsed, total_sigs, _format_version) = parse_and_validate_index(
             &raw,
             350,
             0,

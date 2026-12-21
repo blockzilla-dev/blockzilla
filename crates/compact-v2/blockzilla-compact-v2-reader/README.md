@@ -1,17 +1,19 @@
-# Compact V2 reader
+# Compact V2 / Canonical V3 reader
 
-Read local or HTTP Compact V2 archives through bounded byte sources and the
-shared Blockzilla model. The reader validates selected source bindings,
-wire profiles, dictionary references and requested coverage.
+Read local or HTTP Compact V2 and 4-frame Canonical Compact V3 archives through
+bounded byte sources and the shared Blockzilla model. The reader validates
+selected source bindings, wire profiles, dictionary references, lockstep V3
+manifest/index/meta flags, and requested coverage.
 
 Use `archive::CompactV2Archive` for ordered model scans. Lower-level readers,
-cursors and projections are available for exact wire access. Absent metadata
-must not be reported as known-empty data. Filters must preserve incomplete
-coverage instead of silently treating it as a non-match.
+cursors, Frame-0 index readers (`ArchiveReader::read_v3_frame0`), and
+projections are available for exact wire access. Absent metadata must not be
+reported as known-empty data. Filters must preserve incomplete coverage instead
+of silently treating it as a non-match.
 
-The reader is independent of the CAR implementation and Archive V3. Shared
-Solana wire codecs are in `blockzilla-solana-wire`; retained PoH wire profiles
-are local to this crate. Small examples live at the repository's `examples/`.
+Shared Solana wire codecs are in `blockzilla-solana-wire`; retained PoH wire
+profiles are local to this crate. Small examples live at the repository's
+`examples/`.
 
 ## Throughput for indexers
 
@@ -65,3 +67,33 @@ See `examples/epoch_firehose.rs` for a minimal custom projector:
 RUSTFLAGS="-C target-cpu=native" cargo run --release -p blockzilla-compact-v2-reader \
   --features http --example epoch_firehose -- 800 50
 ```
+
+## Canonical Compact V3 & selective frame decoding
+
+Canonical Compact V3 (`COMPACT_HOT_PAYLOAD`, `V3-LocalIdx v2`, see
+[`docs/canonical-archive-v3-spec.md`](../../../docs/canonical-archive-v3-spec.md))
+packs every hot block into 4 concatenated Zstd frames:
+
+| Frame | Contents | Typical Share |
+| --- | --- | ---: |
+| **Frame 0** | `BZV3` v2 header, exact 3-axis filter (`block_pubkey_ids`, `block_program_ids`, `block_mints`), `slot_stored_lens` | ~2% |
+| **Frame 1** | Ledger (`tx_flags`, 32-tx `row_restarts`, messages, `block_rewards`) | ~38% |
+| **Frame 2** | State deltas (ALT, SOL balance delta, token balance delta) | ~18% |
+| **Frame 3** | Execution trace (`inner_instructions` + `logs`) | ~42% |
+
+Reader capabilities for streaming and indexing optimization:
+
+- **Zero-tx-decode block filtering:** `ArchiveReader::read_v3_frame0(row_number)`
+  decompresses only Frame 0 (~2% of block bytes) to inspect `block_pubkey_ids`,
+  `block_program_ids`, `block_mints`, and `slot_stored_lens`.
+- **Selective firehose decode (`FirehoseDecodeLevel`):**
+  - `FirehoseDecodeLevel::Full` — Frames 0–3 (full block + CPI + logs).
+  - `FirehoseDecodeLevel::State` — Frames 0–2 (skips Frame 3 trace, ~41% less Zstd decode).
+  - `FirehoseDecodeLevel::Ledger` — Frames 0–1 (skips Frames 2–3, ~60% less Zstd decode).
+  - `FirehoseDecodeLevel::Block` — Frame 0 + Frame 1 row headers only.
+- **CLI streaming:** `blockzilla stream --decode full|state|ledger|block` exercises
+  the selective firehose path directly.
+- **Reusable scratch:** `V3DecodeScratch` is retained across blocks inside
+  `BlockIterator`, `BorrowedBlockStream`, `OrderedParallelWorker`, and firehose
+  workers, and `BorrowedDecodedBlockPayload::CompactV3` keeps
+  `uses_owned_fallback() == false`.

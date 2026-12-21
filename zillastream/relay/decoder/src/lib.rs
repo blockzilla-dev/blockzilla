@@ -3,8 +3,15 @@
 //! The existing Rust schemas, rather than a second codec, decode the payload.
 use anyhow::{Context, Result, ensure};
 use blockzilla_archive_v2::*;
-use blockzilla_compact::CompactMetaV1;
-use blockzilla_primitives::{CompactPubkey, bounded_historical_source_wincode_leb128_config};
+pub use blockzilla_archive_v2::{
+    ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX, ARCHIVE_V2_TX_FLAG_HAS_ERROR,
+    ARCHIVE_V2_TX_FLAG_HAS_INNER_IX, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
+    ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK, ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK,
+    ArchiveV2HotInstructionData, ArchiveV2HotMessagePayload, ArchiveV2SystemInstructionData,
+};
+pub use blockzilla_compact::CompactMetaV1;
+pub use blockzilla_primitives::CompactPubkey;
+use blockzilla_primitives::bounded_historical_source_wincode_leb128_config;
 use ruzstd::decoding::StreamingDecoder;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -308,6 +315,7 @@ pub fn decode(wire: &[u8], options: &Options) -> Result<Vec<u8>> {
         false,
         None,
         None,
+        None,
         MAX_PORTABLE_FILTER_KEYS,
     )?)
 }
@@ -346,6 +354,76 @@ pub fn validate_bank_payload(
         true,
         Some(&mut summary),
         None,
+        None,
+        MAX_PORTABLE_FILTER_KEYS,
+    )?;
+    Ok(summary)
+}
+
+/// Borrowed, validated transaction view yielded in block order by
+/// [`visit_bank_transactions`].
+pub struct BankDecodedTransaction<'a> {
+    pub slot: u64,
+    pub tx_index: usize,
+    pub flags: u32,
+    pub primary_signature: [u8; 64],
+    pub success: Option<bool>,
+    pub num_required_signatures: u8,
+    pub accounts: &'a [[u8; 32]],
+    pub top_level_programs: &'a BTreeSet<[u8; 32]>,
+    pub inner_programs: &'a BTreeSet<[u8; 32]>,
+    pub message: &'a ArchiveV2HotMessagePayload,
+    pub metadata: Option<&'a CompactMetaV1>,
+    registry: &'a [u8],
+}
+
+impl<'a> BankDecodedTransaction<'a> {
+    /// Required signer public keys in canonical message order.
+    pub fn signers(&self) -> &'a [[u8; 32]] {
+        let end = usize::from(self.num_required_signatures).min(self.accounts.len());
+        &self.accounts[..end]
+    }
+
+    /// Resolve a `CompactPubkey` reference against this Bank's `registry.bin`.
+    pub fn resolve_key(&self, reference: &CompactPubkey) -> Result<[u8; 32]> {
+        key(reference, self.registry)
+    }
+}
+
+/// Visit every validated transaction in an admitted native Bank `Frame` in a
+/// single zstd/wincode pass without constructing JSON.
+pub fn visit_bank_transactions<F>(
+    frame: &blockzilla_bank_stream_v2::Frame,
+    mut visit: F,
+) -> Result<BankPayloadSummary>
+where
+    F: FnMut(&BankDecodedTransaction<'_>) -> Result<()>,
+{
+    let admitted = blockzilla_bank_stream_v2::decode(frame.wire.clone())?;
+    ensure!(
+        admitted.sha256 == frame.sha256
+            && admitted.cursor == frame.cursor
+            && admitted.source == frame.source
+            && admitted.envelope.event == frame.envelope.event,
+        "payload_frame_mismatch"
+    );
+    ensure!(
+        admitted.envelope.event.kind == "block",
+        "bank_block_required"
+    );
+    let mut summary = BankPayloadSummary::default();
+    let mut adapter = |tx: &BankDecodedTransaction<'_>| visit(tx);
+    decode_projection(
+        &frame.wire,
+        &Options {
+            include_details: false,
+            ..Options::default()
+        },
+        false,
+        true,
+        Some(&mut summary),
+        None,
+        Some(&mut adapter),
         MAX_PORTABLE_FILTER_KEYS,
     )?;
     Ok(summary)
@@ -386,6 +464,7 @@ pub fn bank_wallet_programs(
         true,
         Some(&mut summary),
         Some(&mut wallets),
+        None,
         MAX_PORTABLE_FILTER_KEYS,
     )?;
     Ok((summary, wallets))
@@ -413,7 +492,7 @@ fn decode_bank_value(wire: &[u8], options: &Options, max_keys: usize) -> Result<
     if frame.envelope.event.kind != "block" {
         return Ok(json!({"profile":frame.envelope.profile,"event":frame.envelope.event}));
     }
-    let mut value = decode_projection(wire, options, false, true, None, None, max_keys)?;
+    let mut value = decode_projection(wire, options, false, true, None, None, None, max_keys)?;
     if max_keys == MAX_PORTABLE_FILTER_KEYS {
         encode_projection(&value)?;
     }
@@ -744,6 +823,7 @@ pub fn decode_token_balances(wire: &[u8]) -> Result<Vec<u8>> {
         false,
         None,
         None,
+        None,
         MAX_PORTABLE_FILTER_KEYS,
     )?)
 }
@@ -755,9 +835,10 @@ fn decode_projection(
     bank_v2: bool,
     mut validation: Option<&mut BankPayloadSummary>,
     mut wallets: Option<&mut Vec<BankWalletPrograms>>,
+    mut tx_visitor: Option<&mut dyn FnMut(&BankDecodedTransaction<'_>) -> Result<()>>,
     max_filter_keys: usize,
 ) -> Result<Value> {
-    let validation_only = validation.is_some() || wallets.is_some();
+    let validation_only = validation.is_some() || wallets.is_some() || tx_visitor.is_some();
     let mut wallet_fact_keys = 0usize;
     ensure!(
         wire.len() >= 16 && wire.len() <= MAX_FRAME && &wire[..8] == b"BZSTRM01",
@@ -1077,6 +1158,24 @@ fn decode_projection(
                         programs: top.union(&inner).copied().collect(),
                     });
                 }
+            }
+            if let Some(visit) = tx_visitor.as_deref_mut() {
+                let primary_signature: [u8; 64] = sig[..64].try_into()?;
+                let decoded_tx = BankDecodedTransaction {
+                    slot: r.slot,
+                    tx_index,
+                    flags: row.flags,
+                    primary_signature,
+                    success,
+                    num_required_signatures: header.num_required_signatures,
+                    accounts: &accounts,
+                    top_level_programs: &top,
+                    inner_programs: &inner,
+                    message: &message,
+                    metadata: metadata.as_ref(),
+                    registry,
+                };
+                visit(&decoded_tx)?;
             }
             if validation_only {
                 continue;

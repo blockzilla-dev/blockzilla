@@ -667,7 +667,7 @@ mod tests {
     fn api(store: Arc<BankStore>) -> Api {
         Api {
             store: Store::open("fixture-session:0:-".into(), v2::MAX_FRAME, None).unwrap(),
-            token: Arc::new("k".repeat(32)),
+            tokens: server::TokenSet::single("k".repeat(32)),
             cors: None,
             requests: Arc::new(Semaphore::new(16)),
             allow_query_api_key: true,

@@ -30,12 +30,20 @@ pub const TOKEN_2022_PROGRAM_ID: [u8; 32] = [
     131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139, 252,
 ];
 
+/// Append a canonical base58 32-byte public key directly into `out`.
+#[inline]
+pub fn write_pubkey_base58(bytes: &[u8; 32], out: &mut String) {
+    let mut buf = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+    let len = five8::encode_32(bytes, &mut buf) as usize;
+    out.push_str(core::str::from_utf8(&buf[..len]).expect("five8 alphabet is ASCII"));
+}
+
 /// Encode a 32-byte public key as canonical base58.
 #[inline]
 pub fn encode_pubkey_base58(bytes: &[u8; 32]) -> String {
-    let mut buf = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
-    let len = five8::encode_32(bytes, &mut buf) as usize;
-    String::from_utf8(buf[..len].to_vec()).expect("five8 alphabet is ASCII")
+    let mut out = String::with_capacity(five8::BASE58_ENCODED_32_MAX_LEN);
+    write_pubkey_base58(bytes, &mut out);
+    out
 }
 
 /// Decode a canonical base58 32-byte public key.
@@ -85,6 +93,16 @@ impl CompactPubkey {
         match self {
             Self::Id(id) => resolver.resolve_pubkey(id),
             Self::Raw(pubkey) => Some(pubkey),
+        }
+    }
+
+    #[inline]
+    pub fn write_base58<R: PubkeyResolver + ?Sized>(self, resolver: &R, out: &mut String) -> bool {
+        if let Some(bytes) = self.resolve(resolver) {
+            write_pubkey_base58(&bytes, out);
+            true
+        } else {
+            false
         }
     }
 

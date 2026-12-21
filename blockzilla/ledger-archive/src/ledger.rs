@@ -704,38 +704,22 @@ fn progress(message: impl std::fmt::Display) {
 }
 
 fn load_rooted_block(blockstore: &Blockstore, slot: u64) -> Result<SlotData> {
+    let meta = blockstore
+        .meta(slot)
+        .with_context(|| format!("read SlotMeta for slot {slot}"))?
+        .ok_or_else(|| SlotReadFailure::new(3, format!("slot {slot} is absent")))?;
+    if !meta.is_full() {
+        return Err(SlotReadFailure::new(5, format!("slot {slot} is not full")).into());
+    }
+    let start_index = u64::from(meta.replay_fec_set_index);
     let (components, ranges, is_full) = blockstore
-        .get_slot_components_with_shred_info(slot, 0, false)
+        .get_slot_components_with_shred_info(slot, start_index, false)
         .with_context(|| format!("read shreds for slot {slot}"))?;
     if !is_full {
         return Err(SlotReadFailure::new(5, format!("slot {slot} is not full")).into());
     }
-    if components.len() != ranges.len() {
-        bail!("slot {slot} component count does not match its shred ranges");
-    }
-
-    let mut markers = Vec::new();
-    let mut raw_entries = Vec::new();
-    let mut raw_components = Vec::with_capacity(components.len());
-    for (component, range) in components.into_iter().zip(ranges) {
-        let entry_count = match component {
-            BlockComponent::EntryBatch(entries) => {
-                let count = u64::try_from(entries.len()).context("entry batch exceeds u64")?;
-                raw_entries.extend(entries);
-                count
-            }
-            BlockComponent::BlockMarker(marker) => {
-                let bytes = wincode::serialize(&marker)
-                    .with_context(|| format!("serialize a block marker in slot {slot}"))?;
-                markers.push(bytes);
-                0
-            }
-        };
-        raw_components.push(RawComponent {
-            entry_count,
-            shred_range_end: range.end,
-        });
-    }
+    let (markers, raw_entries, raw_components) =
+        collect_effective_components(slot, components, ranges)?;
     let shredding = crate::source::shred_groups(&raw_components)
         .with_context(|| format!("shred ranges for slot {slot}"))?;
 
@@ -840,13 +824,83 @@ fn consensus_block_id(blockstore: &Blockstore, slot: u64, has_markers: bool) -> 
     copy32(hash.as_ref())
 }
 
-fn read_markers(blockstore: &Blockstore, slot: u64) -> Result<Vec<Vec<u8>>> {
-    let (components, _, _) = blockstore
-        .get_slot_components_with_shred_info(slot, 0, false)
-        .with_context(|| format!("read markers for slot {slot}"))?;
+fn collect_effective_components(
+    slot: u64,
+    components: Vec<BlockComponent>,
+    ranges: Vec<std::ops::Range<u32>>,
+) -> Result<(
+    Vec<Vec<u8>>,
+    Vec<solana_entry::entry::Entry>,
+    Vec<RawComponent>,
+)> {
+    if components.len() != ranges.len() {
+        bail!("slot {slot} component count does not match its shred ranges");
+    }
+
     let mut markers = Vec::new();
+    let mut raw_entries = Vec::new();
+    let mut raw_components = Vec::with_capacity(components.len());
+    let mut saw_parent_marker = false;
+    let mut saw_update_parent = false;
+
+    for (component, range) in components.into_iter().zip(ranges) {
+        let entry_count = match component {
+            BlockComponent::EntryBatch(entries) => {
+                let count = u64::try_from(entries.len()).context("entry batch exceeds u64")?;
+                raw_entries.extend(entries);
+                count
+            }
+            BlockComponent::BlockMarker(marker) => {
+                if marker.is_update_parent() {
+                    if saw_update_parent {
+                        bail!("slot {slot} has multiple UpdateParent markers");
+                    }
+                    saw_update_parent = true;
+                    saw_parent_marker = true;
+                    // Discard any abandoned pre-UpdateParent entries, markers, and shred ranges.
+                    markers.clear();
+                    raw_entries.clear();
+                    raw_components.clear();
+                } else if marker.is_parent_marker() {
+                    if saw_parent_marker {
+                        bail!("slot {slot} has multiple parent markers");
+                    }
+                    saw_parent_marker = true;
+                }
+                let bytes = wincode::serialize(&marker)
+                    .with_context(|| format!("serialize a block marker in slot {slot}"))?;
+                markers.push(bytes);
+                0
+            }
+        };
+        raw_components.push(RawComponent {
+            entry_count,
+            shred_range_end: range.end,
+        });
+    }
+
+    Ok((markers, raw_entries, raw_components))
+}
+
+fn collect_effective_markers(slot: u64, components: Vec<BlockComponent>) -> Result<Vec<Vec<u8>>> {
+    let mut markers = Vec::new();
+    let mut saw_parent_marker = false;
+    let mut saw_update_parent = false;
     for component in components {
         if let BlockComponent::BlockMarker(marker) = component {
+            if marker.is_update_parent() {
+                if saw_update_parent {
+                    bail!("slot {slot} has multiple UpdateParent markers");
+                }
+                saw_update_parent = true;
+                saw_parent_marker = true;
+                markers.clear();
+            } else if marker.is_parent_marker() {
+                if saw_parent_marker {
+                    bail!("slot {slot} has multiple parent markers");
+                }
+                saw_parent_marker = true;
+            }
             markers.push(
                 wincode::serialize(&marker)
                     .with_context(|| format!("serialize a block marker in slot {slot}"))?,
@@ -854,6 +908,17 @@ fn read_markers(blockstore: &Blockstore, slot: u64) -> Result<Vec<Vec<u8>>> {
         }
     }
     Ok(markers)
+}
+
+fn read_markers(blockstore: &Blockstore, slot: u64) -> Result<Vec<Vec<u8>>> {
+    let start_index = blockstore
+        .meta(slot)
+        .with_context(|| format!("read SlotMeta for slot {slot}"))?
+        .map_or(0, |meta| u64::from(meta.replay_fec_set_index));
+    let (components, _, _) = blockstore
+        .get_slot_components_with_shred_info(slot, start_index, false)
+        .with_context(|| format!("read markers for slot {slot}"))?;
+    collect_effective_markers(slot, components)
 }
 
 fn map_transaction(
@@ -1526,5 +1591,104 @@ mod tests {
         assert_eq!(reward_type_code(Some(RewardType::Voting)), 4);
         assert_eq!(reward_type_code(Some(RewardType::DeactivatedStake)), 5);
         assert_eq!(reward_type_code(Some(RewardType::VATDebit)), 6);
+    }
+
+    #[test]
+    fn update_parent_discards_abandoned_entries_markers_and_shred_ranges() {
+        use solana_entry::block_component::{BlockFooterV1, UpdateParentV1};
+        use solana_entry::entry::Entry;
+
+        let old_parent = [0x11; 32];
+        let new_parent = [0x22; 32];
+        let abandoned_tick = Entry::new(&Hash::new_from_array([0x33; 32]), 4, Vec::new());
+        let kept_entry = Entry::new(&Hash::new_from_array([0x44; 32]), 8, Vec::new());
+        let kept_hash = kept_entry.hash;
+
+        let header = VersionedBlockMarker::from_block_header(BlockHeaderV1 {
+            parent_slot: 40,
+            parent_block_id: Hash::new_from_array(old_parent),
+        });
+        let update_parent = VersionedBlockMarker::from_update_parent(UpdateParentV1 {
+            new_parent_slot: 39,
+            new_parent_block_id: Hash::new_from_array(new_parent),
+        });
+        let footer = VersionedBlockMarker::from_block_footer(BlockFooterV1 {
+            bank_hash: Hash::new_from_array([0x55; 32]),
+            block_producer_time_nanos: 123_456,
+            block_user_agent: b"test".to_vec(),
+            block_final_cert: None,
+            skip_reward_cert: None,
+            notar_reward_cert: None,
+        });
+
+        let components = vec![
+            BlockComponent::BlockMarker(header),
+            BlockComponent::EntryBatch(vec![abandoned_tick]),
+            BlockComponent::BlockMarker(update_parent),
+            BlockComponent::EntryBatch(vec![kept_entry]),
+            BlockComponent::BlockMarker(footer),
+        ];
+        let ranges = vec![0..32, 32..64, 64..96, 96..128, 128..160];
+
+        let (markers, entries, raw_components) =
+            collect_effective_components(41, components.clone(), ranges).unwrap();
+        assert_eq!(markers.len(), 2);
+        assert_eq!(
+            blockzilla_solana_wire::blockmarker::parent_consensus_block_id(&markers),
+            Some(new_parent)
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].hash, kept_hash);
+        assert_eq!(entries[0].num_hashes, 8);
+        assert_eq!(raw_components.len(), 3);
+        let groups = crate::source::shred_groups(&raw_components).unwrap();
+        assert_eq!(groups[0].entry_end_idx, 0);
+        assert_eq!(groups[0].shred_end_idx, 95);
+        assert_eq!(groups[1].entry_end_idx, 1);
+        assert_eq!(groups[1].shred_end_idx, 127);
+        assert_eq!(groups[2].entry_end_idx, 1);
+        assert_eq!(groups[2].shred_end_idx, 159);
+
+        let only_markers = collect_effective_markers(41, components).unwrap();
+        assert_eq!(only_markers, markers);
+    }
+
+    #[test]
+    fn duplicate_update_parent_or_header_after_update_parent_is_rejected() {
+        use solana_entry::block_component::UpdateParentV1;
+
+        let u1 = VersionedBlockMarker::from_update_parent(UpdateParentV1 {
+            new_parent_slot: 39,
+            new_parent_block_id: Hash::new_from_array([0x22; 32]),
+        });
+        let u2 = VersionedBlockMarker::from_update_parent(UpdateParentV1 {
+            new_parent_slot: 38,
+            new_parent_block_id: Hash::new_from_array([0x33; 32]),
+        });
+        let dup_err = collect_effective_components(
+            41,
+            vec![
+                BlockComponent::BlockMarker(u1.clone()),
+                BlockComponent::BlockMarker(u2),
+            ],
+            vec![0..32, 32..64],
+        )
+        .unwrap_err();
+        assert!(dup_err.to_string().contains("multiple UpdateParent"), "{dup_err:#}");
+
+        let late_hdr = VersionedBlockMarker::from_block_header(BlockHeaderV1 {
+            parent_slot: 39,
+            parent_block_id: Hash::new_from_array([0x44; 32]),
+        });
+        let hdr_err = collect_effective_components(
+            41,
+            vec![
+                BlockComponent::BlockMarker(u1),
+                BlockComponent::BlockMarker(late_hdr),
+            ],
+            vec![0..32, 32..64],
+        )
+        .unwrap_err();
+        assert!(hdr_err.to_string().contains("multiple parent markers"), "{hdr_err:#}");
     }
 }

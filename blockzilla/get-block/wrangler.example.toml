@@ -4,7 +4,7 @@ compatibility_date = "2026-11-21"
 workers_dev = false
 
 [build]
-command = "worker-build --release . --no-default-features --features worker"
+command = "RUSTFLAGS='-C target-feature=+simd128' worker-build --release . --no-default-features --features worker"
 
 [vars]
 BZ_ARCHIVE_SOURCE = "r2"

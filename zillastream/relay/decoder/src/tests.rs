@@ -821,3 +821,45 @@ fn wallet_program_facts_share_native_semantic_admission() {
     altered.source.node_identity = base58(&[42; 32]);
     assert!(bank_wallet_programs(&altered).is_err());
 }
+
+#[test]
+fn visit_bank_transactions_matches_bank_wallet_programs_and_exposes_typed_facts() {
+    let good = bank_fixture(false);
+    let (expected_summary, expected_wallets) = bank_wallet_programs(&good).unwrap();
+
+    let mut visited_wallets = Vec::new();
+    let mut visited_count = 0usize;
+    let summary = visit_bank_transactions(&good, |tx| {
+        visited_count += 1;
+        assert!(tx.metadata.is_some());
+        assert_eq!(tx.resolve_key(&CompactPubkey::Id(2)).unwrap(), [8; 32]);
+        assert_ne!(tx.primary_signature, [0u8; 64]);
+        if tx.success == Some(true) {
+            visited_wallets.push(BankWalletPrograms {
+                signers: tx.signers().to_vec(),
+                programs: tx
+                    .top_level_programs
+                    .union(&tx.inner_programs)
+                    .copied()
+                    .collect(),
+            });
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(summary, expected_summary);
+    assert_eq!(visited_count, summary.transactions);
+    assert_eq!(visited_wallets, expected_wallets);
+
+    let failed = bank_fixture(true);
+    let mut saw_failed = false;
+    let failed_summary = visit_bank_transactions(&failed, |tx| {
+        assert_eq!(tx.success, Some(false));
+        saw_failed = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(saw_failed);
+    assert_eq!(failed_summary.failed, 1);
+}
