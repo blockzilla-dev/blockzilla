@@ -413,6 +413,8 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "minicbor",
+ "prost",
+ "rayon",
  "serde",
  "serde_json",
  "sha2",
@@ -682,6 +684,7 @@ name = "blockzilla-source-local"
 version = "0.3.0"
 dependencies = [
  "blockzilla-source",
+ "memmap2",
  "rustix",
  "serde",
  "tempfile",

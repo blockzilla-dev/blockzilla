@@ -238,12 +238,20 @@ impl ReadOnlyMmap {
     /// Linux caps a single `MADV_WILLNEED` call to `bdi->io_pages` (~256 KiB), so we issue
     /// `MADV_WILLNEED` in 2 MiB windows and touch one byte per 4 KiB page.
     fn willneed(&self) -> usize {
+        self.willneed_prefix(self.len)
+    }
+
+    /// Fault only the leading `max_bytes` of the mapping (rounded up to 4 KiB page boundary)
+    /// into the OS page cache and process page tables (`I8`: keeps `--prewarm-mmap` bounded
+    /// to hot indices/prefixes instead of faulting >2 TB of cold registries and Frame-0 bodies).
+    fn willneed_prefix(&self, max_bytes: usize) -> usize {
         const WINDOW: usize = 2 * 1024 * 1024;
         const PAGE: usize = 4096;
+        let limit = self.len.min(max_bytes);
         let base = self.ptr.cast::<u8>();
         let mut win = 0usize;
-        while win < self.len {
-            let chunk = (self.len - win).min(WINDOW);
+        while win < limit {
+            let chunk = (limit - win).min(WINDOW);
             // SAFETY: `win + chunk <= self.len` inside the live read-only mapping.
             unsafe {
                 let _ = libc::madvise(base.add(win).cast(), chunk, libc::MADV_WILLNEED);
@@ -256,7 +264,7 @@ impl ReadOnlyMmap {
             }
             win += chunk;
         }
-        self.len
+        limit
     }
 }
 
@@ -355,6 +363,13 @@ impl PinnedFile {
     #[inline]
     fn prewarm_mmap(&self) -> usize {
         self.mmap.as_ref().map_or(0, ReadOnlyMmap::willneed)
+    }
+
+    #[inline]
+    fn prewarm_mmap_prefix(&self, max_bytes: usize) -> usize {
+        self.mmap
+            .as_ref()
+            .map_or(0, |m| m.willneed_prefix(max_bytes))
     }
 
     fn as_slice(&self) -> Option<&[u8]> {
@@ -1056,6 +1071,7 @@ impl Frame0Sidecar {
         root: &Path,
         epoch_num: u64,
         expected_rows: u32,
+        expected_build_id: Option<[u8; 16]>,
         use_mmap: bool,
     ) -> Result<Option<Self>> {
         let ep_dir = root.join(format!("epoch-{epoch_num}"));
@@ -1086,6 +1102,14 @@ impl Frame0Sidecar {
                     "BZF003 frame0.zstd row_count {} != hot index row_count {expected_rows}",
                     header.row_count
                 );
+                if let Some(expected_bid) = expected_build_id
+                    && expected_bid != [0u8; 16]
+                    && header.build_id != expected_bid
+                {
+                    anyhow::bail!(
+                        "BZF003 frame0.zstd build_id differs from slot_offsets.bin build_id"
+                    );
+                }
                 let expected_total = frame0_v3_expected_file_len(header.row_count, header.data_bytes)
                     .map_err(|e| anyhow!(e))?;
                 ensure!(
@@ -2276,10 +2300,12 @@ impl Catalog {
         self.epochs.read().map(|m| m.len()).unwrap_or(0)
     }
 
-    /// Issue `MADV_WILLNEED` across every memory-mapped index, registry, and `frame0.zstd` file
-    /// in all loaded epochs, returning the total bytes advised. Intended to run on a background
-    /// startup thread when `--prewarm-mmap` is enabled on high-RAM resolver hosts.
+    /// Issue bounded `MADV_WILLNEED` for hot resolver metadata across loaded epochs (`I8`):
+    /// warms `slot_offsets.bin`, `blockhash_registry.bin`, `vote_hash_registry.bin`, the hot
+    /// top-65,536 `registry.bin` prefix (`2 MiB`/epoch), and `frame0.zstd` offset tables —
+    /// avoiding >2 TB full-corpus page-cache thrashing across 1,100+ epochs.
     pub fn prewarm_mmap(&self) -> u64 {
+        const REGISTRY_HOT_PREFIX_BYTES: usize = 65_536 * 32;
         let epochs: Vec<_> = self
             .epochs
             .read()
@@ -2287,18 +2313,37 @@ impl Catalog {
             .unwrap_or_default();
         let mut total = 0u64;
         for epoch in epochs {
-            for file in epoch.files.values() {
-                total = total.saturating_add(file.prewarm_mmap() as u64);
+            for (name, file) in &epoch.files {
+                let bytes = if name == KEYS {
+                    file.prewarm_mmap_prefix(REGISTRY_HOT_PREFIX_BYTES)
+                } else if name == MPHF {
+                    0
+                } else {
+                    file.prewarm_mmap()
+                };
+                total = total.saturating_add(bytes as u64);
             }
             if let Some(f0) = &epoch.frame0 {
-                total = total.saturating_add(f0.data.prewarm_mmap() as u64);
-                if let Frame0SidecarLayout::V1(idx) = &f0.layout {
-                    total = total.saturating_add(idx.prewarm_mmap() as u64);
+                match &f0.layout {
+                    Frame0SidecarLayout::V3 => {
+                        if let Ok(table_end) = frame0_v3_data_offset(f0.row_count) {
+                            total = total.saturating_add(
+                                f0.data.prewarm_mmap_prefix(table_end as usize) as u64,
+                            );
+                        }
+                    }
+                    Frame0SidecarLayout::V2 { data_start } => {
+                        total = total.saturating_add(
+                            f0.data.prewarm_mmap_prefix(*data_start as usize) as u64,
+                        );
+                    }
+                    Frame0SidecarLayout::V1(idx) => {
+                        total = total.saturating_add(idx.prewarm_mmap() as u64);
+                    }
                 }
             }
             if let Some(sr) = &epoch.slot_refs {
                 total = total.saturating_add(sr.index.prewarm_mmap() as u64);
-                total = total.saturating_add(sr.data.prewarm_mmap() as u64);
             }
         }
         total
@@ -2608,9 +2653,9 @@ impl Catalog {
             let Some((f0, _)) = sidecar.read_frame0(ordinal, slot, None)? else {
                 return Ok(None);
             };
-            if f0.block_pubkey_ids.len() > MAX_FAMILY_IDS
-                || f0.tx_count as usize > MAX_TRANSACTIONS
-            {
+            let total_pubkey_ids =
+                f0.block_pubkey_ids.len() + f0.reward_only_pubkey_ids.len();
+            if total_pubkey_ids > MAX_FAMILY_IDS || f0.tx_count as usize > MAX_TRANSACTIONS {
                 return Ok(None);
             }
             slot_references::collect_v3_frame0_only(&f0, &row, None)
@@ -2665,9 +2710,10 @@ impl Catalog {
         pending
             .validate_with_options(&self.source_prefix, &self.generation, slot, inline_signatures)
             .map_err(|e| anyhow!(e))?;
-        if f0.block_pubkey_ids.len() > MAX_FAMILY_IDS
+        let total_pubkey_ids = f0.block_pubkey_ids.len() + f0.reward_only_pubkey_ids.len();
+        if total_pubkey_ids > MAX_FAMILY_IDS
             || f0.tx_count as usize > MAX_TRANSACTIONS
-            || f0.block_pubkey_ids.len().saturating_mul(32).saturating_add(1024 * 1024)
+            || total_pubkey_ids.saturating_mul(32).saturating_add(1024 * 1024)
                 > MAX_RESOLUTION_BYTES
         {
             return Ok(None);
@@ -3444,6 +3490,22 @@ fn load_dense_v3_index_with_header(
     );
 
     if header.sharded_blocks() {
+        // `O5`: Sequential read of the 13.8 MiB sharded `slot_offsets.bin` instead of 432k
+        // random-access row lookups under `MADV_RANDOM`.
+        let rows_len = usize::try_from(u64::from(header.slot_count) * SLOT_INDEX_V3_ROW_LEN as u64)
+            .context("BZSLOF3! rows byte length overflows")?;
+        let mut owned_rows: Vec<u8> = Vec::new();
+        let rows_bytes: &[u8] = if let Some(map) = file.mmap.as_ref() {
+            unsafe {
+                let _ = libc::madvise(map.ptr, map.len, libc::MADV_SEQUENTIAL);
+            }
+            &map.as_slice()[SLOT_INDEX_HEADER_LEN..SLOT_INDEX_HEADER_LEN + rows_len]
+        } else {
+            owned_rows.resize(rows_len, 0);
+            file.file
+                .read_exact_at(&mut owned_rows, SLOT_INDEX_HEADER_LEN as u64)?;
+            &owned_rows
+        };
         let mut idx_first_slot = None;
         let mut idx_last_slot = 0u64;
         let mut expected_block_id = 0u32;
@@ -3451,10 +3513,12 @@ fn load_dense_v3_index_with_header(
         let mut cur_shard = 0u16;
         let mut cur_offset = 0u64;
         let mut total_bytes = 0u64;
-        for slot in first_slot..=last_slot {
-            let Some(v3_row) = HotIndex::read_dense_v3_row_raw(file, &header, slot)? else {
+        for (idx, chunk) in rows_bytes.chunks_exact(SLOT_INDEX_V3_ROW_LEN).enumerate() {
+            let slot = first_slot + idx as u64;
+            let Some(v3_row) = parse_row_v3(chunk).map_err(|e| anyhow!(e))? else {
                 continue;
             };
+            validate_row_v3(&header, slot, &v3_row).map_err(|e| anyhow!(e))?;
             let sid = v3_row
                 .shard_id(&header)
                 .context("sharded BZSLOF3! row missing shard_id")?;
@@ -3488,6 +3552,11 @@ fn load_dense_v3_index_with_header(
             total_bytes = total_bytes
                 .checked_add(comp_len)
                 .context("BZSLOF3! total bytes overflow")?;
+        }
+        if let Some(map) = file.mmap.as_ref() {
+            unsafe {
+                let _ = libc::madvise(map.ptr, map.len, libc::MADV_RANDOM);
+            }
         }
         ensure!(
             cur_shard + 1 == header.shard_count && cur_offset > 0,
@@ -3924,7 +3993,24 @@ fn load_epoch(
     } else {
         None
     };
-    let frame0 = match Frame0Sidecar::open_optional(root, spec.epoch, index.row_count, use_mmap) {
+    let expected_build_id = index
+        .dense_v3_header()
+        .map(|h| h.build_id)
+        .filter(|b| *b != [0u8; 16]);
+    if let (Some(expected_bid), Some(vh)) = (expected_build_id, vote_hash_v2.as_ref()) {
+        ensure!(
+            vh.build_id == expected_bid,
+            "epoch-{} BZVHR002 vote_hash_registry.bin build_id differs from slot_offsets.bin",
+            spec.epoch
+        );
+    }
+    let frame0 = match Frame0Sidecar::open_optional(
+        root,
+        spec.epoch,
+        index.row_count,
+        expected_build_id,
+        use_mmap,
+    ) {
         Ok(f0) => f0,
         Err(err) => {
             eprintln!(
@@ -4262,7 +4348,23 @@ fn load_epoch_from_mirror_dir(
         None
     };
 
-    let frame0 = match Frame0Sidecar::open_optional(root, epoch_num, index.row_count, use_mmap) {
+    let expected_build_id = index
+        .dense_v3_header()
+        .map(|h| h.build_id)
+        .filter(|b| *b != [0u8; 16]);
+    if let (Some(expected_bid), Some(vh)) = (expected_build_id, vote_hash_v2.as_ref()) {
+        ensure!(
+            vh.build_id == expected_bid,
+            "epoch-{epoch_num} BZVHR002 vote_hash_registry.bin build_id differs from slot_offsets.bin"
+        );
+    }
+    let frame0 = match Frame0Sidecar::open_optional(
+        root,
+        epoch_num,
+        index.row_count,
+        expected_build_id,
+        use_mmap,
+    ) {
         Ok(f0) => f0,
         Err(err) => {
             eprintln!("ignoring invalid frame0 sidecar for epoch-{epoch_num}: {err:#}");
@@ -5024,6 +5126,7 @@ mod tests {
 
         // Build unified single-file BZF002 frame0.zstd (no frame0.index!).
         let f0_0 = ArchiveV3Frame0Header {
+            format_version: 0,
             slot: SLOTS,
             parent_slot: SLOTS - 1,
             blockhash_id: 1,
@@ -5036,6 +5139,8 @@ mod tests {
             slot_stored_lens: [2, 1, 1],
             block_pubkey_ids: vec![1, 2],
             block_pubkey_raws: vec![],
+            reward_only_pubkey_ids: vec![],
+            reward_only_pubkey_raws: vec![],
             block_program_ids: vec![],
             block_program_raws: vec![],
             block_blockhash_ids: vec![-2, -1, 0, 1],
@@ -5044,6 +5149,7 @@ mod tests {
             signature_counts: vec![1],
         };
         let f0_1 = ArchiveV3Frame0Header {
+            format_version: 0,
             slot: SLOTS + 2, // SLOTS + 1 is skipped!
             parent_slot: SLOTS,
             blockhash_id: 2,
@@ -5056,6 +5162,8 @@ mod tests {
             slot_stored_lens: [3, 1, 1],
             block_pubkey_ids: vec![3, 4],
             block_pubkey_raws: vec![],
+            reward_only_pubkey_ids: vec![],
+            reward_only_pubkey_raws: vec![],
             block_program_ids: vec![],
             block_program_raws: vec![],
             block_blockhash_ids: vec![1, 2],
@@ -5260,6 +5368,7 @@ mod tests {
                     epoch: 1,
                     block_count: 2,
                     row_len: u16::from(vote_row_len),
+                    build_id: [0u8; 16],
                 };
                 let mut vh_buf = encode_vote_hash_registry_header_v2(&vh_hdr).unwrap().to_vec();
                 encode_vote_hash_row_v2(
@@ -5280,6 +5389,7 @@ mod tests {
                 _ => unreachable!(),
             };
             let f0_0 = ArchiveV3Frame0Header {
+                format_version: 0,
                 slot: SLOTS,
                 parent_slot: SLOTS - 1,
                 blockhash_id: 1,
@@ -5292,6 +5402,8 @@ mod tests {
                 slot_stored_lens: [20, 10, 15],
                 block_pubkey_ids: vec![1, 2],
                 block_pubkey_raws: vec![],
+                reward_only_pubkey_ids: vec![],
+                reward_only_pubkey_raws: vec![],
                 block_program_ids: vec![2],
                 block_program_raws: vec![],
                 block_blockhash_ids: vec![-1, 0, 1],
@@ -5304,6 +5416,7 @@ mod tests {
                 signature_counts: vec![1, 2],
             };
             let f0_1 = ArchiveV3Frame0Header {
+                format_version: 0,
                 slot: SLOTS + 2, // SLOTS + 1 skipped!
                 parent_slot: SLOTS,
                 blockhash_id: 2,
@@ -5316,6 +5429,8 @@ mod tests {
                 slot_stored_lens: [30, 12, 18],
                 block_pubkey_ids: vec![3, 4],
                 block_pubkey_raws: vec![],
+                reward_only_pubkey_ids: vec![],
+                reward_only_pubkey_raws: vec![],
                 block_program_ids: vec![4],
                 block_program_raws: vec![],
                 block_blockhash_ids: vec![1, 2],
@@ -5370,6 +5485,10 @@ mod tests {
                 vote_hash_row_len: vote_row_len,
                 zstd_level: 3,
                 shard_count: 0,
+                build_id: [0u8; 16],
+                registry_sha256_prefix: [0u8; 8],
+                blockhash_registry_sha256_prefix: [0u8; 8],
+                vote_hash_registry_sha256_prefix: [0u8; 8],
             };
             let mut dense = vec![0u8; hdr_v3.file_len().unwrap() as usize];
             dense[..SLOT_INDEX_HEADER_LEN].copy_from_slice(&encode_header_v3(&hdr_v3).unwrap());
@@ -5414,7 +5533,9 @@ mod tests {
             assert!(cat.pending(SLOTS + 1).unwrap().is_none());
 
             let f0_read = cat.read_frame0_direct(SLOTS + 2).unwrap().unwrap();
-            assert_eq!(f0_read.frame0, f0_1);
+            let mut expected_f0_1 = f0_1.clone();
+            expected_f0_1.format_version = blockzilla_archive_v2::ARCHIVE_V3_FRAME0_VERSION_V4;
+            assert_eq!(f0_read.frame0, expected_f0_1);
             assert_eq!(f0_read.frame0.block_time, Some(1_699_999_998));
             assert_eq!(f0_read.frame0_compressed_len, f0_zst[1].len() as u32);
 

@@ -52,6 +52,10 @@ pub const SLOT_INDEX_FLAG_HAS_REPLAY_BACKFILLED_METADATA: u16 = 1 << 6;
 /// at byte 4) are `shard_id: u16` (`0..1023`, up to `4 TiB`/epoch). Each shard is strictly
 /// `<= 4,294,967,295 B` (`< 4 GiB < 5 GiB` R2 single-part PUT ceiling -> 0 multipart parts!).
 pub const SLOT_INDEX_FLAG_SHARDED_BLOCKS: u16 = 1 << 7;
+/// Signals `BZV3 v5` Frame 0 (`slot` + reward-only account split) and V5 Frames 1..3 (`O1` + `O3`).
+pub const SLOT_INDEX_FLAG_FRAME0_V5: u16 = 1 << 8;
+/// Advisory header flag bits (`bits 12..16`) ignored by readers for forward compatibility (`I11`).
+pub const SLOT_INDEX_ADVISORY_FLAGS_MASK: u16 = 0xF000;
 pub const SLOT_INDEX_KNOWN_FLAGS: u16 =
     SLOT_INDEX_FLAG_CANONICAL_V3 | SLOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD;
 pub const SLOT_INDEX_V3_KNOWN_FLAGS: u16 = SLOT_INDEX_FLAG_CANONICAL_V3
@@ -61,7 +65,8 @@ pub const SLOT_INDEX_V3_KNOWN_FLAGS: u16 = SLOT_INDEX_FLAG_CANONICAL_V3
     | SLOT_INDEX_FLAG_BOUNDARY_ID_ZERO
     | SLOT_INDEX_FLAG_FIRST_SEEN_REGISTRY
     | SLOT_INDEX_FLAG_HAS_REPLAY_BACKFILLED_METADATA
-    | SLOT_INDEX_FLAG_SHARDED_BLOCKS;
+    | SLOT_INDEX_FLAG_SHARDED_BLOCKS
+    | SLOT_INDEX_FLAG_FRAME0_V5;
 pub const MAX_SLOT_COUNT: u64 = 432_000;
 /// Alpenglow-safe `BZSLOF3!` slot/block ceiling (`(1 << 22) - 1 = 4,194,303` slots/epoch).
 pub const MAX_SLOT_COUNT_V3: u64 = (1 << 22) - 1;
@@ -78,11 +83,14 @@ pub const SLOT_INDEX_V3_REWARDS_NONE: u8 = 0;
 pub const SLOT_INDEX_V3_REWARDS_EMPTY: u8 = 1;
 pub const SLOT_INDEX_V3_REWARDS_NONEMPTY: u8 = 2;
 pub const SLOT_INDEX_V3_ROW_FLAG_ALPENGLOW_MARKERS: u8 = 1 << 0;
-pub const SLOT_INDEX_V3_KNOWN_ROW_FLAGS: u8 = SLOT_INDEX_V3_ROW_FLAG_ALPENGLOW_MARKERS;
+/// Set when any tx in the block has incomplete metadata/CPI (`I6`); Frame-0 filters must not skip.
+pub const SLOT_INDEX_V3_ROW_FLAG_INCOMPLETE_METADATA: u8 = 1 << 1;
+pub const SLOT_INDEX_V3_KNOWN_ROW_FLAGS: u8 =
+    SLOT_INDEX_V3_ROW_FLAG_ALPENGLOW_MARKERS | SLOT_INDEX_V3_ROW_FLAG_INCOMPLETE_METADATA;
 /// Sentinel `block_time_delta` encoding `None` (`-2,147,483,648`).
 pub const SLOT_INDEX_V3_BLOCK_TIME_NONE: i32 = i32::MIN;
-pub const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_COMPRESSED_BLOCK_BYTES: u64 = 48 * 1024 * 1024;
+pub const MAX_BLOCK_BYTES: u64 = 96 * 1024 * 1024;
+pub const MAX_COMPRESSED_BLOCK_BYTES: u64 = 96 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotIndexHeader {
@@ -418,6 +426,15 @@ pub struct SlotIndexHeaderV3 {
     /// Number of `<= 4 GiB` single-part block shards (`0` = monolithic `blocks.zstd`;
     /// `1..=1024` = sharded `blocks-000.zstd .. blocks-{shard_count-1:03}.zstd`).
     pub shard_count: u16,
+    /// `I4` 16-byte conversion build ID shared across `slot_offsets.bin`, `frame0.zstd`,
+    /// and `vote_hash_registry.bin` (bytes `[78..94]`; all-zero in legacy pre-`I4` epochs).
+    pub build_id: [u8; 16],
+    /// `I4` first 8 bytes of SHA-256(`registry.bin`) (bytes `[94..102]`).
+    pub registry_sha256_prefix: [u8; 8],
+    /// `I4` first 8 bytes of SHA-256(`blockhash_registry.bin`) (bytes `[102..110]`).
+    pub blockhash_registry_sha256_prefix: [u8; 8],
+    /// `I4` first 8 bytes of SHA-256(`vote_hash_registry.bin`) (bytes `[110..118]`; zero if omitted).
+    pub vote_hash_registry_sha256_prefix: [u8; 8],
 }
 
 impl SlotIndexHeaderV3 {
@@ -444,6 +461,11 @@ impl SlotIndexHeaderV3 {
     #[inline]
     pub const fn frame0_v4(&self) -> bool {
         (self.flags & SLOT_INDEX_FLAG_FRAME0_V4) != 0
+    }
+
+    #[inline]
+    pub const fn frame0_v5(&self) -> bool {
+        (self.flags & SLOT_INDEX_FLAG_FRAME0_V5) != 0
     }
 
     #[inline]
@@ -547,11 +569,14 @@ impl SlotIndexHeaderV3 {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.flags & !SLOT_INDEX_V3_KNOWN_FLAGS != 0 {
+        if self.flags & !(SLOT_INDEX_V3_KNOWN_FLAGS | SLOT_INDEX_ADVISORY_FLAGS_MASK) != 0 {
             return Err(format!("slot index v3 has unknown flags {:#x}", self.flags));
         }
         if !self.inline_signatures() {
             return Err("slot index v3 requires SLOT_INDEX_FLAG_INLINE_SIGNATURES".into());
+        }
+        if self.frame0_v4() && self.frame0_v5() {
+            return Err("slot index v3 cannot set both FRAME0_V4 and FRAME0_V5".into());
         }
         if self.slot_count == 0 || u64::from(self.slot_count) > MAX_SLOT_COUNT_V3 {
             return Err("slot index v3 has an invalid slot count".into());
@@ -579,12 +604,14 @@ impl SlotIndexHeaderV3 {
             if self.prev_last_slot_delta != 0 {
                 return Err("epoch 0 slot index v3 cannot have prev_last_slot_delta".into());
             }
-        } else if self.prev_last_slot_delta != 0 {
-            if u64::from(self.prev_last_slot_delta) > self.first_slot
-                || u64::from(self.prev_last_slot_delta) > MAX_SLOT_COUNT_V3
-            {
-                return Err("slot index v3 prev_last_slot_delta outside previous epoch".into());
-            }
+        } else if self.prev_last_slot_delta == 0 {
+            return Err(
+                "non-zero epoch slot index v3 must have prev_last_slot_delta > 0".into(),
+            );
+        } else if u64::from(self.prev_last_slot_delta) > self.first_slot
+            || u64::from(self.prev_last_slot_delta) > MAX_SLOT_COUNT_V3
+        {
+            return Err("slot index v3 prev_last_slot_delta outside previous epoch".into());
         }
         if self.blockhash_tail_count > ARCHIVE_V3_BLOCKHASH_REGISTRY_MAX_TAIL_ROWS {
             return Err("slot index v3 blockhash_tail_count exceeds 300".into());
@@ -598,7 +625,7 @@ impl SlotIndexHeaderV3 {
                 self.vote_hash_row_len
             ));
         }
-        if !matches!(self.zstd_level, -1 | 3 | 6) {
+        if self.zstd_level == 0 || !(-7..=22).contains(&self.zstd_level) {
             return Err(format!(
                 "slot index v3 invalid zstd_level {}",
                 self.zstd_level
@@ -675,6 +702,11 @@ impl SlotIndexRowV3 {
     #[inline]
     pub const fn has_alpenglow_markers(&self) -> bool {
         (self.row_flags & SLOT_INDEX_V3_ROW_FLAG_ALPENGLOW_MARKERS) != 0
+    }
+
+    #[inline]
+    pub const fn has_incomplete_metadata(&self) -> bool {
+        (self.row_flags & SLOT_INDEX_V3_ROW_FLAG_INCOMPLETE_METADATA) != 0
     }
 
     #[inline]
@@ -776,25 +808,6 @@ impl SlotIndexRowV3 {
             block_id: self.block_id,
             slot,
             compressed_offset: self.byte_offset(header),
-            compressed_len: self.compressed_len()?,
-            uncompressed_len: 0,
-            tx_count,
-            first_tx_ordinal: 0,
-            first_signature_ordinal: 0,
-            signature_count: self.signature_count,
-        })
-    }
-
-    /// Project into `ArchiveV2HotBlockIndexRow` for unsharded monolithic `blocks.zstd`.
-    pub fn to_hot_row(
-        &self,
-        slot: u64,
-        tx_count: u32,
-    ) -> Result<ArchiveV2HotBlockIndexRow, String> {
-        Ok(ArchiveV2HotBlockIndexRow {
-            block_id: self.block_id,
-            slot,
-            compressed_offset: self.compressed_offset,
             compressed_len: self.compressed_len()?,
             uncompressed_len: 0,
             tx_count,
@@ -983,12 +996,16 @@ pub fn encode_header_v3(header: &SlotIndexHeaderV3) -> Result<[u8; SLOT_INDEX_HE
     out[48..52].copy_from_slice(&header.prev_last_slot_delta.to_le_bytes());
     out[52..56].copy_from_slice(&header.first_block_height_block_id.to_le_bytes());
     out[56..64].copy_from_slice(&header.first_block_height.to_le_bytes());
-    // Cacheline 1 [64..128): base_block_time + aux geometry + shard_count + 50 B reserved zero
+    // Cacheline 1 [64..128): base_block_time + aux geometry + shard_count + I4 build_id & digests + 10 B reserved
     out[64..72].copy_from_slice(&header.base_block_time.to_le_bytes());
     out[72..74].copy_from_slice(&header.blockhash_tail_count.to_le_bytes());
     out[74] = header.vote_hash_row_len;
     out[75] = header.zstd_level as u8;
     out[76..78].copy_from_slice(&header.shard_count.to_le_bytes());
+    out[78..94].copy_from_slice(&header.build_id);
+    out[94..102].copy_from_slice(&header.registry_sha256_prefix);
+    out[102..110].copy_from_slice(&header.blockhash_registry_sha256_prefix);
+    out[110..118].copy_from_slice(&header.vote_hash_registry_sha256_prefix);
     Ok(out)
 }
 
@@ -1002,9 +1019,6 @@ pub fn parse_header_v3(bytes: &[u8]) -> Result<SlotIndexHeaderV3, String> {
         || u16_at(bytes, 12) != SLOT_INDEX_V3_ROW_LEN as u16
     {
         return Err("unsupported slot index v3 header".into());
-    }
-    if bytes[78..128].iter().any(|b| *b != 0) {
-        return Err("slot index v3 header has nonzero reserved bytes".into());
     }
     let header = SlotIndexHeaderV3 {
         flags: u16_at(bytes, 14),
@@ -1022,6 +1036,10 @@ pub fn parse_header_v3(bytes: &[u8]) -> Result<SlotIndexHeaderV3, String> {
         vote_hash_row_len: bytes[74],
         zstd_level: bytes[75] as i8,
         shard_count: u16_at(bytes, 76),
+        build_id: bytes[78..94].try_into().unwrap(),
+        registry_sha256_prefix: bytes[94..102].try_into().unwrap(),
+        blockhash_registry_sha256_prefix: bytes[102..110].try_into().unwrap(),
+        vote_hash_registry_sha256_prefix: bytes[110..118].try_into().unwrap(),
     };
     header.validate()?;
     Ok(header)
@@ -1131,8 +1149,8 @@ pub fn validate_row_v3(
     if row.block_id >= header.block_count {
         return Err("slot index v3 row block_id out of bounds".into());
     }
-    if row.signature_bytes() > 8 * 1024 * 1024 {
-        return Err("slot index v3 signature window exceeds 8 MiB limit".into());
+    if row.signature_bytes() > 32 * 1024 * 1024 {
+        return Err("slot index v3 signature window exceeds 32 MiB limit".into());
     }
     let comp_len = row.compressed_len()?;
     if let Some(shard_id) = row.shard_id(header) {
@@ -1437,6 +1455,10 @@ mod tests {
             vote_hash_row_len: 0,
             zstd_level: 3,
             shard_count: 0,
+            build_id: [0u8; 16],
+            registry_sha256_prefix: [0u8; 8],
+            blockhash_registry_sha256_prefix: [0u8; 8],
+            vote_hash_registry_sha256_prefix: [0u8; 8],
         };
         let encoded_hdr = encode_header_v3(&h).unwrap();
         assert_eq!(parse_header_v3(&encoded_hdr).unwrap(), h);
@@ -1542,6 +1564,10 @@ mod tests {
             vote_hash_row_len: 64,
             zstd_level: 3,
             shard_count: 25,
+            build_id: [0u8; 16],
+            registry_sha256_prefix: [0u8; 8],
+            blockhash_registry_sha256_prefix: [0u8; 8],
+            vote_hash_registry_sha256_prefix: [0u8; 8],
         };
         let enc_sh = encode_header_v3(&sh).unwrap();
         let dec_sh = parse_header_v3(&enc_sh).unwrap();

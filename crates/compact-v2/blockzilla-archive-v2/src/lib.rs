@@ -2,11 +2,15 @@ pub mod car_slot_meta;
 pub mod skipped_slots;
 pub mod v2;
 pub mod v3_compact;
+pub mod v3_resolve;
+pub mod v3_v5;
 
 pub use car_slot_meta::*;
 pub use skipped_slots::*;
 pub use v2::*;
 pub use v3_compact::*;
+pub use v3_resolve::*;
+pub use v3_v5::V3KeySource;
 
 // The `Known` variant is gated in blockzilla-program-logs while the matches over
 // it are gated here. If the two manifests ever disagree, fail with this message

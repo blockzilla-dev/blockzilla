@@ -280,14 +280,17 @@ fn write_poh_and_shredding(
 
         let mut poh_inner = poh_writer.into_inner();
         poh_inner.flush()?;
+        poh_inner.into_inner()?.sync_all()?;
         let mut shred_inner = shred_writer.into_inner();
         shred_inner.flush()?;
+        shred_inner.into_inner()?.sync_all()?;
     }
 
     let poh_final = out_dir.join(ARCHIVE_V2_POH_FILE);
     let shred_final = out_dir.join(ARCHIVE_V2_SHREDDING_FILE);
     std::fs::rename(&poh_tmp, &poh_final)?;
     std::fs::rename(&shred_tmp, &shred_final)?;
+    crate::upgrade::fsync_dir(out_dir)?;
     let poh_bytes = std::fs::metadata(&poh_final)?.len();
     let shredding_bytes = std::fs::metadata(&shred_final)?.len();
     Ok((poh_bytes, shredding_bytes))

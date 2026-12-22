@@ -584,6 +584,7 @@ mod tests {
                                 post_balance: 900,
                                 reward_type: 1,
                                 commission: None,
+                                commission_bps: None,
                             },
                             CompactReward {
                                 pubkey: CompactPubkey::Id(1),
@@ -591,6 +592,7 @@ mod tests {
                                 post_balance: 5000,
                                 reward_type: 2,
                                 commission: Some(7),
+                                commission_bps: None,
                             },
                         ],
                     }),

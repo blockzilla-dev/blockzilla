@@ -577,6 +577,7 @@ fn reward(r: &Reward) -> anyhow::Result<WincodeArchiveV2NoRegistryReward> {
             Some(RewardType::VATDebit) => 6,
         },
         commission: r.commission,
+        commission_bps: r.commission_bps,
     })
 }
 
@@ -646,6 +647,7 @@ mod tests {
         assert_eq!(rows[6].lamports, -5000);
         assert_eq!(rows[5].post_balance, 10000);
         assert_eq!(rows[5].commission, Some(7));
+        assert_eq!(rows[5].commission_bps, Some(725));
     }
     #[test]
     fn native_wire_error_and_absent_metadata_survive_projection() {

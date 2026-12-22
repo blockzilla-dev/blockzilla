@@ -4,9 +4,10 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use blockzilla_canonical_v3::{
-    AuditOptions, ExtractCarPohShreddingOptions, HistoricalTowerSyncCoord, RegistryOrderMode,
-    SealOptions, SourceMessageSchemaOverride, UpgradeOptions, VerifyOptions, audit_archive_root,
-    audit_epoch_dir, extract_car_poh_shredding, profile, seal_epoch, upgrade_epoch, verify_epoch,
+    AuditOptions, CarRepairMode, ExtractCarPohShreddingOptions, ExtractCarRepairsOptions,
+    HistoricalTowerSyncCoord, RegistryOrderMode, SealOptions, SourceMessageSchemaOverride,
+    UpgradeOptions, VerifyOptions, audit_archive_root, audit_epoch_dir, extract_car_poh_shredding,
+    extract_car_repairs, profile, seal_epoch, upgrade_epoch, verify_epoch,
 };
 
 #[global_allocator]
@@ -32,6 +33,13 @@ enum RegistryOrderArg {
     Preserve,
     UsageSorted,
     FirstSeen,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CarRepairModeArg {
+    All,
+    RewardsBps,
+    Logs,
 }
 
 #[derive(Subcommand)]
@@ -77,6 +85,10 @@ enum Command {
         external_shredding: Option<PathBuf>,
         #[arg(long)]
         replay_metadata_overlay: Option<PathBuf>,
+        /// Optional `BZCARR01` CAR repair overlay for `commission_bps` (epochs 1003..=1030)
+        /// and trailing log whitespace repairs (`I3`).
+        #[arg(long, alias = "rewards-bps-overlay")]
+        car_repair_overlay: Option<PathBuf>,
         #[arg(long, default_value = "mainnet-beta")]
         cluster_id: String,
         #[arg(long)]
@@ -172,6 +184,12 @@ enum Command {
         compare_v2_source: Option<PathBuf>,
         #[arg(long)]
         verify_ed25519: bool,
+        /// Verify Ed25519 signatures on a uniform parallel sample of N blocks (always includes first & last).
+        #[arg(long)]
+        ed25519_sample: Option<usize>,
+        /// Worker threads for parallel hashing, PoH, and Ed25519 checks (0 = auto).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
         #[arg(long)]
         verify_poh_hashes: bool,
         #[arg(long)]
@@ -195,6 +213,18 @@ enum Command {
         /// Optional existing `archive-v2-blocks.index` to assert 100% block count, slot, and tx_count alignment.
         #[arg(long)]
         blocks_index: Option<PathBuf>,
+    },
+    /// Stream an Old Faithful CARv1 to extract a compact `BZCARR01` overlay for `commission_bps`
+    /// (epochs 1003..=1030) and/or trailing log whitespace repairs (`I3`).
+    ExtractCarRepairs {
+        #[arg(long)]
+        car: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        epoch: u64,
+        #[arg(long, value_enum, default_value = "all")]
+        mode: CarRepairModeArg,
     },
 }
 
@@ -300,6 +330,7 @@ fn main() -> Result<()> {
             external_poh,
             external_shredding,
             replay_metadata_overlay,
+            car_repair_overlay,
             cluster_id,
             generation_id,
             source_message_schema,
@@ -318,6 +349,7 @@ fn main() -> Result<()> {
             force_usage_sorted,
             shard_max_bytes,
         } => {
+            let historical_tower_sync_coords_checked = historical_tower_sync_coords.is_some();
             let coords = match historical_tower_sync_coords {
                 Some(path) => parse_coords_file(&path)?,
                 None => Vec::new(),
@@ -335,10 +367,12 @@ fn main() -> Result<()> {
                 prev_epoch_dir,
                 genesis_bin,
                 historical_tower_sync_coords: coords,
+                historical_tower_sync_coords_checked,
                 auto_detect_historical_tower_sync,
                 external_poh,
                 external_shredding,
                 replay_metadata_overlay,
+                car_repair_overlay,
                 cluster_id,
                 generation_id,
                 source_message_schema: map_schema_arg(source_message_schema),
@@ -392,6 +426,8 @@ fn main() -> Result<()> {
             prev_epoch_dir,
             compare_v2_source,
             verify_ed25519,
+            ed25519_sample,
+            threads,
             verify_poh_hashes,
             poh_ticks_per_slot,
             poh_hashes_per_tick,
@@ -406,6 +442,8 @@ fn main() -> Result<()> {
                 prev_epoch_dir,
                 compare_v2_source,
                 verify_ed25519,
+                ed25519_sample,
+                threads,
                 verify_poh_hashes,
                 poh_ticks_per_slot,
                 poh_hashes_per_tick,
@@ -424,6 +462,25 @@ fn main() -> Result<()> {
                 car_path: car,
                 output_dir,
                 blocks_index_path: blocks_index,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::ExtractCarRepairs {
+            car,
+            output,
+            epoch,
+            mode,
+        } => {
+            let mapped_mode = match mode {
+                CarRepairModeArg::All => CarRepairMode::All,
+                CarRepairModeArg::RewardsBps => CarRepairMode::RewardsBps,
+                CarRepairModeArg::Logs => CarRepairMode::Logs,
+            };
+            let report = extract_car_repairs(ExtractCarRepairsOptions {
+                car_path: car,
+                output_path: output,
+                epoch,
+                mode: mapped_mode,
             })?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }

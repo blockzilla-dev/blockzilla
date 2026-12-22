@@ -202,6 +202,10 @@ mod tests {
             registry_order: None,
             tower_sync_canonical: None,
             replay_metadata_provenance: None,
+            source_v2_digest: None,
+            seed: None,
+            converter_version: None,
+            verify_stride: None,
             files: vec![
                 GenerationFile {
                     name: BLOCKS_FILE.to_owned(),

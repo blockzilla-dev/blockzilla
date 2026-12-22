@@ -2529,6 +2529,7 @@ mod tests {
             post_balance: 2,
             reward_type: 0,
             commission: None,
+            commission_bps: None,
         });
         value.return_data = Some(CompactReturnData {
             program_id: CompactPubkey::Id(80),

@@ -2061,7 +2061,7 @@ fn load_or_build_registry_key_index(
     if resume && crate::file_nonempty(registry_index_path) {
         let started = Instant::now();
         match KeyIndex::load(registry_index_path) {
-            Ok(index) if index.len() == expected_keys => {
+            Ok(index) if index.len() == expected_keys && !index.is_compact_v3() => {
                 info!(
                     "Loaded Archive V2 registry MPHF index in {:.2}s: keys={} path={}",
                     started.elapsed().as_secs_f64(),
@@ -4137,6 +4137,7 @@ fn optimize_no_registry_reward(
         post_balance: reward.post_balance,
         reward_type: reward.reward_type,
         commission: reward.commission,
+        commission_bps: reward.commission_bps,
     })
 }
 

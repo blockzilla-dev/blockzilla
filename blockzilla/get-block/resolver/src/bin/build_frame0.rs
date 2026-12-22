@@ -22,7 +22,7 @@ use std::{
 };
 
 const MAX_FRAME0_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
-const MAX_FRAME0_FAMILY_IDS: usize = 1_048_576;
+const MAX_FRAME0_FAMILY_IDS: usize = 2_097_152;
 const MAX_FRAME0_TRANSACTIONS: usize = 262_144;
 
 #[derive(Parser)]

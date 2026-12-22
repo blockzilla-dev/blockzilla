@@ -8,9 +8,10 @@ use super::*;
 use crate::wire_decode::{MessageKind, MessageScratch, MetaScratch};
 use blockzilla_rpc_render::{
     JsonByteWriter as CoreJsonByteWriter, WireScratch, check_supported_version,
-    encode_single_tx_bundle_v1, fill_message_scratch_wire_bytes, fill_message_wire_bytes,
-    message_kind, write_message_owned, write_message_scratch, write_metadata_owned,
-    write_metadata_scratch, write_signatures_array, write_transaction_base64, write_version_field,
+    encode_single_tx_bundle_v1, encode_v3_tx_bundle_unresolved, fill_message_scratch_wire_bytes,
+    fill_message_wire_bytes, message_kind, peek_current_message_kind, write_message_owned,
+    write_message_scratch, write_metadata_owned, write_metadata_scratch, write_signatures_array,
+    write_transaction_base64, write_version_field,
 };
 pub(super) use blockzilla_rpc_render::{
     TransactionEncoding as TxEncoding, TxRenderError, TxRenderOptions,
@@ -172,6 +173,116 @@ pub(super) fn render_single_tx_wincode_bytes(
         &resolver,
     )
     .map_err(TxRenderError::Internal)?;
+    Ok(Some(out))
+}
+
+/// Render a single V3 transaction `(slot, tx_index)` directly into an unresolved `BZV3TX01`
+/// bundle (`GET /v1/block/:slot/:txIndex.bin`) with flat `V3TxResolveInfo` (no `u32`/`i32` ID
+/// pairs, no `wire_message` reconstruction, no Ed25519 work).
+///
+/// - `include_resolve = true`: remaps pubkeys to dense 1-based tx-local indices (`1..=S` =
+///   `static_account_keys` in exact tx order, `S+1..=K` = extra ALT/loaded/metadata keys) and
+///   embeds flat `V3TxResolveInfo`.
+/// - `include_resolve = false` (`?resolve=skip` / `?access=skip`): emits raw epoch-ID slices
+///   with `resolve_info = None`.
+/// - Historical non-Current schemas fall back to `SingleTxBundleV1`.
+pub(super) fn render_single_tx_v3_resolve_bytes(
+    source: &WorkerSource,
+    fetched: &FetchedHotBlock,
+    tx_index: u32,
+    max_supported_version: Option<u8>,
+    include_resolve: bool,
+) -> std::result::Result<Option<Vec<u8>>, TxRenderError> {
+    if fetched.message_schema != MessageSchema::Current
+        || fetched.metadata_schema != MetadataSchema::Current
+    {
+        return render_single_tx_wincode_bytes(source, fetched, tx_index, max_supported_version);
+    }
+    let idx = tx_index as usize;
+    let Some(row) = fetched.block.tx_rows.get(idx) else {
+        return Ok(None);
+    };
+    if row.flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK != 0 {
+        return Err(TxRenderError::Internal(format!(
+            "tx_index {} has an unsupported raw transaction",
+            row.tx_index
+        )));
+    }
+    let mut signature_index = 0usize;
+    for prev in fetched.block.tx_rows.iter().take(idx) {
+        signature_index = signature_index
+            .checked_add(usize::from(prev.signature_count))
+            .ok_or_else(|| TxRenderError::Internal("signature ordinal overflow".into()))?;
+    }
+    let signatures = transaction_signature_bytes(fetched, &row, signature_index)
+        .map_err(TxRenderError::Internal)?;
+
+    let msg_slice = region_slice(
+        &fetched.block.message_bytes,
+        row.message_offset,
+        row.message_len,
+        "message",
+        row.tx_index,
+    )
+    .map_err(TxRenderError::Internal)?;
+    let kind = peek_current_message_kind(msg_slice).map_err(TxRenderError::Internal)?;
+    let effective_max_v = Some(max_supported_version.unwrap_or(2));
+    check_supported_version(kind, effective_max_v)?;
+
+    let meta_slice = if row.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA != 0 {
+        if row.flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK != 0 {
+            return Err(TxRenderError::Internal(format!(
+                "tx_index {} has unsupported raw execution metadata",
+                row.tx_index
+            )));
+        }
+        Some(
+            region_slice(
+                &fetched.block.metadata_bytes,
+                row.metadata_offset,
+                row.metadata_len,
+                "metadata",
+                row.tx_index,
+            )
+            .map_err(TxRenderError::Internal)?,
+        )
+    } else {
+        None
+    };
+
+    let out = if include_resolve {
+        let full_access = fetched
+            .access
+            .as_ref()
+            .and_then(FetchedAccess::full)
+            .ok_or_else(|| {
+                TxRenderError::Internal("getTransaction requires full block resolve info".into())
+            })?;
+        let mut resolver = Resolver::new_lightweight(Some(full_access));
+        encode_v3_tx_bundle_unresolved(
+            fetched.row.slot,
+            fetched.block.header.block_time,
+            tx_index,
+            row.signature_count,
+            signatures,
+            msg_slice,
+            meta_slice,
+            Some(&mut resolver),
+        )
+        .map_err(TxRenderError::Internal)?
+    } else {
+        encode_v3_tx_bundle_unresolved::<Resolver<'_>>(
+            fetched.row.slot,
+            fetched.block.header.block_time,
+            tx_index,
+            row.signature_count,
+            signatures,
+            msg_slice,
+            meta_slice,
+            None,
+        )
+        .map_err(TxRenderError::Internal)?
+    };
     Ok(Some(out))
 }
 
@@ -836,5 +947,46 @@ pub(super) mod tests {
         assert!((decoded_bin.flags & SINGLE_TX_FLAG_MESSAGE_V0) != 0);
         assert!((decoded_bin.flags & SINGLE_TX_FLAG_HAS_ERROR) == 0);
         assert!(bin_bytes.len() < v0_json.len());
+
+        // V3 unresolved `BZV3TX01` + flat `V3TxResolveInfo` roundtrip & byte-exact wire parity.
+        let v3_bin = render_single_tx_v3_resolve_bytes(&source, &fetched, 1, None, true)
+            .expect("v3 unresolved .bin succeeds")
+            .expect("present");
+        assert!(blockzilla_archive_v2::is_v3_tx_bundle(&v3_bin));
+        let dec_v3 =
+            blockzilla_archive_v2::decode_v3_tx_bundle_borrowed(&v3_bin).expect("valid BZV3TX01");
+        assert_eq!(dec_v3.slot, 474_768_000);
+        assert_eq!(dec_v3.tx_index, 1);
+        assert_eq!(dec_v3.static_account_count, 2);
+        assert_eq!(dec_v3.signatures, vec![0x22u8; 64].as_slice());
+        assert!((dec_v3.flags & blockzilla_archive_v2::V3_TX_FLAG_MESSAGE_V0) != 0);
+        assert!((dec_v3.flags & blockzilla_archive_v2::V3_TX_FLAG_HAS_METADATA) != 0);
+        assert!((dec_v3.flags & blockzilla_archive_v2::V3_TX_FLAG_HAS_RESOLVE_INFO) != 0);
+        let ri = dec_v3.resolve_info.as_ref().expect("resolve_info present");
+        // Static accounts appear first in exact transaction order (1..=S), followed by ALT + loaded.
+        assert_eq!(ri.pubkey(1), Some([1u8; 32]));
+        assert_eq!(ri.pubkey(2), Some([2u8; 32]));
+        assert_eq!(ri.recent_blockhash, Some([7u8; 32]));
+        // Reconstruct Solana wire message directly from `BZV3TX01` using O(1) `V3TxResolveResolver`.
+        let mut v3_msg_scratch = MessageScratch::default();
+        v3_msg_scratch
+            .decode_current(dec_v3.message_bytes)
+            .expect("decode v3 tx-local message");
+        let mut v3_resolver = blockzilla_rpc_render::V3TxResolveResolver::new(ri);
+        let mut v3_wire_scratch = WireScratch::default();
+        let req_sigs =
+            fill_message_scratch_wire_bytes(&v3_msg_scratch, &mut v3_resolver, &mut v3_wire_scratch)
+                .expect("reconstruct wire from BZV3TX01");
+        assert_eq!(req_sigs, 1);
+        assert_eq!(v3_wire_scratch.wire_message.as_slice(), &wire_bytes[65..]);
+        // `?resolve=skip` omits `resolve_info` while preserving compact epoch-ID slices.
+        let v3_skip = render_single_tx_v3_resolve_bytes(&source, &fetched, 1, None, false)
+            .expect("v3 resolve=skip succeeds")
+            .expect("present");
+        let dec_skip =
+            blockzilla_archive_v2::decode_v3_tx_bundle_borrowed(&v3_skip).expect("valid skip");
+        assert!(dec_skip.resolve_info.is_none());
+        assert_eq!(dec_skip.static_account_count, 2);
+        assert!(v3_skip.len() < v3_bin.len());
     }
 }

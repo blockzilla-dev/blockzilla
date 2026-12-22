@@ -45,7 +45,7 @@ use blockzilla_archive_v2::{
     V3EncodeScratch, V3Frame0BlockFilter, archive_v3_blocks_shard_file_name,
     encode_frame0_v3_header, encode_merged_blockhash_registry_v3, encode_slot_offsets_v3_header,
     encode_slot_offsets_v3_row, encode_v3_frames_from_hot_block_into_scratch,
-    frame0_v3_data_offset, slot_offsets_v3_row_offset,
+    frame0_v3_data_offset, parse_slot_offsets_v3_file, slot_offsets_v3_row_offset,
 };
 use blockzilla_compact::{
     CompactInnerInstruction, CompactInnerInstructions, CompactMessageHeader, CompactMetaV1,
@@ -420,6 +420,10 @@ fn build_sharded_definitive_v3_fixture(include_frame0_sidecar: bool) -> BuiltFix
         vote_hash_row_len: 0,
         zstd_level: 3,
         shard_count: 2,
+        build_id: [0u8; 16],
+        registry_sha256_prefix: [0u8; 8],
+        blockhash_registry_sha256_prefix: [0u8; 8],
+        vote_hash_registry_sha256_prefix: [0u8; 8],
     };
     let mut so_file = vec![0u8; so_hdr.file_len().unwrap() as usize];
     so_file[..ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN]
@@ -1295,4 +1299,117 @@ fn v3_streaming_tx_account_scanner_byte_budget_and_scan_v3_account_txs_parity() 
         .unwrap();
     assert_eq!(st_unk.blocks_skipped_by_frame0, 3);
     assert_eq!(st_unk.blocks_decoded, 0);
+}
+
+#[test]
+fn definitive_v3_archive_open_local_with_mmap_matches_pread() {
+    let fixture = build_sharded_definitive_v3_fixture(true);
+    let desc_pread = CompactV2LocalDescriptor::mainnet(EPOCH, "gen-pread").unwrap();
+    let desc_mmap = CompactV2LocalDescriptor::mainnet(EPOCH, "gen-mmap").unwrap();
+
+    let pread_archive = CompactV2Archive::open_local(fixture.dir.path(), desc_pread).unwrap();
+    let mmap_archive = CompactV2Archive::open_local_with_mmap(fixture.dir.path(), desc_mmap, 4)
+        .unwrap();
+
+    let mut pread_hits = Vec::new();
+    let mut mmap_hits = Vec::new();
+    let opts = V3AccountTxScanOptions {
+        include_token_balances: true,
+        include_primary_signatures: true,
+        workers: 2,
+    };
+    let st_pread = pread_archive
+        .scan_v3_account_txs(&[WALLET_A, MINT_X, PROG_ALPHA], None, opts, |h| {
+            pread_hits.push((h.slot, h.tx_index, h.account_slot, h.roles.bits(), h.primary_signature));
+            Ok(())
+        })
+        .unwrap();
+    let st_mmap = mmap_archive
+        .scan_v3_account_txs(&[WALLET_A, MINT_X, PROG_ALPHA], None, opts, |h| {
+            mmap_hits.push((h.slot, h.tx_index, h.account_slot, h.roles.bits(), h.primary_signature));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(pread_hits, mmap_hits);
+    assert_eq!(st_pread.blocks_decoded, st_mmap.blocks_decoded);
+    assert_eq!(st_pread.blocks_skipped_by_frame0, st_mmap.blocks_skipped_by_frame0);
+
+    let mut pread_txs = Vec::new();
+    let mut mmap_txs = Vec::new();
+    pread_archive
+        .scan_v3_filtered_transactions(V3TransactionMatchKind::RequiredSigner, WALLET_A, None, 2, |m| {
+            pread_txs.push((m.slot, m.tx_index, m.status, m.primary_signature));
+            Ok(())
+        })
+        .unwrap();
+    mmap_archive
+        .scan_v3_filtered_transactions(V3TransactionMatchKind::RequiredSigner, WALLET_A, None, 2, |m| {
+            mmap_txs.push((m.slot, m.tx_index, m.status, m.primary_signature));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(pread_txs, mmap_txs);
+    assert!(!mmap_txs.is_empty());
+}
+
+#[test]
+fn i11_visit_v3_block_tx_accounts_allows_reentrant_reads_and_partial_reads_verify_sig_count() {
+    let fixture = build_sharded_definitive_v3_fixture(true);
+    let reader = open_counting_reader(fixture.dir.path());
+
+    // 1. Re-entrancy inside `visit_v3_block_tx_accounts` callback must NOT panic with BorrowMutError.
+    let mut nested_slots = Vec::new();
+    let f0 = reader
+        .visit_v3_block_tx_accounts(
+            0,
+            V3TxAccountScanMode::WithTokenBalances,
+            true,
+            |_outer_f0, tx| {
+                if tx.tx_index == 0 {
+                    let nested_f0 = reader.read_v3_frame0(1)?.expect("frame0");
+                    nested_slots.push(nested_f0.slot);
+                    let nested_blk = reader.read_block(2)?;
+                    nested_slots.push(nested_blk.block.header.slot);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(f0.slot, FIRST_SLOT);
+    assert_eq!(nested_slots, vec![FIRST_SLOT + 1, FIRST_SLOT + 3]);
+
+    // 2. Partial reads (`read_v3_frame0` & `visit_v3_block_tx_accounts`) must reject
+    // a slot_offsets.bin row whose `signature_count` disagrees with Frame 0's `signature_counts`.
+    let so_path = fixture.dir.path().join("slot_offsets.bin");
+    let mut so_bytes = std::fs::read(&so_path).unwrap();
+    let (mut hdr, entries) = parse_slot_offsets_v3_file(&so_bytes).unwrap();
+    hdr.blocks_bytes += 64;
+    let mut bad_row = entries[1].row;
+    bad_row.signature_count += 1;
+    let hdr_bytes = encode_slot_offsets_v3_header(&hdr).unwrap();
+    so_bytes[..ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN].copy_from_slice(&hdr_bytes);
+    let r1_off = slot_offsets_v3_row_offset(&hdr, entries[1].slot).unwrap() as usize;
+    let r1_bytes = encode_slot_offsets_v3_row(&bad_row).unwrap();
+    so_bytes[r1_off..r1_off + ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN].copy_from_slice(&r1_bytes);
+    std::fs::write(&so_path, &so_bytes).unwrap();
+    let shard0_path = fixture.dir.path().join("blocks-000.zstd");
+    let mut shard0 = std::fs::read(&shard0_path).unwrap();
+    shard0.extend_from_slice(&[0u8; 64]);
+    std::fs::write(&shard0_path, &shard0).unwrap();
+
+    let tampered_reader = open_counting_reader(fixture.dir.path());
+    let err_f0 = tampered_reader
+        .read_v3_frame0(1)
+        .expect_err("partial Frame 0 read must reject mismatched row signature_count");
+    assert!(
+        err_f0.to_string().contains("signature count mismatch"),
+        "unexpected error: {err_f0}"
+    );
+    let err_visit = tampered_reader
+        .visit_v3_block_tx_accounts(1, V3TxAccountScanMode::AccountsOnly, false, |_, _| Ok(()))
+        .expect_err("visit_v3_block_tx_accounts must reject mismatched row signature_count");
+    assert!(
+        err_visit.to_string().contains("signature count mismatch"),
+        "unexpected error: {err_visit}"
+    );
 }

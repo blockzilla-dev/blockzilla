@@ -1626,10 +1626,14 @@ fn body_error(error: &str) -> std::result::Result<Outcome, String> {
 }
 
 fn server_failure(status: u16, result: Option<&str>) -> Option<TransportFailure> {
-    // Untagged availability errors can use the checked archive fallback.
-    // Tagged responses must pass identity checks even on an error status.
-    (result.is_none() && matches!(status, 408 | 429 | 500 | 502 | 503 | 504))
-        .then_some(TransportFailure::ServerStatus(status))
+    // Untagged availability errors (including Cloudflare 520..=527 / 530 origin outage codes, `I8`)
+    // can use the checked R2 archive fallback. Tagged responses must pass identity checks.
+    (result.is_none()
+        && matches!(
+            status,
+            408 | 429 | 500 | 502 | 503 | 504 | 520..=527 | 530
+        ))
+    .then_some(TransportFailure::ServerStatus(status))
 }
 
 fn validate_unavailable(
@@ -2328,6 +2332,14 @@ mod tests {
             server_failure(503, None),
             Some(TransportFailure::ServerStatus(503))
         );
+        // `I8`: Cloudflare 520..=527 and 530 origin outage codes must trigger R2 fallback!
+        for cf_status in [520, 521, 522, 523, 524, 525, 526, 527, 530] {
+            assert_eq!(
+                server_failure(cf_status, None),
+                Some(TransportFailure::ServerStatus(cf_status))
+            );
+            assert!(server_failure(cf_status, Some("complete")).is_none());
+        }
         for status in [301, 307, 401, 403, 404] {
             assert!(server_failure(status, None).is_none());
         }

@@ -392,6 +392,7 @@ mod tests {
                         post_balance: 900,
                         reward_type: 1,
                         commission: None,
+                        commission_bps: None,
                     }],
                 }),
             },

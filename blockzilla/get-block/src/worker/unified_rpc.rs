@@ -109,6 +109,9 @@ thread_local! {
 
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_BATCH_SIZE: usize = 1000;
+/// Cap accumulated JSON-RPC batch response bytes so a batch of large `getBlock` calls
+/// never exhausts Cloudflare Worker's 128 MB isolate memory ceiling (`I8`).
+const MAX_BATCH_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const BATCH_SLOT_CONCURRENCY: usize = 6;
 const RPC_BATCH_CONCURRENCY: usize = 6;
 const DEFAULT_TX_ORIGIN_TIMEOUT_MS: u64 = 8_000;
@@ -1304,44 +1307,189 @@ pub(super) fn decode_cached_block_bundle(
             return Err("cached bundle version or slot mismatch".into());
         }
         let hot_enc = bundle_read_byte(&mut input)?;
-        let hot_is_zstd = match hot_enc {
-            0 => false, // BlockzillaGetBlockBlobEncoding::Wincode
-            1 => true,  // BlockzillaGetBlockBlobEncoding::ZstdWincode
+        let hot_encoding = match hot_enc {
+            0 => BlockzillaGetBlockBlobEncoding::Wincode,
+            1 => BlockzillaGetBlockBlobEncoding::ZstdWincode,
+            2 => BlockzillaGetBlockBlobEncoding::V3StoredFrames,
             _ => return Err("unsupported cached bundle hot encoding".into()),
         };
         let hot_slice = bundle_read_vec(&mut input)?;
         let access_enc = bundle_read_byte(&mut input)?;
         let has_access = bundle_read_byte(&mut input)?;
-        if access_enc != 0 || has_access != 1 {
-            return Err("cached bundle lacks Wincode full access".into());
+        if (access_enc != 0 && access_enc != 3) || has_access != 1 {
+            return Err("cached bundle lacks Wincode or V3ResolveInfo full resolve data".into());
         }
         let access_slice = bundle_read_vec(&mut input)?;
         if hot_slice.is_empty() || access_slice.is_empty() || !input.is_empty() {
             return Err("cached bundle missing payload or has trailing bytes".into());
         }
-        let access_blob: ArchiveV2BlockAccessBlob = wincode::config::deserialize_exact(
-            access_slice,
-            blockzilla_primitives::bounded_wincode_leb128_config::<MAX_CACHED_BUNDLE_BYTES>(),
-        )
-        .map_err(|e| format!("decode cached bundle access: {e}"))?;
-        let hot_owned = if hot_is_zstd {
-            let decompressed = decode_zstd_frame_reusable(
-                hot_slice,
-                8 * 1024 * 1024,
-                32 * 1024 * 1024,
-                None,
-                true,
-            )?;
-            bytes::Bytes::from(decompressed)
-        } else {
-            bundle_bytes.slice_ref(hot_slice)
+        let (hot_is_zstd, hot_owned, access) = match hot_encoding {
+            BlockzillaGetBlockBlobEncoding::Wincode => {
+                if access_enc != 0 {
+                    return Err("Wincode hot block cannot use V3ResolveInfo".into());
+                }
+                let access_blob: ArchiveV2BlockAccessBlob = wincode::config::deserialize_exact(
+                    access_slice,
+                    blockzilla_primitives::bounded_wincode_leb128_config::<MAX_CACHED_BUNDLE_BYTES>(),
+                )
+                .map_err(|e| format!("decode cached bundle access: {e}"))?;
+                (false, bundle_bytes.slice_ref(hot_slice), FullAccessData::from(access_blob))
+            }
+            BlockzillaGetBlockBlobEncoding::ZstdWincode => {
+                if access_enc == 3 {
+                    let (first_raw, f0_end) = decode_one_zstd_frame_with_consumed(
+                        hot_slice,
+                        8 * 1024 * 1024,
+                        32 * 1024 * 1024,
+                    )?;
+                    if !blockzilla_archive_v2::is_v3_frame0(&first_raw) {
+                        return Err("V3ResolveInfo requires V3 Frame 0 payload".into());
+                    }
+                    let f0 = blockzilla_archive_v2::decode_v3_frame0(&first_raw)?;
+                    let (_, f1_raw, f2_raw, f3_raw) = decode_v3_frames_123_raw(
+                        hot_slice,
+                        &f0,
+                        first_raw.len(),
+                        f0_end,
+                        8 * 1024 * 1024,
+                        32 * 1024 * 1024,
+                        None,
+                        true,
+                    )?;
+                    let resolve =
+                        blockzilla_archive_v2::decode_v3_block_resolve_info_borrowed(access_slice)?;
+                    let v5_tx_keys = if f0.is_v5() {
+                        Some(resolve.resolve_tx_pubkeys(&f0)?)
+                    } else {
+                        None
+                    };
+                    let key_source = v5_tx_keys
+                        .as_deref()
+                        .map(blockzilla_archive_v2::V3KeySource::Frame0Resolved);
+                    let blob = with_v3_scratch(|scratch| {
+                        blockzilla_archive_v2::decode_v3_frames_to_hot_block_with_keys_and_scratch(
+                            &f0,
+                            &f1_raw,
+                            f2_raw.as_deref(),
+                            f3_raw.as_deref(),
+                            key_source,
+                            scratch,
+                        )
+                    })?;
+                    let access = FullAccessData::from(resolve.to_block_access_blob(&f0)?);
+                    let wincode_bytes = wincode::config::serialize(&blob, wincode_leb128_config())
+                        .map_err(|e| format!("serialize cached V3 ZstdWincode block: {e}"))?;
+                    (true, bytes::Bytes::from(wincode_bytes), access)
+                } else {
+                    let access_blob: ArchiveV2BlockAccessBlob = wincode::config::deserialize_exact(
+                        access_slice,
+                        blockzilla_primitives::bounded_wincode_leb128_config::<
+                            MAX_CACHED_BUNDLE_BYTES,
+                        >(),
+                    )
+                    .map_err(|e| format!("decode cached bundle access: {e}"))?;
+                    let decompressed = decode_zstd_frame_reusable(
+                        hot_slice,
+                        8 * 1024 * 1024,
+                        32 * 1024 * 1024,
+                        None,
+                        true,
+                    )?;
+                    (true, bytes::Bytes::from(decompressed), FullAccessData::from(access_blob))
+                }
+            }
+            BlockzillaGetBlockBlobEncoding::V3StoredFrames => {
+                let (ctx, [f0_zlen, f1_zlen, f2_zlen, f3_zlen]) =
+                    blockzilla_archive_v2::decode_v3_stored_frames_header(hot_slice)?;
+                let frames = &hot_slice[blockzilla_archive_v2::V3_STORED_FRAMES_HEADER_LEN..];
+                let f0_end = f0_zlen as usize;
+                let (f0_raw, f0_consumed) = decode_one_zstd_frame_with_consumed(
+                    &frames[..f0_end],
+                    8 * 1024 * 1024,
+                    32 * 1024 * 1024,
+                )?;
+                if f0_consumed != f0_end {
+                    return Err("cached V3StoredFrames Frame 0 length mismatch".into());
+                }
+                let f0 = blockzilla_archive_v2::decode_v3_frame0_with_context(&f0_raw, Some(ctx))?;
+                let (_, f1_raw, f2_raw, f3_raw) = decode_v3_frames_123_raw(
+                    frames,
+                    &f0,
+                    f0_raw.len(),
+                    f0_end,
+                    8 * 1024 * 1024,
+                    32 * 1024 * 1024,
+                    None,
+                    true,
+                )?;
+                let _ = (f1_zlen, f2_zlen, f3_zlen);
+                let (blob, access) = if access_enc == 3 {
+                    let resolve =
+                        blockzilla_archive_v2::decode_v3_block_resolve_info_borrowed(access_slice)?;
+                    let v5_tx_keys = if f0.is_v5() {
+                        Some(resolve.resolve_tx_pubkeys(&f0)?)
+                    } else {
+                        None
+                    };
+                    let key_source = v5_tx_keys
+                        .as_deref()
+                        .map(blockzilla_archive_v2::V3KeySource::Frame0Resolved);
+                    let blob = with_v3_scratch(|scratch| {
+                        blockzilla_archive_v2::decode_v3_frames_to_hot_block_with_keys_and_scratch(
+                            &f0,
+                            &f1_raw,
+                            f2_raw.as_deref(),
+                            f3_raw.as_deref(),
+                            key_source,
+                            scratch,
+                        )
+                    })?;
+                    let access = FullAccessData::from(resolve.to_block_access_blob(&f0)?);
+                    (blob, access)
+                } else {
+                    let access_blob: ArchiveV2BlockAccessBlob = wincode::config::deserialize_exact(
+                        access_slice,
+                        blockzilla_primitives::bounded_wincode_leb128_config::<
+                            MAX_CACHED_BUNDLE_BYTES,
+                        >(),
+                    )
+                    .map_err(|e| format!("decode cached bundle access: {e}"))?;
+                    let access = FullAccessData::from(access_blob);
+                    let resolver_fn = |pk: CompactPubkey| -> std::result::Result<[u8; 32], String> {
+                        match pk {
+                            CompactPubkey::Raw(k) => Ok(k),
+                            CompactPubkey::Id(id) => access
+                                .pubkeys
+                                .binary_search_by_key(&id, |p| p.id)
+                                .ok()
+                                .map(|i| access.pubkeys[i].pubkey)
+                                .ok_or_else(|| format!("missing V5 pubkey id {id}")),
+                        }
+                    };
+                    let key_source = f0
+                        .is_v5()
+                        .then_some(blockzilla_archive_v2::V3KeySource::Resolver(&resolver_fn));
+                    let blob = with_v3_scratch(|scratch| {
+                        blockzilla_archive_v2::decode_v3_frames_to_hot_block_with_keys_and_scratch(
+                            &f0,
+                            &f1_raw,
+                            f2_raw.as_deref(),
+                            f3_raw.as_deref(),
+                            key_source,
+                            scratch,
+                        )
+                    })?;
+                    (blob, access)
+                };
+                let wincode_bytes = wincode::config::serialize(&blob, wincode_leb128_config())
+                    .map_err(|e| format!("serialize cached V3StoredFrames block: {e}"))?;
+                (true, bytes::Bytes::from(wincode_bytes), access)
+            }
+            BlockzillaGetBlockBlobEncoding::V3ResolveInfo => {
+                return Err("V3ResolveInfo is not a valid hot_block encoding".into());
+            }
         };
-        (
-            hot_is_zstd,
-            hot_owned,
-            access_slice.len(),
-            FullAccessData::from(access_blob),
-        )
+        (hot_is_zstd, hot_owned, access_slice.len(), access)
     };
     let decoded_len = hot_bytes.len();
     let block = HotBlockData::decode_bytes(hot_bytes)?;
@@ -1772,43 +1920,84 @@ fn single_tx_cache_key(generation: &str, loc: TxLocator, options: TxRenderOption
     )
 }
 
+fn parse_include_resolve_from_query(raw_query: Option<&str>) -> bool {
+    let Some(raw) = raw_query else {
+        return true;
+    };
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if matches!(
+            k,
+            "resolve" | "resolveInfo" | "includeResolve" | "access" | "includeAccess"
+        ) && matches!(v, "0" | "false" | "no" | "none" | "skip")
+        {
+            return false;
+        }
+        if matches!(k, "noResolve" | "skipResolve" | "noAccess" | "skipAccess")
+            && matches!(v, "" | "1" | "true" | "yes")
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn single_tx_wincode_cache_key(
     generation: &str,
     loc: TxLocator,
     max_supported_version: Option<u8>,
+    include_resolve: bool,
 ) -> String {
     let mv = match max_supported_version {
         Some(v) => v.to_string(),
         None => "all".to_owned(),
     };
+    let resolve_mode = if include_resolve { "include" } else { "skip" };
     format!(
-        "{CANONICAL_CACHE_ORIGIN}/__bz_cache/{generation}/tx-v1/{}/{}.bin?maxv={mv}",
+        "{CANONICAL_CACHE_ORIGIN}/__bz_cache/{generation}/tx-v3-resolve/{}/{}.bin?maxv={mv}&resolve={resolve_mode}",
         loc.slot(),
         loc.tx_index(),
     )
 }
 
+#[allow(dead_code)]
 async fn resolve_single_tx_wincode_native(
     env: &worker::Env,
     ctx: &Rc<worker::Context>,
     loc: TxLocator,
     max_supported_version: Option<u8>,
 ) -> std::result::Result<ResolvedSingleTx, ApiError> {
-    resolve_single_tx_wincode_native_inner(env, ctx, loc, max_supported_version, false, None, None).await
+    resolve_single_tx_wincode_native_inner(
+        env,
+        ctx,
+        loc,
+        max_supported_version,
+        true,
+        false,
+        None,
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_single_tx_wincode_native_inner(
     env: &worker::Env,
     ctx: &Rc<worker::Context>,
     loc: TxLocator,
     max_supported_version: Option<u8>,
+    include_resolve: bool,
     skip_response_cache_probe: bool,
     preprobed: Option<PreprobedSlotCache>,
     profile: Option<ProfileHandle>,
 ) -> std::result::Result<ResolvedSingleTx, ApiError> {
     let started = now_ms();
     let generation = archive_cache_generation(env);
-    let cache_key = single_tx_wincode_cache_key(&generation, loc, max_supported_version);
+    let cache_key =
+        single_tx_wincode_cache_key(&generation, loc, max_supported_version, include_resolve);
 
     if !skip_response_cache_probe && profile.is_none() {
         if let Some(mem_bytes) = SINGLE_TX_ISOLATE_CACHE.with(|c| c.borrow_mut().get(&cache_key)) {
@@ -1853,11 +2042,12 @@ async fn resolve_single_tx_wincode_native_inner(
         });
     };
 
-    let rendered = tx_render::render_single_tx_wincode_bytes(
+    let rendered = tx_render::render_single_tx_v3_resolve_bytes(
         &source,
         &fetched,
         loc.tx_index(),
         max_supported_version,
+        include_resolve,
     )
     .map_err(ApiError::from)?;
 
@@ -3577,11 +3767,17 @@ async fn serve_single_tx_http(
     }
 
     let profile = profile_from_raw_query(raw_query);
+    let include_resolve = parse_include_resolve_from_query(raw_query);
 
     // Fast isolate-RAM + single parallel Edge Cache probe (eliminates 2 redundant sequential Cache API RTTs!).
     let generation = archive_cache_generation(env);
     let cache_key = if want_wincode {
-        single_tx_wincode_cache_key(&generation, loc, options.max_supported_transaction_version)
+        single_tx_wincode_cache_key(
+            &generation,
+            loc,
+            options.max_supported_transaction_version,
+            include_resolve,
+        )
     } else {
         single_tx_cache_key(&generation, loc, options)
     };
@@ -3667,6 +3863,7 @@ async fn serve_single_tx_http(
             &ctx,
             loc,
             options.max_supported_transaction_version,
+            include_resolve,
             true,
             preprobed,
             profile.clone(),
@@ -4276,21 +4473,40 @@ async fn handle_json_rpc_post(
                 &[],
             );
         }
-        let mut results: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+        // `I8`: Stream chunk responses directly into one output buffer (no 2× peak memory copy)
+        // and enforce `MAX_BATCH_RESPONSE_BYTES` so large `getBlock` batches never OOM the isolate.
+        let mut out = Vec::with_capacity(items.len().saturating_mul(256).min(256 * 1024) + 2);
+        out.push(b'[');
+        let mut wrote_any = false;
         for chunk in items.chunks(RPC_BATCH_CONCURRENCY) {
             let futs = chunk
                 .iter()
                 .map(|item| handle_json_rpc_item_raw(env, &ctx, &fwd, item.get()));
-            results.extend(future::join_all(futs).await);
-        }
-        let total: usize = results.iter().map(Vec::len).sum();
-        let mut out = Vec::with_capacity(total + results.len() + 2);
-        out.push(b'[');
-        for (i, item_bytes) in results.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
+            let chunk_results = future::join_all(futs).await;
+            for item_bytes in chunk_results {
+                let extra = usize::from(wrote_any) + item_bytes.len() + 1;
+                if out.len().saturating_add(extra) > MAX_BATCH_RESPONSE_BYTES {
+                    let err_bytes = rpc_error_bytes_raw(
+                        "null",
+                        -32000,
+                        &format!(
+                            "JSON-RPC batch response exceeds {MAX_BATCH_RESPONSE_BYTES} byte limit; split into smaller batches"
+                        ),
+                    );
+                    return bytes_response(
+                        err_bytes,
+                        413,
+                        "application/json; charset=utf-8",
+                        "no-store",
+                        &[],
+                    );
+                }
+                if wrote_any {
+                    out.push(b',');
+                }
+                out.extend_from_slice(&item_bytes);
+                wrote_any = true;
             }
-            out.extend_from_slice(item_bytes);
         }
         out.push(b']');
         out

@@ -21,6 +21,8 @@ pub enum RewardType {
     Rent = 2,
     Staking = 3,
     Voting = 4,
+    DeactivatedStake = 5,
+    VatDebit = 6,
 }
 
 impl Default for RewardType {
@@ -37,6 +39,8 @@ impl From<i32> for RewardType {
             2 => RewardType::Rent,
             3 => RewardType::Staking,
             4 => RewardType::Voting,
+            5 => RewardType::DeactivatedStake,
+            6 => RewardType::VatDebit,
             _ => Self::default(),
         }
     }
@@ -50,6 +54,8 @@ impl<'a> From<&'a str> for RewardType {
             "Rent" => RewardType::Rent,
             "Staking" => RewardType::Staking,
             "Voting" => RewardType::Voting,
+            "DeactivatedStake" => RewardType::DeactivatedStake,
+            "VatDebit" => RewardType::VatDebit,
             _ => Self::default(),
         }
     }
@@ -751,6 +757,7 @@ pub struct Reward<'a> {
     pub post_balance: u64,
     pub reward_type: solana::storage::ConfirmedBlock::RewardType,
     pub commission: Cow<'a, str>,
+    pub commission_bps: Cow<'a, str>,
 }
 
 impl<'a> MessageRead<'a> for Reward<'a> {
@@ -763,6 +770,7 @@ impl<'a> MessageRead<'a> for Reward<'a> {
                 Ok(24) => msg.post_balance = r.read_uint64(bytes)?,
                 Ok(32) => msg.reward_type = r.read_enum(bytes)?,
                 Ok(42) => msg.commission = r.read_string(bytes).map(Cow::Borrowed)?,
+                Ok(50) => msg.commission_bps = r.read_string(bytes).map(Cow::Borrowed)?,
                 Ok(t) => { r.read_unknown(bytes, t)?; }
                 Err(e) => return Err(e),
             }
@@ -779,6 +787,7 @@ impl<'a> MessageWrite for Reward<'a> {
         + if self.post_balance == 0u64 { 0 } else { 1 + sizeof_varint(*(&self.post_balance) as u64) }
         + if self.reward_type == solana::storage::ConfirmedBlock::RewardType::Unspecified { 0 } else { 1 + sizeof_varint(*(&self.reward_type) as u64) }
         + if self.commission == "" { 0 } else { 1 + sizeof_len((&self.commission).len()) }
+        + if self.commission_bps == "" { 0 } else { 1 + sizeof_len((&self.commission_bps).len()) }
     }
 
     fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
@@ -787,6 +796,7 @@ impl<'a> MessageWrite for Reward<'a> {
         if self.post_balance != 0u64 { w.write_with_tag(24, |w| w.write_uint64(*&self.post_balance))?; }
         if self.reward_type != solana::storage::ConfirmedBlock::RewardType::Unspecified { w.write_with_tag(32, |w| w.write_enum(*&self.reward_type as i32))?; }
         if self.commission != "" { w.write_with_tag(42, |w| w.write_string(&**&self.commission))?; }
+        if self.commission_bps != "" { w.write_with_tag(50, |w| w.write_string(&**&self.commission_bps))?; }
         Ok(())
     }
 }

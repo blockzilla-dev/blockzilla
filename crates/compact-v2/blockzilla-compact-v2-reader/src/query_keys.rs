@@ -169,7 +169,14 @@ impl BoundQueryKeys {
                         "registry index ID out of range"
                     );
                     input.read_into(REGISTRY, u64::from(value - 1) * 32, 32, &mut row)?;
-                    ensure!(row.as_slice() == key, "registry index key mismatch");
+                    if row.as_slice() != key {
+                        if index.is_compact_v3() {
+                            // 1-byte tag collision on a non-member key (~1/256): absent.
+                            *id = None;
+                        } else {
+                            anyhow::bail!("registry index key mismatch");
+                        }
+                    }
                 }
             }
             result.read_calls = input.calls.get();

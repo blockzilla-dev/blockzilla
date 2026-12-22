@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
-pub const MAX_PLANNED_IDS: usize = 1_048_576;
+pub const MAX_PLANNED_IDS: usize = 2_097_152;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RangePlanConfig {

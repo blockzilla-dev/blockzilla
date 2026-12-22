@@ -657,6 +657,7 @@ struct FirehoseTokenSetup {
 fn build_token_frame0_filter(
     matcher: &TokenProgramMatcher,
     is_definitive_v3: bool,
+    epoch: u64,
 ) -> V3Frame0BlockFilter {
     let mut program_ids = Vec::with_capacity(2);
     if let Some(id) = matcher.spl_token_id {
@@ -672,9 +673,13 @@ fn build_token_frame0_filter(
     };
     let mut impossible = is_definitive_v3 && program_ids.is_empty();
 
-    let mut mint_ids = Vec::with_capacity(matcher.target_mints.len());
+    // `I9`: Epochs prior to 146 have no runtime `pre/post_token_balances`, so Frame 0
+    // `block_mints` is empty and plain SPL `Transfer` instructions do not name the mint key.
+    // Filter by SPL Token / Token-2022 programs only on those early epochs to avoid false negatives.
+    let mut mint_ids = Vec::new();
     let mut mint_raws = Vec::new();
-    if !matcher.target_mints.is_empty() {
+    if !matcher.target_mints.is_empty() && epoch >= 146 {
+        mint_ids.reserve(matcher.target_mints.len());
         for &(raw, id) in &matcher.target_mints {
             if let Some(id) = id {
                 mint_ids.push(id);
@@ -753,7 +758,7 @@ fn run_firehose_token_events(args: &TokenDumpArgs) -> Result<()> {
             )?;
             let bind_dt = bind_t0.elapsed();
             bind_elapsed = bind_dt;
-            let f0_filter = build_token_frame0_filter(&matcher, is_definitive_v3);
+            let f0_filter = build_token_frame0_filter(&matcher, is_definitive_v3, config.epoch);
             *tracker.borrow_mut() = Some(TokenEventTracker::new(
                 tracking_mode,
                 registry_entries,
@@ -1011,7 +1016,8 @@ fn run_local_token_events(args: &TokenDumpArgs) -> Result<()> {
                 .is_some());
 
     if use_local_v3_frame0_filter {
-        let f0_filter = build_token_frame0_filter(&matcher, reader.is_definitive_v3());
+        let f0_filter =
+            build_token_frame0_filter(&matcher, reader.is_definitive_v3(), archive.identity().epoch);
         let total_in_range = (end_row - start_row) as u64;
         let matched_rows =
             reader.filter_matching_v3_rows_parallel(start_row..end_row, &f0_filter, workers.max(1))?;

@@ -207,6 +207,7 @@ pub fn compute_v3_refs_sha256_from_frame0(
     bhs.sort_unstable();
     bhs.dedup();
 
+    let all_pubkeys = f0.all_pubkey_ids_sorted();
     let mut h = Sha256::new();
     let mut hdr = [0u8; 40];
     hdr[0..8].copy_from_slice(V3_REFS_HASH_DOMAIN);
@@ -215,9 +216,9 @@ pub fn compute_v3_refs_sha256_from_frame0(
     hdr[24..28].copy_from_slice(&f0.blockhash_id.to_le_bytes());
     hdr[28..32].copy_from_slice(&f0.previous_blockhash_id.to_le_bytes());
     hdr[32..36].copy_from_slice(&(signature_counts.len() as u32).to_le_bytes());
-    hdr[36..40].copy_from_slice(&(f0.block_pubkey_ids.len() as u32).to_le_bytes());
+    hdr[36..40].copy_from_slice(&(all_pubkeys.len() as u32).to_le_bytes());
     h.update(hdr);
-    hash_u32_le_slice(&mut h, &f0.block_pubkey_ids);
+    hash_u32_le_slice(&mut h, &all_pubkeys);
 
     h.update((bhs.len() as u32).to_le_bytes());
     hash_i32_le_slice(&mut h, &bhs);
@@ -325,11 +326,13 @@ impl V3SlotResolutionV1 {
         {
             return Err("BZV3RES1 Frame 0 metadata differs from R2 Frame 0".into());
         }
-        if self.pubkeys.len() != f0.block_pubkey_ids.len() {
+        let expected_pubkey_count =
+            f0.block_pubkey_ids.len() + f0.reward_only_pubkey_ids.len();
+        if self.pubkeys.len() != expected_pubkey_count {
             return Err(format!(
                 "BZV3RES1 pubkey count {} differs from R2 Frame 0 {}",
                 self.pubkeys.len(),
-                f0.block_pubkey_ids.len()
+                expected_pubkey_count
             ));
         }
         if self.signature_counts.as_slice() != signature_counts {
@@ -757,6 +760,7 @@ mod tests {
     #[test]
     fn v3_slot_resolution_roundtrips_and_verifies_frame0_commitment() {
         let f0 = ArchiveV3Frame0Header {
+            format_version: 0,
             slot: 345_708_000,
             parent_slot: 345_707_999,
             blockhash_id: 10,
@@ -769,6 +773,8 @@ mod tests {
             slot_stored_lens: [300, 200, 400],
             block_pubkey_ids: vec![1, 5, 100],
             block_pubkey_raws: vec![],
+            reward_only_pubkey_ids: vec![],
+            reward_only_pubkey_raws: vec![],
             block_program_ids: vec![5],
             block_program_raws: vec![],
             block_blockhash_ids: vec![9, 10],
@@ -911,7 +917,9 @@ mod tests {
             Some(inline_dec.frame0_context()),
         )
         .unwrap();
-        assert_eq!(f0_v4_dec, f0);
+        let mut expected_v4 = f0.clone();
+        expected_v4.format_version = blockzilla_archive_v2::ARCHIVE_V3_FRAME0_VERSION_V4;
+        assert_eq!(f0_v4_dec, expected_v4);
         inline_dec
             .verify_against_frame0(&f0_v4_dec, &f0_v4_dec.signature_counts)
             .unwrap();
@@ -968,6 +976,7 @@ mod tests {
         assert_eq!(compute_v3_refs_sha256(&refs), expected);
 
         let f0 = ArchiveV3Frame0Header {
+            format_version: 0,
             slot: refs.slot,
             parent_slot: refs.parent_slot,
             blockhash_id: refs.blockhash_id,
@@ -980,6 +989,8 @@ mod tests {
             slot_stored_lens: [10, 20, 30],
             block_pubkey_ids: pubkeys,
             block_pubkey_raws: vec![],
+            reward_only_pubkey_ids: vec![],
+            reward_only_pubkey_raws: vec![],
             block_program_ids: vec![],
             block_program_raws: vec![],
             block_blockhash_ids: blockhashes,

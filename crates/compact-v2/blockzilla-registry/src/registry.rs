@@ -11,7 +11,7 @@ use ph::fmph;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 use rayon::prelude::*;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 #[cfg(all(
     not(target_arch = "wasm32"),
     feature = "native-registry",
@@ -36,6 +36,12 @@ use std::{
 const KEY_INDEX_MAGIC: &[u8; 8] = b"BZKIDX1!";
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 const KEY_INDEX_VERSION: u16 = 2;
+/// Compact V3 `registry.mphf` version (`O8`): stores 1-byte membership tags (`tags: [u8; N]`)
+/// instead of 8-byte `u64` tags, cutting file size by ~57% (`12.3 -> 5.3 B/key`).
+/// Callers performing lookups for potentially absent keys MUST verify the candidate ID's
+/// 32-byte key in `registry.bin` (false-positive rate of the 1-byte prefilter is 1/256).
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+pub const KEY_INDEX_VERSION_V3: u16 = 3;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 const KEY_INDEX_HEADER_LEN: usize = 8 + 2 + 2 + 8;
 const REGISTRY_IO_BUFFER_SIZE: usize = 8 << 20;
@@ -47,6 +53,12 @@ const REGISTRY_IO_BUFFER_SIZE: usize = 8 << 20;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 pub const MAX_RANGE_KEY_INDEX_MPHF_BYTES: u64 = 128 << 20;
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+enum KeyIndexTags {
+    U64(Vec<u64>),
+    U8(Vec<u8>),
+}
+
 pub struct KeyIndex {
     /// Minimal perfect hash over all pubkeys
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
@@ -56,9 +68,9 @@ pub struct KeyIndex {
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     values: Vec<u32>,
 
-    /// mphf_index -> stable key tag, used to distinguish misses from arbitrary MPHF outputs.
+    /// mphf_index -> stable key tag (8-byte v2 or 1-byte compact v3).
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
-    tags: Vec<u64>,
+    tags: KeyIndexTags,
 
     /// Key -> 1-based id fallback for wasm builds, where the native MPHF dependency is unavailable.
     #[cfg(any(target_arch = "wasm32", not(feature = "native-registry")))]
@@ -67,8 +79,8 @@ pub struct KeyIndex {
 
 /// Read-only registry lookup that keeps the large MPHF value/tag tables
 /// file-backed. Only the compact [`fmph::GOFunction`] tail is decoded into
-/// owned memory; a member lookup performs one positioned read for its `u64`
-/// membership tag and one for its `u32` value.
+/// owned memory; a member lookup performs one positioned read for its
+/// membership tag (8 bytes in v2, 1 byte in compact v3) and one for its `u32` value.
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 pub struct FileBackedKeyIndex {
     file: File,
@@ -76,6 +88,7 @@ pub struct FileBackedKeyIndex {
     len: usize,
     values_offset: u64,
     tags_offset: u64,
+    tag_bytes: u8,
 }
 
 /// Result alias used by [`KeyIndexRangeSource`] so downstream crates need not depend on `anyhow`.
@@ -119,6 +132,7 @@ pub struct CompactMphfIndex {
     len: usize,
     values_offset: u64,
     tags_offset: u64,
+    tag_bytes: u8,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
@@ -128,6 +142,7 @@ impl std::fmt::Debug for CompactMphfIndex {
             .field("len", &self.len)
             .field("values_offset", &self.values_offset)
             .field("tags_offset", &self.tags_offset)
+            .field("tag_bytes", &self.tag_bytes)
             .finish()
     }
 }
@@ -135,7 +150,7 @@ impl std::fmt::Debug for CompactMphfIndex {
 /// Read-only registry lookup over an immutable range source.
 ///
 /// Only the compact MPHF tail is retained in memory. A member lookup reads one
-/// eight-byte tag and one four-byte registry ID from the source.
+/// tag (8 bytes in v2, 1 byte in compact v3) and one four-byte registry ID from the source.
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 pub struct RangeBackedKeyIndex<S> {
     source: S,
@@ -143,6 +158,7 @@ pub struct RangeBackedKeyIndex<S> {
     len: usize,
     values_offset: u64,
     tags_offset: u64,
+    tag_bytes: u8,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
@@ -153,6 +169,7 @@ struct KeyIndexLayout {
     tags_offset: u64,
     mphf_offset: u64,
     file_len: u64,
+    tag_bytes: u8,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
@@ -251,6 +268,26 @@ impl KeyIndex {
         path: &Path,
         threads: Option<usize>,
     ) -> Result<Self> {
+        Self::build_from_registry_file_inner(path, threads, false)
+    }
+
+    /// Build and self-verify a compact V3 (`O8`, 1-byte tag) index directly from an
+    /// immutable `registry.bin` file. Saves 7 bytes/key of RAM during construction and
+    /// ~57% on disk when written via [`Self::write_v3`] or [`Self::write`].
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+    pub fn build_from_registry_file_low_memory_v3_with_threads(
+        path: &Path,
+        threads: Option<usize>,
+    ) -> Result<Self> {
+        Self::build_from_registry_file_inner(path, threads, true)
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+    fn build_from_registry_file_inner(
+        path: &Path,
+        threads: Option<usize>,
+        compact_v3: bool,
+    ) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let file_len = file
             .metadata()
@@ -262,7 +299,11 @@ impl KeyIndex {
             path.display()
         );
         if file_len == 0 {
-            return Ok(Self::build_from_slice_low_memory(&[]));
+            let mut empty = Self::build_from_slice_low_memory(&[]);
+            if compact_v3 {
+                empty.tags = KeyIndexTags::U8(Vec::new());
+            }
+            return Ok(empty);
         }
         // SAFETY: Caller passes an immutable `registry.bin` file (e.g. freshly
         // written in a private staging directory). The mapping is read-only.
@@ -289,18 +330,22 @@ impl KeyIndex {
             let t0 = std::time::Instant::now();
             // Caching 8 B/key hashes during level construction avoids hashing
             // every key 17x per level. The temporary hash buffer is dropped at
-            // the end of each level BEFORE `values` + `tags` (12 B/key) are
-            // allocated, so capping at DEFAULT_CACHE_THRESHOLD (128M = 1 GiB)
-            // never increases peak memory above the output tables themselves
-            // while producing bit-for-bit identical MPHF output.
+            // the end of each level BEFORE `values` + `tags` are allocated, so
+            // capping at DEFAULT_CACHE_THRESHOLD (128M = 1 GiB) never increases
+            // peak memory above the output tables themselves while producing
+            // bit-for-bit identical MPHF output.
             let conf = fmph::GOBuildConf::new(fmph::GOConf::default());
             let mphf = fmph::GOFunction::from_slice_with_conf(keys, conf);
             let t1 = std::time::Instant::now();
-            let idx = Self::try_from_mphf_and_keys_verified(mphf, keys, &path_label)?;
+            let idx = if compact_v3 {
+                Self::try_from_mphf_and_keys_verified_v3(mphf, keys, &path_label)?
+            } else {
+                Self::try_from_mphf_and_keys_verified(mphf, keys, &path_label)?
+            };
             let t2 = std::time::Instant::now();
             if prof {
                 eprintln!(
-                    "[bz-profile] mphf_detail(n={n}, threads={}): fmph_build={:.2}s | populate_and_verify={:.2}s",
+                    "[bz-profile] mphf_detail(n={n}, v3={compact_v3}, threads={}): fmph_build={:.2}s | populate_and_verify={:.2}s",
                     rayon::current_num_threads(),
                     (t1 - t0).as_secs_f64(),
                     (t2 - t1).as_secs_f64(),
@@ -371,7 +416,11 @@ impl KeyIndex {
                     tags_atom[idx].store(key_tag(k), Ordering::Relaxed);
                     Ok(())
                 })?;
-            return Ok(Self { mphf, values, tags });
+            return Ok(Self {
+                mphf,
+                values,
+                tags: KeyIndexTags::U64(tags),
+            });
         }
 
         for (i, k) in keys_in_file_order.iter().enumerate() {
@@ -392,7 +441,105 @@ impl KeyIndex {
             tags[idx] = key_tag(k);
         }
 
-        Ok(Self { mphf, values, tags })
+        Ok(Self {
+            mphf,
+            values,
+            tags: KeyIndexTags::U64(tags),
+        })
+    }
+
+    /// Compact V3 (`O8`) parallel bijection builder storing 1-byte tags.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+    fn try_from_mphf_and_keys_verified_v3(
+        mphf: fmph::GOFunction,
+        keys_in_file_order: &[[u8; 32]],
+        path_label: &str,
+    ) -> Result<Self> {
+        let n = keys_in_file_order.len();
+        anyhow::ensure!(
+            n <= u32::MAX as usize,
+            "registry key count {n} exceeds compact u32 ID range in {path_label}"
+        );
+        let mut values = vec![0u32; n];
+        let mut tags = vec![0u8; n];
+
+        if n >= 4096 && rayon::current_num_threads() > 1 {
+            let values_atom = AtomicU32::from_mut_slice(&mut values);
+            let tags_atom = AtomicU8::from_mut_slice(&mut tags);
+            keys_in_file_order
+                .par_iter()
+                .enumerate()
+                .try_for_each(|(i, k)| -> Result<()> {
+                    let id = (i + 1) as u32;
+                    let idx = mphf
+                        .get(k)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .filter(|&v| v < n)
+                        .with_context(|| {
+                            format!(
+                                "MPHF bijection self-check failed at index {i} in {path_label}"
+                            )
+                        })?;
+                    let prev = values_atom[idx].swap(id, Ordering::Relaxed);
+                    anyhow::ensure!(
+                        prev == 0,
+                        "MPHF bijection self-check failed (duplicate slot {idx} for keys {prev} and {id}) in {path_label}"
+                    );
+                    tags_atom[idx].store(key_tag_u8(k), Ordering::Relaxed);
+                    Ok(())
+                })?;
+            return Ok(Self {
+                mphf,
+                values,
+                tags: KeyIndexTags::U8(tags),
+            });
+        }
+
+        for (i, k) in keys_in_file_order.iter().enumerate() {
+            let id = (i + 1) as u32;
+            let idx = mphf
+                .get(k)
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v < n)
+                .with_context(|| {
+                    format!("MPHF bijection self-check failed at index {i} in {path_label}")
+                })?;
+            anyhow::ensure!(
+                values[idx] == 0,
+                "MPHF bijection self-check failed (duplicate slot {idx} for keys {} and {id}) in {path_label}",
+                values[idx]
+            );
+            values[idx] = id;
+            tags[idx] = key_tag_u8(k);
+        }
+
+        Ok(Self {
+            mphf,
+            values,
+            tags: KeyIndexTags::U8(tags),
+        })
+    }
+
+    /// Tag width in bytes (`8` for v2, `1` for compact V3).
+    #[inline]
+    pub fn tag_bytes(&self) -> usize {
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+        {
+            match &self.tags {
+                KeyIndexTags::U64(_) => 8,
+                KeyIndexTags::U8(_) => 1,
+            }
+        }
+        #[cfg(any(target_arch = "wasm32", not(feature = "native-registry")))]
+        {
+            0
+        }
+    }
+
+    /// True when backed by compact V3 1-byte tags (callers must verify candidate IDs against `registry.bin`).
+    #[inline]
+    pub fn is_compact_v3(&self) -> bool {
+        self.tag_bytes() == 1
     }
 
     #[inline]
@@ -413,8 +560,18 @@ impl KeyIndex {
         self.len() == 0
     }
 
+    /// Write the index preserving its native tag width (v2 8-byte tags for standard builds,
+    /// compact v3 1-byte tags for v3 builds).
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
     pub fn write(&self, path: &Path) -> Result<()> {
+        match &self.tags {
+            KeyIndexTags::U64(tags) => self.write_v2_inner(path, tags),
+            KeyIndexTags::U8(_) => self.write_v3(path),
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+    fn write_v2_inner(&self, path: &Path, tags: &[u64]) -> Result<()> {
         let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
         let mut writer = BufWriter::with_capacity(REGISTRY_IO_BUFFER_SIZE, file);
         writer.write_all(KEY_INDEX_MAGIC)?;
@@ -434,8 +591,8 @@ impl KeyIndex {
             writer.write_all(values_bytes)?;
             let tags_bytes = unsafe {
                 std::slice::from_raw_parts(
-                    self.tags.as_ptr().cast::<u8>(),
-                    std::mem::size_of_val(self.tags.as_slice()),
+                    tags.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(tags),
                 )
             };
             writer.write_all(tags_bytes)?;
@@ -445,8 +602,55 @@ impl KeyIndex {
             for value in &self.values {
                 writer.write_all(&value.to_le_bytes())?;
             }
-            for tag in &self.tags {
+            for tag in tags {
                 writer.write_all(&tag.to_le_bytes())?;
+            }
+        }
+        self.mphf
+            .write(&mut writer)
+            .context("write registry MPHF")?;
+        writer
+            .flush()
+            .with_context(|| format!("flush {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Write compact V3 (`O8`, 1-byte membership tag) `registry.mphf` (~57% smaller than v2).
+    /// Readers MUST verify candidate IDs against `registry.bin` for potentially absent keys.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+    pub fn write_v3(&self, path: &Path) -> Result<()> {
+        let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
+        let mut writer = BufWriter::with_capacity(REGISTRY_IO_BUFFER_SIZE, file);
+        writer.write_all(KEY_INDEX_MAGIC)?;
+        writer.write_all(&KEY_INDEX_VERSION_V3.to_le_bytes())?;
+        writer.write_all(&(KEY_INDEX_HEADER_LEN as u16).to_le_bytes())?;
+        writer.write_all(&(self.values.len() as u64).to_le_bytes())?;
+        #[cfg(target_endian = "little")]
+        {
+            let values_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    self.values.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(self.values.as_slice()),
+                )
+            };
+            writer.write_all(values_bytes)?;
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for value in &self.values {
+                writer.write_all(&value.to_le_bytes())?;
+            }
+        }
+        match &self.tags {
+            KeyIndexTags::U8(tags) => writer.write_all(tags)?,
+            KeyIndexTags::U64(tags) => {
+                let mut chunk = [0u8; 4096];
+                for slice in tags.chunks(chunk.len()) {
+                    for (dst, &src) in chunk.iter_mut().zip(slice.iter()) {
+                        *dst = (src & 0xff) as u8;
+                    }
+                    writer.write_all(&chunk[..slice.len()])?;
+                }
             }
         }
         self.mphf
@@ -506,23 +710,40 @@ impl KeyIndex {
             values.push(id);
         }
 
-        let mut tags = Vec::new();
-        tags.try_reserve_exact(layout.len)
-            .context("reserve registry index tag table")?;
-        for _ in 0..layout.len {
-            tags.push(read_u64_le(&mut reader)?);
-        }
+        let tags = if layout.tag_bytes == 1 {
+            let mut t = Vec::new();
+            t.try_reserve_exact(layout.len)
+                .context("reserve registry index v3 tag table")?;
+            t.resize(layout.len, 0u8);
+            reader.read_exact(&mut t)?;
+            KeyIndexTags::U8(t)
+        } else {
+            let mut t = Vec::new();
+            t.try_reserve_exact(layout.len)
+                .context("reserve registry index tag table")?;
+            for _ in 0..layout.len {
+                t.push(read_u64_le(&mut reader)?);
+            }
+            KeyIndexTags::U64(t)
+        };
 
         Ok(Self { mphf, values, tags })
     }
 
     /// Checked lookup. Returns None when `k` is not in the registry.
+    ///
+    /// NOTE: When [`Self::is_compact_v3`] is true (1-byte tags), a non-member key has a 1/256
+    /// probability of returning a candidate ID; callers MUST verify against `registry.bin`.
     #[inline(always)]
     pub fn lookup(&self, k: &[u8; 32]) -> Option<u32> {
         #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
         {
             let idx = self.mphf.get(k)? as usize;
-            if self.tags.get(idx)? != &key_tag(k) {
+            let tag_ok = match &self.tags {
+                KeyIndexTags::U64(tags) => tags.get(idx) == Some(&key_tag(k)),
+                KeyIndexTags::U8(tags) => tags.get(idx) == Some(&key_tag_u8(k)),
+            };
+            if !tag_ok {
                 return None;
             }
             let id = self.values[idx];
@@ -612,9 +833,10 @@ impl FileBackedKeyIndex {
             .context("registry.mphf value table offset exceeds usize")?;
         let tags_start = usize::try_from(self.tags_offset)
             .context("registry.mphf tag table offset exceeds usize")?;
+        let tag_stride = usize::from(self.tag_bytes);
         let tags_bytes = self
             .len
-            .checked_mul(8)
+            .checked_mul(tag_stride)
             .context("registry.mphf tag table length overflow")?;
         let tags_end = tags_start
             .checked_add(tags_bytes)
@@ -667,22 +889,29 @@ impl FileBackedKeyIndex {
             let tag_offset = tags_start
                 .checked_add(
                     index
-                        .checked_mul(8)
+                        .checked_mul(tag_stride)
                         .context("registry.mphf tag offset overflow")?,
                 )
                 .context("registry.mphf tag offset overflow")?;
             let tag_end = tag_offset
-                .checked_add(8)
+                .checked_add(tag_stride)
                 .context("registry.mphf tag end overflow")?;
-            let actual_tag = u64::from_le_bytes(
-                tables[tag_offset..tag_end]
-                    .try_into()
-                    .expect("validated registry.mphf tag slice length"),
-            );
-            anyhow::ensure!(
-                actual_tag == key_tag(&key),
-                "registry.mphf membership tag differs for registry.bin key {id}"
-            );
+            if self.tag_bytes == 1 {
+                anyhow::ensure!(
+                    tables[tag_offset] == key_tag_u8(&key),
+                    "registry.mphf v3 membership tag differs for registry.bin key {id}"
+                );
+            } else {
+                let actual_tag = u64::from_le_bytes(
+                    tables[tag_offset..tag_end]
+                        .try_into()
+                        .expect("validated registry.mphf tag slice length"),
+                );
+                anyhow::ensure!(
+                    actual_tag == key_tag(&key),
+                    "registry.mphf membership tag differs for registry.bin key {id}"
+                );
+            }
         }
         anyhow::ensure!(
             registry_file
@@ -724,6 +953,7 @@ impl FileBackedKeyIndex {
             len: layout.len,
             values_offset: layout.values_offset,
             tags_offset: layout.tags_offset,
+            tag_bytes: layout.tag_bytes,
         })
     }
 
@@ -735,6 +965,31 @@ impl FileBackedKeyIndex {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Tag width in bytes (`8` for v2, `1` for compact V3).
+    #[inline]
+    pub fn tag_bytes(&self) -> usize {
+        usize::from(self.tag_bytes)
+    }
+
+    /// True when backed by compact V3 1-byte tags (callers must verify candidate IDs against `registry.bin`).
+    #[inline]
+    pub fn is_compact_v3(&self) -> bool {
+        self.tag_bytes == 1
+    }
+
+    /// Exact O(1) lookup verified against `registry.bin` (0% false positives for both v2 and v3).
+    pub fn lookup_verified(&self, registry_file: &File, key: &[u8; 32]) -> Result<Option<u32>> {
+        let Some(id) = self.lookup(key)? else {
+            return Ok(None);
+        };
+        let offset = u64::from(id - 1)
+            .checked_mul(32)
+            .context("registry verify offset overflow")?;
+        let mut actual = [0u8; 32];
+        read_exact_at(registry_file, &mut actual, offset).context("read registry.bin key for verification")?;
+        Ok((&actual == key).then_some(id))
     }
 
     #[inline(always)]
@@ -753,15 +1008,23 @@ impl FileBackedKeyIndex {
             .tags_offset
             .checked_add(
                 (index as u64)
-                    .checked_mul(8)
+                    .checked_mul(u64::from(self.tag_bytes))
                     .context("registry tag offset overflow")?,
             )
             .context("registry tag offset overflow")?;
-        let mut tag = [0u8; 8];
-        read_exact_at(&self.file, &mut tag, tag_offset).context("read registry index tag")?;
-        let tag = u64::from_le_bytes(tag);
-        if tag != key_tag(key) {
-            return Ok(None);
+        if self.tag_bytes == 1 {
+            let mut tag = [0u8; 1];
+            read_exact_at(&self.file, &mut tag, tag_offset).context("read registry index v3 tag")?;
+            if tag[0] != key_tag_u8(key) {
+                return Ok(None);
+            }
+        } else {
+            let mut tag = [0u8; 8];
+            read_exact_at(&self.file, &mut tag, tag_offset).context("read registry index tag")?;
+            let tag = u64::from_le_bytes(tag);
+            if tag != key_tag(key) {
+                return Ok(None);
+            }
         }
         let value_offset = self
             .values_offset
@@ -843,6 +1106,7 @@ impl<S: KeyIndexRangeSource> RangeBackedKeyIndex<S> {
             len: layout.len,
             values_offset: layout.values_offset,
             tags_offset: layout.tags_offset,
+            tag_bytes: layout.tag_bytes,
         })
     }
 
@@ -854,6 +1118,16 @@ impl<S: KeyIndexRangeSource> RangeBackedKeyIndex<S> {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    #[inline]
+    pub fn tag_bytes(&self) -> usize {
+        usize::from(self.tag_bytes)
+    }
+
+    #[inline]
+    pub fn is_compact_v3(&self) -> bool {
+        self.tag_bytes == 1
     }
 
     /// Checked lookup. A missing membership tag returns `None`.
@@ -868,24 +1142,29 @@ impl<S: KeyIndexRangeSource> RangeBackedKeyIndex<S> {
         if index >= self.len {
             return Ok(None);
         }
+        let tag_len = usize::from(self.tag_bytes);
         let tag_offset = self
             .tags_offset
             .checked_add(
                 (index as u64)
-                    .checked_mul(8)
+                    .checked_mul(u64::from(self.tag_bytes))
                     .context("registry tag offset overflow")?,
             )
             .context("registry tag offset overflow")?;
         let tag = self
             .source
-            .read_exact_range(tag_offset, 8)
+            .read_exact_range(tag_offset, tag_len)
             .context("read registry index tag")?;
         anyhow::ensure!(
-            tag.len() == 8,
-            "registry tag source returned {} bytes; expected 8",
+            tag.len() == tag_len,
+            "registry tag source returned {} bytes; expected {tag_len}",
             tag.len()
         );
-        if u64::from_le_bytes(tag.as_slice().try_into().unwrap()) != key_tag(key) {
+        if self.tag_bytes == 1 {
+            if tag[0] != key_tag_u8(key) {
+                return Ok(None);
+            }
+        } else if u64::from_le_bytes(tag.as_slice().try_into().unwrap()) != key_tag(key) {
             return Ok(None);
         }
 
@@ -970,6 +1249,7 @@ impl CompactMphfIndex {
             len: layout.len,
             values_offset: layout.values_offset,
             tags_offset: layout.tags_offset,
+            tag_bytes: layout.tag_bytes,
         })
     }
 
@@ -983,7 +1263,17 @@ impl CompactMphfIndex {
         self.len == 0
     }
 
-    /// Zero-allocation O(1) checked lookup using `source` (1× 8B tag read + 1× 4B value read).
+    #[inline]
+    pub fn tag_bytes(&self) -> usize {
+        usize::from(self.tag_bytes)
+    }
+
+    #[inline]
+    pub fn is_compact_v3(&self) -> bool {
+        self.tag_bytes == 1
+    }
+
+    /// Zero-allocation O(1) checked lookup using `source` (1× 1B/8B tag read + 1× 4B value read).
     pub fn lookup(&self, source: &impl KeyIndexRangeSource, key: &[u8; 32]) -> Result<Option<u32>> {
         let Some(index) = self
             .mphf
@@ -999,16 +1289,26 @@ impl CompactMphfIndex {
             .tags_offset
             .checked_add(
                 (index as u64)
-                    .checked_mul(8)
+                    .checked_mul(u64::from(self.tag_bytes))
                     .context("registry tag offset overflow")?,
             )
             .context("registry tag offset overflow")?;
-        let mut tag_bytes = [0u8; 8];
-        source
-            .read_exact_range_into(tag_offset, &mut tag_bytes)
-            .context("read registry index tag")?;
-        if u64::from_le_bytes(tag_bytes) != key_tag(key) {
-            return Ok(None);
+        if self.tag_bytes == 1 {
+            let mut tag_byte = [0u8; 1];
+            source
+                .read_exact_range_into(tag_offset, &mut tag_byte)
+                .context("read registry index v3 tag")?;
+            if tag_byte[0] != key_tag_u8(key) {
+                return Ok(None);
+            }
+        } else {
+            let mut tag_bytes = [0u8; 8];
+            source
+                .read_exact_range_into(tag_offset, &mut tag_bytes)
+                .context("read registry index tag")?;
+            if u64::from_le_bytes(tag_bytes) != key_tag(key) {
+                return Ok(None);
+            }
         }
         let value_offset = self
             .values_offset
@@ -1067,10 +1367,11 @@ fn decode_key_index_layout(
     );
 
     let version = u16::from_le_bytes(header[8..10].try_into().unwrap());
-    anyhow::ensure!(
-        version == KEY_INDEX_VERSION,
-        "unsupported registry index version {version} in {source_label}"
-    );
+    let tag_bytes: u8 = match version {
+        KEY_INDEX_VERSION => 8,
+        KEY_INDEX_VERSION_V3 => 1,
+        _ => anyhow::bail!("unsupported registry index version {version} in {source_label}"),
+    };
     let header_len = u16::from_le_bytes(header[10..12].try_into().unwrap()) as usize;
     anyhow::ensure!(
         header_len == KEY_INDEX_HEADER_LEN,
@@ -1091,7 +1392,7 @@ fn decode_key_index_layout(
         .checked_add(values_bytes)
         .context("registry index tag offset overflow")?;
     let tags_bytes = len_u64
-        .checked_mul(8)
+        .checked_mul(u64::from(tag_bytes))
         .context("registry index tag table length overflow")?;
     let mphf_offset = tags_offset
         .checked_add(tags_bytes)
@@ -1107,6 +1408,7 @@ fn decode_key_index_layout(
         tags_offset,
         mphf_offset,
         file_len,
+        tag_bytes,
     })
 }
 
@@ -1383,6 +1685,12 @@ fn key_tag(key: &[u8; 32]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+#[inline(always)]
+fn key_tag_u8(key: &[u8; 32]) -> u8 {
+    (key_tag(key) & 0xff) as u8
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
@@ -1842,6 +2150,95 @@ mod tests {
         let parallel_path = root.join("parallel.mphf");
         parallel_idx.write(&parallel_path).unwrap();
         assert_eq!(std::fs::read(&parallel_path).unwrap(), default_bytes);
+
+        drop(file_backed);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+    fn compact_v3_one_byte_tag_roundtrip_size_and_verified_lookup() {
+        let keys = (0u64..10_000)
+            .map(|value| {
+                let mut key = [0u8; 32];
+                key[..8].copy_from_slice(&value.to_le_bytes());
+                key[8..16].copy_from_slice(&value.wrapping_mul(31).to_be_bytes());
+                key
+            })
+            .collect::<Vec<_>>();
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "blockzilla-compact-v3-mphf-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let reg_path = root.join("registry.bin");
+        let v2_path = root.join("registry-v2.mphf");
+        let v3_path = root.join("registry-v3.mphf");
+        let v3_par_path = root.join("registry-v3-par.mphf");
+        write_registry(&reg_path, &keys).unwrap();
+
+        let v2 = KeyIndex::build_from_slice_low_memory(&keys);
+        v2.write(&v2_path).unwrap();
+        v2.write_v3(&v3_path).unwrap();
+
+        let v3_par = KeyIndex::build_from_registry_file_low_memory_v3_with_threads(&reg_path, Some(4))
+            .unwrap();
+        assert!(v3_par.is_compact_v3());
+        assert_eq!(v3_par.tag_bytes(), 1);
+        v3_par.write(&v3_par_path).unwrap();
+
+        let v2_bytes = std::fs::read(&v2_path).unwrap();
+        let v3_bytes = std::fs::read(&v3_path).unwrap();
+        let v3_par_bytes = std::fs::read(&v3_par_path).unwrap();
+        assert_eq!(v3_bytes, v3_par_bytes, "v3 parallel build must be bit-identical");
+        // 10_000 * 7 bytes = 70_000 bytes saved exactly vs v2.
+        assert_eq!(v2_bytes.len() - v3_bytes.len(), keys.len() * 7);
+
+        let loaded = KeyIndex::load(&v3_path).unwrap();
+        assert!(loaded.is_compact_v3());
+        let file_backed = FileBackedKeyIndex::load(&v3_path).unwrap();
+        assert!(file_backed.is_compact_v3());
+        let range_backed = RangeBackedKeyIndex::load(MemoryRangeSource::exact(v3_bytes.clone())).unwrap();
+        assert!(range_backed.is_compact_v3());
+        let compact = CompactMphfIndex::open(&MemoryRangeSource::exact(v3_bytes.clone())).unwrap();
+        assert!(compact.is_compact_v3());
+
+        let reg_file = File::open(&reg_path).unwrap();
+        let validation = file_backed
+            .validate_registry_file_order(&reg_file, &reg_path)
+            .unwrap();
+        assert_eq!(validation.entries, keys.len() as u32);
+
+        let mem_src = MemoryRangeSource::exact(v3_bytes);
+        for (i, key) in keys.iter().enumerate() {
+            let expected = Some(i as u32 + 1);
+            assert_eq!(loaded.lookup(key), expected);
+            assert_eq!(file_backed.lookup(key).unwrap(), expected);
+            assert_eq!(file_backed.lookup_verified(&reg_file, key).unwrap(), expected);
+            assert_eq!(range_backed.lookup(key).unwrap(), expected);
+            assert_eq!(compact.lookup(&mem_src, key).unwrap(), expected);
+        }
+
+        // Probe 2,048 absent keys: raw 1-byte tag lookup will hit ~8 false positives (1/256),
+        // while `lookup_verified` MUST reject 100% of them!
+        let mut raw_fp = 0usize;
+        for probe in 0u64..2_048 {
+            let mut absent = [0xA5u8; 32];
+            absent[..8].copy_from_slice(&probe.to_le_bytes());
+            if file_backed.lookup(&absent).unwrap().is_some() {
+                raw_fp += 1;
+            }
+            assert_eq!(
+                file_backed.lookup_verified(&reg_file, &absent).unwrap(),
+                None,
+                "lookup_verified must reject 1-byte tag collision for absent key {probe}"
+            );
+        }
+        assert!(raw_fp > 0, "2048 absent probes should exercise at least one 1/256 tag collision");
 
         drop(file_backed);
         std::fs::remove_dir_all(root).unwrap();

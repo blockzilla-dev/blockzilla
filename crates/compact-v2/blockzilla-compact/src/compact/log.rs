@@ -189,11 +189,31 @@ impl DataTable {
         let bytes_len = self.bytes.len();
         let mut chunk_count = 0u32;
 
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            for token in trimmed.split_whitespace() {
+        if !text.is_empty() {
+            // Preserve exact whitespace: `write_rendered` joins chunks with a single ASCII `' '`
+            // and standard padded base64. Leading/trailing spaces, double spaces, tabs/newlines,
+            // or non-canonical base64 must fall back to `Plain` so log rendering is bit-exact.
+            if text.starts_with(' ') || text.ends_with(' ') {
+                return None;
+            }
+            let mut reenc = String::new();
+            for token in text.split(' ') {
+                if token.is_empty() || token.bytes().any(|b| b.is_ascii_whitespace()) {
+                    self.arrays.truncate(arrays_len);
+                    self.chunk_lengths.truncate(chunks_len);
+                    self.bytes.truncate(bytes_len);
+                    return None;
+                }
                 scratch.clear();
                 if BASE64.decode_vec(token.as_bytes(), scratch).is_err() {
+                    self.arrays.truncate(arrays_len);
+                    self.chunk_lengths.truncate(chunks_len);
+                    self.bytes.truncate(bytes_len);
+                    return None;
+                }
+                reenc.clear();
+                BASE64.encode_string(&*scratch, &mut reenc);
+                if reenc != token {
                     self.arrays.truncate(arrays_len);
                     self.chunk_lengths.truncate(chunks_len);
                     self.bytes.truncate(bytes_len);
@@ -223,6 +243,37 @@ impl DataTable {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.arrays.is_empty()
+    }
+
+    #[inline]
+    pub fn try_chunks(&self, id: DataId) -> Option<DataChunks<'_>> {
+        let id = id as usize;
+        let array = self.arrays.get(id)?;
+        let mut first_chunk = 0usize;
+        for prev in &self.arrays[..id] {
+            first_chunk = first_chunk.checked_add(prev.chunk_count as usize)?;
+        }
+        let chunk_count = array.chunk_count as usize;
+        let chunk_end = first_chunk.checked_add(chunk_count)?;
+        let lengths = self.chunk_lengths.get(first_chunk..chunk_end)?;
+        let mut byte_offset = 0usize;
+        for &len in self.chunk_lengths.get(..first_chunk)? {
+            byte_offset = byte_offset.checked_add(len as usize)?;
+        }
+        let mut total_bytes = 0usize;
+        for &len in lengths {
+            total_bytes = total_bytes.checked_add(len as usize)?;
+        }
+        let byte_end = byte_offset.checked_add(total_bytes)?;
+        if byte_end > self.bytes.len() {
+            return None;
+        }
+        Some(DataChunks {
+            lengths,
+            bytes: &self.bytes[byte_offset..byte_end],
+            offset: 0,
+            next: 0,
+        })
     }
 
     #[inline]
@@ -514,6 +565,62 @@ impl CompactLogStream {
     ) -> Result<(), E> {
         for event in &self.events {
             try_visit_log_event_pubkeys(event, &mut visitor)?;
+        }
+        Ok(())
+    }
+
+    /// Validate `StringTable`, `DataTable`, and every referenced `StrId`/`DataId` in `self.events`
+    /// so corrupt records fail closed with an error instead of panicking during rendering.
+    pub fn validate_tables(&self) -> Result<(), &'static str> {
+        self.strings.validate()?;
+        self.data.validate()?;
+        let str_len = self.strings.len() as u32;
+        let data_len = self.data.len() as u32;
+        let check_str = |id: StrId| -> Result<(), &'static str> {
+            if id < str_len {
+                Ok(())
+            } else {
+                Err("log_event_str_id_out_of_bounds")
+            }
+        };
+        let check_data = |id: DataId| -> Result<(), &'static str> {
+            if id < data_len {
+                Ok(())
+            } else {
+                Err("log_event_data_id_out_of_bounds")
+            }
+        };
+        let check_prog_log = |pl: &ProgramLog| -> Result<(), &'static str> {
+            match pl {
+                ProgramLog::AnchorInstruction { name } => check_str(*name),
+                ProgramLog::AnchorErrorOccurred { code, msg, .. } => {
+                    check_str(*code)?;
+                    check_str(*msg)
+                }
+                ProgramLog::AnchorErrorThrown { file, code, msg, .. } => {
+                    check_str(*file)?;
+                    check_str(*code)?;
+                    check_str(*msg)
+                }
+                ProgramLog::Unknown(id) => check_str(*id),
+                _ => Ok(()),
+            }
+        };
+        for ev in &self.events {
+            match ev {
+                LogEvent::ProgramLogError { msg } => check_str(*msg)?,
+                LogEvent::ProgramLog(pl)
+                | LogEvent::ProgramIdLog { log: pl, .. }
+                | LogEvent::ProgramPlainLog(pl) => check_prog_log(pl)?,
+                LogEvent::Failure { reason, .. }
+                | LogEvent::BpfFailure { reason, .. }
+                | LogEvent::FailedToComplete { reason } => check_str(*reason)?,
+                LogEvent::Return { data, .. } | LogEvent::Data { data } => check_data(*data)?,
+                LogEvent::UnknownProgram { program } => check_str(*program)?,
+                LogEvent::UnknownAccount { account } => check_str(*account)?,
+                LogEvent::Plain { text } | LogEvent::Unparsed { text } => check_str(*text)?,
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -2826,6 +2933,11 @@ mod tests {
             format!("Program {program} failed: custom reason "),
             "Program failed to complete: trailing ".to_string(),
             "Program data: AQID ".to_string(),
+            "Program data: AQID  AQID".to_string(),
+            "Program data:  AQID".to_string(),
+            "Program data: AQID\tAQID".to_string(),
+            "Program data: ".to_string(),
+            "Program data: AQID AQID".to_string(),
             "Transfer: insufficient lamports 1, need 2 ".to_string(),
             "   ".to_string(),
             String::new(),

@@ -711,8 +711,12 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
             .then(|| SharedRegistryPages::for_scan(&self.reader, request))
             .flatten();
         let read_signatures = request.include_primary_signatures;
-        let mut signature_scan =
-            ContiguousSignatureScan::new(&self.reader, start..end, read_signatures);
+        let inline_v3_signatures = read_signatures && self.reader.is_definitive_v3();
+        let mut signature_scan = ContiguousSignatureScan::new(
+            &self.reader,
+            start..end,
+            read_signatures && !inline_v3_signatures,
+        );
         let mut context_io = ContextIo {
             calls: registry_receipt.prefetch_read_calls + key_read_calls,
             bytes: registry_receipt.prefetch_read_bytes + key_read_bytes,
@@ -780,6 +784,7 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
                                 transactions: Vec::new(),
                             },
                             signature_counts: None,
+                            signatures_assigned_inline: inline_v3_signatures,
                             context_io: ContextIo::default(),
                             owned_payload_bytes: 0,
                             recycle: None,
@@ -809,14 +814,40 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
                         }
                     }
                     let source_row = block.index_row;
-                    let mut signature_counts =
-                        read_signatures.then(|| Vec::with_capacity(block.tx_rows_len()));
+                    let inline_sigs = block.inline_signatures();
+                    let use_inline_sigs = read_signatures && inline_sigs.is_some();
+                    let mut signature_counts = (read_signatures && !use_inline_sigs)
+                        .then(|| Vec::with_capacity(block.tx_rows_len()));
                     let mut transactions = worker.transaction_buffers.pop().unwrap_or_default();
                     transactions.reserve(block.tx_rows_len());
+                    let mut inline_sig_cursor = 0usize;
                     for row in block.tx_rows() {
                         if let Some(counts) = &mut signature_counts {
                             counts.push(row.signature_count);
                         }
+                        let tx_sigs: Option<&[[u8; 64]]> = if use_inline_sigs {
+                            let raw_sigs = inline_sigs.expect("checked Some");
+                            let sig_cnt = usize::from(row.signature_count);
+                            let sig_bytes = sig_cnt * SIGNATURE_BYTES;
+                            let end = inline_sig_cursor
+                                .checked_add(sig_bytes)
+                                .filter(|&e| e <= raw_sigs.len())
+                                .ok_or_else(|| {
+                                    CompactV2InstructionSourceError::Invalid(format!(
+                                        "slot {} inline signature range overflow",
+                                        source_row.slot
+                                    ))
+                                })?;
+                            let slice = &raw_sigs[inline_sig_cursor..end];
+                            inline_sig_cursor = end;
+                            // SAFETY: `slice.len() == sig_cnt * 64` and `[u8; 64]` has alignment 1.
+                            let typed: &[[u8; 64]] = unsafe {
+                                std::slice::from_raw_parts(slice.as_ptr().cast::<[u8; 64]>(), sig_cnt)
+                            };
+                            Some(typed)
+                        } else {
+                            None
+                        };
                         transactions.push(Self::project_transaction(
                             reader,
                             &mut worker.context,
@@ -826,8 +857,19 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
                             row,
                             block.message_bytes(),
                             block.metadata_bytes(),
-                            None,
+                            tx_sigs,
                         )?);
+                    }
+                    if let Some(raw_sigs) = inline_sigs
+                        && use_inline_sigs
+                        && inline_sig_cursor != raw_sigs.len()
+                    {
+                        return Err(CompactV2InstructionSourceError::Invalid(format!(
+                            "slot {} inline signatures consumed {inline_sig_cursor} of {} bytes",
+                            source_row.slot,
+                            raw_sigs.len()
+                        ))
+                        .into());
                     }
                     let owned_payload_bytes = canonical_projection_owned_payload_bytes(
                         &transactions,
@@ -855,6 +897,7 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
                             transactions,
                         },
                         signature_counts,
+                        signatures_assigned_inline: use_inline_sigs,
                         context_io,
                         owned_payload_bytes,
                         mapped: None,
@@ -869,23 +912,27 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
                             "parallel ordered result is outside the archive index".into(),
                         )
                     })?;
-                    let needs_signatures = projected
-                        .canonical
-                        .transactions
-                        .iter()
-                        .any(|transaction| request.needs_primary_signature(transaction));
-                    let started = Instant::now();
-                    let signatures =
-                        signature_scan.read_block_selected(source_row, needs_signatures)?;
-                    signature_read_wall_time += started.elapsed();
-                    let started = Instant::now();
-                    assign_primary_signatures(
-                        source_row.slot,
-                        &mut projected.canonical.transactions,
-                        projected.signature_counts.as_deref(),
-                        signatures,
-                    )?;
-                    signature_assign_wall_time += started.elapsed();
+                    if projected.signatures_assigned_inline {
+                        let _ = signature_scan.read_block_selected(source_row, false)?;
+                    } else {
+                        let needs_signatures = projected
+                            .canonical
+                            .transactions
+                            .iter()
+                            .any(|transaction| request.needs_primary_signature(transaction));
+                        let started = Instant::now();
+                        let signatures =
+                            signature_scan.read_block_selected(source_row, needs_signatures)?;
+                        signature_read_wall_time += started.elapsed();
+                        let started = Instant::now();
+                        assign_primary_signatures(
+                            source_row.slot,
+                            &mut projected.canonical.transactions,
+                            projected.signature_counts.as_deref(),
+                            signatures,
+                        )?;
+                        signature_assign_wall_time += started.elapsed();
+                    }
                     context_io.checked_add(projected.context_io)?;
                     // The map sink takes this value only when publish accepts the block.
                     if let (Some(output), Some(mapped)) = (mapped_output, projected.mapped.take()) {
@@ -1092,9 +1139,37 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
         while let Some(block) = blocks.next_block() {
             let block = block.map_err(source_error)?;
             let source_row = block.index_row;
-            let signatures = signature_scan
-                .read_block(&source_row)
-                .map_err(source_error)?;
+            let inline_sigs_slice: Option<&[[u8; SIGNATURE_BYTES]]> = if read_signatures
+                && let Some(raw_sigs) = block.inline_signatures()
+            {
+                if !raw_sigs.len().is_multiple_of(SIGNATURE_BYTES) {
+                    return Err(source_error(CompactV2InstructionSourceError::Invalid(format!(
+                        "slot {} inline signature byte length {} is not a multiple of 64",
+                        source_row.slot,
+                        raw_sigs.len()
+                    ))));
+                }
+                let _ = signature_scan
+                    .read_block_selected(&source_row, false)
+                    .map_err(source_error)?;
+                let count = raw_sigs.len() / SIGNATURE_BYTES;
+                // SAFETY: `raw_sigs.len() == count * 64` and `[u8; 64]` has alignment 1.
+                Some(unsafe {
+                    std::slice::from_raw_parts(
+                        raw_sigs.as_ptr().cast::<[u8; SIGNATURE_BYTES]>(),
+                        count,
+                    )
+                })
+            } else {
+                None
+            };
+            let signatures = if inline_sigs_slice.is_some() {
+                inline_sigs_slice
+            } else {
+                signature_scan
+                    .read_block(&source_row)
+                    .map_err(source_error)?
+            };
             let mut signature_cursor = 0usize;
             let mut transactions = Vec::with_capacity(block.tx_rows_len());
 
@@ -2293,6 +2368,8 @@ struct ParallelProjectedBlock<T> {
     recycle: Option<Arc<Mutex<Vec<CanonicalBlock>>>>,
     canonical: CanonicalBlock,
     signature_counts: Option<Vec<u8>>,
+    /// True when Definitive V3 inline signatures were already assigned inside the decode worker (`I9`).
+    signatures_assigned_inline: bool,
     context_io: ContextIo,
     owned_payload_bytes: u64,
     /// Worker map result for `scan_ordered_parallel_map`; `None` otherwise.
@@ -2452,7 +2529,7 @@ fn atomic_checked_add(
     label: &'static str,
 ) -> CompactV2InstructionSourceResult<u64> {
     value
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             current.checked_add(amount)
         })
         .map(|previous| previous + amount)
@@ -4602,6 +4679,10 @@ pub(crate) mod tests {
             registry_order: None,
             tower_sync_canonical: None,
             replay_metadata_provenance: None,
+            source_v2_digest: None,
+            seed: None,
+            converter_version: None,
+            verify_stride: None,
             files,
         };
         manifest.generation_digest = compute_generation_digest(&manifest).unwrap();

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use wincode::{SchemaRead, SchemaWrite, config::Config, io::Reader, len::SeqLen};
 
 pub const HEADER_LEN: usize = 96;
-pub const MAX_RESOLUTION_BYTES: usize = 48 * 1024 * 1024;
+pub const MAX_RESOLUTION_BYTES: usize = 80 * 1024 * 1024;
 pub const VERSION: u16 = 1;
 pub const MESSAGE_CURRENT: u8 = 0;
 pub const MESSAGE_MAY24: u8 = 1;

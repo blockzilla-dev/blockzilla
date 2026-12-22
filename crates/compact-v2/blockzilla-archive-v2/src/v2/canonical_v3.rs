@@ -895,6 +895,8 @@ pub struct ArchiveV3VoteHashRegistryHeader {
     pub block_count: u32,
     /// `32` (`bank_hash` only) or `64` (`[bank_hash, block_id_hash]`).
     pub row_len: u16,
+    /// `I4` 16-byte build identifier matching `slot_offsets.bin` (all-zero on pre-I4 files).
+    pub build_id: [u8; 16],
 }
 
 impl ArchiveV3VoteHashRegistryHeader {
@@ -944,7 +946,8 @@ pub fn encode_vote_hash_registry_header_v2(
     // [14..16] flags = 0
     out[16..20].copy_from_slice(&header.epoch.to_le_bytes());
     out[20..24].copy_from_slice(&header.block_count.to_le_bytes());
-    // [24..64] reserved zero
+    out[24..40].copy_from_slice(&header.build_id);
+    // [40..64] reserved zero
     Ok(out)
 }
 
@@ -971,11 +974,12 @@ pub fn decode_vote_hash_registry_header_v2(
         "unsupported BZVHR002 version/header_len/flags"
     );
     ensure!(
-        bytes[24..64].iter().all(|&b| b == 0),
+        bytes[40..64].iter().all(|&b| b == 0),
         "BZVHR002 header has nonzero reserved bytes"
     );
     let epoch = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
     let block_count = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+    let build_id: [u8; 16] = bytes[24..40].try_into().unwrap();
     if let Some(exp) = expected_epoch {
         ensure!(epoch == exp, "BZVHR002 epoch {epoch} != expected {exp}");
     }
@@ -983,6 +987,7 @@ pub fn decode_vote_hash_registry_header_v2(
         epoch,
         block_count,
         row_len,
+        build_id,
     };
     let _ = encode_vote_hash_registry_header_v2(&header)?;
     Ok(header)
@@ -1433,6 +1438,7 @@ mod tests {
             epoch: 500,
             block_count: 2,
             row_len: ARCHIVE_V3_VOTE_HASH_ROW_LEN_BANK_ONLY,
+            build_id: [0x42; 16],
         };
         let mut buf32 = encode_vote_hash_registry_header_v2(&hdr32).unwrap().to_vec();
         encode_vote_hash_row_v2(Some([0x11; 32]), None, 32, &mut buf32).unwrap();
@@ -1457,6 +1463,7 @@ mod tests {
             epoch: 800,
             block_count: 1,
             row_len: ARCHIVE_V3_VOTE_HASH_ROW_LEN_DUAL,
+            build_id: [0x77; 16],
         };
         let mut buf64 = encode_vote_hash_registry_header_v2(&hdr64).unwrap().to_vec();
         encode_vote_hash_row_v2(Some([0xaa; 32]), Some([0xbb; 32]), 64, &mut buf64).unwrap();

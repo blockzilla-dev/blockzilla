@@ -22,6 +22,8 @@ known-program-logs = [
     "blockzilla-archive-v2/known-program-logs",
 ]
 profile = ["dep:pprof"]
+# Opt-in cross-language LLVM ThinLTO with C `libzstd` (requires `CC=clang` + `lld`).
+zstd-thin-lto = ["zstd/thin-lto", "blockzilla-compact-v2-reader/zstd-thin-lto"]
 
 [[bin]]
 name = "blockzilla"

@@ -14,7 +14,7 @@ use blockzilla_archive_v2::{
     ARCHIVE_V2_TX_FLAG_HAS_LOGS, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
     ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE, ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN,
     ARCHIVE_V3_BLOCKS_FILE, ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE,
-    ARCHIVE_V3_FRAME0_VERSION_V4, ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD,
+    ARCHIVE_V3_FRAME0_VERSION_V5, ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD,
     ARCHIVE_V3_SLOT_OFFSETS_FILE, ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY,
     ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS, ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED,
     ARCHIVE_V3_TX_FLAG_LOGS_REPLAY_BACKFILLED, ARCHIVE_V3_TX_FLAG_METADATA_REPLAY_BACKFILLED,
@@ -36,10 +36,11 @@ use blockzilla_archive_v2::{
     WincodeArchiveV2ShreddingRecord, archive_v3_blocks_shard_file_name,
     compute_archive_v3_generation_digest, decode_frame0_v3_header,
     decode_merged_blockhash_registry_header_v3, decode_v3_frame0_with_context,
-    deserialize_archive_v3_hot_block_blob, frame0_v3_data_offset, frame0_v3_expected_file_len,
-    is_merged_blockhash_registry_v3, is_vote_hash_registry_v2, parse_slot_offsets_v3_file,
-    slot_offsets_v3_shard_lengths, write_archive_v2_hot_block_index,
-    write_archive_v3_hot_block_index,
+    deserialize_archive_v3_hot_block_blob, encode_v3_frames_from_hot_block_into_scratch,
+    frame0_v3_data_offset, frame0_v3_expected_file_len, is_merged_blockhash_registry_v3,
+    is_vote_hash_registry_v2, parse_slot_offsets_v3_file, slot_offsets_v3_shard_lengths,
+    write_archive_v2_hot_block_index, write_archive_v3_hot_block_index, V3EncodeOptions,
+    V3EncodeScratch,
 };
 use blockzilla_canonical_v3::{
     AuditOptions, HistoricalTowerSyncCoord, RegistryOrderMode, SealOptions, UpgradeOptions,
@@ -1237,7 +1238,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         replay_metadata_overlay: None,
         cluster_id: "mainnet-beta".to_owned(),
         generation_id: Some("e1-v3-test".to_owned()),
-        source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Auto,
+        source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
         ..UpgradeOptions::default()
     })
     .unwrap();
@@ -1329,6 +1330,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         poh_ticks_per_slot: Some(TICKS_PER_SLOT),
         poh_hashes_per_tick: Some(HASHES_PER_TICK),
         skip_perm_check: false,
+        v2_source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
         ..VerifyOptions::default()
     })
     .unwrap();
@@ -1674,6 +1676,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             verify_poh_hashes: true,
             poh_ticks_per_slot: Some(TICKS_PER_SLOT),
             poh_hashes_per_tick: Some(HASHES_PER_TICK),
+            v2_source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
             ..VerifyOptions::default()
         })
         .unwrap();
@@ -1888,6 +1891,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             inline_verify: true,
             verify_stride: 1,
             preserve_registry_order: true,
+            source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
             ..UpgradeOptions::default()
         })
         .unwrap();
@@ -1906,6 +1910,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             verify_poh_hashes: true,
             poh_ticks_per_slot: Some(TICKS_PER_SLOT),
             poh_hashes_per_tick: Some(HASHES_PER_TICK),
+            v2_source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
             ..VerifyOptions::default()
         })
         .unwrap();
@@ -1931,6 +1936,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             verify_stride: 1,
             registry_order: RegistryOrderMode::FirstSeen,
             seed_prev_epoch_top: 127,
+            source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
             ..UpgradeOptions::default()
         })
         .unwrap();
@@ -1949,6 +1955,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             verify_poh_hashes: true,
             poh_ticks_per_slot: Some(TICKS_PER_SLOT),
             poh_hashes_per_tick: Some(HASHES_PER_TICK),
+            v2_source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
             ..VerifyOptions::default()
         })
         .unwrap();
@@ -1975,6 +1982,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             verify_stride: 1,
             preserve_registry_order: false,
             registry_order: RegistryOrderMode::UsageSorted,
+            source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
             ..UpgradeOptions::default()
         })
         .unwrap();
@@ -1992,6 +2000,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             verify_poh_hashes: true,
             poh_ticks_per_slot: Some(TICKS_PER_SLOT),
             poh_hashes_per_tick: Some(HASHES_PER_TICK),
+            v2_source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
             ..VerifyOptions::default()
         })
         .unwrap();
@@ -2102,14 +2111,14 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
                         .unwrap()
                         .unwrap() as usize;
                     let f0_raw = zstd::bulk::decompress(comp, cap).unwrap();
-                    assert_eq!(f0_raw[4], ARCHIVE_V3_FRAME0_VERSION_V4);
+                    assert_eq!(f0_raw[4], ARCHIVE_V3_FRAME0_VERSION_V5);
                     let ctx = so_ents[i]
                         .row
                         .to_frame0_context(&so_hdr, so_ents[i].slot, so_ents[i].parent_slot)
                         .unwrap();
                     let f0 = decode_v3_frame0_with_context(&f0_raw, Some(ctx)).unwrap();
                     assert_eq!(f0.slot, exp_slot);
-                    assert!(f0.has_signature_counts(), "emitted Frame 0 must be BZV3 v4!");
+                    assert!(f0.has_signature_counts(), "emitted Frame 0 must be BZV3 v5!");
                 }
             };
 
@@ -2173,6 +2182,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             seed_prev_epoch_top: 65_536,
             emit_frame0: true,
             emit_frame0_dir: Some(f0_e1_coord.clone()),
+            source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
             ..UpgradeOptions::default()
         })
         .unwrap();
@@ -2207,6 +2217,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             verify_poh_hashes: true,
             poh_ticks_per_slot: Some(TICKS_PER_SLOT),
             poh_hashes_per_tick: Some(HASHES_PER_TICK),
+            v2_source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
             ..VerifyOptions::default()
         })
         .unwrap();
@@ -2227,6 +2238,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             registry_order: RegistryOrderMode::FirstSeen,
             seed_prev_epoch_top: 65_536,
             emit_frame0_dir: Some(f0_e1_auto.clone()),
+            source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
             ..UpgradeOptions::default()
         })
         .unwrap();
@@ -2246,6 +2258,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             verify_poh_hashes: true,
             poh_ticks_per_slot: Some(TICKS_PER_SLOT),
             poh_hashes_per_tick: Some(HASHES_PER_TICK),
+            v2_source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
             ..VerifyOptions::default()
         })
         .unwrap();
@@ -2281,7 +2294,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             early_v3_dir.join(ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE),
         )
         .unwrap();
-        // Extract Early-V3 `archive-v2-blocks.zstd` ([F0 v3][F1 verbatim][F2 verbatim][F3 verbatim])
+        // Extract authentic Early-V3 `archive-v2-blocks.zstd` (BZV3 v3 frames)
         // + `signatures.bin` + v3 `archive-v2-blocks.index` + `archive-v2-meta.wincode`!
         let (so_hdr_c, so_ents_c) = parse_slot_offsets_v3_file(
             &fs::read(v3_e1_coord_fs.join(ARCHIVE_V3_SLOT_OFFSETS_FILE)).unwrap(),
@@ -2290,46 +2303,48 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         assert_eq!(so_hdr_c.shard_count, 1);
         let def_blocks =
             fs::read(v3_e1_coord_fs.join(archive_v3_blocks_shard_file_name(0))).unwrap();
+        let coord_reader = CompactArchiveReader::open(CompactPinnedSource::new(&v3_e1_coord_fs)).unwrap();
         let mut early_blocks = Vec::new();
         let mut early_sigs = Vec::new();
         let mut early_rows = Vec::new();
         let mut tx_ord = 0u64;
         let mut sig_ord = 0u64;
         let mut comp_off = 0u64;
-        for entry in &so_ents_c {
+        let mut enc_v3_scratch = V3EncodeScratch::default();
+        let mut zc = zstd::bulk::Compressor::new(6).unwrap();
+        zc.include_contentsize(true).unwrap();
+        for (idx_i, entry) in so_ents_c.iter().enumerate() {
             let off = entry.row.byte_offset(&so_hdr_c) as usize;
-            let f0_len = entry.row.f0_len as usize;
             let frames_len = entry.row.frames_len().unwrap() as usize;
             let sig_len = entry.row.signature_bytes() as usize;
-            let f0_z = &def_blocks[off..off + f0_len];
-            let rest_z = &def_blocks[off + f0_len..off + frames_len];
             let sigs = &def_blocks[off + frames_len..off + frames_len + sig_len];
             early_sigs.extend_from_slice(sigs);
 
-            let f0_cap = zstd::zstd_safe::get_frame_content_size(f0_z).unwrap().unwrap() as usize;
-            let f0_v4_raw = zstd::bulk::decompress(f0_z, f0_cap).unwrap();
-            let ctx = entry
-                .row
-                .to_frame0_context(&so_hdr_c, entry.slot, entry.parent_slot)
-                .unwrap();
-            let f0 = decode_v3_frame0_with_context(&f0_v4_raw, Some(ctx)).unwrap();
-            let f0_v3_raw = f0.encode().unwrap();
-            let mut zc = zstd::bulk::Compressor::new(6).unwrap();
-            zc.include_contentsize(true).unwrap();
+            let decoded_blk = coord_reader.read_block(idx_i).unwrap();
+            encode_v3_frames_from_hot_block_into_scratch(
+                &decoded_blk.block,
+                V3EncodeOptions {
+                    emit_v5: false,
+                    ..Default::default()
+                },
+                &mut enc_v3_scratch,
+            )
+            .unwrap();
+            let f0_v3_raw = enc_v3_scratch.frame0.encode().unwrap();
             let f0_v3_z = zc.compress(&f0_v3_raw).unwrap();
-
-            let mut raw_total = f0_v3_raw.len();
-            let mut rp = 0usize;
-            while rp < rest_z.len() {
-                let fl = zstd::zstd_safe::find_frame_compressed_size(&rest_z[rp..]).unwrap();
-                raw_total += zstd::zstd_safe::get_frame_content_size(&rest_z[rp..rp + fl])
-                    .unwrap()
-                    .unwrap() as usize;
-                rp += fl;
-            }
+            let f1_v3_z = zc.compress(&enc_v3_scratch.frame1_bytes).unwrap();
+            let f2_v3_z = zc.compress(&enc_v3_scratch.frame2_bytes).unwrap();
+            let f3_v3_z = zc.compress(&enc_v3_scratch.frame3_bytes).unwrap();
+            let raw_total = f0_v3_raw.len()
+                + enc_v3_scratch.frame1_bytes.len()
+                + enc_v3_scratch.frame2_bytes.len()
+                + enc_v3_scratch.frame3_bytes.len();
             early_blocks.extend_from_slice(&f0_v3_z);
-            early_blocks.extend_from_slice(rest_z);
-            let clen = (f0_v3_z.len() + rest_z.len()) as u32;
+            early_blocks.extend_from_slice(&f1_v3_z);
+            early_blocks.extend_from_slice(&f2_v3_z);
+            early_blocks.extend_from_slice(&f3_v3_z);
+            let clen = (f0_v3_z.len() + f1_v3_z.len() + f2_v3_z.len() + f3_v3_z.len()) as u32;
+            let f0 = &enc_v3_scratch.frame0;
             early_rows.push(ArchiveV2HotBlockIndexRow {
                 block_id: entry.row.block_id,
                 slot: entry.slot,
@@ -2391,8 +2406,8 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         .unwrap();
         assert!(splice_rep.definitive_v3);
         assert!(
-            splice_rep.early_v3_spliced,
-            "Early-V3 L6 first-seen source must hit Path 0 zero-recompression splice!"
+            !splice_rep.early_v3_spliced,
+            "Early-V3 v3 source must re-encode into Definitive V3 BZV3 v5 (never splice stale v3 frames)!"
         );
         assert!(splice_rep.fast_path_one_pass);
         assert!(splice_rep.frame0_emitted);
@@ -2532,6 +2547,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             seed_prev_epoch_top: 65_536,
             emit_frame0: true,
             shard_max_bytes: 300,
+            source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
             ..UpgradeOptions::default()
         })
         .unwrap();
@@ -2581,6 +2597,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             verify_poh_hashes: true,
             poh_ticks_per_slot: Some(TICKS_PER_SLOT),
             poh_hashes_per_tick: Some(HASHES_PER_TICK),
+            v2_source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
             ..VerifyOptions::default()
         })
         .unwrap();
@@ -2601,10 +2618,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             registry_order: RegistryOrderMode::FirstSeen,
             emit_frame0: true,
             shard_max_bytes: 300,
+            source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
             ..UpgradeOptions::default()
         })
         .unwrap();
-        assert!(splice_2s_rep.early_v3_spliced);
+        assert!(!splice_2s_rep.early_v3_spliced);
         assert_eq!(splice_2s_rep.shard_count, 2);
         for fname in [
             "blocks-000.zstd",

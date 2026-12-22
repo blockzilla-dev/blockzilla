@@ -21,6 +21,8 @@ pub fn write_log_messages<R: RpcKeyResolver>(
         w.raw(b"[]");
         return Ok(());
     }
+    logs.validate_tables()
+        .map_err(|e| format!("corrupt CompactLogStream: {e}"))?;
     let mark = w.mark();
     w.raw(b"[");
     let st = &logs.strings;
@@ -34,8 +36,7 @@ pub fn write_log_messages<R: RpcKeyResolver>(
                 Ok(pk) => pk,
                 Err(()) => {
                     w.rollback(mark);
-                    w.raw(b"[]");
-                    return Ok(());
+                    return Err("unresolved pubkey in CompactLogStream".to_string());
                 }
             }
         };
@@ -49,8 +50,7 @@ pub fn write_log_messages<R: RpcKeyResolver>(
                     .is_err()
                 {
                     w.rollback(mark);
-                    w.raw(b"[]");
-                    return Ok(());
+                    return Err("unresolved nested pubkey in CompactLogStream".to_string());
                 }
                 checked_nested_pubkeys = true;
             }

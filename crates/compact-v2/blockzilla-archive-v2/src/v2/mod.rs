@@ -1135,6 +1135,7 @@ mod hot_block_slot_time_tests {
             post_balance: 10_000 + u64::from(marker),
             reward_type: i32::from(marker),
             commission: Some(marker),
+            commission_bps: None,
         }
     }
 
@@ -1650,12 +1651,23 @@ mod hot_block_slot_time_tests {
             .expect("unique reward bytes occur in the block");
         let commission_tag = reward_start + encoded_reward.len() - 2;
         assert_eq!(bytes[commission_tag], 1);
-        bytes[commission_tag] = 2;
+        bytes[commission_tag] = 4;
 
         assert!(deserialize_archive_v2_hot_block_blob_borrowed_current(&bytes).is_err());
         assert!(
             deserialize_archive_v2_hot_block_blob_borrowed_current_without_rewards(&bytes).is_err()
         );
+
+        // SIMD-0291 basis-points reward (tag 2) must round-trip cleanly in both decoders.
+        let mut bps_reward = reward_fixture(77);
+        bps_reward.commission = None;
+        bps_reward.commission_bps = Some(725);
+        let mut bps_block = current_hot_block_fixture();
+        bps_block.header.rewards = Some(ArchiveV2HotRewards {
+            num_partitions: Some(16),
+            decoded: vec![bps_reward],
+        });
+        assert_exact_rewards_field(bps_block);
     }
 
     #[test]
@@ -2221,13 +2233,90 @@ pub struct WincodeArchiveV2NoRegistryTokenBalance {
     pub decimals: u8,
 }
 
-#[derive(Debug, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WincodeArchiveV2NoRegistryReward {
     pub pubkey: [u8; 32],
     pub lamports: i64,
     pub post_balance: u64,
     pub reward_type: i32,
     pub commission: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commission_bps: Option<u16>,
+}
+
+unsafe impl<C: wincode::config::ConfigCore> SchemaWrite<C> for WincodeArchiveV2NoRegistryReward {
+    type Src = Self;
+
+    #[inline]
+    fn size_of(src: &Self::Src) -> WriteResult<usize> {
+        let mut size = 32usize;
+        size += <i64 as SchemaWrite<C>>::size_of(&src.lamports)?;
+        size += <u64 as SchemaWrite<C>>::size_of(&src.post_balance)?;
+        size += <i32 as SchemaWrite<C>>::size_of(&src.reward_type)?;
+        size += match (src.commission, src.commission_bps) {
+            (None, None) => 1,
+            (Some(_), None) => 2,
+            (None, Some(bps)) => 1 + <u16 as SchemaWrite<C>>::size_of(&bps)?,
+            (Some(_), Some(bps)) => 2 + <u16 as SchemaWrite<C>>::size_of(&bps)?,
+        };
+        Ok(size)
+    }
+
+    #[inline]
+    fn write(mut writer: impl wincode::io::Writer, src: &Self::Src) -> WriteResult<()> {
+        writer.write(&src.pubkey)?;
+        <i64 as SchemaWrite<C>>::write(writer.by_ref(), &src.lamports)?;
+        <u64 as SchemaWrite<C>>::write(writer.by_ref(), &src.post_balance)?;
+        <i32 as SchemaWrite<C>>::write(writer.by_ref(), &src.reward_type)?;
+        match (src.commission, src.commission_bps) {
+            (None, None) => writer.write(&[0u8])?,
+            (Some(c), None) => writer.write(&[1u8, c])?,
+            (None, Some(bps)) => {
+                writer.write(&[2u8])?;
+                <u16 as SchemaWrite<C>>::write(writer.by_ref(), &bps)?;
+            }
+            (Some(c), Some(bps)) => {
+                writer.write(&[3u8, c])?;
+                <u16 as SchemaWrite<C>>::write(writer.by_ref(), &bps)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+unsafe impl<'de, C: wincode::config::ConfigCore> SchemaRead<'de, C>
+    for WincodeArchiveV2NoRegistryReward
+{
+    type Dst = Self;
+
+    #[inline]
+    fn read(mut reader: impl Reader<'de>, dst: &mut MaybeUninit<Self::Dst>) -> ReadResult<()> {
+        let pubkey = reader.take_array::<32>()?;
+        let lamports = <i64 as SchemaRead<'de, C>>::get(reader.by_ref())?;
+        let post_balance = <u64 as SchemaRead<'de, C>>::get(reader.by_ref())?;
+        let reward_type = <i32 as SchemaRead<'de, C>>::get(reader.by_ref())?;
+        let tag = reader.take_byte()?;
+        let (commission, commission_bps) = match tag {
+            0 => (None, None),
+            1 => (Some(reader.take_byte()?), None),
+            2 => (None, Some(<u16 as SchemaRead<'de, C>>::get(reader.by_ref())?)),
+            3 => {
+                let c = reader.take_byte()?;
+                let bps = <u16 as SchemaRead<'de, C>>::get(reader.by_ref())?;
+                (Some(c), Some(bps))
+            }
+            other => return Err(wincode::ReadError::InvalidTagEncoding(usize::from(other))),
+        };
+        dst.write(Self {
+            pubkey,
+            lamports,
+            post_balance,
+            reward_type,
+            commission,
+            commission_bps,
+        });
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, SchemaRead, SchemaWrite)]
@@ -2257,6 +2346,14 @@ pub struct BlockzillaGetBlockBundleV1 {
 pub enum BlockzillaGetBlockBlobEncoding {
     Wincode,
     ZstdWincode,
+    /// `O4` Definitive V3 stored-frames payload: 72-byte `BZV3FRM1` context header followed
+    /// directly by the verbatim stored compressed `[F0][F1][F2][F3]` zstd frames (~2.3–2.5×
+    /// smaller on wire and zero Frame 1..3 decode/re-serialization on the Worker).
+    V3StoredFrames,
+    /// Flat V3 resolve info (`BZV3RSV1`): zero-ID packed `[u8; 32]` pubkeys, blockhashes,
+    /// vote hashes, and raw signatures aligned 1:1 with V3 Frame 0. Shared by `getBlock` `.bin`
+    /// and live block streams.
+    V3ResolveInfo,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, SchemaRead, SchemaWrite)]

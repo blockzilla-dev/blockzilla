@@ -1375,6 +1375,7 @@ fn compact_reward(reward: &SourceReward, key_index: &KeyIndex) -> CompactReward 
         post_balance: reward.post_balance,
         reward_type: reward.reward_type,
         commission: reward.commission,
+        commission_bps: reward.commission_bps,
     }
 }
 
@@ -1809,6 +1810,7 @@ mod tests {
             post_balance: 2,
             reward_type: 1,
             commission: None,
+            commission_bps: None,
         });
         let keys = registry_keys_for(&block);
         assert_eq!(keys, vec![compute_budget_program_id()]);
@@ -1838,6 +1840,7 @@ mod tests {
             post_balance: 2,
             reward_type: 1,
             commission: None,
+            commission_bps: None,
         });
         let decoded = deserialize_archive_v2_hot_block_blob(
             &encode_hot_block(
@@ -2011,6 +2014,7 @@ mod tests {
             post_balance: 20,
             reward_type: 0,
             commission: None,
+            commission_bps: None,
         });
         let view = LedgerView {
             start_slot: 10,

@@ -83,3 +83,63 @@ pub trait RpcKeyResolver: PubkeyResolver {
         kind: VoteHashKind,
     ) -> Result<[u8; 32], String>;
 }
+
+/// Zero-allocation O(1) `RpcKeyResolver` backed directly by a decoded `BZV3TX01`
+/// [`blockzilla_archive_v2::BorrowedV3TxResolveInfo`].
+pub struct V3TxResolveResolver<'a> {
+    pub resolve_info: &'a blockzilla_archive_v2::BorrowedV3TxResolveInfo<'a>,
+}
+
+impl<'a> V3TxResolveResolver<'a> {
+    #[inline]
+    pub const fn new(resolve_info: &'a blockzilla_archive_v2::BorrowedV3TxResolveInfo<'a>) -> Self {
+        Self { resolve_info }
+    }
+}
+
+impl PubkeyResolver for V3TxResolveResolver<'_> {
+    #[inline]
+    fn resolve_pubkey(&self, id: u32) -> Option<[u8; 32]> {
+        self.resolve_info.pubkey(id)
+    }
+}
+
+impl RpcKeyResolver for V3TxResolveResolver<'_> {
+    #[inline]
+    fn resolve_compact_pubkey(&mut self, key: CompactPubkey) -> Result<[u8; 32], String> {
+        match key {
+            CompactPubkey::Id(id) => self
+                .resolve_info
+                .pubkey(id)
+                .ok_or_else(|| format!("missing tx-local pubkey id {id} in V3TxResolveInfo")),
+            CompactPubkey::Raw(bytes) => Ok(bytes),
+        }
+    }
+
+    #[inline]
+    fn resolve_recent_blockhash(
+        &mut self,
+        value: &OwnedCompactRecentBlockhash,
+    ) -> Result<[u8; 32], String> {
+        match value {
+            OwnedCompactRecentBlockhash::Id(_) => self
+                .resolve_info
+                .recent_blockhash
+                .ok_or_else(|| "missing recent_blockhash in V3TxResolveInfo".to_string()),
+            OwnedCompactRecentBlockhash::Nonce(bytes) => Ok(*bytes),
+        }
+    }
+
+    #[inline]
+    fn resolve_vote_hash_ref(
+        &self,
+        value: ArchiveV2VoteHashRef,
+        kind: VoteHashKind,
+    ) -> Result<[u8; 32], String> {
+        blockzilla_archive_v2::resolve_v3_tx_vote_hash_ref(
+            self.resolve_info,
+            value,
+            matches!(kind, VoteHashKind::BlockId),
+        )
+    }
+}

@@ -525,6 +525,17 @@ pub fn decode_get_block_blob(
             }
             Ok(input.to_vec())
         }
+        BlockzillaGetBlockBlobEncoding::V3StoredFrames => {
+            Err(HotBlockDecodeError::DeserializeBlock(
+                "V3StoredFrames payload requires V3 stored-frames decoding with block access keys"
+                    .to_string(),
+            ))
+        }
+        BlockzillaGetBlockBlobEncoding::V3ResolveInfo => {
+            Err(HotBlockDecodeError::DeserializeBlock(
+                "V3ResolveInfo is a block-access encoding, not a hot-block encoding".to_string(),
+            ))
+        }
         BlockzillaGetBlockBlobEncoding::ZstdWincode => {
             let first_frame_len =
                 zstd::zstd_safe::find_frame_compressed_size(input).map_err(|code| {

@@ -1,4 +1,4 @@
-export type PayloadEncoding = 'wincode' | 'zstd-wincode';
+export type PayloadEncoding = 'wincode' | 'zstd-wincode' | 'v3-stored-frames' | 'v3-resolve-info';
 export type ZstdBackend = 'node:zlib' | 'wasm:ruzstd' | 'none';
 export type BinaryInput = ArrayBuffer | ArrayBufferView;
 export type WasmSource =
@@ -17,6 +17,42 @@ export interface ParsedBlockBundle {
   hotBlock: Uint8Array;
   blockAccessEncoding: PayloadEncoding;
   blockAccess: Uint8Array | null;
+  resolveInfoEncoding: PayloadEncoding;
+  resolveInfo: Uint8Array | null;
+  wireBytes: number;
+}
+
+export interface ParsedV3TxVoteHash {
+  bankHash: Uint8Array | null;
+  blockIdHash: Uint8Array | null;
+}
+
+export interface ParsedV3TxResolveInfo {
+  pubkeyCount: number;
+  pubkeysRaw: Uint8Array;
+  pubkeys: Uint8Array[];
+  staticAccounts: Uint8Array[];
+  recentBlockhash: Uint8Array | null;
+  voteHashes: ParsedV3TxVoteHash[];
+}
+
+export interface ParsedV3TxBundle {
+  magic: 'BZV3TX01';
+  flags: number;
+  version: 'legacy' | 0 | 1;
+  hasMetadata: boolean;
+  hasError: boolean;
+  signatureCount: number;
+  staticAccountCount: number;
+  slot: number;
+  slotBigInt: bigint;
+  blockTime: number | null;
+  blockTimeBigInt: bigint | null;
+  txIndex: number;
+  signatures: Uint8Array;
+  messageBytes: Uint8Array;
+  metadataBytes: Uint8Array;
+  resolveInfo: ParsedV3TxResolveInfo | null;
   wireBytes: number;
 }
 
@@ -123,6 +159,7 @@ export class BlockzillaHttpError extends Error {
 }
 
 export function parseBlockBundle(input: BinaryInput): ParsedBlockBundle;
+export function parseV3TxBundle(input: BinaryInput): ParsedV3TxBundle;
 
 export class BlockHandle implements Disposable {
   readonly slot: number;
@@ -198,6 +235,9 @@ export class BlockDecoder {
   decodeBlockRpcJsonBytes(bundleInput: BinaryInput, options?: RpcRenderOptions): Uint8Array;
   decodeBlockRpcJson(bundleInput: BinaryInput, options?: RpcRenderOptions): string;
   decodeBlockRpc<T = any>(bundleInput: BinaryInput, options?: RpcRenderOptions): T;
+  decodeV3TxJsonBytes(bundleInput: BinaryInput, options?: TxDecodeOptions): Uint8Array;
+  decodeV3TxJson(bundleInput: BinaryInput, options?: TxDecodeOptions): string;
+  decodeV3Tx<T = any>(bundleInput: BinaryInput, options?: TxDecodeOptions): T;
   filterBlockTxs<T = any>(bundleInput: BinaryInput, options?: FilterTxOptions): T[];
 }
 

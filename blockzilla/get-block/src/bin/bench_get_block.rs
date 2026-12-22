@@ -375,6 +375,7 @@ fn build_fixture() -> Fixture {
                     post_balance: 500_012_450_000,
                     reward_type: 1,
                     commission: None,
+                    commission_bps: None,
                 }],
             }),
         },

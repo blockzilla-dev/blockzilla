@@ -92,6 +92,11 @@ pub const ARCHIVE_V3_SLOT_OFFSETS_FLAG_HAS_REPLAY_BACKFILLED_METADATA: u16 = 1 <
 /// byte offset (`0..=u32::MAX`) and high 10 bits (`>> 32`) are `shard_id: u16` (`0..1024`).
 /// Each shard is strictly `<= 4,294,967,295 B` (`< 4 GiB < 5 GiB` R2 single-part PUT ceiling).
 pub const ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS: u16 = 1 << 7;
+/// Signals `BZV3 v5` Frame 0 (`slot` + reward-only account split) and V5 Frame 1/2/3 (`O1` + `O3`).
+pub const ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V5: u16 = 1 << 8;
+/// Advisory header flag bits (`bits 12..16`) that readers MUST ignore if unrecognized so harmless
+/// metadata bits can be added in the future without breaking existing readers (`I11`).
+pub const ARCHIVE_V3_SLOT_OFFSETS_ADVISORY_FLAGS_MASK: u16 = 0xF000;
 pub const ARCHIVE_V3_SLOT_OFFSETS_KNOWN_FLAGS: u16 = ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3
     | ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD
     | ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES
@@ -99,7 +104,8 @@ pub const ARCHIVE_V3_SLOT_OFFSETS_KNOWN_FLAGS: u16 = ARCHIVE_V3_SLOT_OFFSETS_FLA
     | ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO
     | ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY
     | ARCHIVE_V3_SLOT_OFFSETS_FLAG_HAS_REPLAY_BACKFILLED_METADATA
-    | ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS;
+    | ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS
+    | ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V5;
 
 /// Alpenglow-safe `BZSLOF3!` slot/block ceiling (`(1 << 22) - 1 = 4,194,303`).
 pub const ARCHIVE_V3_SLOT_OFFSETS_MAX_SLOT_COUNT: u64 = (1 << 22) - 1;
@@ -119,13 +125,21 @@ pub const ARCHIVE_V3_SLOT_OFFSETS_REWARDS_EMPTY: u8 = 1;
 pub const ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY: u8 = 2;
 
 pub const ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS: u8 = 1 << 0;
+/// Set when any transaction in the block lacks complete metadata or CPI recording
+/// (missing `HAS_METADATA`, `TX_RAW_FALLBACK`, `METADATA_RAW_FALLBACK`, `inner_instructions.is_none()`,
+/// or known incomplete-metadata epochs such as mainnet epoch 157). Readers running Frame-0
+/// filters MUST NOT skip this row at Frame 0.
+pub const ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_INCOMPLETE_METADATA: u8 = 1 << 1;
 pub const ARCHIVE_V3_SLOT_OFFSETS_KNOWN_ROW_FLAGS: u8 =
-    ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS;
+    ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS
+    | ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_INCOMPLETE_METADATA;
 
 /// Sentinel `block_time_delta` encoding `None` (`-2,147,483,648`).
 pub const ARCHIVE_V3_SLOT_OFFSETS_BLOCK_TIME_NONE: i32 = i32::MIN;
-pub const ARCHIVE_V3_SLOT_OFFSETS_MAX_COMPRESSED_BLOCK_BYTES: u64 = 48 * 1024 * 1024;
-pub const ARCHIVE_V3_SLOT_OFFSETS_MAX_SIGNATURE_BYTES: u64 = 8 * 1024 * 1024;
+/// Supports epoch-650-class 1.3M+ reward blocks and 100M CU blocks safely (`I8`/`I11`).
+pub const ARCHIVE_V3_SLOT_OFFSETS_MAX_COMPRESSED_BLOCK_BYTES: u64 = 96 * 1024 * 1024;
+/// Supports up to `524,288` signatures per block (comfortably above 100M CU theoretical max ~134k, `I11`).
+pub const ARCHIVE_V3_SLOT_OFFSETS_MAX_SIGNATURE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Definitive Alpenglow-ready `BZSLOF3!` header (`128 B` = 2 CPU cachelines).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,7 +151,7 @@ pub struct ArchiveV3SlotOffsetsHeader {
     pub block_count: u32,
     pub registry_pubkey_count: u32,
     pub blocks_bytes: u64,
-    /// `0` for epoch 0; else `prev_last_slot = first_slot - prev_last_slot_delta`.
+    /// `0` for epoch 0; else `prev_last_slot = first_slot - prev_last_slot_delta` (strictly `> 0`).
     pub prev_last_slot_delta: u32,
     /// First `block_id` carrying `Some(block_height)` (`u32::MAX` if all `None`; `0` on modern epochs).
     pub first_block_height_block_id: u32,
@@ -155,6 +169,15 @@ pub struct ArchiveV3SlotOffsetsHeader {
     /// Number of `4 GiB` single-part block shards (`0` = monolithic `blocks.zstd`;
     /// `1..=1024` = sharded `blocks-000.zstd .. blocks-{shard_count-1:03}.zstd`).
     pub shard_count: u16,
+    /// `I4` 16-byte conversion build identifier (all-zero on pre-I4 files), mirrored in `frame0.zstd`
+    /// and `vote_hash_registry.bin` to prevent cross-conversion file mixing.
+    pub build_id: [u8; 16],
+    /// `I4` first 8 bytes of `SHA-256(registry.bin)` (all-zero on pre-I4 files).
+    pub registry_sha256_prefix: [u8; 8],
+    /// `I4` first 8 bytes of `SHA-256(blockhash_registry.bin)` (all-zero on pre-I4 files).
+    pub blockhash_registry_sha256_prefix: [u8; 8],
+    /// `I4` first 8 bytes of `SHA-256(vote_hash_registry.bin)` (all-zero when omitted or pre-I4).
+    pub vote_hash_registry_sha256_prefix: [u8; 8],
 }
 
 impl ArchiveV3SlotOffsetsHeader {
@@ -181,6 +204,23 @@ impl ArchiveV3SlotOffsetsHeader {
     #[inline]
     pub const fn frame0_v4(&self) -> bool {
         (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V4) != 0
+    }
+
+    #[inline]
+    pub const fn frame0_v5(&self) -> bool {
+        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V5) != 0
+    }
+
+    #[inline]
+    pub const fn has_build_id(&self) -> bool {
+        let mut i = 0;
+        while i < 16 {
+            if self.build_id[i] != 0 {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     #[inline]
@@ -288,8 +328,12 @@ impl ArchiveV3SlotOffsetsHeader {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.flags & !ARCHIVE_V3_SLOT_OFFSETS_KNOWN_FLAGS != 0 {
+        let incompatible_flags = self.flags & !ARCHIVE_V3_SLOT_OFFSETS_ADVISORY_FLAGS_MASK;
+        if incompatible_flags & !ARCHIVE_V3_SLOT_OFFSETS_KNOWN_FLAGS != 0 {
             return Err(format!("BZSLOF3! header has unknown flags {:#x}", self.flags));
+        }
+        if self.frame0_v4() && self.frame0_v5() {
+            return Err("BZSLOF3! header cannot set both FRAME0_V4 and FRAME0_V5".into());
         }
         if !self.inline_signatures() {
             return Err("BZSLOF3! requires INLINE_SIGNATURES flag".into());
@@ -320,11 +364,23 @@ impl ArchiveV3SlotOffsetsHeader {
             if self.prev_last_slot_delta != 0 {
                 return Err("epoch 0 BZSLOF3! cannot have prev_last_slot_delta".into());
             }
-        } else if self.prev_last_slot_delta != 0
-            && (u64::from(self.prev_last_slot_delta) > self.first_slot
-                || u64::from(self.prev_last_slot_delta) > ARCHIVE_V3_SLOT_OFFSETS_MAX_SLOT_COUNT)
-        {
-            return Err("BZSLOF3! prev_last_slot_delta outside previous epoch".into());
+        } else {
+            if self.prev_last_slot_delta == 0 {
+                return Err(
+                    "BZSLOF3! epoch > 0 requires non-zero prev_last_slot_delta".into(),
+                );
+            }
+            if u64::from(self.prev_last_slot_delta) > self.first_slot
+                || u64::from(self.prev_last_slot_delta) > ARCHIVE_V3_SLOT_OFFSETS_MAX_SLOT_COUNT
+            {
+                return Err("BZSLOF3! prev_last_slot_delta outside previous epoch".into());
+            }
+        }
+        if self.vote_hash_row_len == 0 && self.vote_hash_registry_sha256_prefix != [0u8; 8] {
+            return Err(
+                "BZSLOF3! omitted vote_hash_registry.bin must have zero vote_hash_registry_sha256_prefix"
+                    .into(),
+            );
         }
         if self.blockhash_tail_count > ARCHIVE_V3_BLOCKHASH_REGISTRY_MAX_TAIL_ROWS {
             return Err("BZSLOF3! blockhash_tail_count exceeds 300".into());
@@ -401,6 +457,11 @@ impl ArchiveV3SlotOffsetsRow {
     #[inline]
     pub const fn has_alpenglow_markers(&self) -> bool {
         (self.row_flags & ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS) != 0
+    }
+
+    #[inline]
+    pub const fn has_incomplete_metadata(&self) -> bool {
+        (self.row_flags & ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_INCOMPLETE_METADATA) != 0
     }
 
     #[inline]
@@ -509,26 +570,6 @@ impl ArchiveV3SlotOffsetsRow {
             signature_count: self.signature_count,
         })
     }
-
-    pub fn to_hot_row(
-        &self,
-        slot: u64,
-        tx_count: u32,
-        first_tx_ordinal: u64,
-        first_signature_ordinal: u64,
-    ) -> Result<ArchiveV2HotBlockIndexRow, String> {
-        Ok(ArchiveV2HotBlockIndexRow {
-            block_id: self.block_id,
-            slot,
-            compressed_offset: self.compressed_offset,
-            compressed_len: self.compressed_len()?,
-            uncompressed_len: 0,
-            tx_count,
-            first_tx_ordinal,
-            first_signature_ordinal,
-            signature_count: self.signature_count,
-        })
-    }
 }
 
 #[inline]
@@ -556,12 +597,16 @@ pub fn encode_slot_offsets_v3_header(
     out[48..52].copy_from_slice(&header.prev_last_slot_delta.to_le_bytes());
     out[52..56].copy_from_slice(&header.first_block_height_block_id.to_le_bytes());
     out[56..64].copy_from_slice(&header.first_block_height.to_le_bytes());
-    // Cacheline 1 [64..128): base_block_time + aux geometry + shard_count + 50 B reserved zero
+    // Cacheline 1 [64..128): base_block_time + aux geometry + shard_count + I4 build_id & digests + 10 B reserved zero
     out[64..72].copy_from_slice(&header.base_block_time.to_le_bytes());
     out[72..74].copy_from_slice(&header.blockhash_tail_count.to_le_bytes());
     out[74] = header.vote_hash_row_len;
     out[75] = header.zstd_level as u8;
     out[76..78].copy_from_slice(&header.shard_count.to_le_bytes());
+    out[78..94].copy_from_slice(&header.build_id);
+    out[94..102].copy_from_slice(&header.registry_sha256_prefix);
+    out[102..110].copy_from_slice(&header.blockhash_registry_sha256_prefix);
+    out[110..118].copy_from_slice(&header.vote_hash_registry_sha256_prefix);
     Ok(out)
 }
 
@@ -576,7 +621,7 @@ pub fn decode_slot_offsets_v3_header(bytes: &[u8]) -> Result<ArchiveV3SlotOffset
     {
         return Err("unsupported BZSLOF3! header".into());
     }
-    if bytes[78..128].iter().any(|&b| b != 0) {
+    if bytes[118..128].iter().any(|&b| b != 0) {
         return Err("BZSLOF3! header has nonzero reserved bytes".into());
     }
     let header = ArchiveV3SlotOffsetsHeader {
@@ -595,6 +640,10 @@ pub fn decode_slot_offsets_v3_header(bytes: &[u8]) -> Result<ArchiveV3SlotOffset
         vote_hash_row_len: bytes[74],
         zstd_level: bytes[75] as i8,
         shard_count: u16_at(bytes, 76),
+        build_id: bytes[78..94].try_into().unwrap(),
+        registry_sha256_prefix: bytes[94..102].try_into().unwrap(),
+        blockhash_registry_sha256_prefix: bytes[102..110].try_into().unwrap(),
+        vote_hash_registry_sha256_prefix: bytes[110..118].try_into().unwrap(),
     };
     header.validate()?;
     Ok(header)
@@ -964,6 +1013,10 @@ mod tests {
             vote_hash_row_len: 32,
             zstd_level: 6,
             shard_count: 0,
+            build_id: [0x11; 16],
+            registry_sha256_prefix: [0x22; 8],
+            blockhash_registry_sha256_prefix: [0x33; 8],
+            vote_hash_registry_sha256_prefix: [0x44; 8],
         };
         let enc_hdr = encode_slot_offsets_v3_header(&hdr).unwrap();
         assert!(is_slot_offsets_v3(&enc_hdr));
@@ -1116,6 +1169,10 @@ mod tests {
             vote_hash_row_len: 0,
             zstd_level: 6,
             shard_count: 2,
+            build_id: [0x55; 16],
+            registry_sha256_prefix: [0x66; 8],
+            blockhash_registry_sha256_prefix: [0x77; 8],
+            vote_hash_registry_sha256_prefix: [0u8; 8],
         };
         let enc_hdr = encode_slot_offsets_v3_header(&hdr).unwrap();
         assert_eq!(decode_slot_offsets_v3_header(&enc_hdr).unwrap(), hdr);

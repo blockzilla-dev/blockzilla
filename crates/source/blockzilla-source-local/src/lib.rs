@@ -265,6 +265,10 @@ impl UnixFileIdentity {
 struct PinnedFile {
     file: Arc<File>,
     identity: UnixFileIdentity,
+    /// Optional read-only memory map populated when `mmap_reads` is enabled.
+    /// Advised with `MADV_RANDOM` (or `MADV_SEQUENTIAL` for `frame0.zstd`) so
+    /// kernel readahead does not inflate page-cache RSS on low-RAM hosts.
+    mmap: Option<Arc<memmap2::Mmap>>,
 }
 
 /// Successful local range reads performed through a pinned source.
@@ -354,6 +358,7 @@ pub struct PinnedLocalRangeSource {
     files: PinnedFiles,
     counters: Arc<PinnedLocalRangeSourceCounters>,
     read_concurrency: usize,
+    mmap_reads: bool,
 }
 
 impl PinnedLocalRangeSource {
@@ -371,6 +376,7 @@ impl PinnedLocalRangeSource {
             files: PinnedFiles::Open(Arc::new(RwLock::new(FastObjectMap::default()))),
             counters: Arc::new(PinnedLocalRangeSourceCounters::default()),
             read_concurrency: 1,
+            mmap_reads: false,
         }
     }
 
@@ -447,7 +453,47 @@ impl PinnedLocalRangeSource {
             })),
             counters: Arc::new(PinnedLocalRangeSourceCounters::default()),
             read_concurrency: 1,
+            mmap_reads: false,
         })
+    }
+
+    /// Enable opt-in read-only `mmap` backing for sealed immutable archive files.
+    ///
+    /// Call before opening/reading objects. Mapped files serve range reads via direct
+    /// user-space copies (eliminating `pread64` syscall overhead on small surgical reads
+    /// and hot random access). On Unix, random-access files (`blocks-*.zstd`, `registry.*`,
+    /// `signatures.bin`) are advised with `MADV_RANDOM` so kernel readahead does not bloat
+    /// page-cache RSS on memory-constrained hosts (e.g. a 7.5 GiB NAS), while sequential
+    /// `frame0.zstd` is advised with `MADV_SEQUENTIAL`. Empty files or files that fail to
+    /// map fall back transparently to `pread`.
+    ///
+    /// Callers must only enable this on immutable generations whose files will never be
+    /// truncated or mutated in place while mapped.
+    #[must_use]
+    pub fn with_mmap_reads(mut self, enabled: bool) -> Self {
+        self.mmap_reads = enabled;
+        self
+    }
+
+    /// Whether opt-in read-only `mmap` backing is enabled for newly opened files.
+    pub fn mmap_reads(&self) -> bool {
+        self.mmap_reads
+    }
+
+    /// Best-effort eviction of resident page-cache pages for all currently mapped files
+    /// (`MADV_DONTNEED` on Unix). Useful after finishing an epoch scan on a low-RAM host.
+    pub fn evict_mmap_page_cache(&self) {
+        #[cfg(unix)]
+        if let Ok(files) = self.present_files() {
+            for (_, pinned) in files {
+                if let Some(mmap) = &pinned.mmap {
+                    // SAFETY: `mmap` is a read-only `MAP_SHARED` mapping over an immutable
+                    // file; `MADV_DONTNEED` only unmaps PTEs / drops process RSS and any
+                    // subsequent read re-faults the identical immutable bytes from the file.
+                    let _ = unsafe { mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+                }
+            }
+        }
     }
 
     /// Set the hint that [`RangeSource::recommended_read_concurrency`]
@@ -658,9 +704,16 @@ impl PinnedLocalRangeSource {
                 path.display()
             )));
         }
+        let identity = UnixFileIdentity::from_metadata(&metadata);
+        let mmap = if self.mmap_reads && identity.size > 0 {
+            try_map_immutable_file(&file, object, identity.size)
+        } else {
+            None
+        };
         Ok(Some(PinnedFile {
             file: Arc::new(file),
-            identity: UnixFileIdentity::from_metadata(&metadata),
+            identity,
+            mmap,
         }))
     }
 
@@ -737,6 +790,13 @@ impl RangeSource for PinnedLocalRangeSource {
             });
         }
         bytes.clear();
+        if let Some(mmap) = &pinned.mmap {
+            let start = offset as usize;
+            let end = start + length;
+            bytes.extend_from_slice(&mmap[start..end]);
+            self.counters.record_read(length);
+            return Ok(());
+        }
         if bytes.capacity() < length {
             bytes.reserve(length);
         }
@@ -807,6 +867,14 @@ impl RangeSource for PinnedLocalRangeSource {
                 length,
                 size,
             });
+        }
+
+        if let Some(mmap) = &pinned.mmap {
+            let start = offset as usize;
+            let end = start + length;
+            bytes.copy_from_slice(&mmap[start..end]);
+            self.counters.record_read(length);
+            return Ok(());
         }
 
         // `read_at` is pread(2). It uses its own offset and does not change
@@ -1587,4 +1655,94 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn pinned_source_mmap_reads_match_pread_and_enforce_bounds_concurrently() {
+        let directory = tempdir().unwrap();
+        let payload: Vec<u8> = (0..131_072usize)
+            .map(|i| (i.wrapping_mul(31) ^ (i >> 5)) as u8)
+            .collect();
+        fs::write(directory.path().join("blocks-000.zstd"), &payload).unwrap();
+        fs::write(directory.path().join("frame0.zstd"), &payload[..4096]).unwrap();
+        fs::write(directory.path().join("empty.bin"), b"").unwrap();
+
+        let allow = ["blocks-000.zstd", "frame0.zstd", "empty.bin"];
+        let pread_src = PinnedLocalRangeSource::new_anchored(directory.path(), &allow).unwrap();
+        let mmap_src = PinnedLocalRangeSource::new_anchored(directory.path(), &allow)
+            .unwrap()
+            .with_mmap_reads(true);
+        assert!(!pread_src.mmap_reads());
+        assert!(mmap_src.mmap_reads());
+
+        // Empty file falls back cleanly and reads 0 bytes.
+        assert_eq!(mmap_src.size("empty.bin").unwrap(), Some(0));
+        assert!(mmap_src.read_range("empty.bin", 0, 0).unwrap().is_empty());
+        assert!(mmap_src.read_range("empty.bin", 0, 1).is_err());
+
+        // Sequential/random range parity + out-of-bounds enforcement.
+        assert_eq!(
+            mmap_src.read_range("frame0.zstd", 17, 513).unwrap(),
+            pread_src.read_range("frame0.zstd", 17, 513).unwrap()
+        );
+        assert!(mmap_src.read_range("blocks-000.zstd", payload.len() as u64 - 4, 5).is_err());
+
+        // Concurrent 8-thread parity across `read_range_into` and `read_range_into_slice`.
+        let expected = Arc::new(payload);
+        let handles: Vec<_> = (0..8usize)
+            .map(|tid| {
+                let mmap_src = mmap_src.clone();
+                let expected = Arc::clone(&expected);
+                thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut slice = [0u8; 64];
+                    for step in 0..256usize {
+                        let off = ((tid * 1543 + step * 389) % (expected.len() - 256)) as u64;
+                        let len = 1 + ((tid + step * 7) % 192);
+                        mmap_src
+                            .read_range_into("blocks-000.zstd", off, len, &mut buf)
+                            .unwrap();
+                        assert_eq!(buf.as_slice(), &expected[off as usize..off as usize + len]);
+                        mmap_src
+                            .read_range_into_slice("blocks-000.zstd", off, &mut slice)
+                            .unwrap();
+                        assert_eq!(&slice[..], &expected[off as usize..off as usize + 64]);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(mmap_src.stats().read_calls, 1 + 8 * 256 * 2 + 1);
+        mmap_src.verify_unchanged().unwrap();
+        mmap_src.evict_mmap_page_cache();
+    }
+}
+
+/// Best-effort read-only `mmap` for an immutable archive object, applying access-pattern
+/// `madvise` hints so random lookups do not blow up page-cache RSS on constrained hosts.
+fn try_map_immutable_file(file: &File, object: &str, size: u64) -> Option<Arc<memmap2::Mmap>> {
+    let len = usize::try_from(size).ok()?;
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: Opt-in caller guarantees the pinned generation file is immutable while mapped.
+    let mmap = unsafe { memmap2::MmapOptions::new().len(len).map(file) }.ok()?;
+    if mmap.len() != len {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        if object == "frame0.zstd" {
+            let _ = mmap.advise(memmap2::Advice::Sequential);
+        } else {
+            let _ = mmap.advise(memmap2::Advice::Random);
+        }
+        #[cfg(target_os = "linux")]
+        if matches!(object, "registry.bin" | "registry.mphf") {
+            let _ = mmap.advise(memmap2::Advice::HugePage);
+        }
+    }
+    let _ = object;
+    Some(Arc::new(mmap))
 }

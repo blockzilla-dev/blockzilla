@@ -25,11 +25,12 @@ pub use ix_reconstruct::{
     write_owned_instruction_data_base58, write_scratch_instruction_data_base58,
 };
 pub use logs::{write_log_messages, write_program_log_with_resolver};
-pub use resolver::{RpcKeyResolver, VoteHashKind};
+pub use resolver::{RpcKeyResolver, V3TxResolveResolver, VoteHashKind};
 pub use rpc_json::{
     GetBlockOptions, SIGNATURE_BYTES, TransactionDetails, TransactionEncoding, TxRenderError,
     TxRenderOptions, check_supported_version, collect_owned_metadata_pubkey_ids,
-    encode_single_tx_bundle_v1, is_reserved_readonly_account_bytes, message_kind,
+    encode_single_tx_bundle_v1, encode_v3_tx_bundle_unresolved, is_reserved_readonly_account_bytes,
+    message_kind,
     message_kind_version_number, peek_current_message_kind, rpc_block_time, ui_amount_number,
     write_account_key_object, write_account_key_objects, write_block_header_fields,
     write_compact_pubkey_array, write_compact_reward, write_compact_rewards,

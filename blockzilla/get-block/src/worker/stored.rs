@@ -10,7 +10,6 @@ use crate::slot_index::{
     self, AnySlotIndexHeader, SlotIndexHeader, SlotIndexHeaderV2, SlotIndexHeaderV3, SlotIndexRow,
     SlotIndexRowV2, SlotIndexRowV3,
 };
-use crate::v3_resolution::V3_BLOCKS_SHORT_NAME;
 use blockzilla_archive_v2::{
     ARCHIVE_V2_BLOCK_INDEX_FILE, ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE,
     ARCHIVE_V2_HOT_INDEX_HEADER_LEN, ARCHIVE_V2_HOT_INDEX_MAGIC, ARCHIVE_V2_HOT_INDEX_ROW_LEN,
@@ -544,11 +543,11 @@ const S3_MAX_REGISTRY_COALESCE_GAP_BYTES: usize = 512 * 1024;
 const S3_MAX_REGISTRY_RANGE_BYTES: usize = 4 * 1024 * 1024;
 const S3_MAX_REGISTRY_COALESCE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 const S3_REGISTRY_CONCURRENCY: usize = 8;
-const MAX_REFERENCES: usize = 1_048_576;
+const MAX_REFERENCES: usize = 2_097_152;
 const MAX_RAW_REFERENCES: usize = 4 * 1024 * 1024;
-const MAX_COMPRESSED_BLOCK_BYTES: usize = 48 * 1024 * 1024;
-const MAX_UNCOMPRESSED_BLOCK_BYTES: usize = 64 * 1024 * 1024;
-const MAX_SIGNATURE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_COMPRESSED_BLOCK_BYTES: usize = 96 * 1024 * 1024;
+const MAX_UNCOMPRESSED_BLOCK_BYTES: usize = 96 * 1024 * 1024;
+const MAX_SIGNATURE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 struct IndexHeader {
@@ -1610,16 +1609,58 @@ async fn fetch_block_with_direct_v3(
                     expected_uncomp,
                     true,
                 )?;
-                let blob = super::with_v3_scratch(|scratch| {
-                    blockzilla_archive_v2::decode_v3_frames_to_hot_block_prefix_with_scratch(
+                let mut v5_pre_access: Option<FetchedAccess> = None;
+                let blob = if f0.is_v5() {
+                    let pre = build_access_from_v3_frame0_with_pubkeys(
+                        source,
+                        epoch,
+                        &location,
                         &f0,
-                        &f1_raw,
-                        f2_raw.as_deref(),
-                        f3_raw.as_deref(),
-                        scratch,
-                        max_ti,
+                        AccessFetchMode::FullNoRewards,
+                        &f0.block_pubkey_ids,
+                        Vec::new(),
+                        Vec::new(),
                     )
-                })?;
+                    .await?;
+                    let full_ref = pre
+                        .as_ref()
+                        .and_then(FetchedAccess::full)
+                        .ok_or_else(|| "V5 surgical decode requires full tx pubkey access".to_string())?;
+                    let lookup = |pk: CompactPubkey| -> std::result::Result<[u8; 32], String> {
+                        match pk {
+                            CompactPubkey::Raw(k) => Ok(k),
+                            CompactPubkey::Id(id) => {
+                                super::full_access_lookup_pubkey_for_frame0(full_ref, &f0, id)
+                                    .ok_or_else(|| format!("missing V5 pubkey id {id}"))
+                            }
+                        }
+                    };
+                    let b = super::with_v3_scratch(|scratch| {
+                        blockzilla_archive_v2::decode_v3_frames_to_hot_block_prefix_with_keys_and_scratch(
+                            &f0,
+                            &f1_raw,
+                            f2_raw.as_deref(),
+                            f3_raw.as_deref(),
+                            Some(blockzilla_archive_v2::V3KeySource::Resolver(&lookup)),
+                            scratch,
+                            max_ti,
+                        )
+                    })?;
+                    v5_pre_access = pre;
+                    b
+                } else {
+                    super::with_v3_scratch(|scratch| {
+                        blockzilla_archive_v2::decode_v3_frames_to_hot_block_prefix_with_scratch(
+                            &f0,
+                            &f1_raw,
+                            f2_raw.as_deref(),
+                            f3_raw.as_deref(),
+                            scratch,
+                            max_ti,
+                        )
+                    })?
+                };
+                let _ = &v5_pre_access;
                 let block = HotBlockData::from(blob);
                 if block.tx_rows.len() == row.tx_count as usize {
                     validate_hot_block(&block, &row, true)?;
@@ -1696,7 +1737,8 @@ async fn fetch_block_with_direct_v3(
                 ));
             }
 
-            // Fallback V3 -> HotBlockData path (e.g. /block-lite): still overlaps R2 reads with decode!
+            // Fallback V3 -> HotBlockData path (e.g. /block-lite): overlaps R2 reads with zstd
+            // decompression, then stitches HotBlockData with v5 key-source support!
             let f0_ref = &f0;
             let comp_ref = &compressed;
             let f0_raw_len = first_raw.len();
@@ -1709,7 +1751,7 @@ async fn fetch_block_with_direct_v3(
                 Vec::new(),
                 Vec::new(),
             );
-            let decode_fut = async move {
+            let decompress_fut = async move {
                 let d_started = now_ms();
                 let (uncomp, f1_raw, f2_raw, f3_raw) = super::decode_v3_frames_123_raw(
                     comp_ref,
@@ -1721,28 +1763,43 @@ async fn fetch_block_with_direct_v3(
                     expected_uncomp,
                     true,
                 )?;
-                let blob = super::with_v3_scratch(|scratch| {
-                    blockzilla_archive_v2::decode_v3_frames_to_hot_block_with_scratch(
-                        f0_ref,
+                Ok::<_, String>((d_started, uncomp, f1_raw, f2_raw, f3_raw))
+            };
+            let (mut access, (d_started, decoded_len, f1_raw, f2_raw, f3_raw)) =
+                future::try_join(access_fut, decompress_fut).await?;
+            let blob = {
+                let full_opt = access.as_ref().and_then(FetchedAccess::full);
+                let lookup = |pk: CompactPubkey| -> std::result::Result<[u8; 32], String> {
+                    match pk {
+                        CompactPubkey::Raw(k) => Ok(k),
+                        CompactPubkey::Id(id) => full_opt
+                            .and_then(|fa| super::full_access_lookup_pubkey_for_frame0(fa, &f0, id))
+                            .ok_or_else(|| format!("missing V5 pubkey id {id}")),
+                    }
+                };
+                let ks = f0
+                    .is_v5()
+                    .then_some(blockzilla_archive_v2::V3KeySource::Resolver(&lookup));
+                super::with_v3_scratch(|scratch| {
+                    blockzilla_archive_v2::decode_v3_frames_to_hot_block_with_keys_and_scratch(
+                        &f0,
                         &f1_raw,
                         f2_raw.as_deref(),
                         f3_raw.as_deref(),
+                        ks,
                         scratch,
                     )
-                })?;
-                let block = HotBlockData::from(blob);
-                validate_hot_block(&block, &row, true)?;
-                source.record_elapsed(
-                    "stored_block_decode",
-                    d_started,
-                    uncomp as u64,
-                    "zstd_v3_4frame",
-                    None,
-                );
-                Ok::<_, String>((uncomp, block))
+                })?
             };
-            let (mut access, (decoded_len, block)) =
-                future::try_join(access_fut, decode_fut).await?;
+            let block = HotBlockData::from(blob);
+            validate_hot_block(&block, &row, true)?;
+            source.record_elapsed(
+                "stored_block_decode",
+                d_started,
+                decoded_len as u64,
+                "zstd_v3_4frame",
+                None,
+            );
             drop(compressed);
             if let Some(FetchedAccess::Full(ref mut full)) = access {
                 full.signature_counts = block.tx_rows.iter().map(|tx| tx.signature_count).collect();
@@ -2240,9 +2297,9 @@ pub(super) async fn fetch_v3_frame0_info(
                         out["result"]["filterCoverage"] = json!("exact_mphf_absent");
                     }
                     foundation_first::PubkeyIdLookup::Unavailable => {
-                        out["result"]["containsPubkey"] = json!(false);
+                        out["result"]["containsPubkey"] = Value::Null;
                         out["result"]["containsPubkeyRaw"] = json!(false);
-                        out["result"]["filterCoverage"] = json!("top_65536_miss");
+                        out["result"]["filterCoverage"] = json!("unavailable_beyond_top_65536");
                     }
                 }
             }
@@ -2313,9 +2370,9 @@ pub(super) async fn fetch_v3_frame0_info(
                         out["result"]["programFilterCoverage"] = json!("exact_mphf_absent");
                     }
                     foundation_first::PubkeyIdLookup::Unavailable => {
-                        out["result"]["containsProgram"] = json!(false);
+                        out["result"]["containsProgram"] = Value::Null;
                         out["result"]["containsProgramRaw"] = json!(false);
-                        out["result"]["programFilterCoverage"] = json!("top_65536_miss");
+                        out["result"]["programFilterCoverage"] = json!("unavailable_beyond_top_65536");
                     }
                 }
             }
@@ -2381,6 +2438,8 @@ pub(super) async fn fetch_bundle(
     let frames_only_len = location.frames_only_len()?;
     let f0_ctx = location.frame0_context()?;
     let mut hot_block_encoding = BlockzillaGetBlockBlobEncoding::ZstdWincode;
+    let mut resolve_encoding = BlockzillaGetBlockBlobEncoding::Wincode;
+    let mut resolve_bytes_override: Option<Vec<u8>> = None;
     let (mut hot_block, access) = if access_mode == BlockBinAccessMode::Include {
         let schemas_fut = async {
             if location.canonical_v3 {
@@ -2450,10 +2509,15 @@ pub(super) async fn fetch_bundle(
                     Vec::new(),
                 );
                 if location.inline_signatures {
-                    // Frame 0 v4 requires external `SlotIndexRowV3` context not carried in `.bin`;
-                    // emit a self-contained Wincode `ArchiveV2HotBlockBlob` for full client parity.
-                    let decode_fut = async move {
-                        let (_, f1_raw, f2_raw, f3_raw) = super::decode_v3_frames_123_raw(
+                    // `O4` + `I8`: Emit `V3StoredFrames` (72-byte `BZV3FRM1` header + verbatim
+                    // stored compressed `[F0..F3]`) decoding ONLY Frame 0 (~3 KB) on the Worker!
+                    // 2.3–2.5× smaller on wire and well under Cloudflare's 128 MB RAM ceiling
+                    // even on 1.3M-reward epoch-boundary blocks (epochs 500–700).
+                    let sigs_fut = async move {
+                        if f0_ref.has_signature_counts() {
+                            return Ok::<_, String>(f0_ref.signature_counts.clone());
+                        }
+                        let (_, f1_raw, _, _) = super::decode_v3_frames_raw(
                             comp_ref,
                             f0_ref,
                             f0_raw_len,
@@ -2461,39 +2525,34 @@ pub(super) async fn fetch_bundle(
                             MAX_UNCOMPRESSED_BLOCK_BYTES,
                             MAX_UNCOMPRESSED_BLOCK_BYTES,
                             None,
-                            true,
+                            super::V3FrameSelection::Frame1Only,
                         )?;
-                        let blob = super::with_v3_scratch(|scratch| {
-                            blockzilla_archive_v2::decode_v3_frames_to_hot_block_with_scratch(
-                                f0_ref,
-                                &f1_raw,
-                                f2_raw.as_deref(),
-                                f3_raw.as_deref(),
-                                scratch,
-                            )
-                        })?;
-                        let sig_counts = if f0_ref.has_signature_counts() {
-                            f0_ref.signature_counts.clone()
-                        } else {
-                            blob.tx_rows.iter().map(|tx| tx.signature_count).collect()
-                        };
-                        let wincode_bytes =
-                            wincode::config::serialize(&blob, wincode_leb128_config())
-                                .map_err(|e| format!("serialize v4 bundle hot block: {e}"))?;
-                        Ok::<_, String>((wincode_bytes, sig_counts))
+                        blockzilla_archive_v2::extract_v3_frame1_sig_counts(f0_ref, &f1_raw)
                     };
-                    let (Some(FetchedAccess::Full(mut full_access)), (wincode_bytes, sig_counts)) =
-                        future::try_join(access_fut, decode_fut).await?
+                    let (Some(FetchedAccess::Full(mut full_access)), sig_counts) =
+                        future::try_join(access_fut, sigs_fut).await?
                     else {
                         return Err("stored binary response requires full access data".to_string());
                     };
                     full_access.signature_counts = sig_counts;
+                    let ctx = f0_ctx.ok_or_else(|| {
+                        "inline-signatures V3 bundle missing Frame 0 context".to_string()
+                    })?;
+                    let f0_zlen_u32 = u32::try_from(first_consumed)
+                        .map_err(|_| "Frame 0 compressed length exceeds u32".to_string())?;
+                    let hdr = blockzilla_archive_v2::encode_v3_stored_frames_header(&ctx, f0_zlen_u32);
+                    let mut stored_frames = Vec::with_capacity(
+                        blockzilla_archive_v2::V3_STORED_FRAMES_HEADER_LEN + compressed.len(),
+                    );
+                    stored_frames.extend_from_slice(&hdr);
+                    stored_frames.extend_from_slice(&compressed);
                     Ok::<_, String>((
-                        BlockzillaGetBlockBlobEncoding::Wincode,
-                        wincode_bytes,
+                        BlockzillaGetBlockBlobEncoding::V3StoredFrames,
+                        stored_frames,
                         full_access,
                         inline_sigs,
                         row,
+                        Some(f0),
                     ))
                 } else {
                     let sigs_fut = async move {
@@ -2534,6 +2593,7 @@ pub(super) async fn fetch_bundle(
                         full_access,
                         inline_sigs,
                         row,
+                        Some(f0),
                     ))
                 }
             } else {
@@ -2570,15 +2630,24 @@ pub(super) async fn fetch_bundle(
                         drop(block);
                         (BlockzillaGetBlockBlobEncoding::ZstdWincode, compressed)
                     };
-                Ok((enc, hot_block, access, inline_sigs, row))
+                Ok((enc, hot_block, access, inline_sigs, row, None))
             }
         };
-        let (prefetched_signatures, (enc, hot_block, mut full_access, inline_sigs, validated_row)) =
-            future::try_join(sig_fut, core_fut).await?;
+        let (
+            prefetched_signatures,
+            (enc, hot_block, mut full_access, inline_sigs, validated_row, v3_f0),
+        ) = future::try_join(sig_fut, core_fut).await?;
         hot_block_encoding = enc;
         full_access.signatures = bytes::Bytes::from(inline_sigs.unwrap_or(prefetched_signatures));
         validate_access_blob(&full_access, &validated_row)?;
-        (hot_block, Some(full_access))
+        if let Some(f0) = v3_f0 {
+            let flat_resolve = build_v3_resolve_info_bytes(&f0, &full_access, true)?;
+            resolve_encoding = BlockzillaGetBlockBlobEncoding::V3ResolveInfo;
+            resolve_bytes_override = Some(flat_resolve);
+            (hot_block, None)
+        } else {
+            (hot_block, Some(full_access))
+        }
     } else if location.inline_signatures {
         let mut row = row;
         let (compressed, _) =
@@ -2593,36 +2662,142 @@ pub(super) async fn fetch_bundle(
             .map_err(|error| format!("decode V3 Frame 0 slot {slot}: {error}"))?;
         row.tx_count = f0.tx_count;
         validate_v3_frame0_vs_row(&f0, &row, first_consumed, compressed.len())?;
-        let (_, f1_raw, f2_raw, f3_raw) = super::decode_v3_frames_123_raw(
-            &compressed,
-            &f0,
-            first_raw.len(),
-            first_consumed,
-            MAX_UNCOMPRESSED_BLOCK_BYTES,
-            MAX_UNCOMPRESSED_BLOCK_BYTES,
-            None,
-            true,
-        )?;
-        let blob = super::with_v3_scratch(|scratch| {
-            blockzilla_archive_v2::decode_v3_frames_to_hot_block_with_scratch(
-                &f0,
-                &f1_raw,
-                f2_raw.as_deref(),
-                f3_raw.as_deref(),
-                scratch,
-            )
-        })?;
-        hot_block_encoding = BlockzillaGetBlockBlobEncoding::Wincode;
-        let wincode_bytes = wincode::config::serialize(&blob, wincode_leb128_config())
-            .map_err(|e| format!("serialize v4 bundle hot block: {e}"))?;
-        (wincode_bytes, None)
+        let ctx = f0_ctx
+            .ok_or_else(|| "inline-signatures V3 bundle missing Frame 0 context".to_string())?;
+        let f0_zlen_u32 = u32::try_from(first_consumed)
+            .map_err(|_| "Frame 0 compressed length exceeds u32".to_string())?;
+        let hdr = blockzilla_archive_v2::encode_v3_stored_frames_header(&ctx, f0_zlen_u32);
+        let mut stored_frames = Vec::with_capacity(
+            blockzilla_archive_v2::V3_STORED_FRAMES_HEADER_LEN + compressed.len(),
+        );
+        stored_frames.extend_from_slice(&hdr);
+        stored_frames.extend_from_slice(&compressed);
+        hot_block_encoding = BlockzillaGetBlockBlobEncoding::V3StoredFrames;
+        (stored_frames, None)
     } else {
         (read_compressed(source, epoch, blocks_file, &row).await?, None)
     };
     let _ = &mut hot_block;
-    encode_bundle_single_pass(slot, hot_block_encoding, &hot_block, access.as_ref())
+    if let Some(ref resolve_bytes) = resolve_bytes_override {
+        encode_bundle_with_resolve_info(
+            slot,
+            hot_block_encoding,
+            &hot_block,
+            resolve_encoding,
+            Some(resolve_bytes.as_slice()),
+        )
         .map(Some)
-        .map_err(|error| format!("encode stored block bundle for slot {slot}: {error}"))
+        .map_err(|error| format!("encode stored V3 resolve bundle for slot {slot}: {error}"))
+    } else {
+        encode_bundle_single_pass(slot, hot_block_encoding, &hot_block, access.as_ref())
+            .map(Some)
+            .map_err(|error| format!("encode stored block bundle for slot {slot}: {error}"))
+    }
+}
+
+pub(super) fn build_v3_resolve_info_bytes(
+    f0: &ArchiveV3Frame0Header,
+    access: &FullAccessData,
+    include_reward_pubkeys: bool,
+) -> std::result::Result<Vec<u8>, String> {
+    let expected_ids = if include_reward_pubkeys {
+        f0.all_pubkey_ids_sorted()
+    } else {
+        std::borrow::Cow::Borrowed(f0.block_pubkey_ids.as_slice())
+    };
+    let pubkeys_flat: std::borrow::Cow<'_, [[u8; 32]]> =
+        if !access.v3_packed_pubkeys.is_empty() && access.v3_packed_pubkeys.len() == expected_ids.len()
+        {
+            std::borrow::Cow::Borrowed(access.v3_packed_pubkeys.as_slice())
+        } else {
+            if access.pubkeys.len() != expected_ids.len() {
+                return Err(format!(
+                    "V3 resolve info pubkey count {} differs from Frame 0 expected {}",
+                    access.pubkeys.len(),
+                    expected_ids.len()
+                ));
+            }
+            let mut flat = Vec::with_capacity(expected_ids.len());
+            for (&expected_id, entry) in expected_ids.iter().zip(access.pubkeys.iter()) {
+                if entry.id != expected_id {
+                    return Err(format!(
+                        "V3 resolve info pubkey id {} differs from Frame 0 expected {expected_id}",
+                        entry.id
+                    ));
+                }
+                flat.push(entry.pubkey);
+            }
+            std::borrow::Cow::Owned(flat)
+        };
+    let flat_bhs = blockzilla_archive_v2::flatten_blockhashes_for_frame0(f0, &access.blockhashes)?;
+    let flat_vhs = blockzilla_archive_v2::flatten_vote_hashes_for_frame0(f0, &access.vote_hashes)?;
+    let mut flags = if include_reward_pubkeys {
+        blockzilla_archive_v2::V3_BLOCK_RESOLVE_FLAG_HAS_REWARD_PUBKEYS
+    } else {
+        0
+    };
+    let sig_counts_opt = if f0.has_signature_counts() {
+        None
+    } else {
+        flags |= blockzilla_archive_v2::V3_BLOCK_RESOLVE_FLAG_HAS_SIGNATURE_COUNTS;
+        Some(access.signature_counts.as_slice())
+    };
+    blockzilla_archive_v2::encode_v3_block_resolve_info_from_slices(
+        flags,
+        access.blockhash,
+        access.previous_blockhash,
+        &pubkeys_flat,
+        &flat_bhs,
+        &flat_vhs,
+        access.signatures.as_ref(),
+        sig_counts_opt,
+    )
+}
+
+pub(super) fn encode_bundle_with_resolve_info(
+    slot: u64,
+    hot_block_encoding: BlockzillaGetBlockBlobEncoding,
+    hot_block: &[u8],
+    resolve_encoding: BlockzillaGetBlockBlobEncoding,
+    resolve_bytes: Option<&[u8]>,
+) -> std::result::Result<Vec<u8>, String> {
+    let hot_tag = match hot_block_encoding {
+        BlockzillaGetBlockBlobEncoding::Wincode => 0u8,
+        BlockzillaGetBlockBlobEncoding::ZstdWincode => 1u8,
+        BlockzillaGetBlockBlobEncoding::V3StoredFrames => 2u8,
+        BlockzillaGetBlockBlobEncoding::V3ResolveInfo => {
+            return Err("V3ResolveInfo is not a valid hot_block encoding".to_string());
+        }
+    };
+    let resolve_tag = match resolve_encoding {
+        BlockzillaGetBlockBlobEncoding::Wincode => 0u8,
+        BlockzillaGetBlockBlobEncoding::ZstdWincode => 1u8,
+        BlockzillaGetBlockBlobEncoding::V3StoredFrames => {
+            return Err("V3StoredFrames is not a valid resolve_info encoding".to_string());
+        }
+        BlockzillaGetBlockBlobEncoding::V3ResolveInfo => 3u8,
+    };
+    let mut out = Vec::with_capacity(
+        32 + hot_block.len() + resolve_bytes.map_or(0, |b| b.len() + 10),
+    );
+    push_leb_u64(
+        &mut out,
+        u64::from(WINCODE_BLOCKZILLA_GET_BLOCK_BUNDLE_VERSION),
+    );
+    push_leb_u64(&mut out, slot);
+    out.push(hot_tag);
+    push_leb_u64(&mut out, hot_block.len() as u64);
+    out.extend_from_slice(hot_block);
+    out.push(resolve_tag);
+    match resolve_bytes {
+        Some(bytes) => {
+            out.push(1u8);
+            push_leb_u64(&mut out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
+        }
+        None => out.push(0u8),
+    }
+    Ok(out)
 }
 
 pub(super) fn encode_bundle_single_pass(
@@ -2634,6 +2809,10 @@ pub(super) fn encode_bundle_single_pass(
     let hot_tag = match hot_block_encoding {
         BlockzillaGetBlockBlobEncoding::Wincode => 0u8,
         BlockzillaGetBlockBlobEncoding::ZstdWincode => 1u8,
+        BlockzillaGetBlockBlobEncoding::V3StoredFrames => 2u8,
+        BlockzillaGetBlockBlobEncoding::V3ResolveInfo => {
+            return Err("V3ResolveInfo is not a valid hot_block encoding".to_string());
+        }
     };
     let access_tuple = access.map(|a| {
         (
@@ -3223,13 +3402,30 @@ async fn find_index_row(
         source.storage_metrics.memory_hit();
         cached
     } else {
-        let (header_bytes, size) = future::try_join(
-            source.get_cached_range(&path, 0, ARCHIVE_V2_HOT_INDEX_HEADER_LEN),
+        let (header_bytes_opt, size) = future::try_join(
+            async {
+                match source
+                    .get_cached_range(&path, 0, ARCHIVE_V2_HOT_INDEX_HEADER_LEN)
+                    .await
+                {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(err)
+                        if err.contains("404")
+                            || err.contains("not found")
+                            || err.contains("missing") =>
+                    {
+                        Ok(None)
+                    }
+                    Err(err) => Err(err),
+                }
+            },
             source.object_size(&path),
         )
         .await?;
-        let Some(size) = size else {
-            return Err(format!("archive epoch {epoch} is unavailable"));
+        let (Some(header_bytes), Some(size)) = (header_bytes_opt, size) else {
+            return Err(format!(
+                "epoch_not_available: epoch {epoch} is not available in this archive"
+            ));
         };
         let parsed = parse_index_header(&header_bytes, size)?;
         put_cached_index_header(source, &path, parsed);
@@ -4290,10 +4486,13 @@ async fn build_access_from_v3_frame0(
     signatures: Vec<u8>,
     signature_counts: Vec<u8>,
 ) -> std::result::Result<Option<FetchedAccess>, String> {
-    let pubkey_ids: &[u32] = if mode.is_full() {
-        &f0.block_pubkey_ids
+    let pubkey_ids: std::borrow::Cow<'_, [u32]> = if !mode.is_full() {
+        std::borrow::Cow::Borrowed(&[])
+    } else if mode.include_rewards() {
+        f0.all_pubkey_ids_sorted()
     } else {
-        &[]
+        // `I8`: On BZV3 v5 with `rewards=false`, skip `reward_only_pubkey_ids` completely!
+        std::borrow::Cow::Borrowed(&f0.block_pubkey_ids)
     };
     build_access_from_v3_frame0_with_pubkeys(
         source,
@@ -4301,7 +4500,7 @@ async fn build_access_from_v3_frame0(
         location,
         f0,
         mode,
-        pubkey_ids,
+        &pubkey_ids,
         signatures,
         signature_counts,
     )
@@ -4608,7 +4807,11 @@ async fn build_access(
         {
             // O(1) cold-Worker resolver fast path: Frame 0 already holds the exact sorted
             // union of pubkeys, blockhashes, and vote refs across Frames 0..=3!
-            pubkey_ids.extend_from_slice(&f0.block_pubkey_ids);
+            if mode.include_rewards() {
+                pubkey_ids.extend_from_slice(&f0.all_pubkey_ids_sorted());
+            } else {
+                pubkey_ids.extend_from_slice(&f0.block_pubkey_ids);
+            }
             blockhash_ids.extend_from_slice(&f0.block_blockhash_ids);
             vote_ids.extend(f0.block_vote_refs.iter().map(|v| v.block_id));
         } else {
@@ -6793,6 +6996,8 @@ mod tests {
             (BlockzillaGetBlockBlobEncoding::ZstdWincode, true),
             (BlockzillaGetBlockBlobEncoding::Wincode, true),
             (BlockzillaGetBlockBlobEncoding::ZstdWincode, false),
+            (BlockzillaGetBlockBlobEncoding::V3StoredFrames, true),
+            (BlockzillaGetBlockBlobEncoding::V3StoredFrames, false),
         ] {
             let expected = wincode::config::serialize(
                 &BlockzillaGetBlockBundleV1 {

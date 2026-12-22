@@ -2596,6 +2596,7 @@ fn assert_metadata_shapes(
         post_balance: _,
         reward_type: _,
         commission: _,
+        commission_bps: _,
     } = reward;
     let CompactReturnData {
         program_id: _,
@@ -2664,6 +2665,7 @@ mod tests {
                 post_balance: 99,
                 reward_type: 1,
                 commission: Some(2),
+                commission_bps: None,
             }],
             loaded_writable_addresses: vec![CompactPubkey::Id(6)],
             loaded_readonly_addresses: vec![CompactPubkey::Raw([7; 32])],

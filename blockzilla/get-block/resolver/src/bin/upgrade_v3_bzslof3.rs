@@ -22,8 +22,8 @@ use blockzilla_archive_v2::{
     ArchiveV3Frame0Header, ArchiveV3VoteHashRegistryHeader, FRAME0_SIDECAR_DATA,
     FRAME0_SIDECAR_V3_HEADER_LEN, Frame0V3Header, decode_frame0_v3_header,
     decode_merged_blockhash_registry_header_v3, decode_v3_frame0, decode_v3_frame0_v4_sig_counts,
-    decode_v3_frame0_with_context, decode_v3_frames_to_hot_block,
-    decode_vote_hash_registry_header_v2, decode_vote_hash_row_v2, encode_frame0_v3_header,
+    decode_v3_frame0_with_context, decode_v3_frame1_has_block_markers,
+    decode_v3_frames_to_hot_block, decode_vote_hash_registry_header_v2, decode_vote_hash_row_v2, encode_frame0_v3_header,
     encode_vote_hash_registry_header_v2, encode_vote_hash_row_v2, extract_v3_frame1_sig_counts,
     frame0_v3_data_offset, frame0_v3_expected_file_len, is_merged_blockhash_registry_v3,
     is_v3_frame0, is_vote_hash_registry_v2,
@@ -35,7 +35,8 @@ use blockzilla_get_block::{
         SLOT_INDEX_FLAG_FRAME0_V4, SLOT_INDEX_FLAG_INLINE_SIGNATURES,
         SLOT_INDEX_FLAG_SHARDED_BLOCKS, SLOT_INDEX_HEADER_LEN, SLOT_INDEX_V2_FILE,
         SLOT_INDEX_V2_ROW_LEN, SLOT_INDEX_V3_MAX_SHARDS, SLOT_INDEX_V3_REWARDS_EMPTY,
-        SLOT_INDEX_V3_REWARDS_NONE, SLOT_INDEX_V3_REWARDS_NONEMPTY, SLOT_INDEX_V3_ROW_LEN,
+        SLOT_INDEX_V3_REWARDS_NONE, SLOT_INDEX_V3_REWARDS_NONEMPTY,
+        SLOT_INDEX_V3_ROW_FLAG_ALPENGLOW_MARKERS, SLOT_INDEX_V3_ROW_LEN,
         SLOT_INDEX_V3_SHARD_MAX_BYTES, SlotIndexHeaderV3, SlotIndexRowV2, SlotIndexRowV3,
         encode_header_v3, encode_row_v3, parse_header_v2, parse_header_v3, parse_row_v2,
         parse_row_v3, validate_row_v2, validate_row_v3,
@@ -75,7 +76,7 @@ struct Args {
     votes_in: PathBuf,
     #[arg(long)]
     out_dir: PathBuf,
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = 6)]
     zstd_level: i8,
     #[arg(long)]
     threads: Option<usize>,
@@ -99,6 +100,7 @@ struct WorkerBlockResult {
     block_height: Option<u64>,
     slot_stored_lens: [u32; 3],
     rewards_kind: u8,
+    row_flags: u8,
     f0_v4_zstd: Vec<u8>,
     f123_zstd: Vec<u8>,
     old_f0_len: u32,
@@ -206,6 +208,7 @@ fn inspect_and_upgrade_vote_hashes(
         epoch,
         block_count,
         row_len,
+        build_id: [0u8; 16],
     };
     let expected_bytes = hdr
         .expected_file_bytes()
@@ -460,17 +463,24 @@ fn main() -> Result<()> {
                             old_f0_zlen + f123_len == clen,
                             "slot {slot} frame lengths {old_f0_zlen}+{f123_len} != {clen}"
                         );
+                        let f1_end = old_f0_zlen + (f0.slot_stored_lens[0] as usize);
+                        let f1_raw = decompressor
+                            .decompress(
+                                &comp_buf[old_f0_zlen..f1_end],
+                                MAX_UNCOMPRESSED_BLOCK_BYTES,
+                            )
+                            .with_context(|| format!("decompress Frame 1 slot {slot}"))?;
                         if !f0.has_signature_counts() {
-                            let f1_end = old_f0_zlen + (f0.slot_stored_lens[0] as usize);
-                            let f1_raw = decompressor
-                                .decompress(
-                                    &comp_buf[old_f0_zlen..f1_end],
-                                    MAX_UNCOMPRESSED_BLOCK_BYTES,
-                                )
-                                .with_context(|| format!("decompress Frame 1 slot {slot}"))?;
                             f0.signature_counts = extract_v3_frame1_sig_counts(&f0, &f1_raw)
                                 .map_err(|e| anyhow!("extract sig counts slot {slot}: {e}"))?;
                         }
+                        let has_alpenglow = decode_v3_frame1_has_block_markers(&f1_raw, f0.tx_count)
+                            .map_err(|e| anyhow!("check Alpenglow markers slot {slot}: {e}"))?;
+                        let row_flags = if has_alpenglow {
+                            SLOT_INDEX_V3_ROW_FLAG_ALPENGLOW_MARKERS
+                        } else {
+                            0
+                        };
                         ensure!(
                             f0.block_pubkey_raws.is_empty() && f0.block_program_raws.is_empty(),
                             "slot {slot} has raw pubkey/program arrays (forbidden in Definitive V3)"
@@ -501,6 +511,7 @@ fn main() -> Result<()> {
                             block_height: f0.block_height,
                             slot_stored_lens: f0.slot_stored_lens,
                             rewards_kind,
+                            row_flags,
                             f0_v4_zstd,
                             f123_zstd,
                             old_f0_len: old_f0_zlen as u32,
@@ -624,7 +635,7 @@ fn main() -> Result<()> {
                     f3_len: item.slot_stored_lens[2],
                     signature_count: item.v2_row.hot.signature_count,
                     rewards_kind: item.rewards_kind,
-                    row_flags: 0,
+                    row_flags: item.row_flags,
                 });
                 cur_shard_offset += span;
                 blocks_out_offset += span;
@@ -702,6 +713,10 @@ fn main() -> Result<()> {
         vote_hash_row_len,
         zstd_level: args.zstd_level,
         shard_count,
+        build_id: [0u8; 16],
+        registry_sha256_prefix: [0u8; 8],
+        blockhash_registry_sha256_prefix: [0u8; 8],
+        vote_hash_registry_sha256_prefix: [0u8; 8],
     };
     header_v3.validate().map_err(|e| anyhow!(e))?;
 
@@ -739,6 +754,7 @@ fn main() -> Result<()> {
         epoch: args.epoch,
         row_count: block_count,
         data_bytes: f0_data_offset,
+        build_id: [0u8; 16],
     };
     {
         let mut out = BufWriter::with_capacity(4 * 1024 * 1024, File::create(&f0_out_path)?);

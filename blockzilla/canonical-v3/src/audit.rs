@@ -71,6 +71,14 @@ pub struct MissingMetadataCounts {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServingLimitBlock {
+    pub slot: u64,
+    pub compressed_total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpochAuditReport {
     pub epoch: u64,
     pub dir: String,
@@ -107,6 +115,8 @@ pub struct EpochAuditReport {
     pub dir_mode_octal: Option<String>,
     pub non_0444_files: Vec<String>,
     pub missing_metadata_counts: Option<MissingMetadataCounts>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks_above_serving_limits: Vec<ServingLimitBlock>,
     pub drifts: Vec<String>,
 }
 
@@ -686,6 +696,7 @@ pub fn audit_epoch_dir(dir: &Path, options: AuditOptions) -> Result<EpochAuditRe
         dir_mode_octal,
         non_0444_files,
         missing_metadata_counts,
+        blocks_above_serving_limits: Vec::new(),
         drifts,
     })
 }
@@ -723,7 +734,7 @@ fn audit_definitive_v3_epoch_dir(
             if !hdr.canonical_v3()
                 || !hdr.compact_hot_payload()
                 || !hdr.inline_signatures()
-                || !hdr.frame0_v4()
+                || !(hdr.frame0_v4() || hdr.frame0_v5())
             {
                 drifts.push("slot-offsets-missing-definitive-flags".to_owned());
             }
@@ -889,7 +900,12 @@ fn audit_definitive_v3_epoch_dir(
                         Ok(vh)
                             if vh.row_len == u16::from(expected_rl)
                                 && block_count.is_none_or(|b| u64::from(vh.block_count) == b)
-                                && vh.expected_file_bytes() == Some(raw.len() as u64) =>
+                                && vh.expected_file_bytes() == Some(raw.len() as u64)
+                                && so_hdr_opt.as_ref().is_none_or(|so| {
+                                    !so.has_build_id()
+                                        || vh.build_id == [0u8; 16]
+                                        || vh.build_id == so.build_id
+                                }) =>
                         {
                             format!("bzvhr002-{}b", vh.row_len)
                         }
@@ -922,7 +938,12 @@ fn audit_definitive_v3_epoch_dir(
                     if u64::from(h.epoch) == epoch
                         && block_count.is_none_or(|b| u64::from(h.row_count) == b)
                         && frame0_v3_expected_file_len(h.row_count, h.data_bytes).ok()
-                            == Some(f0_len) =>
+                            == Some(f0_len)
+                        && so_hdr_opt.as_ref().is_none_or(|so| {
+                            !so.has_build_id()
+                                || h.build_id == [0u8; 16]
+                                || h.build_id == so.build_id
+                        }) =>
                 {
                     "bzf003".to_owned()
                 }
@@ -1065,13 +1086,41 @@ fn audit_definitive_v3_epoch_dir(
             dir.join(ARCHIVE_V3_BLOCKS_FILE).exists()
         }
     });
+    // `I8`: Flag any block exceeding resolver/Worker serving limits (48 MiB compressed payload + sigs,
+    // or >1,048,576 accounts when `scan_missing_metadata` decodes Frame 0).
+    const SERVING_COMPRESSED_BYTES_WARN: u64 = 48 << 20;
+    let mut blocks_above_serving_limits = Vec::new();
+    if let Some(ref so_entries) = so_entries_opt {
+        for entry in so_entries {
+            let fl = entry.row.frames_len().unwrap_or(0) as u64;
+            let total_comp = fl.saturating_add(u64::from(entry.row.signature_count) * 64);
+            if total_comp > SERVING_COMPRESSED_BYTES_WARN {
+                blocks_above_serving_limits.push(ServingLimitBlock {
+                    slot: entry.slot,
+                    compressed_total_bytes: total_comp,
+                    account_count: None,
+                });
+            }
+        }
+    }
+
     let missing_metadata_counts = if scan_missing_metadata
         && let (Some(so_hdr), Some(so_entries)) = (&so_hdr_opt, &so_entries_opt)
         && all_block_files_present
     {
-        Some(scan_missing_metadata_counts_definitive_v3(
-            dir, so_hdr, so_entries,
-        )?)
+        let (counts, large_acct_blocks) =
+            scan_missing_metadata_counts_definitive_v3(dir, so_hdr, so_entries)?;
+        for hit in large_acct_blocks {
+            if let Some(existing) = blocks_above_serving_limits
+                .iter_mut()
+                .find(|b| b.slot == hit.slot)
+            {
+                existing.account_count = hit.account_count;
+            } else {
+                blocks_above_serving_limits.push(hit);
+            }
+        }
+        Some(counts)
     } else {
         None
     };
@@ -1114,6 +1163,7 @@ fn audit_definitive_v3_epoch_dir(
         dir_mode_octal,
         non_0444_files,
         missing_metadata_counts,
+        blocks_above_serving_limits,
         drifts,
     })
 }
@@ -1122,8 +1172,9 @@ fn scan_missing_metadata_counts_definitive_v3(
     dir: &Path,
     header: &ArchiveV3SlotOffsetsHeader,
     entries: &[ArchiveV3SlotOffsetsEntry],
-) -> Result<MissingMetadataCounts> {
+) -> Result<(MissingMetadataCounts, Vec<ServingLimitBlock>)> {
     use std::io::{Seek, SeekFrom};
+    const SERVING_ACCOUNT_LIMIT_WARN: usize = 1_048_576;
     let mut open_shard_id: Option<u16> = None;
     let mut blocks_file: Option<File> = None;
     let mut counts = MissingMetadataCounts {
@@ -1134,6 +1185,7 @@ fn scan_missing_metadata_counts_definitive_v3(
         missing_logs_txs: 0,
         missing_token_balances_txs: 0,
     };
+    let mut large_acct_blocks = Vec::new();
     let mut decomp = zstd::bulk::Decompressor::new()?;
     let mut v3_scratch = V3DecodeScratch::default();
     let mut comp = Vec::new();
@@ -1146,36 +1198,53 @@ fn scan_missing_metadata_counts_definitive_v3(
             open_shard_id = shard_id;
         }
         let bf = blocks_file.as_mut().expect("opened block shard");
-        let f0_f1_len = entry.row.f0_len as usize + entry.row.f1_len as usize;
-        comp.resize(f0_f1_len, 0);
+        // `I11`: Frame 2 holds real `tx.flags` (`HAS_METADATA` / `HAS_INNER_IX` / `HAS_LOGS` /
+        // `HAS_TOKEN_BALANCES`); read `f0 + f1 + f2` and pass `include_state = true, include_trace = false`
+        // (needs no Frame 3 decode and no `V3KeySource`!).
+        let f0_len = entry.row.f0_len as usize;
+        let f1_len = entry.row.f1_len as usize;
+        let f2_len = entry.row.f2_len as usize;
+        let f012_len = f0_len + f1_len + f2_len;
+        comp.resize(f012_len, 0);
         bf.seek(SeekFrom::Start(entry.row.byte_offset(header)))?;
         bf.read_exact(&mut comp)?;
-        let f0_c = zstd::zstd_safe::get_frame_content_size(&comp[..entry.row.f0_len as usize])
+        let f0_c = zstd::zstd_safe::get_frame_content_size(&comp[..f0_len])
             .ok()
             .flatten()
             .unwrap_or(1 << 20) as usize;
-        let f1_c = zstd::zstd_safe::get_frame_content_size(&comp[entry.row.f0_len as usize..])
+        let f1_c = zstd::zstd_safe::get_frame_content_size(&comp[f0_len..f0_len + f1_len])
+            .ok()
+            .flatten()
+            .unwrap_or(4 << 20) as usize;
+        let f2_c = zstd::zstd_safe::get_frame_content_size(&comp[f0_len + f1_len..])
             .ok()
             .flatten()
             .unwrap_or(4 << 20) as usize;
         raw.clear();
-        raw.reserve(f0_c + f1_c + 1024);
+        raw.reserve(f0_c + f1_c + f2_c + 1024);
         decomp.decompress_to_buffer(&comp, &mut raw)?;
         let ctx = entry
             .row
             .to_frame0_context(header, entry.slot, entry.parent_slot)
             .map_err(anyhow::Error::msg)?;
-        let rows = decode_v3_concat_uncompressed_with_context_and_scratch(
+        let (f0, blob) = decode_v3_concat_uncompressed_with_context_and_scratch(
             &raw,
             Some(ctx),
-            false,
+            true,
             false,
             &mut v3_scratch,
         )
-        .map_err(anyhow::Error::msg)?
-        .1
-        .tx_rows;
-        for tx in rows {
+        .map_err(anyhow::Error::msg)?;
+        let acct_count = f0.block_pubkey_ids.len() + f0.reward_only_pubkey_ids.len();
+        if acct_count > SERVING_ACCOUNT_LIMIT_WARN {
+            let fl = entry.row.frames_len().unwrap_or(0) as u64;
+            large_acct_blocks.push(ServingLimitBlock {
+                slot: entry.slot,
+                compressed_total_bytes: fl.saturating_add(u64::from(entry.row.signature_count) * 64),
+                account_count: Some(acct_count),
+            });
+        }
+        for tx in blob.tx_rows {
             counts.total_transactions += 1;
             if tx.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0 {
                 counts.missing_metadata_txs += 1;
@@ -1192,7 +1261,7 @@ fn scan_missing_metadata_counts_definitive_v3(
             }
         }
     }
-    Ok(counts)
+    Ok((counts, large_acct_blocks))
 }
 
 fn scan_missing_metadata_counts(dir: &Path, is_v3: bool) -> Result<MissingMetadataCounts> {
@@ -1215,7 +1284,7 @@ fn scan_missing_metadata_counts(dir: &Path, is_v3: bool) -> Result<MissingMetada
         blocks_file.read_exact(&mut comp)?;
         let raw = zstd::bulk::decompress(&comp, row.uncompressed_len as usize + 1024)?;
         let rows = if is_v3 && is_v3_frame0(&raw) {
-            decode_v3_concat_uncompressed_with_scratch(&raw, false, false, &mut v3_scratch)
+            decode_v3_concat_uncompressed_with_scratch(&raw, true, false, &mut v3_scratch)
                 .map_err(anyhow::Error::msg)?
                 .1
                 .tx_rows

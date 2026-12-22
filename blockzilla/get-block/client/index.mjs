@@ -65,11 +65,13 @@ function readLeb128U64(bytes, offset) {
 /**
  * @param {number} tag
  * @param {string} field
- * @returns {'wincode' | 'zstd-wincode'}
+ * @returns {'wincode' | 'zstd-wincode' | 'v3-stored-frames' | 'v3-resolve-info'}
  */
 function decodePayloadEncoding(tag, field) {
   if (tag === 0) return 'wincode';
   if (tag === 1) return 'zstd-wincode';
+  if (tag === 2) return 'v3-stored-frames';
+  if (tag === 3) return 'v3-resolve-info';
   throw new Error(`Unsupported ${field} encoding tag: ${tag}`);
 }
 
@@ -152,6 +154,148 @@ export function parseBlockBundle(input) {
     hotBlock,
     blockAccessEncoding,
     blockAccess,
+    resolveInfoEncoding: blockAccessEncoding,
+    resolveInfo: blockAccess,
+    wireBytes: bytes.byteLength,
+  };
+}
+
+/**
+ * Zero-copy parse of a V3 unresolved single-transaction bundle (`BZV3TX01`,
+ * `GET /v1/block/:slot/:txIndex.bin` and live transaction streams).
+ *
+ * Exposes `staticAccounts` (`resolveInfo.pubkeys.slice(0, staticAccountCount)`) and the full
+ * flat `resolveInfo.pubkeys` array without needing WASM or decoding `messageBytes`/`metadataBytes`.
+ *
+ * @param {ArrayBuffer | ArrayBufferView} input
+ */
+export function parseV3TxBundle(input) {
+  const bytes = toUint8Array(input);
+  if (bytes.length < 40) {
+    throw new RangeError(`BZV3TX01 bundle too short (${bytes.length} < 40)`);
+  }
+  const magic =
+    String.fromCharCode(
+      bytes[0],
+      bytes[1],
+      bytes[2],
+      bytes[3],
+      bytes[4],
+      bytes[5],
+      bytes[6],
+      bytes[7],
+    );
+  if (magic !== 'BZV3TX01') {
+    throw new Error(`Invalid BZV3TX01 magic: ${JSON.stringify(magic)}`);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const flags = bytes[8];
+  const signatureCount = bytes[9];
+  const staticAccountCount = view.getUint16(10, true);
+  const slotBigInt = view.getBigUint64(12, true);
+  const slot = slotBigInt <= MAX_SAFE_BIGINT ? Number(slotBigInt) : Number.NaN;
+  const hasBlockTime = (flags & (1 << 5)) !== 0;
+  const blockTimeBigInt = hasBlockTime ? view.getBigInt64(20, true) : null;
+  const blockTime =
+    blockTimeBigInt === null
+      ? null
+      : blockTimeBigInt >= -MAX_SAFE_BIGINT && blockTimeBigInt <= MAX_SAFE_BIGINT
+        ? Number(blockTimeBigInt)
+        : Number.NaN;
+  const txIndex = view.getUint32(28, true);
+  const messageLen = view.getUint32(32, true);
+  const metadataLen = view.getUint32(36, true);
+
+  let pos = 40;
+  const sigLen = signatureCount * 64;
+  if (pos + sigLen + messageLen + metadataLen > bytes.length) {
+    throw new RangeError('BZV3TX01 truncated body');
+  }
+  const signatures = bytes.subarray(pos, pos + sigLen);
+  pos += sigLen;
+  const messageBytes = bytes.subarray(pos, pos + messageLen);
+  pos += messageLen;
+  const metadataBytes = bytes.subarray(pos, pos + metadataLen);
+  pos += metadataLen;
+
+  const hasResolveInfo = (flags & (1 << 4)) !== 0;
+  const hasRecentBlockhash = (flags & (1 << 6)) !== 0;
+  let resolveInfo = null;
+  if (hasResolveInfo) {
+    if (pos + 6 > bytes.length) {
+      throw new RangeError('BZV3TX01 truncated resolveInfo header');
+    }
+    const pubkeyCount = view.getUint32(pos, true);
+    const voteHashCount = view.getUint16(pos + 4, true);
+    pos += 6;
+    const pkBytes = pubkeyCount * 32;
+    if (pos + pkBytes > bytes.length) {
+      throw new RangeError('BZV3TX01 truncated pubkeys');
+    }
+    const pubkeysRaw = bytes.subarray(pos, pos + pkBytes);
+    pos += pkBytes;
+    const pubkeys = new Array(pubkeyCount);
+    for (let i = 0; i < pubkeyCount; i++) {
+      pubkeys[i] = pubkeysRaw.subarray(i * 32, (i + 1) * 32);
+    }
+    let recentBlockhash = null;
+    if (hasRecentBlockhash) {
+      if (pos + 32 > bytes.length) {
+        throw new RangeError('BZV3TX01 truncated recentBlockhash');
+      }
+      recentBlockhash = bytes.subarray(pos, pos + 32);
+      pos += 32;
+    }
+    const voteHashes = new Array(voteHashCount);
+    for (let i = 0; i < voteHashCount; i++) {
+      if (pos >= bytes.length) {
+        throw new RangeError('BZV3TX01 truncated voteHash mask');
+      }
+      const mask = bytes[pos++];
+      let bankHash = null;
+      let blockIdHash = null;
+      if ((mask & 1) !== 0) {
+        if (pos + 32 > bytes.length) throw new RangeError('BZV3TX01 truncated vote bankHash');
+        bankHash = bytes.subarray(pos, pos + 32);
+        pos += 32;
+      }
+      if ((mask & 2) !== 0) {
+        if (pos + 32 > bytes.length) throw new RangeError('BZV3TX01 truncated vote blockIdHash');
+        blockIdHash = bytes.subarray(pos, pos + 32);
+        pos += 32;
+      }
+      voteHashes[i] = { bankHash, blockIdHash };
+    }
+    resolveInfo = {
+      pubkeyCount,
+      pubkeysRaw,
+      pubkeys,
+      staticAccounts: pubkeys.slice(0, staticAccountCount),
+      recentBlockhash,
+      voteHashes,
+    };
+  }
+  if (pos !== bytes.length) {
+    throw new Error(`Unexpected trailing bytes (${bytes.length - pos}) in BZV3TX01`);
+  }
+
+  return {
+    magic: 'BZV3TX01',
+    flags,
+    version: (flags & 2) !== 0 ? 1 : (flags & 1) !== 0 ? 0 : 'legacy',
+    hasMetadata: (flags & 4) !== 0,
+    hasError: (flags & 8) !== 0,
+    signatureCount,
+    staticAccountCount,
+    slot,
+    slotBigInt,
+    blockTime,
+    blockTimeBigInt,
+    txIndex,
+    signatures,
+    messageBytes,
+    metadataBytes,
+    resolveInfo,
     wireBytes: bytes.byteLength,
   };
 }
@@ -548,7 +692,11 @@ export class BlockDecoder {
    */
   inspectV3Frame0(bundleInput) {
     const bundle = parseBlockBundle(bundleInput);
-    const isZstd = bundle.hotBlockEncoding === 'zstd-wincode' ? 1 : 0;
+    const isZstd =
+      bundle.hotBlockEncoding === 'zstd-wincode' ||
+      bundle.hotBlockEncoding === 'v3-stored-frames'
+        ? 1
+        : 0;
     const alloc = this._writeBytes(bundle.hotBlock);
     try {
       const bytes = this._takePackedBytes(
@@ -580,7 +728,11 @@ export class BlockDecoder {
     }
 
     let accessBytes = bundle.blockAccess;
-    let flags = bundle.hotBlockEncoding === 'zstd-wincode' ? 1 : 0;
+    let flags =
+      bundle.hotBlockEncoding === 'zstd-wincode' ||
+      bundle.hotBlockEncoding === 'v3-stored-frames'
+        ? 1
+        : 0;
     if (bundle.blockAccessEncoding === 'zstd-wincode') {
       if (this._nodeZstd) {
         accessBytes = this._nodeZstd(accessBytes);
@@ -640,7 +792,12 @@ export class BlockDecoder {
     let usedBackend = 'none';
     let hotUncompressedBytes = bundle.hotBlockEncoding === 'wincode' ? hotBytes.byteLength : null;
 
-    if (bundle.hotBlockEncoding === 'zstd-wincode') {
+    if (bundle.hotBlockEncoding === 'v3-stored-frames') {
+      // `O4` Definitive V3 `BZV3FRM1` envelope: WASM selectively decompresses only requested
+      // frames (`F0` + `F1`, optionally `F2`/`F3`) and verifies zstd checksums when present.
+      wasmFlags |= 1;
+      usedBackend = 'wasm:ruzstd';
+    } else if (bundle.hotBlockEncoding === 'zstd-wincode') {
       if (this._nodeZstd) {
         if (modeFlag !== 0) {
           // Selective V3 decompression in Node: inspect Frame 0 (~0.04 ms) and decompress ONLY needed frames!
@@ -780,6 +937,48 @@ export class BlockDecoder {
     } finally {
       handle.close();
     }
+  }
+
+  /**
+   * Decode a V3 unresolved single-transaction bundle (`BZV3TX01` + `V3TxResolveInfo`) into
+   * canonical Solana `getTransaction` JSON bytes.
+   * @param {ArrayBuffer | ArrayBufferView} bundleInput
+   * @param {{ encoding?: 'json' | 'base64', rewards?: boolean }} [options]
+   * @returns {Uint8Array}
+   */
+  decodeV3TxJsonBytes(bundleInput, options = {}) {
+    const bytes = toUint8Array(bundleInput);
+    const flags =
+      (options.encoding === 'base64' ? 1 : 0) | (options.rewards === true ? 2 : 0);
+    const alloc = this._writeBytes(bytes);
+    try {
+      return this._takePackedBytes(
+        this._exports.bz_decode_v3_tx_json(alloc.ptr, alloc.len, flags),
+        'bz_decode_v3_tx_json',
+      );
+    } finally {
+      if (alloc.len > 0) this._exports.bz_free(alloc.ptr, alloc.len);
+    }
+  }
+
+  /**
+   * Decode a V3 unresolved single-transaction bundle (`BZV3TX01`) into a JSON string.
+   * @param {ArrayBuffer | ArrayBufferView} bundleInput
+   * @param {{ encoding?: 'json' | 'base64', rewards?: boolean }} [options]
+   * @returns {string}
+   */
+  decodeV3TxJson(bundleInput, options = {}) {
+    return textDecoder.decode(this.decodeV3TxJsonBytes(bundleInput, options));
+  }
+
+  /**
+   * Decode a V3 unresolved single-transaction bundle (`BZV3TX01`) into a parsed JS object.
+   * @param {ArrayBuffer | ArrayBufferView} bundleInput
+   * @param {{ encoding?: 'json' | 'base64', rewards?: boolean }} [options]
+   * @returns {any}
+   */
+  decodeV3Tx(bundleInput, options = {}) {
+    return JSON.parse(this.decodeV3TxJson(bundleInput, options));
   }
 
   /**

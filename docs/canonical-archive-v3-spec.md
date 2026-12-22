@@ -1,7 +1,8 @@
 # Canonical Compact V3 Archive Specification & Upgrade Runbook
 
 > **Status:** Executable format & migration specification (`blockzilla/docs/canonical-archive-v3-spec.md`).
-> **Safety Boundary:** Do **NOT** mutate `/volume1/blockzilla/archive` on `Blockzilla-00` or Foundation R2 (`foundation:solana-archive-data/compact-v2/blockzilla-20261004/`) until the live `bztx02-full` index build completes.
+> **Authoritative Binary Layout:** Definitive V3 (`BZSLOF3!`, `blocks-NNN.zstd` 4 GiB shards with inline signatures, **`BZV3 v5`** Frames 0–3, `BZF003`, `BZVHR002`, `registry.mphf` v3, and `generation.json` `schema_version = 3`) is specified byte-for-byte in [`docs/definitive-v3-file-format.md`](./definitive-v3-file-format.md). Where historical Early-V3 sections below mention `archive-v2-blocks.zstd`, `signatures.bin`, `archive-v2-blocks.index`, or `archive-v2-generation.json`, those apply **only** to the transitional Early-V3 (`v3`) layout; all new bulk conversions emit Definitive V3 (`BZV3 v5`) into a **separate directory** (never overwriting V2 epoch folders in-place until every consumer, including `tx-resolver`/`getTransaction`, reads Definitive V3 — `I8`).
+> **Safety Boundary:** Do **NOT** overwrite live V2 epochs in `/volume1/blockzilla/archive` on `Blockzilla-00` or Foundation R2 (`foundation:solana-archive-data/compact-v2/blockzilla-20261004/`) in place; publish Definitive V3 into a separate V3 prefix/directory and keep V2 until all downstream readers migrate.
 
 ---
 
@@ -27,31 +28,27 @@ Across `epochs 0..=1099` on `/volume1/blockzilla/archive` (`57.01 TB` `archive-v
 
 Canonical Compact V3 keeps the established directory filenames so deployment routing remains clean, while upgrading binary headers/versions so no V2 reader can accidentally misinterpret V3 data and no V3 reader will accept un-migrated V2 data.
 
-### 2.1 Required & Allowed Directory Entries
+### 2.1 Definitive V3 Directory Entries (`BZSLOF3!` + `BZV3 v5` — Authoritative)
 
-Every Canonical Compact V3 epoch directory contains **zero `.marker` files**, **zero lock/temp/backup files**, and **exact POSIX modes** (`0444` on all regular files, `0555` on the epoch directory).
+Every Definitive V3 epoch directory contains **zero `.marker` files**, **zero lock/temp/backup files**, and **exact POSIX modes** (`0444` on all regular files, `0555` on the epoch directory when sealed). See [`docs/definitive-v3-file-format.md`](./definitive-v3-file-format.md) §2 & §4 for exact byte offsets and `I4` cross-file `build_id` bindings.
 
 | File | Required | Format / Header |
 | --- | --- | --- |
-| `archive-v2-blocks.zstd` | Always | Dictionary-free zstd **level 3** (or archival `6` / fast-decode `-1`), **4 concatenated frames per block** (`Frame 0` directory/filter/mints + `Frame 1` Ledger + `Frame 2` State + `Frame 3` Trace); strict minimal `Leb128` (§2.3.1). |
-| `archive-v2-blocks.index` | Always | 36-byte `BZV2HIX1` header with **`version = 2`**, `reserved = 0`, `level = 3` (or `6` / `-1`), `flags = 1 << 2` (`COMPACT_HOT_PAYLOAD`), followed by `row_count × 52 B` rows. |
-| `archive-v2-meta.wincode` | Always | Strict minimal `Leb128` framed `ArchiveV2HotMetaRecord`: Frame 0 `Header { version: 3, flags }`, Frame 1 (`epoch == 0` only) `Genesis` (tag `1`), final frame `Footer`. |
-| `registry.bin` | Always | `N × 32 B` pubkeys in chronological `first-seen` order (canonical default; `WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY` set in `archive-v2-meta.wincode` and `"first-seen"` in `archive-v2-generation.json`, seeding `Top-65,536` (`2 MiB`) hot pubkeys from `prev_epoch/registry_counts.bin` as IDs `1..=65,536` so live blocks == final archive blocks and `74–76%` of lookups hit a `2 MiB` prefix cache) or `usage-sorted` order (count descending, 32-byte pubkey ascending tie-breaker). |
-| `registry_counts.bin` | Always | `N` canonical unsigned LEB128 `u32` varint eligible reference counts (`blockzilla_primitives::framed::{read,write}_u32_varint`, saturating at `u32::MAX`) in exact 1-to-1 order with `registry.bin`. |
-| `registry.mphf` | Always | Verified minimal perfect hash over `registry.bin` (1-to-1 bijection). |
-| `blockhash_registry.bin` | Always | Self-describing 32-byte-aligned **`BZBHR001`** merged registry (`32 B` header + `tail_count × 32 B` predecessor/genesis hashes + `block_count × 32 B` current-epoch hashes, `FLAG_BOUNDARY_ID_ZERO` set). Eliminates `prev_blockhash_tail.bin` and supports 1-GET contiguous Wave-2 lookback windows even across epoch boundaries. |
-| `blockhash_index_v3.bin` | Always | `BZBHIX3!` v3, `row_count × 48 B` `(slot, blockhash, block_time)`. |
-| `block-time-gaps.bin` | Always | `BZBTGAP1` v1, `source_kind = BlockhashIndexV3`, fingerprinted (`source_bytes`, `source_sha256`) to `blockhash_index_v3.bin`. |
-| `skipped_slots.bin` | Always | `BZSKIP1!` v1 bitmap covering `[epoch * slots_per_epoch .. (epoch + 1) * slots_per_epoch)`. |
-| `signatures.bin` | Always | Headerless `total_signatures × 64 B` Ed25519 signatures in exact block/tx/signer order. |
-| `vote_hash_registry.bin` | Always | `block_count × 65 B` `(presence_flags, bank_hash, block_id_hash)`. |
-| `poh.wincode` | Always | 40-byte `BZPOH001` header (`version = 1`, `flags = 1 << 0`) + `block_count` strict-minimal-`Leb128` `WincodeArchiveV2PohRecord` frames with exact `signature_count`. |
-| `shredding.wincode` | Always | 32-byte `BZSHR001` header (`version = 1`, `flags = 0`) + `block_count` strict-minimal-`Leb128` `WincodeArchiveV2ShreddingRecord` frames. |
+| `blocks-000.zstd ..` *(or `blocks.zstd`)* | Always | Dictionary-free zstd **level 6** (archival default; any non-zero `-7..=22` accepted), **`BZV3 v5` 4 concatenated frames + trailing uncompressed 64 B Ed25519 signatures** (`[F0 v5][F1 v5][F2 v5][F3 v5][raw_sigs]`). Default `≤ 4 GiB` (`u32::MAX`) single-part shards (`FLAG_SHARDED_BLOCKS`). |
+| `slot_offsets.bin` | Always | `BZSLOF3!` (`128 B` header with `FLAG_FRAME0_V5`, `I4` `build_id` & 3× 8 B registry SHA-256 prefixes + `slot_count × 32 B` dense rows with `INCOMPLETE_METADATA` bit 27, `I6`). |
+| `registry.bin` | Always | `N × 32 B` pubkeys (`~150 MiB – 1.14 GiB`) in `first-seen` order seeded with `Top-65,536` (`2 MiB`) from `prev_epoch/registry_counts.bin`, sorted strictly by **`(count DESC, pubkey_bytes ASC)`** (`I5`). |
+| `registry_counts.bin` | NAS archival | `N` minimal LEB128 `u32` eligible reference counts in 1-to-1 order with `registry.bin` (seeds next epoch's Top-65,536 prefix). |
+| `registry.mphf` | `bz-2` & NAS | Compact MPHF **v3** (`1 B` fingerprint tag, `5.3 B/key`, `O8`), always verified against full 32-byte key in `registry.bin`. |
+| `blockhash_registry.bin` | Always | Self-describing 32-byte-aligned `BZBHR001` merged registry (`32 B` header + `(tail_count + block_count) × 32 B`, `FLAG_BOUNDARY_ID_ZERO`). |
+| `vote_hash_registry.bin` | Conditional | `BZVHR002` (`64 B` header w/ `I4` `build_id` + `block_count × {32,64} B`). **Omitted completely** when `vote_hash_row_len == 0` (fail-closed if any block references vote hashes when omitted, `I5`). |
+| `frame0.zstd` | `bz-2` mirror (opt. R2/NAS) | `BZF003` (`64 B` header w/ `I4` `build_id` + `(block_count + 1) × 8 B` offsets + verbatim Frame 0 v5 Zstd payloads). |
+| `poh.wincode` | NAS archival | 40-byte `BZPOH001` header (`version = 1`, `flags = 1 << 0`) + `block_count` strict-minimal-`Leb128` `WincodeArchiveV2PohRecord` frames. |
+| `shredding.wincode` | NAS archival | 32-byte `BZSHR001` header (`version = 1`, `flags = 0`) + `block_count` strict-minimal-`Leb128` `WincodeArchiveV2ShreddingRecord` frames. |
 | `genesis.bin` | `epoch == 0` only | Raw `genesis.bin` bytes (`forbidden` for `epoch >= 1`). |
 | `car-slot-meta.v1.bin` | Optional | `BZCSM001` v1 exact CAR `SlotMeta` sidecar (preserved if present in source). |
-| `archive-v2-generation.json` | Sealed epochs | `schema_version = 2` JSON manifest binding every file above by `size` + `sha256` and `generation_digest`. May be deferred during bulk NAS re-archival (`--defer-manifest`) and added later via `blockzilla-canonical-v3 seal` (which also applies `0444`/`0555` read-only permissions). |
+| `generation.json` | Sealed epochs | `schema_version = 3` JSON manifest binding every file by `size` + `sha256`, `generation_digest`, plus `I5` provenance (`source_v2_digest`, `seed_source`, `converter_version`, `verify_stride`). |
 
-Total required files per epoch: **14** payload/sidecar files for `epoch >= 1` (**15** for `epoch == 0`, which adds `genesis.bin`; `prev_blockhash_tail.bin` is eliminated and forbidden) + `archive-v2-generation.json` (+ optional `car-slot-meta.v1.bin`).
+*(Legacy Early-V3 transitional directories with `archive-v2-blocks.{zstd,index}`, `archive-v2-meta.wincode`, `signatures.bin`, and `archive-v2-generation.json` remain readable for backward compatibility only.)*
 
 ---
 
@@ -376,26 +373,31 @@ Used by `zilla-runtime` to export deterministic backfilled transaction metadata,
 
 ---
 
-### 2.6 `archive-v2-generation.json` (`schema_version = 2`)
+### 2.6 `generation.json` (`schema_version = 3`, Definitive V3)
 
-Every Canonical Compact V3 epoch directory contains `archive-v2-generation.json` with:
+Every sealed Definitive V3 epoch directory contains `generation.json` (`schema_version = 3`, replacing legacy `archive-v2-generation.json` `schema_version = 2`) with `I5` provenance fields (`source_v2_digest`, `seed_source`, `converter_version`, `verify_stride`) bound into `generation_digest`:
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "format_version": 3,
   "cluster_id": "mainnet-beta",
   "epoch": 900,
-  "generation_id": "mainnet-beta-e900-canonical-v3",
+  "generation_id": "mainnet-beta-e900-definitive-v3",
   "generation_digest": "<64-hex-sha256>",
   "slots_per_epoch": 432000,
   "complete": true,
-  "zstd_level": 3,
-  "registry_order": "usage-sorted",
+  "zstd_level": 6,
+  "registry_order": "first-seen",
   "tower_sync_canonical": true,
   "replay_metadata_provenance": null,
+  "source_v2_digest": "<64-hex-sha256-of-source-v2-files>",
+  "seed_source": "epoch-899/registry.bin+registry_counts.bin:top65536",
+  "converter_version": "blockzilla-canonical-v3/0.3.0",
+  "verify_stride": 1,
   "files": [
-    { "name": "archive-v2-blocks.index", "size": 22456652, "sha256": "..." }
+    { "name": "blocks-000.zstd", "size": 4294123456, "sha256": "..." },
+    { "name": "slot_offsets.bin", "size": 13824128, "sha256": "..." }
   ]
 }
 ```
@@ -436,36 +438,34 @@ Implemented and verified on branch `feat/canonical-v3` across:
 1. For each epoch `E` in `0..=1105`:
    - Choose `--source`: `/volume1/blockzilla/archive/.usage-sorted-generations/epoch-E` for the 33 already-reprocessed epochs (`277..=281, 301..=305, 401..=405, 501..=505, 997, 1001..=1012`), else `/volume1/blockzilla/archive/epoch-E`.
    - Pass `--prev-epoch-dir` (`E >= 1`), `--genesis-bin` (`E == 0`), `--historical-tower-sync-coords` (if any for `E`), `--external-poh` / `--external-shredding` (`1050..=1091`), and `--replay-metadata-overlay` (when `zilla-runtime` replay overlays are available).
-   - **Fast NAS upgrade (canonical `first-seen + Top-65,536` Zstd L6, zero-cost `BZF001` Frame-0 mirror export, deferred SHA-256 sealing):**
+   - **Canonical Definitive V3 upgrade (`BZV3 v5`, Zstd L6, `first-seen + Top-65,536`, 4 GiB shards, stride-1 full inline check, `--mode rewards-bps` CAR repair on `1003..=1030`, separate target directory):**
      ```sh
+     # For epochs 1003..=1030 only, extract commission_bps from CAR reward blocks (skip log CAR re-read; logs wait for replay):
+     blockzilla-canonical-v3 extract-car-repairs --car /path/to/epoch-E.car --epoch E --mode rewards-bps --out /volume2/car-repairs/epoch-E.car-repair.bin
+
      blockzilla-canonical-v3 upgrade \
        --source /volume1/blockzilla/archive/epoch-E \
-       --target /volume1/blockzilla/archive/.canonical-v3-staging/epoch-E \
-       --prev-epoch-dir /volume1/blockzilla/archive/.canonical-v3-staging/epoch-$((E-1)) \
+       --target /volume1/blockzilla/archive-v3/epoch-E \
+       --prev-epoch-dir /volume1/blockzilla/archive-v3/epoch-$((E-1)) \
        --zstd-level 6 --registry-order first-seen --seed-prev-epoch-top 65536 \
+       --verify-stride 1 \
+       --car-repair-overlay /volume2/car-repairs/epoch-E.car-repair.bin \
+       --historical-tower-sync-coords /volume2/tower-coords/epoch-E.txt \
        --emit-frame0-dir /volume2/canonical-v3-frame0/epoch-E \
-       --threads 8 --staging-dir /volume2/canonical-v3-work \
-       --defer-manifest
+       --threads 8 --staging-dir /volume2/canonical-v3-work
      ```
-     Uses the 1-pass parallel `first-seen` pipeline (including explicit `--historical-tower-sync-coords`, `May24`, and `LegacyRawError` normalization in Stage 2), hardlinks unchanged `signatures.bin` / `vote_hash_registry.bin` in O(1), emits `BZF001` `frame0.{index,zstd}` verbatim at zero extra CPU/disk cost into a separate mirror path, and verifies every block inline (including `BZV3 v3` Frame 0 `signature_counts`).
-   - **Unsealed verification (before sealing):**
+     Uses deterministic `(count DESC, pubkey_bytes ASC)` seeding (`I5`), fail-closed epoch message-grammar table (`0..=2` -> `May24PreUnknownFallbacks`, `>= 3` -> `Current`), fail-closed historical TowerSync coords presence check on `749..=1064` (an empty file means "checked, none found"), 7-epoch empty-log replay merge (`150..=152, 154, 155, 157, 289`, `I3`), streaming `O(1)`-RAM `BZRMO001` & `BZCARR01` overlays (`I10`), compact `registry.mphf` v3 (`O8`), `fsync` before every atomic rename (`I11`), and `verify_stride = 1` inline round-trip check (`I2`). Omit `--car-repair-overlay` outside epochs `1003..=1030` (trailing log whitespace `0.017%` and missing-log epochs are deferred to replay via `--replay-metadata-overlay`).
+   - **Parallel verification + sampled Ed25519 + sealing:**
      ```sh
      blockzilla-canonical-v3 verify \
-       --target /volume1/blockzilla/archive/.canonical-v3-staging/epoch-E \
-       --allow-unsealed --compare-v2-source /volume1/blockzilla/archive/epoch-E
+       --target /volume1/blockzilla/archive-v3/epoch-E \
+       --prev-epoch-dir /volume1/blockzilla/archive-v3/epoch-$((E-1)) \
+       --compare-v2-source /volume1/blockzilla/archive/epoch-E \
+       --ed25519-sample 32 --threads 16
      ```
-   - **Seal before R2 publication (streams SHA-256 over all files, writes `archive-v2-generation.json`, freezes `0444`/`0555`):**
-     ```sh
-     blockzilla-canonical-v3 seal \
-       --target /volume1/blockzilla/archive/.canonical-v3-staging/epoch-E \
-       --prev-epoch-dir /volume1/blockzilla/archive/epoch-$((E-1)) \
-       --verify-poh-hashes
-     blockzilla-canonical-v3 verify \
-       --target /volume1/blockzilla/archive/.canonical-v3-staging/epoch-E \
-       --prev-epoch-dir /volume1/blockzilla/archive/epoch-$((E-1)) \
-       --compare-v2-source /volume1/blockzilla/archive/epoch-E
-     ```
-   - Atomically promote the verified Canonical V3 epoch into `/volume1/blockzilla/archive/epoch-E` (retaining temporary backup until Phase 4).
+     Verifies `I4` cross-file `build_id` & registry SHA-256 prefixes, `I6` exact Frame-0 `pubkey`/`program`/`mint` & `INCOMPLETE_METADATA` sets, `I2` full field-by-field source parity (logs, token balances, return data, rewards incl. `commission_bps`), cheap PoH last-entry-hash == blockhash check (`I10`), and parallel Ed25519 signature checks (`--verify-ed25519` for exhaustive parallel pass).
+   - **Separate Directory Cutover (`I8`):** Keep Definitive V3 in `/volume1/blockzilla/archive-v3/epoch-E` (and a separate R2 prefix) until **every** reader (`getBlock`, `getTransaction`/`tx-resolver`, CLI, firehose) supports Definitive V3; never overwrite V2 folders in-place while V2-only consumers are active.
+   - **Pre-Bulk Smoke Gate (`I8`):** Before starting the full `0..=1114` bulk run, convert `epoch-650` (largest known reward block: `1,318,914` rewards at slot `280800004`) and verify both `/block/280800004.json` and `/block/280800004.bin` return HTTP 200 under Worker memory limits.
 
 ### Phase 3 — Lockstep Sync to Foundation R2 (`0..=1105`)
 1. Upload every verified Canonical V3 epoch directory (including `archive-v2-generation.json` and zero `.marker` files) to Foundation R2 under `foundation:solana-archive-data/compact-v3/mainnet-beta/epoch-E/` (or verified lockstep cutover).

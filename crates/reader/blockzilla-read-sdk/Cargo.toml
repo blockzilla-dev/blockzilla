@@ -12,6 +12,9 @@ autobins = false
 [features]
 default = []
 http = ["dep:blockzilla-source", "dep:blockzilla-source-http", "dep:url"]
+# Opt-in cross-language LLVM ThinLTO with C `libzstd` (compile with `CC=clang` and
+# `RUSTFLAGS="-C linker-plugin-lto -C linker=clang -C link-arg=-fuse-ld=lld"`).
+zstd-thin-lto = ["zstd/thin-lto"]
 
 [dependencies]
 blockzilla-archive-v2 = { path = "../../compact-v2/blockzilla-archive-v2", default-features = false, features = ["known-program-logs"], version = "0.3.0" }

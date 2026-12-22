@@ -866,6 +866,27 @@ impl CompactV2Archive {
         descriptor: CompactV2LocalDescriptor,
         readers: usize,
     ) -> Result<Self> {
+        Self::open_local_with_options(root, descriptor, readers, false)
+    }
+
+    /// [`Self::open_local_with_read_concurrency`] with opt-in read-only `mmap` backing
+    /// (`MADV_RANDOM` for shard/index files, `MADV_SEQUENTIAL` for `frame0.zstd`) so hot local
+    /// point lookups and surgical signature reads bypass `pread64` syscalls while keeping
+    /// kernel readahead RSS bounded on memory-constrained hosts.
+    pub fn open_local_with_mmap(
+        root: impl AsRef<Path>,
+        descriptor: CompactV2LocalDescriptor,
+        readers: usize,
+    ) -> Result<Self> {
+        Self::open_local_with_options(root, descriptor, readers, true)
+    }
+
+    fn open_local_with_options(
+        root: impl AsRef<Path>,
+        descriptor: CompactV2LocalDescriptor,
+        readers: usize,
+        mmap_reads: bool,
+    ) -> Result<Self> {
         descriptor.validate()?;
         let root = root.as_ref();
         if !root.is_absolute() {
@@ -884,7 +905,8 @@ impl CompactV2Archive {
             PinnedLocalRangeSource::new_anchored(root, &all_names)
         }
         .map_err(Error::RangeSource)?
-        .with_read_concurrency(readers);
+        .with_read_concurrency(readers)
+        .with_mmap_reads(mmap_reads);
         let reader = ArchiveReader::open_pinned_with_schemas(
             pinned,
             ArchiveIdentity {
@@ -1640,8 +1662,8 @@ fn scan_v3_filtered_transactions_inner<S: RangeSource>(
     mut on_tx: impl FnMut(V3MatchedTransaction) -> QueryResult<()>,
 ) -> QueryResult<V3FilteredTransactionScanStats> {
     use blockzilla_archive_v2::{
-        ARCHIVE_V2_TX_FLAG_HAS_METADATA, ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK,
-        ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK,
+        ARCHIVE_V2_TX_FLAG_HAS_LOGS, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
+        ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK, ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK,
     };
 
     let map_reader_err = |e: crate::Error| QueryError::sink(std::io::Error::other(e.to_string()));
@@ -1857,11 +1879,26 @@ fn scan_v3_filtered_transactions_inner<S: RangeSource>(
                             .map_err(|e| {
                                 Error::Geometry(format!("slot {slot} tx {} meta: {e}", tx_row.tx_index))
                             })?;
-                        let Some(inner_groups) = &meta.inner_instructions else {
-                            return Err(Error::Geometry(format!(
-                                "slot {slot} tx {} missing CPI recording",
-                                tx_row.tx_index
-                            )));
+                        // `I9`: fees-only / pre-execution account-load failures have
+                        // `Failed { failed_outer_instruction_index: None }`, no logs, and no CPI recording.
+                        // Treat those as zero inner instructions rather than aborting `program-dump`.
+                        let inner_groups: &[_] = match &meta.inner_instructions {
+                            Some(groups) => groups.as_slice(),
+                            None if matches!(
+                                meta.execution_status,
+                                CompactV2ExecutionStatus::Failed {
+                                    failed_outer_instruction_index: None,
+                                }
+                            ) && (tx_row.flags & ARCHIVE_V2_TX_FLAG_HAS_LOGS) == 0 =>
+                            {
+                                &[]
+                            }
+                            None => {
+                                return Err(Error::Geometry(format!(
+                                    "slot {slot} tx {} missing CPI recording",
+                                    tx_row.tx_index
+                                )));
+                            }
                         };
                         let static_keys = msg.static_account_keys();
                         let writable = &meta.loaded_writable_addresses;
@@ -2070,8 +2107,21 @@ where
             }
         }
         drop(rx);
+        let mut panicked = false;
         for h in handles {
-            let _ = h.join();
+            if h.join().is_err() {
+                panicked = true;
+            }
+        }
+        if panicked {
+            return Err(QueryError::sink(std::io::Error::other(
+                "parallel V3 scan worker thread panicked",
+            )));
+        }
+        if outcome.is_ok() && next_emit < total {
+            return Err(QueryError::sink(std::io::Error::other(format!(
+                "parallel V3 scan terminated early after {next_emit} of {total} matched blocks"
+            ))));
         }
         outcome
     })

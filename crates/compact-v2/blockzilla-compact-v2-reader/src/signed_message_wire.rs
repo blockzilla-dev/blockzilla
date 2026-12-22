@@ -1391,6 +1391,7 @@ mod tests {
             epoch: 500,
             block_count: 2,
             row_len: ARCHIVE_V3_VOTE_HASH_ROW_LEN_BANK_ONLY,
+            build_id: [0u8; 16],
         };
         let mut bytes32 = encode_vote_hash_registry_header_v2(&hdr32).unwrap().to_vec();
         encode_vote_hash_row_v2(Some([0x11; 32]), None, 32, &mut bytes32).unwrap();
@@ -1404,6 +1405,7 @@ mod tests {
             epoch: 900,
             block_count: 1,
             row_len: ARCHIVE_V3_VOTE_HASH_ROW_LEN_DUAL,
+            build_id: [0u8; 16],
         };
         let mut bytes64 = encode_vote_hash_registry_header_v2(&hdr64).unwrap().to_vec();
         encode_vote_hash_row_v2(Some([0xaa; 32]), Some([0xbb; 32]), 64, &mut bytes64).unwrap();

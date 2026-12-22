@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod car_extract;
+pub mod car_repair;
 pub mod profile;
 pub mod upgrade;
 pub mod verify;
@@ -11,6 +12,11 @@ pub use audit::{
 };
 pub use car_extract::{
     ExtractCarPohShreddingOptions, ExtractCarPohShreddingReport, extract_car_poh_shredding,
+};
+pub use car_repair::{
+    CarLogRepairEntry, CarRepairMode, CarRepairOverlay, CarRewardBpsEntry,
+    ExtractCarRepairsOptions, ExtractCarRepairsReport, extract_car_repairs,
+    log_line_needs_car_repair,
 };
 pub use upgrade::{
     HistoricalTowerSyncCoord, RegistryOrderMode, SourceMessageSchemaOverride, UpgradeOptions,

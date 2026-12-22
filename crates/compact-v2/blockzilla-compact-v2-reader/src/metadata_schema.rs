@@ -390,6 +390,10 @@ mod tests {
             registry_order: None,
             tower_sync_canonical: None,
             replay_metadata_provenance: None,
+            source_v2_digest: None,
+            seed: None,
+            converter_version: None,
+            verify_stride: None,
             files: marker.into_iter().collect(),
         };
         manifest.generation_digest = compute_generation_digest(&manifest).unwrap();

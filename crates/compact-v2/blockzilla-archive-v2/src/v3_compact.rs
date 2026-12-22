@@ -32,6 +32,7 @@ use blockzilla_primitives::{
 };
 use wincode::SchemaRead;
 
+use crate::v3_v5::V3KeySource;
 use crate::{
     ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX, ARCHIVE_V2_TX_FLAG_HAS_ERROR,
     ARCHIVE_V2_TX_FLAG_HAS_INNER_IX, ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES,
@@ -62,6 +63,15 @@ pub const ARCHIVE_V3_FRAME0_VERSION: u8 = 3;
 /// Header metadata (`slot`, `parent_slot`, `blockhash_id`, `previous_blockhash_id`, `block_time`,
 /// `block_height`, `rewards_kind`, `slot_stored_lens`) lives strictly in `BZSLOF3!` / `BZV3RES1`.
 pub const ARCHIVE_V3_FRAME0_VERSION_V4: u8 = 4;
+/// Definitive V3 Frame 0 version `5` (`I1-lite` + `I8` reward-only split + `O1` + `O3`):
+/// - Header: `b"BZV3"` + `5u8` + `slot: u64 LEB128` (verified against `BZSLOF3!` row slot at
+///   0% decompression cost) + `tx_count: u32 LE`,
+/// - Priority-ordered RLE `signature_counts`,
+/// - Transaction pubkeys `block_pubkey_ids` (exact tx account filter, zero reward false positives),
+/// - Disjoint `reward_only_pubkey_ids` (skipped on `rewards=false` requests),
+/// - Pairs with Frame 1 v5 (no restart rows, `O3`), Frame 2 v5 (fee/CU/cost prediction + SOL & token
+///   zero-sum elision, `O1`), and Frame 3 v5 (32 B tx-key patching + call-order & CU log prediction, `O1`).
+pub const ARCHIVE_V3_FRAME0_VERSION_V5: u8 = 5;
 /// Sentinel value for `ArchiveV3Frame0Header::reward_count` when decoded from `BZSLOF3!`
 /// `rewards_kind == 2` (`Some(non-empty rows in Frame 2)`), where exact reward count is carried by Frame 2.
 pub const ARCHIVE_V3_REWARD_COUNT_DEFERRED: u32 = u32::MAX;
@@ -101,6 +111,8 @@ pub struct Frame0V3Header {
     pub epoch: u32,
     pub row_count: u32,
     pub data_bytes: u64,
+    /// `I4` 16-byte conversion build identifier matching `slot_offsets.bin` (all-zero on pre-I4 files).
+    pub build_id: [u8; 16],
 }
 
 #[inline]
@@ -113,6 +125,15 @@ pub fn encode_frame0_v3_header(
     row_count: u32,
     data_bytes: u64,
 ) -> [u8; FRAME0_SIDECAR_V3_HEADER_LEN] {
+    encode_frame0_v3_header_with_build_id(epoch, row_count, data_bytes, [0u8; 16])
+}
+
+pub fn encode_frame0_v3_header_with_build_id(
+    epoch: u32,
+    row_count: u32,
+    data_bytes: u64,
+    build_id: [u8; 16],
+) -> [u8; FRAME0_SIDECAR_V3_HEADER_LEN] {
     let mut out = [0u8; FRAME0_SIDECAR_V3_HEADER_LEN];
     out[0..8].copy_from_slice(FRAME0_SIDECAR_V3_MAGIC);
     out[8..10].copy_from_slice(&FRAME0_SIDECAR_V3_VERSION.to_le_bytes());
@@ -121,7 +142,8 @@ pub fn encode_frame0_v3_header(
     out[16..20].copy_from_slice(&epoch.to_le_bytes());
     out[20..24].copy_from_slice(&row_count.to_le_bytes());
     out[24..32].copy_from_slice(&data_bytes.to_le_bytes());
-    // [32..64] reserved zero
+    out[32..48].copy_from_slice(&build_id);
+    // [48..64] reserved zero
     out
 }
 
@@ -134,7 +156,7 @@ pub fn decode_frame0_v3_header(raw: &[u8]) -> Result<Frame0V3Header, String> {
         || u16::from_le_bytes(raw[10..12].try_into().unwrap())
             != FRAME0_SIDECAR_V3_HEADER_LEN as u16
         || raw[12..16] != [0, 0, 0, 0]
-        || raw[32..64].iter().any(|&b| b != 0)
+        || raw[48..64].iter().any(|&b| b != 0)
     {
         return Err("invalid BZF003 frame0.zstd header/magic/version/reserved".to_string());
     }
@@ -142,6 +164,7 @@ pub fn decode_frame0_v3_header(raw: &[u8]) -> Result<Frame0V3Header, String> {
         epoch: u32::from_le_bytes(raw[16..20].try_into().unwrap()),
         row_count: u32::from_le_bytes(raw[20..24].try_into().unwrap()),
         data_bytes: u64::from_le_bytes(raw[24..32].try_into().unwrap()),
+        build_id: raw[32..48].try_into().unwrap(),
     })
 }
 
@@ -321,7 +344,7 @@ pub const META_STATE_BIT_COMPUTE_UNITS: u8 = 1 << 6;
 pub const META_STATE_BIT_COST_UNITS: u8 = 1 << 7;
 
 const TOKEN_OP_RAW_FALLBACK_SENTINEL: u32 = u32::MAX;
-const DEFAULT_LAMPORTS_PER_SIGNATURE: u64 = 5_000;
+pub(crate) const DEFAULT_LAMPORTS_PER_SIGNATURE: u64 = 5_000;
 
 // ---- Fast Non-Cryptographic Integer Hasher (zero external dependencies) ----
 
@@ -785,6 +808,8 @@ pub struct CompactRowRestart {
 /// Decoded Frame 0 directory, exact 3-axis filter sets, and mint table.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArchiveV3Frame0Header {
+    /// Wire format version (`2`, `3`, `4`, or `5`; `0` = unset / pre-v5).
+    pub format_version: u8,
     pub slot: u64,
     pub parent_slot: u64,
     pub blockhash_id: u32,
@@ -796,10 +821,16 @@ pub struct ArchiveV3Frame0Header {
     pub tx_count: u32,
     /// Exact compressed byte lengths of `[Frame 1, Frame 2, Frame 3]`.
     pub slot_stored_lens: [u32; 3],
-    /// Strictly ascending sorted epoch `registry.bin` pubkey IDs referenced anywhere in the block.
+    /// Strictly ascending sorted epoch `registry.bin` pubkey IDs referenced by transactions
+    /// (in v2..v4 this also includes reward pubkeys; in v5 reward-only pubkeys live in `reward_only_pubkey_ids`).
     pub block_pubkey_ids: Vec<u32>,
-    /// Strictly ascending sorted inline raw 32-byte pubkeys (empty on usage-sorted V3 epochs).
+    /// Strictly ascending sorted inline raw 32-byte pubkeys (empty on registry-only V3 epochs).
     pub block_pubkey_raws: Vec<[u8; 32]>,
+    /// `I8` (`BZV3 v5`) strictly ascending epoch `registry.bin` pubkey IDs referenced ONLY by
+    /// `header.rewards` and NOT by any transaction (disjoint from `block_pubkey_ids`).
+    pub reward_only_pubkey_ids: Vec<u32>,
+    /// Inline raw reward-only pubkeys (empty on registry-only V3 epochs).
+    pub reward_only_pubkey_raws: Vec<[u8; 32]>,
     /// Strictly ascending sorted epoch `registry.bin` IDs invoked as a top-level or CPI program.
     pub block_program_ids: Vec<u32>,
     /// Strictly ascending sorted inline raw invoked programs (empty on usage-sorted V3 epochs).
@@ -810,24 +841,96 @@ pub struct ArchiveV3Frame0Header {
     pub block_vote_refs: Vec<CompactVoteRef>,
     /// Block-level unique `(mint, program_id, decimals)` table.
     pub block_mints: Vec<CompactBlockMint>,
-    /// Per-transaction signature counts (`len == tx_count` in `BZV3 v3`; empty for legacy `v2` when `tx_count > 0`).
+    /// Per-transaction signature counts (`len == tx_count` in `BZV3 v3..v5`; empty for legacy `v2` when `tx_count > 0`).
     pub signature_counts: Vec<u8>,
 }
 
 impl ArchiveV3Frame0Header {
-    /// Returns `true` iff this header carries complete per-tx `signature_counts` (always true for `BZV3 v3` or empty blocks).
+    /// Returns `true` iff this header uses the `BZV3 v5` (`O1` + `O3` + reward-only split) wire format.
+    #[inline]
+    pub const fn is_v5(&self) -> bool {
+        self.format_version >= ARCHIVE_V3_FRAME0_VERSION_V5
+    }
+
+    /// Number of transaction-referenced pubkeys (`block_pubkey_ids + block_pubkey_raws`).
+    #[inline]
+    pub fn tx_pubkey_count(&self) -> usize {
+        self.block_pubkey_ids.len() + self.block_pubkey_raws.len()
+    }
+
+    /// Total block pubkeys including reward-only pubkeys.
+    #[inline]
+    pub fn total_pubkey_count(&self) -> usize {
+        self.tx_pubkey_count()
+            + self.reward_only_pubkey_ids.len()
+            + self.reward_only_pubkey_raws.len()
+    }
+
+    /// Return the sorted union of `block_pubkey_ids` and `reward_only_pubkey_ids`.
+    /// Zero-copy borrow when `reward_only_pubkey_ids` is empty; linear O(N) merge otherwise.
+    pub fn all_pubkey_ids_sorted(&self) -> std::borrow::Cow<'_, [u32]> {
+        if self.reward_only_pubkey_ids.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.block_pubkey_ids);
+        }
+        let a = &self.block_pubkey_ids;
+        let b = &self.reward_only_pubkey_ids;
+        let mut merged = Vec::with_capacity(a.len() + b.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < a.len() && j < b.len() {
+            if a[i] < b[j] {
+                merged.push(a[i]);
+                i += 1;
+            } else if b[j] < a[i] {
+                merged.push(b[j]);
+                j += 1;
+            } else {
+                merged.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+        merged.extend_from_slice(&a[i..]);
+        merged.extend_from_slice(&b[j..]);
+        std::borrow::Cow::Owned(merged)
+    }
+
+    /// Returns `true` iff this header carries complete per-tx `signature_counts` (always true for `BZV3 v3..v5` or empty blocks).
     #[inline]
     pub fn has_signature_counts(&self) -> bool {
         self.tx_count == 0 || self.signature_counts.len() == self.tx_count as usize
     }
+
+    /// Total Ed25519 signature count summed across `signature_counts`, or `Ok(None)` for legacy
+    /// `BZV3 v2` headers that do not embed per-tx signature counts (`I11`).
+    #[inline]
+    pub fn checked_total_signatures(&self) -> Result<Option<u32>, String> {
+        if !self.has_signature_counts() {
+            return Ok(None);
+        }
+        let mut total = 0u32;
+        for &c in &self.signature_counts {
+            total = total
+                .checked_add(u32::from(c))
+                .ok_or_else(|| "BZV3 Frame 0 signature count sum overflow".to_string())?;
+        }
+        Ok(Some(total))
+    }
+
+    #[inline]
+    pub fn contains_tx_pubkey_id(&self, id: u32) -> bool {
+        self.block_pubkey_ids.binary_search(&id).is_ok()
+    }
+
     #[inline]
     pub fn contains_pubkey_id(&self, id: u32) -> bool {
         self.block_pubkey_ids.binary_search(&id).is_ok()
+            || self.reward_only_pubkey_ids.binary_search(&id).is_ok()
     }
 
     #[inline]
     pub fn contains_pubkey_raw(&self, raw: &[u8; 32]) -> bool {
         self.block_pubkey_raws.binary_search(raw).is_ok()
+            || self.reward_only_pubkey_raws.binary_search(raw).is_ok()
     }
 
     #[inline]
@@ -880,21 +983,39 @@ impl ArchiveV3Frame0Header {
         out.dedup();
     }
 
-    /// Map an epoch-level `CompactPubkey` (`Id` or `Raw`) to its 1-based unified local index
-    /// (`1..=K_id` in `block_pubkey_ids`, `K_id+1..=K_id+K_raw` in `block_pubkey_raws`).
+    /// Map an epoch-level `CompactPubkey` (`Id` or `Raw`) to its 1-based unified local index:
+    /// - `1..=K_tx_id` in `block_pubkey_ids`
+    /// - `K_tx_id+1..=K_tx_id+K_tx_raw` in `block_pubkey_raws`
+    /// - `..+K_rew_id` in `reward_only_pubkey_ids`
+    /// - `..+K_rew_raw` in `reward_only_pubkey_raws`
     #[inline]
     pub fn find_local_id(&self, pk: CompactPubkey) -> Option<u32> {
+        let tx_id = self.block_pubkey_ids.len() as u32;
+        let tx_raw = self.block_pubkey_raws.len() as u32;
+        let rew_id = self.reward_only_pubkey_ids.len() as u32;
         match pk {
-            CompactPubkey::Id(id) => self
-                .block_pubkey_ids
-                .binary_search(&id)
-                .ok()
-                .map(|i| (i as u32) + 1),
-            CompactPubkey::Raw(raw) => self
-                .block_pubkey_raws
-                .binary_search(&raw)
-                .ok()
-                .map(|i| (self.block_pubkey_ids.len() as u32) + (i as u32) + 1),
+            CompactPubkey::Id(id) => {
+                if let Ok(i) = self.block_pubkey_ids.binary_search(&id) {
+                    return Some((i as u32) + 1);
+                }
+                if !self.reward_only_pubkey_ids.is_empty()
+                    && let Ok(i) = self.reward_only_pubkey_ids.binary_search(&id)
+                {
+                    return Some(tx_id + tx_raw + (i as u32) + 1);
+                }
+                None
+            }
+            CompactPubkey::Raw(raw) => {
+                if let Ok(i) = self.block_pubkey_raws.binary_search(&raw) {
+                    return Some(tx_id + (i as u32) + 1);
+                }
+                if !self.reward_only_pubkey_raws.is_empty()
+                    && let Ok(i) = self.reward_only_pubkey_raws.binary_search(&raw)
+                {
+                    return Some(tx_id + tx_raw + rew_id + (i as u32) + 1);
+                }
+                None
+            }
         }
     }
 
@@ -907,20 +1028,29 @@ impl ArchiveV3Frame0Header {
         let idx = (local_id - 1) as usize;
         let k_id = self.block_pubkey_ids.len();
         if idx < k_id {
-            Ok(CompactPubkey::Id(self.block_pubkey_ids[idx]))
-        } else {
-            let raw_idx = idx - k_id;
-            self.block_pubkey_raws
-                .get(raw_idx)
-                .copied()
-                .map(CompactPubkey::Raw)
-                .ok_or_else(|| {
-                    format!(
-                        "BZV3 local pubkey id {local_id} out of bounds (table size {})",
-                        k_id + self.block_pubkey_raws.len()
-                    )
-                })
+            return Ok(CompactPubkey::Id(self.block_pubkey_ids[idx]));
         }
+        let idx = idx - k_id;
+        let k_raw = self.block_pubkey_raws.len();
+        if idx < k_raw {
+            return Ok(CompactPubkey::Raw(self.block_pubkey_raws[idx]));
+        }
+        let idx = idx - k_raw;
+        let r_id = self.reward_only_pubkey_ids.len();
+        if idx < r_id {
+            return Ok(CompactPubkey::Id(self.reward_only_pubkey_ids[idx]));
+        }
+        let idx = idx - r_id;
+        self.reward_only_pubkey_raws
+            .get(idx)
+            .copied()
+            .map(CompactPubkey::Raw)
+            .ok_or_else(|| {
+                format!(
+                    "BZV3 local pubkey id {local_id} out of bounds (table size {})",
+                    self.total_pubkey_count()
+                )
+            })
     }
 
     /// Resolve a `CompactPubkey` stored inside Frames 1–3 or `block_mints` back to its
@@ -1224,6 +1354,164 @@ impl ArchiveV3Frame0Header {
 
         Ok(())
     }
+
+    /// Encode Definitive V3 `BZV3 v5` Frame 0 (`slot` + RLE `signature_counts` + split
+    /// `block_pubkey_ids` & `reward_only_pubkey_ids` + `block_program_lids` + blockhash/vote/mint).
+    pub fn encode_v5(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(
+            40 + (self.block_pubkey_ids.len() + self.reward_only_pubkey_ids.len()) * 2
+                + self.block_program_ids.len() * 2
+                + self.block_mints.len() * 4,
+        );
+        self.encode_v5_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Encode `BZV3 v5` Frame 0 directly into `out` (cleared first).
+    pub fn encode_v5_into(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        if self.tx_count as usize > MAX_FRAME0_TX_COUNT {
+            return Err(format!(
+                "BZV3 v5 Frame 0 tx_count {} exceeds bound {MAX_FRAME0_TX_COUNT}",
+                self.tx_count
+            ));
+        }
+        if self.signature_counts.len() != self.tx_count as usize {
+            return Err(format!(
+                "BZV3 v5 Frame 0 signature_counts len {} != tx_count {}",
+                self.signature_counts.len(),
+                self.tx_count
+            ));
+        }
+        if !self.block_pubkey_raws.is_empty()
+            || !self.block_program_raws.is_empty()
+            || !self.reward_only_pubkey_raws.is_empty()
+        {
+            return Err(
+                "BZV3 v5 Frame 0 forbids inline raw pubkeys/programs (all IDs must be in registry.bin)"
+                    .to_string(),
+            );
+        }
+
+        out.clear();
+        out.extend_from_slice(&ARCHIVE_V3_FRAME0_MAGIC);
+        out.push(ARCHIVE_V3_FRAME0_VERSION_V5);
+        write_u64(out, self.slot);
+        out.extend_from_slice(&self.tx_count.to_le_bytes());
+
+        // 1. RLE signature_counts FIRST
+        let mut run_count = 0u32;
+        let mut i = 0usize;
+        while i < self.signature_counts.len() {
+            let val = self.signature_counts[i];
+            let mut j = i + 1;
+            while j < self.signature_counts.len() && self.signature_counts[j] == val {
+                j += 1;
+            }
+            run_count += 1;
+            i = j;
+        }
+        write_u32(out, run_count);
+        i = 0;
+        while i < self.signature_counts.len() {
+            let val = self.signature_counts[i];
+            let mut j = i + 1;
+            while j < self.signature_counts.len() && self.signature_counts[j] == val {
+                j += 1;
+            }
+            write_u32(out, (j - i) as u32);
+            out.push(val);
+            i = j;
+        }
+
+        // 2a. tx block_pubkey_ids (strictly ascending gaps)
+        write_u32_gaps(out, &self.block_pubkey_ids, "block_pubkey_ids")?;
+        // 2b. reward_only_pubkey_ids (strictly ascending gaps, disjoint from block_pubkey_ids)
+        write_u32_gaps(out, &self.reward_only_pubkey_ids, "reward_only_pubkey_ids")?;
+
+        // 3. block_program_lids (1-based local IDs into tx block_pubkey_ids)
+        write_u32(out, self.block_program_ids.len() as u32);
+        let mut prev_prog_lid = 0u32;
+        for (idx, &prog_epoch_id) in self.block_program_ids.iter().enumerate() {
+            let pos = self
+                .block_pubkey_ids
+                .binary_search(&prog_epoch_id)
+                .map_err(|_| {
+                    format!(
+                        "BZV3 v5 block_program_id {prog_epoch_id} not present in block_pubkey_ids"
+                    )
+                })?;
+            let lid = (pos as u32) + 1;
+            if idx > 0 && lid <= prev_prog_lid {
+                return Err("BZV3 v5 block_program_ids must be strictly ascending".to_string());
+            }
+            write_u32(out, if idx == 0 { lid } else { lid - prev_prog_lid });
+            prev_prog_lid = lid;
+        }
+
+        // 4. block_blockhash_ids
+        write_u32(out, self.block_blockhash_ids.len() as u32);
+        let mut prev_bh = 0i64;
+        for (idx, &id) in self.block_blockhash_ids.iter().enumerate() {
+            let v = i64::from(id);
+            if idx > 0 && v <= prev_bh {
+                return Err("block_blockhash_ids must be strictly ascending".to_string());
+            }
+            write_i64(out, if idx == 0 { v } else { v - prev_bh });
+            prev_bh = v;
+        }
+
+        // 5. block_vote_refs (bit-packed `(gap << 2) | presence_mask`)
+        write_u32(out, self.block_vote_refs.len() as u32);
+        let mut prev_vb = 0u32;
+        for (idx, vr) in self.block_vote_refs.iter().enumerate() {
+            if vr.presence_mask == 0 || (vr.presence_mask & !0x03) != 0 {
+                return Err(format!("invalid vote ref presence_mask {}", vr.presence_mask));
+            }
+            if idx > 0 && vr.block_id <= prev_vb {
+                return Err("block_vote_refs must be strictly ascending".to_string());
+            }
+            let gap = if idx == 0 {
+                vr.block_id
+            } else {
+                vr.block_id - prev_vb
+            };
+            if gap > (u32::MAX >> 2) {
+                return Err("BZV3 v5 block_vote_refs gap exceeds 30-bit bitpack limit".to_string());
+            }
+            write_u32(out, (gap << 2) | u32::from(vr.presence_mask));
+            prev_vb = vr.block_id;
+        }
+
+        // 6. block_mints (local IDs strictly into tx block_pubkey_ids)
+        let max_lid = self.block_pubkey_ids.len() as u32;
+        write_u32(out, self.block_mints.len() as u32);
+        for m in &self.block_mints {
+            let mint_lid = match m.mint {
+                CompactPubkey::Id(lid) if lid >= 1 && lid <= max_lid => lid,
+                _ => {
+                    return Err(
+                        "BZV3 v5 block_mints mint must be a valid 1-based local pubkey ID"
+                            .to_string(),
+                    );
+                }
+            };
+            let prog_lid = match m.program_id {
+                None => 0u32,
+                Some(CompactPubkey::Id(lid)) if lid >= 1 && lid <= max_lid => lid,
+                Some(_) => {
+                    return Err(
+                        "BZV3 v5 block_mints program_id must be a valid 1-based local pubkey ID"
+                            .to_string(),
+                    );
+                }
+            };
+            write_u32(out, mint_lid);
+            write_u32(out, prog_lid);
+            out.push(m.decimals);
+        }
+
+        Ok(())
+    }
 }
 
 /// Fast sorted-slice intersection (`O(m log K)` for small `needles`, `O(m + K)` merge for large).
@@ -1232,7 +1520,7 @@ fn sorted_intersects<T: Ord>(haystack: &[T], needles: &[T]) -> bool {
     if haystack.is_empty() || needles.is_empty() {
         return false;
     }
-    if needles.len() <= 8 {
+    if needles.len() <= 8 || !needles.is_sorted() {
         return needles.iter().any(|n| haystack.binary_search(n).is_ok());
     }
     let (mut i, mut j) = (0usize, 0usize);
@@ -1398,20 +1686,35 @@ pub fn v3_frame0_matches_filter_raw_with_scratch(
     if !filter.is_active() {
         return Ok(true);
     }
+    if !filter.any_pubkey_ids.is_sorted()
+        || !filter.any_program_ids.is_sorted()
+        || !filter.any_mint_ids.is_sorted()
+    {
+        let norm = filter.clone().normalized();
+        return v3_frame0_matches_filter_raw_with_scratch(
+            bytes,
+            &norm,
+            pubkey_scratch,
+            header_scratch,
+        );
+    }
     if !is_v3_frame0(bytes) {
         return Err(err_static(
             "missing or unsupported BZV3 Frame 0 magic/version",
         ));
     }
     let version = bytes[4];
-    if version != ARCHIVE_V3_FRAME0_VERSION_V4 {
+    if version != ARCHIVE_V3_FRAME0_VERSION_V4 && version != ARCHIVE_V3_FRAME0_VERSION_V5 {
         decode_v3_frame0_into_with_context(bytes, None, header_scratch)?;
         return Ok(filter.matches(header_scratch));
     }
 
     let mut r = &bytes[5..];
+    if version == ARCHIVE_V3_FRAME0_VERSION_V5 {
+        let _slot = read_u64(&mut r)?;
+    }
     if r.len() < 4 {
-        return Err(err_static("BZV3 v4 Frame 0 truncated before tx_count"));
+        return Err(err_static("BZV3 v4/v5 Frame 0 truncated before tx_count"));
     }
     let tx_count = u32::from_le_bytes(r[0..4].try_into().unwrap());
     r = &r[4..];
@@ -1503,6 +1806,13 @@ pub fn v3_frame0_matches_filter_raw_with_scratch(
     }
     if need_mints && !sorted_intersects(pubkey_scratch, &filter.any_mint_ids) {
         return Ok(false);
+    }
+    if version == ARCHIVE_V3_FRAME0_VERSION_V5 {
+        // Skip disjoint `reward_only_pubkey_ids` before reading `block_program_lids`.
+        let rew_count = read_u32(&mut r)? as usize;
+        if rew_count > 0 {
+            skip_n_varints(&mut r, rew_count)?;
+        }
     }
 
     // Stream `block_program_lids`: since both `lids` and `pubkey_scratch` are strictly
@@ -1777,6 +2087,11 @@ pub struct V3EncodeOptions<'a> {
     pub canonicalize_v3_tx_flags: bool,
     /// Optional zero-copy pubkey ID/Raw remap (used by 2-pass `usage-sorted` and 1-pass `first-seen`).
     pub pubkey_remap: V3PubkeyRemap<'a>,
+    /// When true, emit Definitive V3 `BZV3 v5` (`slot` in Frame 0, reward-only account split,
+    /// `O3` no Frame 1 restarts, `O1` Frame 2/3 predictions + 32 B tx-key patching).
+    pub emit_v5: bool,
+    /// Resolved 32-byte key source for `BZV3 v5` Frame 3 embedded tx-key replacement (`O1`).
+    pub key_source: Option<V3KeySource<'a>>,
 }
 
 /// Lightweight per-block summary returned by zero-alloc `encode_v3_frames_*_into_scratch`.
@@ -1789,6 +2104,11 @@ pub struct V3EncodedBlockSummary {
     /// `0` = `None`, `1` = `Some([])`, `2` = `Some(non-empty rows in Frame 2)`.
     pub rewards_kind: u8,
     pub has_alpenglow_markers: bool,
+    /// True when any tx in the block lacks `HAS_METADATA`, lacks `inner_instructions` (`None`),
+    /// or uses raw tx/metadata fallback. Maps to `ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_INCOMPLETE_METADATA`.
+    pub has_incomplete_metadata: bool,
+    /// True when Frame 0 recorded at least one compact vote hash reference (`!block_vote_refs.is_empty()`).
+    pub has_vote_refs: bool,
     pub tx_count: u32,
     pub reward_count: u64,
     pub msg_source_bytes: u64,
@@ -1807,10 +2127,27 @@ struct TxMetaPassASpan {
 
 /// Reusable prescan metadata captured during Stage 2 (`scan_v2_blob_pubkeys_ordered_with_prescan`)
 /// so Stage 3 (`encode_v3_frames_from_prescanned_v2_blob_into_scratch`) can skip Pass A completely.
-#[derive(Default)]
 pub struct V3BlockPrescan {
     tx_meta_spans: Vec<TxMetaPassASpan>,
     block_cpi_prog_idxs: Vec<u32>,
+    /// Fast path for 99.9% of blocks (`<= 8` rewards in `header.rewards`): tracks whether each
+    /// reward pubkey also appears in at least one transaction so V5 splits `reward_only_pubkey_ids`
+    /// without re-running Pass A.
+    small_reward_pks: [(CompactPubkey, bool); 8],
+    small_reward_len: u8,
+    large_rewards: bool,
+}
+
+impl Default for V3BlockPrescan {
+    fn default() -> Self {
+        Self {
+            tx_meta_spans: Vec::new(),
+            block_cpi_prog_idxs: Vec::new(),
+            small_reward_pks: [(CompactPubkey::Id(0), false); 8],
+            small_reward_len: 0,
+            large_rewards: false,
+        }
+    }
 }
 
 impl V3BlockPrescan {
@@ -1818,6 +2155,8 @@ impl V3BlockPrescan {
     pub fn clear(&mut self) {
         self.tx_meta_spans.clear();
         self.block_cpi_prog_idxs.clear();
+        self.small_reward_len = 0;
+        self.large_rewards = false;
     }
 }
 
@@ -1886,12 +2225,23 @@ pub struct V3EncodeScratch {
     loaded_r: Vec<CompactPubkey>,
     tok_ops_buf: Vec<u8>,
     rare_log_stream: CompactLogStream,
+
+    // BZV3 v5 (`O1` + `O3` + reward-only split) reusable buffers
+    v5_frame0_tx_keys: Vec<[u8; 32]>,
+    v5_key_matcher: crate::v3_v5::V5TxKeyMatcher,
+    v5_patches: Vec<(u32, u32)>,
+    v5_cpi_trace: Vec<crate::v3_v5::V5CpiTraceEntry>,
+    v5_log_state: crate::v3_v5::V5LogState,
+    v5_top_prog_lids: Vec<u32>,
+    v5_tok_mint_stats: Vec<(CompactPubkey, i128, u32, u32, bool)>,
+    v5_tok_elide_idx: Vec<u32>,
 }
 
 impl Default for V3EncodeScratch {
     fn default() -> Self {
         Self {
             frame0: ArchiveV3Frame0Header {
+                format_version: 0,
                 slot: 0,
                 parent_slot: 0,
                 blockhash_id: 0,
@@ -1904,6 +2254,8 @@ impl Default for V3EncodeScratch {
                 slot_stored_lens: [0, 0, 0],
                 block_pubkey_ids: Vec::with_capacity(4096),
                 block_pubkey_raws: Vec::new(),
+                reward_only_pubkey_ids: Vec::new(),
+                reward_only_pubkey_raws: Vec::new(),
                 block_program_ids: Vec::with_capacity(256),
                 block_program_raws: Vec::new(),
                 block_blockhash_ids: Vec::with_capacity(256),
@@ -1960,6 +2312,14 @@ impl Default for V3EncodeScratch {
                 strings: Default::default(),
                 data: Default::default(),
             },
+            v5_frame0_tx_keys: Vec::new(),
+            v5_key_matcher: crate::v3_v5::V5TxKeyMatcher::default(),
+            v5_patches: Vec::with_capacity(16),
+            v5_cpi_trace: Vec::with_capacity(32),
+            v5_log_state: crate::v3_v5::V5LogState::default(),
+            v5_top_prog_lids: Vec::with_capacity(16),
+            v5_tok_mint_stats: Vec::with_capacity(8),
+            v5_tok_elide_idx: Vec::with_capacity(8),
         }
     }
 }
@@ -2116,9 +2476,159 @@ impl V3EncodeScratch {
         Ok(&self.frame0_bytes)
     }
 
+    /// Zero-search fast encoder for `BZV3 v5` Frame 0 directly into `self.frame0_bytes`:
+    /// embeds `slot` LEB128 (`I1`) and disjoint `reward_only_pubkey_ids` (`I8`), while using
+    /// `self.prog_lids` directly with zero binary searches.
+    pub fn encode_frame0_v5_into_buf(&mut self) -> Result<&[u8], String> {
+        let f0 = &self.frame0;
+        if f0.tx_count as usize > MAX_FRAME0_TX_COUNT {
+            return Err(format!(
+                "BZV3 v5 Frame 0 tx_count {} exceeds bound {MAX_FRAME0_TX_COUNT}",
+                f0.tx_count
+            ));
+        }
+        if f0.signature_counts.len() != f0.tx_count as usize {
+            return Err(format!(
+                "BZV3 v5 Frame 0 signature_counts len {} != tx_count {}",
+                f0.signature_counts.len(),
+                f0.tx_count
+            ));
+        }
+        if !f0.block_pubkey_raws.is_empty()
+            || !f0.reward_only_pubkey_raws.is_empty()
+            || !f0.block_program_raws.is_empty()
+        {
+            return Err(
+                "BZV3 v5 Frame 0 forbids inline raw pubkeys/programs (all IDs must be in registry.bin)"
+                    .to_string(),
+            );
+        }
+
+        let out = &mut self.frame0_bytes;
+        out.clear();
+        out.extend_from_slice(&ARCHIVE_V3_FRAME0_MAGIC);
+        out.push(ARCHIVE_V3_FRAME0_VERSION_V5);
+        write_u64(out, f0.slot);
+        out.extend_from_slice(&f0.tx_count.to_le_bytes());
+
+        // 1. RLE signature_counts FIRST
+        let sc = f0.signature_counts.as_slice();
+        let mut run_count = 0u32;
+        let mut i = 0usize;
+        while i < sc.len() {
+            let val = sc[i];
+            let mut j = i + 1;
+            while j < sc.len() && sc[j] == val {
+                j += 1;
+            }
+            run_count += 1;
+            i = j;
+        }
+        write_u32(out, run_count);
+        i = 0;
+        while i < sc.len() {
+            let val = sc[i];
+            let mut j = i + 1;
+            while j < sc.len() && sc[j] == val {
+                j += 1;
+            }
+            write_u32(out, (j - i) as u32);
+            out.push(val);
+            i = j;
+        }
+
+        // 2a. block_pubkey_ids (transaction-referenced epoch registry IDs)
+        write_u32_gaps(out, &f0.block_pubkey_ids, "block_pubkey_ids")?;
+        // 2b. reward_only_pubkey_ids (disjoint epoch registry IDs referenced only by block rewards)
+        write_u32_gaps(out, &f0.reward_only_pubkey_ids, "reward_only_pubkey_ids")?;
+
+        // 3. block_program_lids (1-based local IDs into block_pubkey_ids)
+        let max_lid = f0.block_pubkey_ids.len() as u32;
+        write_u32(out, self.prog_lids.len() as u32);
+        let mut prev_prog_lid = 0u32;
+        for (idx, &lid) in self.prog_lids.iter().enumerate() {
+            if lid == 0 || lid > max_lid {
+                return Err(format!(
+                    "BZV3 v5 block_program local ID {lid} out of bounds (table size {max_lid})"
+                ));
+            }
+            if idx > 0 && lid <= prev_prog_lid {
+                return Err("BZV3 v5 block_program_lids must be strictly ascending".to_string());
+            }
+            write_u32(out, if idx == 0 { lid } else { lid - prev_prog_lid });
+            prev_prog_lid = lid;
+        }
+
+        // 4. block_blockhash_ids
+        write_u32(out, f0.block_blockhash_ids.len() as u32);
+        let mut prev_bh = 0i64;
+        for (idx, &id) in f0.block_blockhash_ids.iter().enumerate() {
+            let v = i64::from(id);
+            if idx > 0 && v <= prev_bh {
+                return Err("block_blockhash_ids must be strictly ascending".to_string());
+            }
+            write_i64(out, if idx == 0 { v } else { v - prev_bh });
+            prev_bh = v;
+        }
+
+        // 5. block_vote_refs (bit-packed `(gap << 2) | presence_mask`)
+        write_u32(out, f0.block_vote_refs.len() as u32);
+        let mut prev_vb = 0u32;
+        for (idx, vr) in f0.block_vote_refs.iter().enumerate() {
+            if vr.presence_mask == 0 || (vr.presence_mask & !0x03) != 0 {
+                return Err(format!("invalid vote ref presence_mask {}", vr.presence_mask));
+            }
+            if idx > 0 && vr.block_id <= prev_vb {
+                return Err("block_vote_refs must be strictly ascending".to_string());
+            }
+            let gap = if idx == 0 {
+                vr.block_id
+            } else {
+                vr.block_id - prev_vb
+            };
+            if gap > (u32::MAX >> 2) {
+                return Err("BZV3 v5 block_vote_refs gap exceeds 30-bit bitpack limit".to_string());
+            }
+            write_u32(out, (gap << 2) | u32::from(vr.presence_mask));
+            prev_vb = vr.block_id;
+        }
+
+        // 6. block_mints
+        write_u32(out, f0.block_mints.len() as u32);
+        for m in &f0.block_mints {
+            let mint_lid = match m.mint {
+                CompactPubkey::Id(lid) if lid >= 1 && lid <= max_lid => lid,
+                _ => {
+                    return Err(
+                        "BZV3 v5 block_mints mint must be a valid 1-based local pubkey ID"
+                            .to_string(),
+                    );
+                }
+            };
+            let prog_lid = match m.program_id {
+                None => 0u32,
+                Some(CompactPubkey::Id(lid)) if lid >= 1 && lid <= max_lid => lid,
+                Some(_) => {
+                    return Err(
+                        "BZV3 v5 block_mints program_id must be a valid 1-based local pubkey ID"
+                            .to_string(),
+                    );
+                }
+            };
+            write_u32(out, mint_lid);
+            write_u32(out, prog_lid);
+            out.push(m.decimals);
+        }
+
+        Ok(&self.frame0_bytes)
+    }
+
     fn reset_block(&mut self) {
+        self.frame0.format_version = 0;
         self.frame0.block_pubkey_ids.clear();
         self.frame0.block_pubkey_raws.clear();
+        self.frame0.reward_only_pubkey_ids.clear();
+        self.frame0.reward_only_pubkey_raws.clear();
         self.frame0.block_program_ids.clear();
         self.frame0.block_program_raws.clear();
         self.frame0.block_blockhash_ids.clear();
@@ -2154,6 +2664,7 @@ impl V3EncodeScratch {
         self.mapped_rewards.clear();
         self.tx_meta_spans.clear();
         self.block_cpi_prog_idxs.clear();
+        self.v5_frame0_tx_keys.clear();
     }
 
     fn prepare_dense_tables(&mut self, max_local_id: usize) {
@@ -2282,6 +2793,14 @@ pub struct V3DecodeScratch {
     post_tb_gen: Vec<u32>,
     post_tb_val: Vec<TokenAcctState>,
     tb_gen: u32,
+
+    // BZV3 v5 (`O1` + `O3`) reusable decoder buffers
+    v5_frame0_tx_keys: Vec<[u8; 32]>,
+    v5_patches: Vec<(u32, u32)>,
+    v5_cpi_trace: Vec<crate::v3_v5::V5CpiTraceEntry>,
+    v5_log_state: crate::v3_v5::V5LogState,
+    v5_top_prog_lids: Vec<u32>,
+    v5_meta_tail: Vec<u8>,
 }
 
 impl Default for V3DecodeScratch {
@@ -2302,6 +2821,12 @@ impl Default for V3DecodeScratch {
             post_tb_gen: Vec::with_capacity(128),
             post_tb_val: Vec::with_capacity(128),
             tb_gen: 0,
+            v5_frame0_tx_keys: Vec::new(),
+            v5_patches: Vec::with_capacity(16),
+            v5_cpi_trace: Vec::with_capacity(32),
+            v5_log_state: crate::v3_v5::V5LogState::default(),
+            v5_top_prog_lids: Vec::with_capacity(16),
+            v5_meta_tail: Vec::with_capacity(1024),
         }
     }
 }
@@ -2312,6 +2837,7 @@ impl V3DecodeScratch {
         self.alt_cache.clear();
         self.sol_state.reset(max_local_id, 0u64);
         self.tok_state.reset(max_local_id, TokenAcctState::EMPTY);
+        self.v5_frame0_tx_keys.clear();
     }
 
     #[inline]
@@ -2332,7 +2858,7 @@ impl V3DecodeScratch {
     }
 }
 
-/// Returns `true` iff `bytes` begins with the V3 Frame 0 magic (`BZV3`) and a supported version (`2`, `3`, or `4`).
+/// Returns `true` iff `bytes` begins with the V3 Frame 0 magic (`BZV3`) and a supported version (`2`, `3`, `4`, or `5`).
 #[inline]
 pub fn is_v3_frame0(bytes: &[u8]) -> bool {
     bytes.len() >= 5
@@ -2342,6 +2868,7 @@ pub fn is_v3_frame0(bytes: &[u8]) -> bool {
             ARCHIVE_V3_FRAME0_VERSION_V2
                 | ARCHIVE_V3_FRAME0_VERSION
                 | ARCHIVE_V3_FRAME0_VERSION_V4
+                | ARCHIVE_V3_FRAME0_VERSION_V5
         )
 }
 
@@ -2353,16 +2880,35 @@ pub fn is_v3_frame0_v4(bytes: &[u8]) -> bool {
         && bytes[4] == ARCHIVE_V3_FRAME0_VERSION_V4
 }
 
-/// Early-stop decoder for `BZV3 v4` Frame 0: reads only the 9-byte fixed prefix and leading RLE
-/// `signature_counts`, skipping pubkey/program/blockhash/vote/mint tables completely.
+/// Returns `true` iff `bytes` begins with compact stripped `BZV3 v5` Frame 0 magic + version.
+#[inline]
+pub fn is_v3_frame0_v5(bytes: &[u8]) -> bool {
+    bytes.len() >= 10
+        && bytes[0..4] == ARCHIVE_V3_FRAME0_MAGIC
+        && bytes[4] == ARCHIVE_V3_FRAME0_VERSION_V5
+}
+
+/// Early-stop decoder for stripped `BZV3 v4` or `BZV3 v5` Frame 0: reads only the leading prefix
+/// (`slot` on v5 + `tx_count`) and leading RLE `signature_counts`, skipping pubkey/program/mint tables.
 pub fn decode_v3_frame0_v4_sig_counts(bytes: &[u8]) -> Result<(u32, Vec<u8>), String> {
-    if !is_v3_frame0_v4(bytes) {
-        return Err("missing or unsupported BZV3 v4 Frame 0 magic/version".to_string());
+    if is_v3_frame0_v4(bytes) {
+        let tx_count = u32::from_le_bytes(bytes[5..9].try_into().unwrap());
+        let mut r = &bytes[9..];
+        let sig_counts = decode_frame0_rle_signature_counts(&mut r, tx_count)?;
+        return Ok((tx_count, sig_counts));
     }
-    let tx_count = u32::from_le_bytes(bytes[5..9].try_into().unwrap());
-    let mut r = &bytes[9..];
-    let sig_counts = decode_frame0_rle_signature_counts(&mut r, tx_count)?;
-    Ok((tx_count, sig_counts))
+    if is_v3_frame0_v5(bytes) {
+        let mut r = &bytes[5..];
+        let _slot = read_u64(&mut r)?;
+        if r.len() < 4 {
+            return Err("BZV3 v5 Frame 0 truncated before tx_count".to_string());
+        }
+        let tx_count = u32::from_le_bytes(r[0..4].try_into().unwrap());
+        r = &r[4..];
+        let sig_counts = decode_frame0_rle_signature_counts(&mut r, tx_count)?;
+        return Ok((tx_count, sig_counts));
+    }
+    Err("missing or unsupported BZV3 v4/v5 Frame 0 magic/version".to_string())
 }
 
 fn decode_frame0_rle_signature_counts(r: &mut &[u8], tx_count: u32) -> Result<Vec<u8>, String> {
@@ -2477,8 +3023,11 @@ pub fn decode_v3_frame0_prefix_into_with_context(
     }
     let version = r[4];
     *r = &r[5..];
+    out.format_version = version;
     out.block_pubkey_ids.clear();
     out.block_pubkey_raws.clear();
+    out.reward_only_pubkey_ids.clear();
+    out.reward_only_pubkey_raws.clear();
     out.block_program_ids.clear();
     out.block_program_raws.clear();
     out.block_blockhash_ids.clear();
@@ -2486,19 +3035,41 @@ pub fn decode_v3_frame0_prefix_into_with_context(
     out.block_mints.clear();
     out.signature_counts.clear();
 
-    if version == ARCHIVE_V3_FRAME0_VERSION_V4 {
+    if version == ARCHIVE_V3_FRAME0_VERSION_V4 || version == ARCHIVE_V3_FRAME0_VERSION_V5 {
+        let is_v5 = version == ARCHIVE_V3_FRAME0_VERSION_V5;
         let ctx = ctx.ok_or_else(|| {
-            "BZV3 v4 Frame 0 requires ArchiveV3Frame0Context from slot_offsets.bin or BZV3RES1"
-                .to_string()
+            format!(
+                "BZV3 v{version} Frame 0 requires ArchiveV3Frame0Context from slot_offsets.bin or BZV3RES1"
+            )
         })?;
+        if is_v5 {
+            let embedded_slot = read_u64(r)?;
+            if embedded_slot != ctx.slot {
+                return Err(format!(
+                    "BZV3 v5 Frame 0 embedded slot {embedded_slot} disagrees with index row slot {}",
+                    ctx.slot
+                ));
+            }
+        }
         if r.len() < 4 {
-            return Err("BZV3 v4 Frame 0 truncated before tx_count".to_string());
+            return Err(format!("BZV3 v{version} Frame 0 truncated before tx_count"));
         }
         let tx_count = u32::from_le_bytes(r[0..4].try_into().unwrap());
         *r = &r[4..];
 
         decode_frame0_rle_signature_counts_into(r, tx_count, &mut out.signature_counts)?;
         read_u32_gaps_into(r, "block_pubkey_ids", &mut out.block_pubkey_ids)?;
+        if is_v5 {
+            read_u32_gaps_into(r, "reward_only_pubkey_ids", &mut out.reward_only_pubkey_ids)?;
+            // Fail closed if `reward_only_pubkey_ids` overlaps `block_pubkey_ids` (O(N+M) merge check).
+            if !out.reward_only_pubkey_ids.is_empty()
+                && sorted_intersects(&out.block_pubkey_ids, &out.reward_only_pubkey_ids)
+            {
+                return Err(
+                    "BZV3 v5 Frame 0 reward_only_pubkey_ids overlaps block_pubkey_ids".to_string(),
+                );
+            }
+        }
         let max_lid = out.block_pubkey_ids.len() as u32;
 
         // 3. block_program_lids (1-based local IDs into block_pubkey_ids -> resolve to epoch IDs in O(1))
@@ -2731,34 +3302,48 @@ pub fn decode_v3_frame0_prefix_into_with_context(
     Ok(())
 }
 
-/// Decode uncompressed Frame 1 (Slot 1: Ledger) bytes.
+/// Decode uncompressed Frame 1 (Slot 1: Ledger) bytes (`v2..v4` with `row_restarts`).
 pub fn decode_v3_frame1(bytes: &[u8], tx_count: u32) -> Result<ArchiveV3Frame1Ledger, String> {
+    decode_v3_frame1_versioned(bytes, tx_count, false)
+}
+
+/// Version-aware uncompressed Frame 1 decoder (`is_v5 = true` omits `row_restarts`, `O3`).
+pub fn decode_v3_frame1_versioned(
+    bytes: &[u8],
+    tx_count: u32,
+    is_v5: bool,
+) -> Result<ArchiveV3Frame1Ledger, String> {
     let mut r = bytes;
-    let expected_restarts = tx_count.div_ceil(ARCHIVE_V3_ROW_RESTART_INTERVAL) as usize;
-    let restart_count = read_u32(&mut r)? as usize;
-    if restart_count != expected_restarts {
-        return Err(format!(
-            "Frame 1 row_restarts count {restart_count} differs from expected {expected_restarts}"
-        ));
-    }
-    let mut row_restarts = Vec::with_capacity(restart_count);
-    for i in 0..restart_count {
-        let rr = CompactRowRestart {
-            msg_offset_delta: read_u32(&mut r)?,
-            state_offset_delta: read_u32(&mut r)?,
-            trace_offset_delta: read_u32(&mut r)?,
-            sig_delta: read_u32(&mut r)?,
-        };
-        if i == 0
-            && (rr.msg_offset_delta != 0
-                || rr.state_offset_delta != 0
-                || rr.trace_offset_delta != 0
-                || rr.sig_delta != 0)
-        {
-            return Err("Frame 1 row_restarts[0] must be all zeros".to_string());
+    let row_restarts = if is_v5 {
+        Vec::new()
+    } else {
+        let expected_restarts = tx_count.div_ceil(ARCHIVE_V3_ROW_RESTART_INTERVAL) as usize;
+        let restart_count = read_u32(&mut r)? as usize;
+        if restart_count != expected_restarts {
+            return Err(format!(
+                "Frame 1 row_restarts count {restart_count} differs from expected {expected_restarts}"
+            ));
         }
-        row_restarts.push(rr);
-    }
+        let mut rr_vec = Vec::with_capacity(restart_count);
+        for i in 0..restart_count {
+            let rr = CompactRowRestart {
+                msg_offset_delta: read_u32(&mut r)?,
+                state_offset_delta: read_u32(&mut r)?,
+                trace_offset_delta: read_u32(&mut r)?,
+                sig_delta: read_u32(&mut r)?,
+            };
+            if i == 0
+                && (rr.msg_offset_delta != 0
+                    || rr.state_offset_delta != 0
+                    || rr.trace_offset_delta != 0
+                    || rr.sig_delta != 0)
+            {
+                return Err("Frame 1 row_restarts[0] must be all zeros".to_string());
+            }
+            rr_vec.push(rr);
+        }
+        rr_vec
+    };
 
     let flag_count = read_u32(&mut r)? as usize;
     if flag_count != tx_count as usize {
@@ -2809,22 +3394,25 @@ struct BorrowedFrame1<'a> {
 fn decode_v3_frame1_borrowed_prefix<'a>(
     r: &mut &'a [u8],
     tx_count: u32,
+    is_v5: bool,
     tx_flags_out: &mut Vec<u32>,
 ) -> Result<BorrowedFrame1<'a>, String> {
-    let expected_restarts = tx_count.div_ceil(ARCHIVE_V3_ROW_RESTART_INTERVAL) as usize;
-    let restart_count = read_u32(r)? as usize;
-    if restart_count != expected_restarts {
-        return Err(format!(
-            "Frame 1 row_restarts count {restart_count} differs from expected {expected_restarts}"
-        ));
-    }
-    for i in 0..restart_count {
-        let md = read_u32(r)?;
-        let sd = read_u32(r)?;
-        let td = read_u32(r)?;
-        let gd = read_u32(r)?;
-        if i == 0 && (md != 0 || sd != 0 || td != 0 || gd != 0) {
-            return Err("Frame 1 row_restarts[0] must be all zeros".to_string());
+    if !is_v5 {
+        let expected_restarts = tx_count.div_ceil(ARCHIVE_V3_ROW_RESTART_INTERVAL) as usize;
+        let restart_count = read_u32(r)? as usize;
+        if restart_count != expected_restarts {
+            return Err(format!(
+                "Frame 1 row_restarts count {restart_count} differs from expected {expected_restarts}"
+            ));
+        }
+        for i in 0..restart_count {
+            let md = read_u32(r)?;
+            let sd = read_u32(r)?;
+            let td = read_u32(r)?;
+            let gd = read_u32(r)?;
+            if i == 0 && (md != 0 || sd != 0 || td != 0 || gd != 0) {
+                return Err("Frame 1 row_restarts[0] must be all zeros".to_string());
+            }
         }
     }
 
@@ -2865,10 +3453,11 @@ fn decode_v3_frame1_borrowed_prefix<'a>(
 fn decode_v3_frame1_borrowed<'a>(
     bytes: &'a [u8],
     tx_count: u32,
+    is_v5: bool,
     tx_flags_out: &mut Vec<u32>,
 ) -> Result<BorrowedFrame1<'a>, String> {
     let mut r = bytes;
-    let f1 = decode_v3_frame1_borrowed_prefix(&mut r, tx_count, tx_flags_out)?;
+    let f1 = decode_v3_frame1_borrowed_prefix(&mut r, tx_count, is_v5, tx_flags_out)?;
     if !r.is_empty() {
         return Err(format!("BZV3 Frame 1 has {} trailing bytes", r.len()));
     }
@@ -2909,15 +3498,26 @@ fn decode_v3_frame2_borrowed<'a>(
 /// (used by zero-recompression Early-V3 -> Definitive-V3 splicing to set `has_alpenglow_markers` with
 /// 100% mathematical certainty without decoding messages or recompressing Frame 1).
 pub fn decode_v3_frame1_has_block_markers(bytes: &[u8], tx_count: u32) -> Result<bool, String> {
+    decode_v3_frame1_has_block_markers_versioned(bytes, tx_count, false)
+}
+
+/// Version-aware O(1) structural check for `block_markers` (`is_v5 = true` omits `row_restarts`).
+pub fn decode_v3_frame1_has_block_markers_versioned(
+    bytes: &[u8],
+    tx_count: u32,
+    is_v5: bool,
+) -> Result<bool, String> {
     let mut r = bytes;
-    let expected_restarts = tx_count.div_ceil(ARCHIVE_V3_ROW_RESTART_INTERVAL) as usize;
-    let restart_count = read_u32(&mut r)? as usize;
-    if restart_count != expected_restarts {
-        return Err(format!(
-            "Frame 1 row_restarts count {restart_count} differs from expected {expected_restarts}"
-        ));
+    if !is_v5 {
+        let expected_restarts = tx_count.div_ceil(ARCHIVE_V3_ROW_RESTART_INTERVAL) as usize;
+        let restart_count = read_u32(&mut r)? as usize;
+        if restart_count != expected_restarts {
+            return Err(format!(
+                "Frame 1 row_restarts count {restart_count} differs from expected {expected_restarts}"
+            ));
+        }
+        skip_n_varints(&mut r, restart_count * 4)?;
     }
-    skip_n_varints(&mut r, restart_count * 4)?;
     let flag_count = read_u32(&mut r)? as usize;
     if flag_count != tx_count as usize {
         return Err(format!(
@@ -2938,6 +3538,305 @@ pub fn decode_v3_frame1_has_block_markers(bytes: &[u8], tx_count: u32) -> Result
     Ok(marker_count > 0)
 }
 
+/// Independent check on a decoded [`ArchiveV2HotBlockBlob`] returning whether any transaction
+/// lacks complete metadata / CPI recording (`HAS_METADATA == 0`, `TX_RAW_FALLBACK`,
+/// `METADATA_RAW_FALLBACK`, or `inner_instructions.is_none()`).
+pub fn hot_block_has_incomplete_metadata(block: &ArchiveV2HotBlockBlob) -> Result<bool, String> {
+    let read_cfg = historical_source_wincode_leb128_config();
+    for tx in &block.tx_rows {
+        if (tx.flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK) != 0
+            || (tx.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA) == 0
+            || (tx.flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK) != 0
+        {
+            return Ok(true);
+        }
+        let d_start = tx.metadata_offset as usize;
+        let d_end = d_start
+            .checked_add(tx.metadata_len as usize)
+            .ok_or_else(|| format!("tx {} metadata offset overflow", tx.tx_index))?;
+        let dslice = block
+            .metadata_bytes
+            .get(d_start..d_end)
+            .ok_or_else(|| format!("tx {} metadata slice out of bounds", tx.tx_index))?;
+        let meta: blockzilla_compact::CompactMetaV1 = wincode::config::deserialize(dslice, read_cfg)
+            .map_err(|e| format!("decode tx {} metadata for incomplete check: {e}", tx.tx_index))?;
+        if meta.inner_instructions.is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Completely independent verifier that rebuilds Frame 0's `block_pubkey_ids`/`raws`,
+/// `block_program_ids`/`raws`, and `block_mints` directly from a decoded [`ArchiveV2HotBlockBlob`]
+/// (using standard Wincode struct deserialization, never the fast V3 encoder) and asserts
+/// exact set equality against `frame0`.
+pub fn verify_v3_frame0_filters_against_block(
+    frame0: &ArchiveV3Frame0Header,
+    block: &ArchiveV2HotBlockBlob,
+) -> Result<(), String> {
+    use std::collections::BTreeSet;
+
+    let read_cfg = historical_source_wincode_leb128_config();
+    let is_v5 = frame0.is_v5();
+    let mut expected_pk_ids = BTreeSet::<u32>::new();
+    let mut expected_pk_raws = BTreeSet::<[u8; 32]>::new();
+    let mut expected_rew_pk_ids = BTreeSet::<u32>::new();
+    let mut expected_rew_pk_raws = BTreeSet::<[u8; 32]>::new();
+    let mut expected_prog_ids = BTreeSet::<u32>::new();
+    let mut expected_prog_raws = BTreeSet::<[u8; 32]>::new();
+    let mut expected_mints = BTreeSet::<MintKey>::new();
+
+    let mut record_pk = |pk: CompactPubkey| match pk {
+        CompactPubkey::Id(id) => {
+            expected_pk_ids.insert(id);
+        }
+        CompactPubkey::Raw(raw) => {
+            expected_pk_raws.insert(raw);
+        }
+    };
+    let mut record_prog = |pk: CompactPubkey| match pk {
+        CompactPubkey::Id(id) => {
+            expected_prog_ids.insert(id);
+        }
+        CompactPubkey::Raw(raw) => {
+            expected_prog_raws.insert(raw);
+        }
+    };
+
+    if let Some(rw) = &block.header.rewards {
+        for r in &rw.decoded {
+            if is_v5 {
+                match r.pubkey {
+                    CompactPubkey::Id(id) => {
+                        expected_rew_pk_ids.insert(id);
+                    }
+                    CompactPubkey::Raw(raw) => {
+                        expected_rew_pk_raws.insert(raw);
+                    }
+                }
+            } else {
+                record_pk(r.pubkey);
+            }
+        }
+    }
+
+    let mut all_keys = Vec::<CompactPubkey>::with_capacity(128);
+    for tx in &block.tx_rows {
+        all_keys.clear();
+        let is_raw_tx = (tx.flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK) != 0;
+        let msg_opt: Option<ArchiveV2HotMessagePayload> = if is_raw_tx {
+            None
+        } else {
+            let m_start = tx.message_offset as usize;
+            let m_end = m_start
+                .checked_add(tx.message_len as usize)
+                .ok_or_else(|| format!("tx {} message offset overflow", tx.tx_index))?;
+            let mslice = block
+                .message_bytes
+                .get(m_start..m_end)
+                .ok_or_else(|| format!("tx {} message slice out of bounds", tx.tx_index))?;
+            let msg: ArchiveV2HotMessagePayload = wincode::config::deserialize(mslice, read_cfg)
+                .map_err(|e| format!("decode tx {} message for Frame 0 verify: {e}", tx.tx_index))?;
+            match &msg {
+                ArchiveV2HotMessagePayload::Legacy(m) => {
+                    for &k in &m.account_keys {
+                        record_pk(k);
+                        all_keys.push(k);
+                    }
+                }
+                ArchiveV2HotMessagePayload::V0(m) => {
+                    for &k in &m.account_keys {
+                        record_pk(k);
+                        all_keys.push(k);
+                    }
+                    for alt in &m.address_table_lookups {
+                        record_pk(alt.account_key);
+                    }
+                }
+                ArchiveV2HotMessagePayload::V1(m) => {
+                    for &k in &m.account_keys {
+                        record_pk(k);
+                        all_keys.push(k);
+                    }
+                }
+            }
+            Some(msg)
+        };
+
+        let meta_opt: Option<blockzilla_compact::CompactMetaV1> =
+            if (tx.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA) != 0
+                && (tx.flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK) == 0
+            {
+                let d_start = tx.metadata_offset as usize;
+                let d_end = d_start
+                    .checked_add(tx.metadata_len as usize)
+                    .ok_or_else(|| format!("tx {} metadata offset overflow", tx.tx_index))?;
+                let dslice = block
+                    .metadata_bytes
+                    .get(d_start..d_end)
+                    .ok_or_else(|| format!("tx {} metadata slice out of bounds", tx.tx_index))?;
+                let meta: blockzilla_compact::CompactMetaV1 = wincode::config::deserialize(dslice, read_cfg)
+                    .map_err(|e| format!("decode tx {} metadata for Frame 0 verify: {e}", tx.tx_index))?;
+                for &k in &meta.loaded_writable_addresses {
+                    record_pk(k);
+                    all_keys.push(k);
+                }
+                for &k in &meta.loaded_readonly_addresses {
+                    record_pk(k);
+                    all_keys.push(k);
+                }
+                for tb in meta
+                    .pre_token_balances
+                    .iter()
+                    .chain(meta.post_token_balances.iter())
+                {
+                    if let Some(m) = tb.mint {
+                        record_pk(m);
+                        expected_mints.insert((cpk_key(m), tb.program_id.map(cpk_key), tb.decimals));
+                    }
+                    if let Some(o) = tb.owner {
+                        record_pk(o);
+                    }
+                    if let Some(p) = tb.program_id {
+                        record_pk(p);
+                    }
+                }
+                for r in &meta.rewards {
+                    record_pk(r.pubkey);
+                }
+                if let Some(rd) = &meta.return_data {
+                    record_pk(rd.program_id);
+                }
+                if let Some(logs) = &meta.logs {
+                    logs.try_for_each_pubkey::<String>(|k| {
+                        record_pk(k);
+                        Ok(())
+                    })?;
+                }
+                Some(meta)
+            } else {
+                None
+            };
+
+        if let Some(msg) = &msg_opt {
+            let outer_ixs = match msg {
+                ArchiveV2HotMessagePayload::Legacy(m) => &m.instructions,
+                ArchiveV2HotMessagePayload::V0(m) => &m.instructions,
+                ArchiveV2HotMessagePayload::V1(m) => &m.instructions,
+            };
+            for ix in outer_ixs {
+                if let Some(&pk) = all_keys.get(usize::from(ix.program_id_index)) {
+                    record_prog(pk);
+                }
+            }
+            if let Some(meta) = &meta_opt
+                && let Some(inner_groups) = &meta.inner_instructions
+            {
+                for group in inner_groups {
+                    for iix in &group.instructions {
+                        if let Some(&pk) = all_keys.get(iix.program_id_index as usize) {
+                            record_prog(pk);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let expected_pk_ids_vec: Vec<u32> = expected_pk_ids.iter().copied().collect();
+    if frame0.block_pubkey_ids != expected_pk_ids_vec {
+        return Err(format!(
+            "slot {} Frame 0 block_pubkey_ids mismatch (f0 len={}, rebuilt len={})",
+            block.header.slot,
+            frame0.block_pubkey_ids.len(),
+            expected_pk_ids_vec.len()
+        ));
+    }
+    let expected_pk_raws_vec: Vec<[u8; 32]> = expected_pk_raws.iter().copied().collect();
+    if frame0.block_pubkey_raws != expected_pk_raws_vec {
+        return Err(format!(
+            "slot {} Frame 0 block_pubkey_raws mismatch (f0 len={}, rebuilt len={})",
+            block.header.slot,
+            frame0.block_pubkey_raws.len(),
+            expected_pk_raws_vec.len()
+        ));
+    }
+    if is_v5 {
+        let expected_rew_only_ids: Vec<u32> = expected_rew_pk_ids
+            .difference(&expected_pk_ids)
+            .copied()
+            .collect();
+        if frame0.reward_only_pubkey_ids != expected_rew_only_ids {
+            return Err(format!(
+                "slot {} Frame 0 reward_only_pubkey_ids mismatch (f0 len={}, rebuilt len={})",
+                block.header.slot,
+                frame0.reward_only_pubkey_ids.len(),
+                expected_rew_only_ids.len()
+            ));
+        }
+        let expected_rew_only_raws: Vec<[u8; 32]> = expected_rew_pk_raws
+            .difference(&expected_pk_raws)
+            .copied()
+            .collect();
+        if frame0.reward_only_pubkey_raws != expected_rew_only_raws {
+            return Err(format!(
+                "slot {} Frame 0 reward_only_pubkey_raws mismatch (f0 len={}, rebuilt len={})",
+                block.header.slot,
+                frame0.reward_only_pubkey_raws.len(),
+                expected_rew_only_raws.len()
+            ));
+        }
+    } else if !frame0.reward_only_pubkey_ids.is_empty() || !frame0.reward_only_pubkey_raws.is_empty() {
+        return Err(format!(
+            "slot {} pre-v5 Frame 0 has unexpected reward_only_pubkey entries",
+            block.header.slot
+        ));
+    }
+    let expected_prog_ids_vec: Vec<u32> = expected_prog_ids.into_iter().collect();
+    if frame0.block_program_ids != expected_prog_ids_vec {
+        return Err(format!(
+            "slot {} Frame 0 block_program_ids mismatch (f0 len={}, rebuilt len={})",
+            block.header.slot,
+            frame0.block_program_ids.len(),
+            expected_prog_ids_vec.len()
+        ));
+    }
+    let expected_prog_raws_vec: Vec<[u8; 32]> = expected_prog_raws.into_iter().collect();
+    if frame0.block_program_raws != expected_prog_raws_vec {
+        return Err(format!(
+            "slot {} Frame 0 block_program_raws mismatch (f0 len={}, rebuilt len={})",
+            block.header.slot,
+            frame0.block_program_raws.len(),
+            expected_prog_raws_vec.len()
+        ));
+    }
+
+    let mut f0_mints = BTreeSet::<MintKey>::new();
+    for m in &frame0.block_mints {
+        let mint_epoch = frame0.resolve_local_cpk(m.mint)?;
+        let prog_epoch = match m.program_id {
+            Some(p) => Some(frame0.resolve_local_cpk(p)?),
+            None => None,
+        };
+        if !f0_mints.insert((cpk_key(mint_epoch), prog_epoch.map(cpk_key), m.decimals)) {
+            return Err(format!(
+                "slot {} Frame 0 block_mints contains duplicate ({mint_epoch:?}, {prog_epoch:?}, {})",
+                block.header.slot, m.decimals
+            ));
+        }
+    }
+    if f0_mints != expected_mints {
+        return Err(format!(
+            "slot {} Frame 0 block_mints mismatch (f0 len={}, rebuilt len={})",
+            block.header.slot,
+            f0_mints.len(),
+            expected_mints.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Decode concatenated uncompressed V3 frames `[f0 | f1 | (f2) | (f3)]` (e.g. from RFC 8878
 /// multi-frame `zstd::decompress` or `node:zlib.zstdDecompressSync`) into `(Frame0, HotBlock)`.
 pub fn decode_v3_concat_uncompressed_with_scratch(
@@ -2956,7 +3855,7 @@ pub fn decode_v3_concat_uncompressed_with_scratch(
 }
 
 /// Context-aware version of [`decode_v3_concat_uncompressed_with_scratch`] supporting stripped
-/// `BZV3 v4` Frame 0 headers paired with `BZSLOF3!` / `BZV3RES1` metadata.
+/// `BZV3 v4` and `BZV3 v5` Frame 0 headers paired with `BZSLOF3!` / `BZV3RES1` metadata.
 pub fn decode_v3_concat_uncompressed_with_context_and_scratch(
     concat_bytes: &[u8],
     ctx: Option<ArchiveV3Frame0Context>,
@@ -2964,10 +3863,35 @@ pub fn decode_v3_concat_uncompressed_with_context_and_scratch(
     include_trace: bool,
     scratch: &mut V3DecodeScratch,
 ) -> Result<(ArchiveV3Frame0Header, ArchiveV2HotBlockBlob), String> {
+    decode_v3_concat_uncompressed_with_keys_and_scratch(
+        concat_bytes,
+        ctx,
+        include_state,
+        include_trace,
+        None,
+        scratch,
+    )
+}
+
+/// Key-source-aware version of [`decode_v3_concat_uncompressed_with_context_and_scratch`]
+/// supporting `BZV3 v5` Frame 3 embedded 32-byte key expansion (`O1`).
+pub fn decode_v3_concat_uncompressed_with_keys_and_scratch(
+    concat_bytes: &[u8],
+    ctx: Option<ArchiveV3Frame0Context>,
+    include_state: bool,
+    include_trace: bool,
+    key_source: Option<crate::v3_v5::V3KeySource<'_>>,
+    scratch: &mut V3DecodeScratch,
+) -> Result<(ArchiveV3Frame0Header, ArchiveV2HotBlockBlob), String> {
     let mut r = concat_bytes;
     let frame0 = decode_v3_frame0_prefix_with_context(&mut r, ctx)?;
-    scratch.reset_block(frame0.block_pubkey_ids.len() + frame0.block_pubkey_raws.len());
-    let f1 = decode_v3_frame1_borrowed_prefix(&mut r, frame0.tx_count, &mut scratch.tx_flags)?;
+    scratch.reset_block(frame0.tx_pubkey_count());
+    let f1 = decode_v3_frame1_borrowed_prefix(
+        &mut r,
+        frame0.tx_count,
+        frame0.is_v5(),
+        &mut scratch.tx_flags,
+    )?;
 
     let (block_rewards, state_r) = if include_state {
         if r.is_empty() {
@@ -2994,6 +3918,7 @@ pub fn decode_v3_concat_uncompressed_with_context_and_scratch(
         block_rewards,
         state_r,
         f3_bytes,
+        key_source,
         scratch,
         None,
     )?;
@@ -3154,15 +4079,65 @@ fn encode_v3_frames_prescanned_inner<'a>(
         ));
     }
 
+    // Rare epoch-boundary blocks (>8 rewards) in V5 mode run Pass A once to split `reward_only_pubkey_ids` cleanly.
+    if options.emit_v5 && prescan.large_rewards {
+        return encode_v3_frames_into_scratch_inner(
+            header,
+            tx_count,
+            tx_rows,
+            message_bytes,
+            metadata_bytes,
+            consensus_block_id,
+            block_markers,
+            options,
+            scratch,
+        );
+    }
+
     scratch.reset_block();
     scratch.tx_rows_buf.extend(tx_rows);
     let remap = options.pubkey_remap;
 
+    // For BZV3 v5 with <= 8 rewards, identify any reward-only source pubkeys (not seen in any tx).
+    let mut rew_only_src: [CompactPubkey; 8] = [CompactPubkey::Id(0); 8];
+    let mut rew_only_src_len = 0usize;
+    if options.emit_v5 {
+        for i in 0..usize::from(prescan.small_reward_len) {
+            let (pk, in_tx) = prescan.small_reward_pks[i];
+            if !in_tx {
+                rew_only_src[rew_only_src_len] = pk;
+                rew_only_src_len += 1;
+            }
+        }
+    }
+    let is_rew_only_id = |oid: u32| -> bool {
+        rew_only_src[..rew_only_src_len]
+            .iter()
+            .any(|&p| p == CompactPubkey::Id(oid))
+    };
+    let is_rew_only_raw = |rk: [u8; 32]| -> bool {
+        rew_only_src[..rew_only_src_len]
+            .iter()
+            .any(|&p| p == CompactPubkey::Raw(rk))
+    };
+
     // Resolve remap ONCE per unique block key (instead of once per pubkey occurrence in Pass A + B!).
+    let mut rew_only_id_pairs: [(u32, u32); 8] = [(0, 0); 8];
+    let mut rew_only_id_len = 0usize;
+    let mut rew_only_raw_to_id: [(u32, [u8; 32]); 8] = [(0, [0u8; 32]); 8];
+    let mut rew_only_raw_to_id_len = 0usize;
+
     scratch.prescan_pairs.reserve(unique_old_ids.len());
     for &(oid, _) in unique_old_ids {
         match remap.remap(CompactPubkey::Id(oid))? {
-            CompactPubkey::Id(nid) => scratch.prescan_pairs.push((nid, oid)),
+            CompactPubkey::Id(nid) => {
+                if rew_only_src_len > 0 && is_rew_only_id(oid) {
+                    rew_only_id_pairs[rew_only_id_len] = (nid, oid);
+                    rew_only_id_len += 1;
+                } else {
+                    scratch.prescan_pairs.push((nid, oid));
+                }
+            }
             CompactPubkey::Raw(_) => {
                 return Err(format!("id remap returned Raw for source id {oid}"));
             }
@@ -3171,8 +4146,21 @@ fn encode_v3_frames_prescanned_inner<'a>(
     if !unique_raws.is_empty() {
         for &(raw_k, _) in unique_raws {
             match remap.remap(CompactPubkey::Raw(raw_k))? {
-                CompactPubkey::Id(nid) => scratch.prescan_raw_pairs.push((nid, raw_k)),
-                CompactPubkey::Raw(rk) => scratch.frame0.block_pubkey_raws.push(rk),
+                CompactPubkey::Id(nid) => {
+                    if rew_only_src_len > 0 && is_rew_only_raw(raw_k) {
+                        rew_only_raw_to_id[rew_only_raw_to_id_len] = (nid, raw_k);
+                        rew_only_raw_to_id_len += 1;
+                    } else {
+                        scratch.prescan_raw_pairs.push((nid, raw_k));
+                    }
+                }
+                CompactPubkey::Raw(rk) => {
+                    if rew_only_src_len > 0 && is_rew_only_raw(raw_k) {
+                        scratch.frame0.reward_only_pubkey_raws.push(rk);
+                    } else {
+                        scratch.frame0.block_pubkey_raws.push(rk);
+                    }
+                }
             }
         }
     }
@@ -3234,6 +4222,65 @@ fn encode_v3_frames_prescanned_inner<'a>(
             let k_id = scratch.frame0.block_pubkey_ids.len() as u32;
             for (idx, &raw_k) in scratch.frame0.block_pubkey_raws.iter().enumerate() {
                 scratch.raw_to_local.insert(raw_k, k_id + (idx as u32) + 1);
+            }
+        }
+    }
+
+    // Finalize any disjoint `reward_only_pubkey_ids` / `raws` for BZV3 v5.
+    if rew_only_id_len > 0
+        || rew_only_raw_to_id_len > 0
+        || !scratch.frame0.reward_only_pubkey_raws.is_empty()
+    {
+        for &(nid, _) in &rew_only_id_pairs[..rew_only_id_len] {
+            if scratch.frame0.block_pubkey_ids.binary_search(&nid).is_err() {
+                scratch.frame0.reward_only_pubkey_ids.push(nid);
+            }
+        }
+        for &(nid, _) in &rew_only_raw_to_id[..rew_only_raw_to_id_len] {
+            if scratch.frame0.block_pubkey_ids.binary_search(&nid).is_err() {
+                scratch.frame0.reward_only_pubkey_ids.push(nid);
+            }
+        }
+        scratch.frame0.reward_only_pubkey_ids.sort_unstable();
+        scratch.frame0.reward_only_pubkey_ids.dedup();
+
+        let tx_total = scratch.frame0.tx_pubkey_count() as u32;
+        for &(nid, oid) in &rew_only_id_pairs[..rew_only_id_len] {
+            let lid = if let Ok(pos) = scratch.frame0.block_pubkey_ids.binary_search(&nid) {
+                (pos as u32) + 1
+            } else {
+                let pos = scratch
+                    .frame0
+                    .reward_only_pubkey_ids
+                    .binary_search(&nid)
+                    .map_err(|_| format!("prescan reward-only nid {nid} missing"))?;
+                tx_total + (pos as u32) + 1
+            };
+            scratch.id_to_local.insert(oid, lid);
+        }
+        for &(nid, raw_k) in &rew_only_raw_to_id[..rew_only_raw_to_id_len] {
+            let lid = if let Ok(pos) = scratch.frame0.block_pubkey_ids.binary_search(&nid) {
+                (pos as u32) + 1
+            } else {
+                let pos = scratch
+                    .frame0
+                    .reward_only_pubkey_ids
+                    .binary_search(&nid)
+                    .map_err(|_| format!("prescan reward-only raw nid {nid} missing"))?;
+                tx_total + (pos as u32) + 1
+            };
+            scratch.raw_to_local.insert(raw_k, lid);
+        }
+        if !scratch.frame0.reward_only_pubkey_raws.is_empty() {
+            scratch.frame0.reward_only_pubkey_raws.sort_unstable();
+            scratch.frame0.reward_only_pubkey_raws.dedup();
+            scratch
+                .frame0
+                .reward_only_pubkey_raws
+                .retain(|rk| scratch.frame0.block_pubkey_raws.binary_search(rk).is_err());
+            let base = tx_total + scratch.frame0.reward_only_pubkey_ids.len() as u32;
+            for (idx, &rk) in scratch.frame0.reward_only_pubkey_raws.iter().enumerate() {
+                scratch.raw_to_local.insert(rk, base + (idx as u32) + 1);
             }
         }
     }
@@ -3326,7 +4373,9 @@ fn encode_v3_frames_into_scratch_inner<'a>(
     scratch.tx_meta_spans.resize(tx_count_usize, TxMetaPassASpan::default());
 
     // ---- Pass A: Collect all unique epoch IDs & raw pubkeys in block to build sorted Frame 0 table ----
-    if let Some(rw) = &header.rewards {
+    if !options.emit_v5
+        && let Some(rw) = &header.rewards
+    {
         for r in &rw.decoded {
             scratch.insert_pk_remapped(r.pubkey, remap)?;
         }
@@ -3368,6 +4417,8 @@ fn encode_v3_frames_into_scratch_inner<'a>(
     // Finalize strictly sorted Frame 0 pubkey lookup tables & unified 1-based local index maps:
     //   1..=K_id           -> block_pubkey_ids[i - 1]
     //   K_id+1..=K_id+K_raw -> block_pubkey_raws[i - 1 - K_id]
+    //   (v5) ..+R_id       -> reward_only_pubkey_ids
+    //   (v5) ..+R_raw      -> reward_only_pubkey_raws
     scratch.frame0.block_pubkey_ids.sort_unstable();
     scratch.frame0.block_pubkey_raws.sort_unstable();
     for (idx, &eid) in scratch.frame0.block_pubkey_ids.iter().enumerate() {
@@ -3377,6 +4428,38 @@ fn encode_v3_frames_into_scratch_inner<'a>(
     if !scratch.frame0.block_pubkey_raws.is_empty() {
         for (idx, &raw) in scratch.frame0.block_pubkey_raws.iter().enumerate() {
             scratch.raw_to_local.insert(raw, k_id + (idx as u32) + 1);
+        }
+    }
+
+    if options.emit_v5
+        && let Some(rw) = &header.rewards
+    {
+        for r in &rw.decoded {
+            match remap.remap(r.pubkey)? {
+                CompactPubkey::Id(eid) => {
+                    if scratch.id_to_local.insert_if_vacant(eid, 0) {
+                        scratch.frame0.reward_only_pubkey_ids.push(eid);
+                    }
+                }
+                CompactPubkey::Raw(raw) => {
+                    if let Entry::Vacant(e) = scratch.raw_to_local.entry(raw) {
+                        e.insert(0);
+                        scratch.frame0.reward_only_pubkey_raws.push(raw);
+                    }
+                }
+            }
+        }
+        scratch.frame0.reward_only_pubkey_ids.sort_unstable();
+        scratch.frame0.reward_only_pubkey_raws.sort_unstable();
+        let tx_total = scratch.frame0.tx_pubkey_count() as u32;
+        for (idx, &eid) in scratch.frame0.reward_only_pubkey_ids.iter().enumerate() {
+            scratch.id_to_local.insert(eid, tx_total + (idx as u32) + 1);
+        }
+        let r_id = scratch.frame0.reward_only_pubkey_ids.len() as u32;
+        for (idx, &raw) in scratch.frame0.reward_only_pubkey_raws.iter().enumerate() {
+            scratch
+                .raw_to_local
+                .insert(raw, tx_total + r_id + (idx as u32) + 1);
         }
     }
 
@@ -3416,12 +4499,24 @@ fn encode_v3_frames_pass_b_inner<'a>(
 ) -> Result<V3EncodedBlockSummary, String> {
     let read_cfg = historical_source_wincode_leb128_config();
     let write_cfg = wincode_leb128_config();
+    let is_v5 = options.emit_v5;
     let tx_count_usize = tx_count as usize;
-    let max_local_id =
-        scratch.frame0.block_pubkey_ids.len() + scratch.frame0.block_pubkey_raws.len();
+    let max_local_id = scratch.frame0.tx_pubkey_count();
     scratch.prepare_dense_tables(max_local_id);
 
-    let restart_cap = tx_count.div_ceil(ARCHIVE_V3_ROW_RESTART_INTERVAL) as usize;
+    if is_v5 {
+        if let Some(ks) = options.key_source {
+            ks.resolve_frame0_tx_keys(&scratch.frame0, &mut scratch.v5_frame0_tx_keys)?;
+        } else {
+            scratch.v5_frame0_tx_keys.clear();
+        }
+    }
+
+    let restart_cap = if is_v5 {
+        0
+    } else {
+        tx_count.div_ceil(ARCHIVE_V3_ROW_RESTART_INTERVAL) as usize
+    };
     if scratch.restarts.capacity() < restart_cap {
         scratch.restarts.reserve(restart_cap);
     }
@@ -3448,14 +4543,15 @@ fn encode_v3_frames_pass_b_inner<'a>(
     let mut prev_trace_off = 0u32;
     let mut prev_sig_tot = 0u32;
     let mut sig_tot = 0u32;
+    let mut has_incomplete_metadata = false;
 
     // ---- Pass B: Zero-alloc emit of Frames 1, 2, 3 using unified 1-based local pubkey IDs ----
     for ti in 0..tx_count_usize {
         let row = scratch.tx_rows_buf[ti];
         let cur_msg_off = scratch.msg_arena.len() as u32;
-        let cur_state_off = scratch.state_arena.len() as u32;
-        let cur_trace_off = scratch.frame3_bytes.len() as u32;
-        if ti % (ARCHIVE_V3_ROW_RESTART_INTERVAL as usize) == 0 {
+        if !is_v5 && ti % (ARCHIVE_V3_ROW_RESTART_INTERVAL as usize) == 0 {
+            let cur_state_off = scratch.state_arena.len() as u32;
+            let cur_trace_off = scratch.frame3_bytes.len() as u32;
             scratch.restarts.push(CompactRowRestart {
                 msg_offset_delta: cur_msg_off - prev_msg_off,
                 state_offset_delta: cur_state_off - prev_state_off,
@@ -3490,14 +4586,20 @@ fn encode_v3_frames_pass_b_inner<'a>(
         let mut expected_w_len = 0usize;
         let mut expected_r_len = 0usize;
         let mut out_flags = row.flags;
+        let mut tx_pred = crate::v3_v5::V5TxFrame1Predict {
+            sig_count: row.signature_count,
+            predicted_fee: u64::from(row.signature_count) * DEFAULT_LAMPORTS_PER_SIGNATURE,
+            ..Default::default()
+        };
 
         if is_raw_tx {
             write_u32(&mut scratch.msg_arena, mslice.len() as u32);
             scratch.msg_arena.extend_from_slice(mslice);
         } else {
-            let (msg_sig_count, w_len, r_len, msg_non_minimal, has_compact_vote) =
+            let (msg_sig_count, w_len, r_len, msg_non_minimal, has_compact_vote, pred) =
                 scan_and_emit_message_local(mslice, options.recent_blockhash_shift, remap, scratch)
                     .map_err(|e| format!("decode tx {ti} message: {e}"))?;
+            tx_pred = pred;
             if msg_sig_count != row.signature_count {
                 return Err(format!("tx {ti} signature_count differs from header"));
             }
@@ -3530,6 +4632,7 @@ fn encode_v3_frames_pass_b_inner<'a>(
         scratch.tx_flags.push(out_flags);
 
         if (row.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA) == 0 {
+            has_incomplete_metadata = true;
             if !is_raw_tx {
                 for i in 0..scratch.top_prog_idxs.len() {
                     let p_idx = usize::from(scratch.top_prog_idxs[i]);
@@ -3539,6 +4642,9 @@ fn encode_v3_frames_pass_b_inner<'a>(
                 }
             }
             continue;
+        }
+        if is_raw_tx {
+            has_incomplete_metadata = true;
         }
         if (row.flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK) != 0 {
             return Err(format!(
@@ -3576,35 +4682,85 @@ fn encode_v3_frames_pass_b_inner<'a>(
             }
         }
 
-        // ---- Frame 3 (Slot 3: Execution Trace — inner_ix memcpy + local-ID logs!) ----
-        if !parsed.inner_nm {
-            scratch.frame3_bytes.extend_from_slice(parsed.inner_raw);
-        } else {
-            let mut ir = parsed.inner_raw;
-            let cpis = <Option<Vec<CompactInnerInstructions>> as SchemaRead<ReadCfg>>::get(&mut ir)
-                .map_err(|e| format!("re-decode tx {ti} inner_instructions: {e}"))?;
-            scratch.frame3_bytes.extend_from_slice(
-                &wincode::config::serialize(&cpis, write_cfg)
-                    .map_err(|e| format!("re-encode tx {ti} inner_instructions: {e}"))?,
-            );
+        // ---- Frame 3 (Slot 3: Execution Trace — v2..v4 memcpy/rewrite or v5 O1 predicted + key-patched!) ----
+        if parsed.inner_raw.first() == Some(&0) {
+            // `Option<Vec<CompactInnerInstructions>>::None` => missing CPI recording!
+            has_incomplete_metadata = true;
         }
-        {
-            let mut lr = parsed.logs_raw;
-            let f3 = &mut scratch.frame3_bytes;
+        if is_v5 {
+            scratch.v5_top_prog_lids.clear();
+            if !is_raw_tx {
+                for &p_idx in &scratch.top_prog_idxs {
+                    let lid = match scratch.all_keys.get(usize::from(p_idx)) {
+                        Some(&CompactPubkey::Id(id)) => id,
+                        _ => 0,
+                    };
+                    scratch.v5_top_prog_lids.push(lid);
+                }
+            }
+            scratch
+                .v5_key_matcher
+                .reset_for_tx(&scratch.all_keys, &scratch.v5_frame0_tx_keys);
+            crate::v3_v5::encode_v5_inner_instructions(
+                parsed.inner_raw,
+                &scratch.all_keys,
+                &scratch.v5_key_matcher,
+                &mut scratch.v5_patches,
+                &mut scratch.v5_cpi_trace,
+                &mut scratch.frame3_bytes,
+            )
+            .map_err(|e| format!("encode Frame 3 v5 tx {ti} inner_instructions: {e}"))?;
+            scratch
+                .v5_log_state
+                .reset(tx_pred.cu_limit, parsed.compute_units_consumed);
             let id_map = &scratch.id_to_local;
             let raw_map = &scratch.raw_to_local;
-            rewrite_logs_pubkeys_advancing(
-                &mut lr,
-                f3,
-                !parsed.logs_nm,
+            crate::v3_v5::encode_v5_logs(
+                parsed.logs_raw,
+                &scratch.v5_top_prog_lids,
+                &scratch.v5_cpi_trace,
+                &mut scratch.v5_log_state,
+                &scratch.v5_key_matcher,
+                &mut scratch.v5_patches,
+                &mut scratch.frame3_bytes,
                 |pk| lookup_local_cpk(id_map, raw_map, remap, pk),
             )
-            .map_err(|e| format!("encode Frame 3 tx {ti} logs: {e}"))?;
+            .map_err(|e| format!("encode Frame 3 v5 tx {ti} logs: {e}"))?;
+        } else {
+            if !parsed.inner_nm {
+                scratch.frame3_bytes.extend_from_slice(parsed.inner_raw);
+            } else {
+                let mut ir = parsed.inner_raw;
+                let cpis =
+                    <Option<Vec<CompactInnerInstructions>> as SchemaRead<ReadCfg>>::get(&mut ir)
+                        .map_err(|e| format!("re-decode tx {ti} inner_instructions: {e}"))?;
+                scratch.frame3_bytes.extend_from_slice(
+                    &wincode::config::serialize(&cpis, write_cfg)
+                        .map_err(|e| format!("re-encode tx {ti} inner_instructions: {e}"))?,
+                );
+            }
+            {
+                let mut lr = parsed.logs_raw;
+                let f3 = &mut scratch.frame3_bytes;
+                let id_map = &scratch.id_to_local;
+                let raw_map = &scratch.raw_to_local;
+                rewrite_logs_pubkeys_advancing(
+                    &mut lr,
+                    f3,
+                    !parsed.logs_nm,
+                    |pk| lookup_local_cpk(id_map, raw_map, remap, pk),
+                )
+                .map_err(|e| format!("encode Frame 3 tx {ti} logs: {e}"))?;
+            }
         }
 
         // ---- Frame 2 (Slot 2: CompactMetaStateV3 streamed directly into state_arena!) ----
-        let base_fee = u64::from(row.signature_count) * DEFAULT_LAMPORTS_PER_SIGNATURE;
-        let has_custom_fee = parsed.fee != base_fee;
+        let expected_fee = if is_v5 {
+            tx_pred.predicted_fee
+        } else {
+            u64::from(row.signature_count) * DEFAULT_LAMPORTS_PER_SIGNATURE
+        };
+        let has_custom_fee = parsed.fee != expected_fee;
         let has_loaded = !scratch.loaded_w.is_empty() || !scratch.loaded_r.is_empty();
 
         let mut mask = 0u8;
@@ -3651,7 +4807,7 @@ fn encode_v3_frames_pass_b_inner<'a>(
         if has_custom_fee {
             write_i64(
                 &mut scratch.state_arena,
-                parsed.fee.wrapping_sub(base_fee) as i64,
+                parsed.fee.wrapping_sub(expected_fee) as i64,
             );
         }
 
@@ -3712,6 +4868,8 @@ fn encode_v3_frames_pass_b_inner<'a>(
                 scratch.sol_first_vals.clear();
                 scratch.sol_pre_ov.clear();
                 scratch.sol_post_ch.clear();
+                let mut sum_sol_delta = 0i128;
+                let mut all_deltas_fit_i64 = true;
                 for i in 0..scratch.all_keys.len() {
                     let pk = scratch.all_keys[i];
                     let pre = scratch.pre_balances[i];
@@ -3728,17 +4886,44 @@ fn encode_v3_frames_pass_b_inner<'a>(
                         }
                     }
                     if post != pre {
+                        let diff128 = i128::from(post) - i128::from(pre);
+                        sum_sol_delta += diff128;
+                        if i64::try_from(diff128).is_err() {
+                            all_deltas_fit_i64 = false;
+                        }
                         scratch
                             .sol_post_ch
                             .push((i as u32, post.wrapping_sub(pre) as i64));
                     }
                 }
-                let ch_len = scratch.sol_post_ch.len();
+                let sol_zero_sum = is_v5
+                    && !scratch.all_keys.is_empty()
+                    && all_deltas_fit_i64
+                    && scratch.sol_post_ch.first().is_some_and(|&(idx, _)| idx == 0)
+                    && sum_sol_delta + i128::from(parsed.fee) == 0;
+                let emit_ch = if sol_zero_sum {
+                    &scratch.sol_post_ch[1..]
+                } else {
+                    &scratch.sol_post_ch[..]
+                };
+                let ch_len = emit_ch.len();
                 let mut hdr = 0u8;
                 if !scratch.sol_pre_ov.is_empty() {
                     hdr |= 1 << 1;
                 }
-                if ch_len < 63 {
+                if is_v5 {
+                    if sol_zero_sum {
+                        hdr |= 1 << 2;
+                    }
+                    if ch_len < 31 {
+                        hdr |= (ch_len as u8) << 3;
+                        scratch.state_arena.push(hdr);
+                    } else {
+                        hdr |= 31u8 << 3;
+                        scratch.state_arena.push(hdr);
+                        write_u32(&mut scratch.state_arena, ch_len as u32);
+                    }
+                } else if ch_len < 63 {
                     hdr |= (ch_len as u8) << 2;
                     scratch.state_arena.push(hdr);
                 } else {
@@ -3762,7 +4947,7 @@ fn encode_v3_frames_pass_b_inner<'a>(
                     }
                 }
                 let mut prev_pos = 0u32;
-                for (ci, &(pos, d)) in scratch.sol_post_ch.iter().enumerate() {
+                for (ci, &(pos, d)) in emit_ch.iter().enumerate() {
                     write_u32(
                         &mut scratch.state_arena,
                         if ci == 0 { pos } else { pos - prev_pos },
@@ -3802,11 +4987,112 @@ fn encode_v3_frames_pass_b_inner<'a>(
                     && scratch.post_tb.last().map_or(true, |t| (t.account_index as usize) < keys_len);
 
                 if !can_predict_tok {
+                    for tb in scratch.pre_tb.iter().chain(scratch.post_tb.iter()) {
+                        if let Some(mint_pk) = tb.mint {
+                            let _ = get_or_insert_mint(
+                                mint_pk,
+                                tb.program_id,
+                                tb.decimals,
+                                &mut scratch.mint_to_idx_fast,
+                                &mut scratch.mint_to_idx_raw,
+                                &mut scratch.frame0.block_mints,
+                            );
+                        }
+                    }
                     mask |= META_STATE_BIT_TOKEN_OPS;
                     write_u32(&mut scratch.state_arena, TOKEN_OP_RAW_FALLBACK_SENTINEL);
                     write_tb_vec(&mut scratch.state_arena, &scratch.pre_tb);
                     write_tb_vec(&mut scratch.state_arena, &scratch.post_tb);
                 } else {
+                    // BZV3 v5 (`O1`): identify zero-sum token mints whose last changed account can omit its delta.
+                    scratch.v5_tok_elide_idx.clear();
+                    if is_v5 && pre_len >= 2 && post_len >= 2 {
+                        scratch.v5_tok_mint_stats.clear();
+                        let mut p2 = 0usize;
+                        let mut q2 = 0usize;
+                        while p2 < pre_len || q2 < post_len {
+                            let pre_i = if p2 < pre_len {
+                                scratch.pre_tb[p2].account_index
+                            } else {
+                                u32::MAX
+                            };
+                            let post_i = if q2 < post_len {
+                                scratch.post_tb[q2].account_index
+                            } else {
+                                u32::MAX
+                            };
+                            let (po2, qo2, acct_idx) = if pre_i == post_i {
+                                let a = &scratch.pre_tb[p2];
+                                let b = &scratch.post_tb[q2];
+                                p2 += 1;
+                                q2 += 1;
+                                (Some(a), Some(b), pre_i)
+                            } else if pre_i < post_i {
+                                let a = &scratch.pre_tb[p2];
+                                p2 += 1;
+                                (Some(a), None, pre_i)
+                            } else {
+                                let b = &scratch.post_tb[q2];
+                                q2 += 1;
+                                (None, Some(b), post_i)
+                            };
+                            match (po2, qo2) {
+                                (Some(a), Some(b))
+                                    if a.mint.is_some() && a.mint == b.mint =>
+                                {
+                                    let mint_pk = a.mint.unwrap();
+                                    let diff = i128::from(b.amount) - i128::from(a.amount);
+                                    let changed = b.amount != a.amount;
+                                    if let Some(entry) = scratch
+                                        .v5_tok_mint_stats
+                                        .iter_mut()
+                                        .find(|e| e.0 == mint_pk)
+                                    {
+                                        entry.1 += diff;
+                                        if changed {
+                                            entry.2 += 1;
+                                            entry.3 = acct_idx;
+                                        }
+                                    } else {
+                                        scratch.v5_tok_mint_stats.push((
+                                            mint_pk,
+                                            diff,
+                                            u32::from(changed),
+                                            if changed { acct_idx } else { u32::MAX },
+                                            true,
+                                        ));
+                                    }
+                                }
+                                _ => {
+                                    for tb in [po2, qo2].into_iter().flatten() {
+                                        if let Some(mint_pk) = tb.mint {
+                                            if let Some(entry) = scratch
+                                                .v5_tok_mint_stats
+                                                .iter_mut()
+                                                .find(|e| e.0 == mint_pk)
+                                            {
+                                                entry.4 = false;
+                                            } else {
+                                                scratch.v5_tok_mint_stats.push((
+                                                    mint_pk,
+                                                    0,
+                                                    0,
+                                                    u32::MAX,
+                                                    false,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for &(_, sum_d, ch_cnt, last_idx, elig) in &scratch.v5_tok_mint_stats {
+                            if elig && ch_cnt >= 2 && sum_d == 0 && last_idx != u32::MAX {
+                                scratch.v5_tok_elide_idx.push(last_idx);
+                            }
+                        }
+                    }
+
                     scratch.tok_ops_buf.clear();
                     let mut op_count = 0u32;
                     let mut prev_idx = 0u32;
@@ -3849,17 +5135,28 @@ fn encode_v3_frames_pass_b_inner<'a>(
                                         && a.amount == st.amount =>
                                 {
                                     if b.amount != a.amount {
-                                        // Op 0: Delta
-                                        scratch.tok_ops_buf.push(0);
-                                        write_u32(
-                                            &mut scratch.tok_ops_buf,
-                                            if op_count == 0 { idx } else { idx - prev_idx },
-                                        );
+                                        let elide_delta = !scratch.v5_tok_elide_idx.is_empty()
+                                            && scratch.v5_tok_elide_idx.contains(&idx);
+                                        if elide_delta {
+                                            // Op 5 (v5): Zero-sum predicted Delta (0 delta bytes!)
+                                            scratch.tok_ops_buf.push(5);
+                                            write_u32(
+                                                &mut scratch.tok_ops_buf,
+                                                if op_count == 0 { idx } else { idx - prev_idx },
+                                            );
+                                        } else {
+                                            // Op 0: Delta
+                                            scratch.tok_ops_buf.push(0);
+                                            write_u32(
+                                                &mut scratch.tok_ops_buf,
+                                                if op_count == 0 { idx } else { idx - prev_idx },
+                                            );
+                                            write_i64(
+                                                &mut scratch.tok_ops_buf,
+                                                b.amount.wrapping_sub(a.amount) as i64,
+                                            );
+                                        }
                                         prev_idx = idx;
-                                        write_i64(
-                                            &mut scratch.tok_ops_buf,
-                                            b.amount.wrapping_sub(a.amount) as i64,
-                                        );
                                         op_count += 1;
                                     }
                                 }
@@ -3876,7 +5173,19 @@ fn encode_v3_frames_pass_b_inner<'a>(
                                     op_count += 1;
                                 }
                                 _ => {
-                                    // Op 4: Override
+                                    // Op 4: Override — still register every present mint in Frame 0!
+                                    for tb in [po, qo].into_iter().flatten() {
+                                        if let Some(mint_pk) = tb.mint {
+                                            let _ = get_or_insert_mint(
+                                                mint_pk,
+                                                tb.program_id,
+                                                tb.decimals,
+                                                &mut scratch.mint_to_idx_fast,
+                                                &mut scratch.mint_to_idx_raw,
+                                                &mut scratch.frame0.block_mints,
+                                            );
+                                        }
+                                    }
                                     scratch.tok_ops_buf.push(4);
                                     write_u32(
                                         &mut scratch.tok_ops_buf,
@@ -3911,23 +5220,53 @@ fn encode_v3_frames_pass_b_inner<'a>(
                                     (None, Some(_)) => 3,
                                     _ => unreachable!(),
                                 };
-                                scratch.tok_ops_buf.push(1 | (kind << 3));
-                                write_u32(
-                                    &mut scratch.tok_ops_buf,
-                                    if op_count == 0 { idx } else { idx - prev_idx },
-                                );
-                                prev_idx = idx;
-                                write_u32(&mut scratch.tok_ops_buf, mint_idx);
-                                write_cpk(&mut scratch.tok_ops_buf, owner_pk);
-                                write_u64(&mut scratch.tok_ops_buf, primary.amount);
-                                if kind == 1 {
-                                    write_i64(
+                                let elide_delta = kind == 1
+                                    && !scratch.v5_tok_elide_idx.is_empty()
+                                    && scratch.v5_tok_elide_idx.contains(&idx);
+                                if elide_delta {
+                                    // Op 6 (v5): FirstSeen with zero-sum elided delta
+                                    scratch.tok_ops_buf.push(6);
+                                    write_u32(
                                         &mut scratch.tok_ops_buf,
-                                        qo.unwrap().amount.wrapping_sub(po.unwrap().amount) as i64,
+                                        if op_count == 0 { idx } else { idx - prev_idx },
                                     );
+                                    prev_idx = idx;
+                                    write_u32(&mut scratch.tok_ops_buf, mint_idx);
+                                    write_cpk(&mut scratch.tok_ops_buf, owner_pk);
+                                    write_u64(&mut scratch.tok_ops_buf, primary.amount);
+                                } else {
+                                    scratch.tok_ops_buf.push(1 | (kind << 3));
+                                    write_u32(
+                                        &mut scratch.tok_ops_buf,
+                                        if op_count == 0 { idx } else { idx - prev_idx },
+                                    );
+                                    prev_idx = idx;
+                                    write_u32(&mut scratch.tok_ops_buf, mint_idx);
+                                    write_cpk(&mut scratch.tok_ops_buf, owner_pk);
+                                    write_u64(&mut scratch.tok_ops_buf, primary.amount);
+                                    if kind == 1 {
+                                        write_i64(
+                                            &mut scratch.tok_ops_buf,
+                                            qo.unwrap().amount.wrapping_sub(po.unwrap().amount) as i64,
+                                        );
+                                    }
                                 }
                                 op_count += 1;
                             } else {
+                                // Op 4: Override (e.g. missing owner in epochs 146..255 or changed
+                                // metadata between pre/post) — register every present mint in Frame 0!
+                                for tb in [po, qo].into_iter().flatten() {
+                                    if let Some(mint_pk) = tb.mint {
+                                        let _ = get_or_insert_mint(
+                                            mint_pk,
+                                            tb.program_id,
+                                            tb.decimals,
+                                            &mut scratch.mint_to_idx_fast,
+                                            &mut scratch.mint_to_idx_raw,
+                                            &mut scratch.frame0.block_mints,
+                                        );
+                                    }
+                                }
                                 scratch.tok_ops_buf.push(4);
                                 write_u32(
                                     &mut scratch.tok_ops_buf,
@@ -3979,19 +5318,32 @@ fn encode_v3_frames_pass_b_inner<'a>(
             })
             .map_err(|e| format!("encode tx {ti} return_data: {e}"))?;
         }
-        // 6. CU / Cost units
+        // 6. CU / Cost units (v5 predicts deterministic CU & cost-unit baselines!)
         if let Some(cu) = parsed.compute_units_consumed {
-            write_u64(&mut scratch.state_arena, cu);
+            if is_v5 && tx_pred.predicted_cu != 0 {
+                write_i64(
+                    &mut scratch.state_arena,
+                    cu.wrapping_sub(tx_pred.predicted_cu) as i64,
+                );
+            } else {
+                write_u64(&mut scratch.state_arena, cu);
+            }
         }
         if let Some(cs) = parsed.cost_units {
-            write_u64(&mut scratch.state_arena, cs);
+            if is_v5 {
+                let pred_cost = tx_pred
+                    .predicted_cost_units(parsed.compute_units_consumed, scratch.loaded_w.len());
+                write_i64(&mut scratch.state_arena, cs.wrapping_sub(pred_cost) as i64);
+            } else {
+                write_u64(&mut scratch.state_arena, cs);
+            }
         }
 
         // Patch 1-byte presence_mask
         scratch.state_arena[mask_pos] = mask;
     }
 
-    // Serialize Frame 1 directly into persistent `scratch.frame1_bytes`
+    // Serialize Frame 1 directly into persistent `scratch.frame1_bytes` (`O3`: v5 omits `row_restarts`!)
     let f1_need = 64
         + scratch.restarts.len() * 8
         + scratch.tx_flags.len() * 2
@@ -3999,12 +5351,14 @@ fn encode_v3_frames_pass_b_inner<'a>(
     if scratch.frame1_bytes.capacity() < f1_need {
         scratch.frame1_bytes.reserve(f1_need);
     }
-    write_u32(&mut scratch.frame1_bytes, scratch.restarts.len() as u32);
-    for rr in &scratch.restarts {
-        write_u32(&mut scratch.frame1_bytes, rr.msg_offset_delta);
-        write_u32(&mut scratch.frame1_bytes, rr.state_offset_delta);
-        write_u32(&mut scratch.frame1_bytes, rr.trace_offset_delta);
-        write_u32(&mut scratch.frame1_bytes, rr.sig_delta);
+    if !is_v5 {
+        write_u32(&mut scratch.frame1_bytes, scratch.restarts.len() as u32);
+        for rr in &scratch.restarts {
+            write_u32(&mut scratch.frame1_bytes, rr.msg_offset_delta);
+            write_u32(&mut scratch.frame1_bytes, rr.state_offset_delta);
+            write_u32(&mut scratch.frame1_bytes, rr.trace_offset_delta);
+            write_u32(&mut scratch.frame1_bytes, rr.sig_delta);
+        }
     }
     write_u32(&mut scratch.frame1_bytes, scratch.tx_flags.len() as u32);
     for &f in &scratch.tx_flags {
@@ -4097,6 +5451,11 @@ fn encode_v3_frames_pass_b_inner<'a>(
         .as_ref()
         .map_or(0, |r| r.decoded.len() as u32);
 
+    scratch.frame0.format_version = if is_v5 {
+        ARCHIVE_V3_FRAME0_VERSION_V5
+    } else {
+        ARCHIVE_V3_FRAME0_VERSION
+    };
     scratch.frame0.slot = header.slot;
     scratch.frame0.parent_slot = header.parent_slot;
     scratch.frame0.blockhash_id = blockhash_id;
@@ -4125,6 +5484,8 @@ fn encode_v3_frames_pass_b_inner<'a>(
         block_height: header.block_height,
         rewards_kind,
         has_alpenglow_markers: block_markers_len > 0,
+        has_incomplete_metadata,
+        has_vote_refs: !scratch.frame0.block_vote_refs.is_empty(),
         tx_count,
         reward_count: u64::from(reward_count),
         msg_source_bytes: message_bytes.len() as u64,
@@ -4171,6 +5532,26 @@ pub fn decode_v3_frames_to_hot_block_with_scratch(
     )
 }
 
+/// Key-source-aware version of [`decode_v3_frames_to_hot_block_with_scratch`] supporting `BZV3 v5`.
+pub fn decode_v3_frames_to_hot_block_with_keys_and_scratch(
+    frame0: &ArchiveV3Frame0Header,
+    frame1_bytes: &[u8],
+    frame2_bytes: Option<&[u8]>,
+    frame3_bytes: Option<&[u8]>,
+    key_source: Option<crate::v3_v5::V3KeySource<'_>>,
+    scratch: &mut V3DecodeScratch,
+) -> Result<ArchiveV2HotBlockBlob, String> {
+    decode_v3_frames_to_hot_block_prefix_with_keys_and_scratch(
+        frame0,
+        frame1_bytes,
+        frame2_bytes,
+        frame3_bytes,
+        key_source,
+        scratch,
+        None,
+    )
+}
+
 /// Decode only transactions `0..=max_tx_index` (or all transactions when `None`),
 /// avoiding sibling transaction decoding/stitching and multi-MB buffer reservations
 /// on surgical single-tx (`SURGICAL_TX`) lookups.
@@ -4182,8 +5563,34 @@ pub fn decode_v3_frames_to_hot_block_prefix_with_scratch(
     scratch: &mut V3DecodeScratch,
     max_tx_index: Option<usize>,
 ) -> Result<ArchiveV2HotBlockBlob, String> {
-    scratch.reset_block(frame0.block_pubkey_ids.len() + frame0.block_pubkey_raws.len());
-    let f1 = decode_v3_frame1_borrowed(frame1_bytes, frame0.tx_count, &mut scratch.tx_flags)?;
+    decode_v3_frames_to_hot_block_prefix_with_keys_and_scratch(
+        frame0,
+        frame1_bytes,
+        frame2_bytes,
+        frame3_bytes,
+        None,
+        scratch,
+        max_tx_index,
+    )
+}
+
+/// Key-source-aware prefix decoder supporting `BZV3 v5` Frame 3 embedded key expansion (`O1`).
+pub fn decode_v3_frames_to_hot_block_prefix_with_keys_and_scratch(
+    frame0: &ArchiveV3Frame0Header,
+    frame1_bytes: &[u8],
+    frame2_bytes: Option<&[u8]>,
+    frame3_bytes: Option<&[u8]>,
+    key_source: Option<crate::v3_v5::V3KeySource<'_>>,
+    scratch: &mut V3DecodeScratch,
+    max_tx_index: Option<usize>,
+) -> Result<ArchiveV2HotBlockBlob, String> {
+    scratch.reset_block(frame0.tx_pubkey_count());
+    let f1 = decode_v3_frame1_borrowed(
+        frame1_bytes,
+        frame0.tx_count,
+        frame0.is_v5(),
+        &mut scratch.tx_flags,
+    )?;
     let (block_rewards, state_r) = match frame2_bytes {
         Some(b) => {
             let (rw, sb) = decode_v3_frame2_borrowed(b)?;
@@ -4198,20 +5605,30 @@ pub fn decode_v3_frames_to_hot_block_prefix_with_scratch(
         block_rewards,
         state_r,
         frame3_bytes,
+        key_source,
         scratch,
         max_tx_index,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_v3_frames_inner<'a>(
     frame0: &ArchiveV3Frame0Header,
     f1: BorrowedFrame1<'a>,
     mut block_rewards: Option<ArchiveV2HotRewards>,
     mut state_r: Option<&'a [u8]>,
     frame3_bytes: Option<&'a [u8]>,
+    key_source: Option<crate::v3_v5::V3KeySource<'_>>,
     scratch: &mut V3DecodeScratch,
     max_tx_index: Option<usize>,
 ) -> Result<ArchiveV2HotBlockBlob, String> {
+    let is_v5 = frame0.is_v5();
+    if is_v5 && frame3_bytes.is_some()
+        && let Some(ks) = key_source
+    {
+        ks.resolve_frame0_tx_keys(frame0, &mut scratch.v5_frame0_tx_keys)?;
+    }
+
     if let Some(ref mut rw) = block_rewards {
         for r in &mut rw.decoded {
             r.pubkey = frame0.resolve_local_cpk(r.pubkey)?;
@@ -4248,29 +5665,36 @@ fn decode_v3_frames_inner<'a>(
         let sig_count: u8;
         let mut expected_w_len = 0usize;
         let mut expected_r_len = 0usize;
+        let mut tx_pred = crate::v3_v5::V5TxFrame1Predict::default();
 
         scratch.all_keys.clear();
         scratch.alt_slots.clear();
+        scratch.v5_top_prog_lids.clear();
 
         if is_raw_tx {
             let len = read_u32(&mut msg_r)? as usize;
             let raw = read_slice(&mut msg_r, len)?;
             sig_count = raw.first().copied().unwrap_or(0);
+            tx_pred.sig_count = sig_count;
+            tx_pred.predicted_fee = u64::from(sig_count) * DEFAULT_LAMPORTS_PER_SIGNATURE;
             message_bytes.extend_from_slice(raw);
             msg_len = raw.len() as u32;
         } else {
-            let (sc, w_len, r_len) = decode_message_from_local(
+            let (sc, w_len, r_len, pred) = decode_message_from_local(
                 &mut msg_r,
                 &mut message_bytes,
                 frame0,
                 need_state,
+                is_v5,
                 &mut scratch.all_keys,
                 &mut scratch.alt_slots,
+                &mut scratch.v5_top_prog_lids,
             )
             .map_err(|e| format!("decode Frame 1 tx {ti} message: {e}"))?;
             sig_count = sc;
             expected_w_len = w_len;
             expected_r_len = r_len;
+            tx_pred = pred;
             msg_len = (message_bytes.len() as u32) - msg_offset;
         }
 
@@ -4294,11 +5718,15 @@ fn decode_v3_frames_inner<'a>(
                 };
 
                 // 2. fee
-                let base_fee = u64::from(sig_count) * DEFAULT_LAMPORTS_PER_SIGNATURE;
-                let fee = if (mask & META_STATE_BIT_CUSTOM_FEE) != 0 {
-                    base_fee.wrapping_add(read_i64(sr)? as u64)
+                let expected_fee = if is_v5 {
+                    tx_pred.predicted_fee
                 } else {
-                    base_fee
+                    u64::from(sig_count) * DEFAULT_LAMPORTS_PER_SIGNATURE
+                };
+                let fee = if (mask & META_STATE_BIT_CUSTOM_FEE) != 0 {
+                    expected_fee.wrapping_add(read_i64(sr)? as u64)
+                } else {
+                    expected_fee
                 };
 
                 // 3. loaded addresses -> scratch.loaded_w / loaded_r + extend scratch.all_keys
@@ -4343,6 +5771,17 @@ fn decode_v3_frames_inner<'a>(
                     scratch.all_keys.extend_from_slice(&scratch.loaded_r);
                 }
 
+                // Resolve v5 top-level program indices -> local pubkey IDs once all_keys is complete
+                if is_v5 && trace_r.is_some() {
+                    for slot_p in &mut scratch.v5_top_prog_lids {
+                        let p_idx = *slot_p as usize;
+                        *slot_p = match scratch.all_keys.get(p_idx) {
+                            Some(&CompactPubkey::Id(lid)) => lid,
+                            _ => 0,
+                        };
+                    }
+                }
+
                 // 4. SOL balances
                 let sol_hdr = read_u8(sr)?;
                 let sol_raw_fallback = if (sol_hdr & 1) != 0 {
@@ -4361,11 +5800,21 @@ fn decode_v3_frames_inner<'a>(
                     Some(&start[..start.len() - sr.len()])
                 } else {
                     let has_pre_ov = (sol_hdr & (1 << 1)) != 0;
-                    let inline_ch = (sol_hdr >> 2) as usize;
-                    let changed_count = if inline_ch == 63 {
-                        read_u32(sr)? as usize
+                    let sol_zero_sum = is_v5 && (sol_hdr & (1 << 2)) != 0;
+                    let changed_count = if is_v5 {
+                        let inline_ch = (sol_hdr >> 3) as usize;
+                        if inline_ch == 31 {
+                            read_u32(sr)? as usize
+                        } else {
+                            inline_ch
+                        }
                     } else {
-                        inline_ch
+                        let inline_ch = (sol_hdr >> 2) as usize;
+                        if inline_ch == 63 {
+                            read_u32(sr)? as usize
+                        } else {
+                            inline_ch
+                        }
                     };
                     scratch.pre_balances.clear();
                     scratch.pre_balances.reserve(scratch.all_keys.len());
@@ -4401,6 +5850,7 @@ fn decode_v3_frames_inner<'a>(
                     scratch.post_balances.clear();
                     scratch.post_balances.extend_from_slice(&scratch.pre_balances);
                     let mut pos = 0u32;
+                    let mut sum_other = 0i128;
                     for ci in 0..changed_count {
                         let d = read_u32(sr)?;
                         pos = if ci == 0 {
@@ -4411,13 +5861,27 @@ fn decode_v3_frames_inner<'a>(
                             }
                             pos.checked_add(d).ok_or("SOL index overflow")?
                         };
+                        if sol_zero_sum && pos == 0 {
+                            return Err("v5 SOL zero-sum stream must not include account 0".to_string());
+                        }
                         let delta = read_i64(sr)?;
+                        sum_other += i128::from(delta);
                         let slot = scratch
                             .post_balances
                             .get_mut(pos as usize)
                             .ok_or("SOL post_change index out of bounds")?;
                         *slot = slot.wrapping_add(delta as u64);
                         scratch.sol_state.insert(scratch.all_keys[pos as usize], *slot);
+                    }
+                    if sol_zero_sum {
+                        let pre0 = *scratch
+                            .pre_balances
+                            .first()
+                            .ok_or("v5 SOL zero-sum on empty account list")?;
+                        let post0 = u64::try_from(i128::from(pre0) - i128::from(fee) - sum_other)
+                            .map_err(|_| "v5 SOL zero-sum reconstructed balance out of u64")?;
+                        scratch.post_balances[0] = post0;
+                        scratch.sol_state.insert(scratch.all_keys[0], post0);
                     }
                     None
                 };
@@ -4440,21 +5904,34 @@ fn decode_v3_frames_inner<'a>(
                     write_u64_vec(&mut metadata_bytes, &scratch.post_balances);
                 }
 
-                // 5 & 6. inner_instructions (memcpy) & logs (resolve local -> epoch pubkeys!)
-                if let Some(tr) = trace_r.as_mut() {
-                    let i_start = *tr;
-                    let mut _nm = false;
-                    skip_inner_instructions(tr, &mut _nm, None)
-                        .map_err(|e| format!("decode tx {ti} inner_instructions: {e}"))?;
-                    metadata_bytes.extend_from_slice(&i_start[..i_start.len() - tr.len()]);
-                    rewrite_logs_pubkeys_advancing(tr, &mut metadata_bytes, false, |pk| {
-                        frame0.resolve_local_cpk(pk)
-                    })
-                    .map_err(|e| format!("decode tx {ti} logs: {e}"))?;
+                let mut v5_tail = if is_v5 {
+                    let mut buf = std::mem::take(&mut scratch.v5_meta_tail);
+                    buf.clear();
+                    buf
                 } else {
-                    metadata_bytes.push(0); // inner_instructions = None
-                    metadata_bytes.push(0); // logs = None
+                    Vec::new()
+                };
+                if !is_v5 {
+                    if let Some(tr) = trace_r.as_mut() {
+                        let i_start = *tr;
+                        let mut _nm = false;
+                        skip_inner_instructions(tr, &mut _nm, None)
+                            .map_err(|e| format!("decode tx {ti} inner_instructions: {e}"))?;
+                        metadata_bytes.extend_from_slice(&i_start[..i_start.len() - tr.len()]);
+                        rewrite_logs_pubkeys_advancing(tr, &mut metadata_bytes, false, |pk| {
+                            frame0.resolve_local_cpk(pk)
+                        })
+                        .map_err(|e| format!("decode tx {ti} logs: {e}"))?;
+                    } else {
+                        metadata_bytes.push(0); // inner_instructions = None
+                        metadata_bytes.push(0); // logs = None
+                    }
                 }
+                let tail_out: &mut Vec<u8> = if is_v5 {
+                    &mut v5_tail
+                } else {
+                    &mut metadata_bytes
+                };
 
                 // 7 & 8. pre_token_balances & post_token_balances (dense O(1) slots, ZERO BTreeMap!)
                 {
@@ -4464,11 +5941,11 @@ fn decode_v3_frames_inner<'a>(
                         0
                     };
                     if op_count == TOKEN_OP_RAW_FALLBACK_SENTINEL {
-                        rewrite_tb_vec_from_local(sr, &mut metadata_bytes, frame0)?;
-                        rewrite_tb_vec_from_local(sr, &mut metadata_bytes, frame0)?;
+                        rewrite_tb_vec_from_local(sr, tail_out, frame0)?;
+                        rewrite_tb_vec_from_local(sr, tail_out, frame0)?;
                     } else if op_count == 0 && scratch.tok_state.is_empty() {
-                        metadata_bytes.push(0);
-                        metadata_bytes.push(0);
+                        tail_out.push(0);
+                        tail_out.push(0);
                     } else {
                         let keys_len = scratch.all_keys.len();
                         let cur_gen = scratch.ensure_tb_slots(keys_len);
@@ -4510,6 +5987,12 @@ fn decode_v3_frames_inner<'a>(
                                 max_touched = iu + 1;
                             }
                             let op_code = tag & 0x07;
+                            let allowed_tag_mask: u8 = if op_code == 1 { 0x1F } else { 0x07 };
+                            if (tag & !allowed_tag_mask) != 0 {
+                                return Err(format!(
+                                    "token op tag {tag:#x} has nonzero reserved bits"
+                                ));
+                            }
                             match op_code {
                                 0 => {
                                     let delta = read_i64(sr)?;
@@ -4584,6 +6067,11 @@ fn decode_v3_frames_inner<'a>(
                                 }
                                 4 => {
                                     let pmask = read_u8(sr)?;
+                                    if (pmask & !0x03) != 0 {
+                                        return Err(format!(
+                                            "token override pmask {pmask:#x} has nonzero reserved bits"
+                                        ));
+                                    }
                                     if scratch.pre_tb_gen[iu] == cur_gen {
                                         scratch.pre_tb_gen[iu] = 0;
                                         pre_count -= 1;
@@ -4605,33 +6093,110 @@ fn decode_v3_frames_inner<'a>(
                                         post_count += 1;
                                     }
                                 }
+                                5 if is_v5 => {
+                                    if scratch.pre_tb_gen[iu] != cur_gen
+                                        || scratch.post_tb_gen[iu] != cur_gen
+                                    {
+                                        return Err(
+                                            "v5 token zero-sum op 5 on unpredicted index".to_string(),
+                                        );
+                                    }
+                                    let target_mint = scratch.pre_tb_val[iu].mint.ok_or(
+                                        "v5 token zero-sum op 5 missing mint",
+                                    )?;
+                                    let mut sum_other = 0i128;
+                                    for j in 0..iu {
+                                        if scratch.pre_tb_gen[j] == cur_gen
+                                            && scratch.post_tb_gen[j] == cur_gen
+                                            && scratch.pre_tb_val[j].mint == Some(target_mint)
+                                            && scratch.post_tb_val[j].mint == Some(target_mint)
+                                        {
+                                            sum_other += i128::from(scratch.post_tb_val[j].amount)
+                                                - i128::from(scratch.pre_tb_val[j].amount);
+                                        }
+                                    }
+                                    let pre_amt = scratch.pre_tb_val[iu].amount;
+                                    scratch.post_tb_val[iu].amount =
+                                        u64::try_from(i128::from(pre_amt) - sum_other).map_err(
+                                            |_| "v5 token zero-sum op 5 balance out of u64",
+                                        )?;
+                                }
+                                6 if is_v5 => {
+                                    let mint_idx = read_u32(sr)? as usize;
+                                    let bm = frame0
+                                        .block_mints
+                                        .get(mint_idx)
+                                        .ok_or("mint_idx out of bounds")?;
+                                    let res_mint = frame0.resolve_local_cpk(bm.mint)?;
+                                    let res_prog = bm
+                                        .program_id
+                                        .map(|p| frame0.resolve_local_cpk(p))
+                                        .transpose()?;
+                                    let owner = Some(frame0.resolve_local_cpk(read_cpk(sr)?)?);
+                                    let amt1 = read_u64(sr)?;
+                                    let mut sum_other = 0i128;
+                                    for j in 0..iu {
+                                        if scratch.pre_tb_gen[j] == cur_gen
+                                            && scratch.post_tb_gen[j] == cur_gen
+                                            && scratch.pre_tb_val[j].mint == Some(res_mint)
+                                            && scratch.post_tb_val[j].mint == Some(res_mint)
+                                        {
+                                            sum_other += i128::from(scratch.post_tb_val[j].amount)
+                                                - i128::from(scratch.pre_tb_val[j].amount);
+                                        }
+                                    }
+                                    let amt2 = u64::try_from(i128::from(amt1) - sum_other)
+                                        .map_err(|_| "v5 token zero-sum op 6 balance out of u64")?;
+                                    if scratch.pre_tb_gen[iu] != cur_gen {
+                                        scratch.pre_tb_gen[iu] = cur_gen;
+                                        pre_count += 1;
+                                    }
+                                    scratch.pre_tb_val[iu] = TokenAcctState {
+                                        mint: Some(res_mint),
+                                        owner,
+                                        program_id: res_prog,
+                                        decimals: bm.decimals,
+                                        amount: amt1,
+                                    };
+                                    if scratch.post_tb_gen[iu] != cur_gen {
+                                        scratch.post_tb_gen[iu] = cur_gen;
+                                        post_count += 1;
+                                    }
+                                    scratch.post_tb_val[iu] = TokenAcctState {
+                                        mint: Some(res_mint),
+                                        owner,
+                                        program_id: res_prog,
+                                        decimals: bm.decimals,
+                                        amount: amt2,
+                                    };
+                                }
                                 other => return Err(format!("invalid token op_code {other}")),
                             }
                         }
 
                         // Emit pre_token_balances + post_token_balances & update tok_state
                         if pre_count == 0 && post_count == 0 {
-                            metadata_bytes.push(0);
-                            metadata_bytes.push(0);
+                            tail_out.push(0);
+                            tail_out.push(0);
                         } else {
-                            write_u32(&mut metadata_bytes, pre_count as u32);
+                            write_u32(tail_out, pre_count as u32);
                             if pre_count > 0 {
                                 for i in 0..max_touched {
                                     if scratch.pre_tb_gen[i] == cur_gen {
                                         write_token_balance_wire(
-                                            &mut metadata_bytes,
+                                            tail_out,
                                             i as u32,
                                             &scratch.pre_tb_val[i],
                                         );
                                     }
                                 }
                             }
-                            write_u32(&mut metadata_bytes, post_count as u32);
+                            write_u32(tail_out, post_count as u32);
                             if post_count > 0 {
                                 for i in 0..max_touched {
                                     if scratch.post_tb_gen[i] == cur_gen {
                                         write_token_balance_wire(
-                                            &mut metadata_bytes,
+                                            tail_out,
                                             i as u32,
                                             &scratch.post_tb_val[i],
                                         );
@@ -4653,51 +6218,96 @@ fn decode_v3_frames_inner<'a>(
 
                 // 9. rewards (resolve local -> epoch pubkeys!)
                 if (mask & META_STATE_BIT_REWARDS) != 0 {
-                    rewrite_rewards_pubkeys_advancing(sr, &mut metadata_bytes, |pk| {
+                    rewrite_rewards_pubkeys_advancing(sr, tail_out, |pk| {
                         frame0.resolve_local_cpk(pk)
                     })
                     .map_err(|e| format!("decode tx {ti} rewards: {e}"))?;
                 } else {
-                    metadata_bytes.push(0);
+                    tail_out.push(0);
                 }
 
                 // 10 & 11. loaded_writable_addresses & loaded_readonly_addresses
-                write_u32(&mut metadata_bytes, scratch.loaded_w.len() as u32);
+                write_u32(tail_out, scratch.loaded_w.len() as u32);
                 for &pk in &scratch.loaded_w {
-                    write_cpk(&mut metadata_bytes, frame0.resolve_local_cpk(pk)?);
+                    write_cpk(tail_out, frame0.resolve_local_cpk(pk)?);
                 }
-                write_u32(&mut metadata_bytes, scratch.loaded_r.len() as u32);
+                write_u32(tail_out, scratch.loaded_r.len() as u32);
                 for &pk in &scratch.loaded_r {
-                    write_cpk(&mut metadata_bytes, frame0.resolve_local_cpk(pk)?);
+                    write_cpk(tail_out, frame0.resolve_local_cpk(pk)?);
                 }
 
                 // 12. return_data (resolve local -> epoch program_id!)
                 if (mask & META_STATE_BIT_RETURN_DATA) != 0 {
-                    metadata_bytes.push(1);
-                    rewrite_return_data_pubkey_advancing(sr, &mut metadata_bytes, |pk| {
+                    tail_out.push(1);
+                    rewrite_return_data_pubkey_advancing(sr, tail_out, |pk| {
                         frame0.resolve_local_cpk(pk)
                     })
                     .map_err(|e| format!("decode tx {ti} return_data: {e}"))?;
                 } else {
-                    metadata_bytes.push(0);
+                    tail_out.push(0);
                 }
 
                 // 13. compute_units_consumed
-                if (mask & META_STATE_BIT_COMPUTE_UNITS) != 0 {
-                    let cu = read_u64(sr)?;
-                    metadata_bytes.push(1);
-                    write_u64(&mut metadata_bytes, cu);
+                let tx_cu = if (mask & META_STATE_BIT_COMPUTE_UNITS) != 0 {
+                    let cu = if is_v5 && tx_pred.predicted_cu != 0 {
+                        tx_pred.predicted_cu.wrapping_add(read_i64(sr)? as u64)
+                    } else {
+                        read_u64(sr)?
+                    };
+                    tail_out.push(1);
+                    write_u64(tail_out, cu);
+                    Some(cu)
                 } else {
-                    metadata_bytes.push(0);
-                }
+                    tail_out.push(0);
+                    None
+                };
 
                 // 14. cost_units
                 if (mask & META_STATE_BIT_COST_UNITS) != 0 {
-                    let cs = read_u64(sr)?;
-                    metadata_bytes.push(1);
-                    write_u64(&mut metadata_bytes, cs);
+                    let cs = if is_v5 {
+                        tx_pred
+                            .predicted_cost_units(tx_cu, scratch.loaded_w.len())
+                            .wrapping_add(read_i64(sr)? as u64)
+                    } else {
+                        read_u64(sr)?
+                    };
+                    tail_out.push(1);
+                    write_u64(tail_out, cs);
                 } else {
-                    metadata_bytes.push(0);
+                    tail_out.push(0);
+                }
+
+                // For BZV3 v5, now emit Frame 3 (fields 5 & 6) using `tx_cu` and append `v5_meta_tail` (fields 7..14)!
+                if is_v5 {
+                    if let Some(tr) = trace_r.as_mut() {
+                        crate::v3_v5::decode_v5_inner_instructions_to_wincode(
+                            tr,
+                            &scratch.all_keys,
+                            &scratch.v5_frame0_tx_keys,
+                            &mut scratch.v5_patches,
+                            &mut scratch.v5_cpi_trace,
+                            &mut metadata_bytes,
+                        )
+                        .map_err(|e| format!("decode Frame 3 v5 tx {ti} inner_instructions: {e}"))?;
+                        scratch.v5_log_state.reset(tx_pred.cu_limit, tx_cu);
+                        crate::v3_v5::decode_v5_logs_to_wincode(
+                            tr,
+                            frame0,
+                            &scratch.all_keys,
+                            &scratch.v5_frame0_tx_keys,
+                            &scratch.v5_top_prog_lids,
+                            &scratch.v5_cpi_trace,
+                            &mut scratch.v5_log_state,
+                            &mut scratch.v5_patches,
+                            &mut metadata_bytes,
+                        )
+                        .map_err(|e| format!("decode Frame 3 v5 tx {ti} logs: {e}"))?;
+                    } else {
+                        metadata_bytes.push(0);
+                        metadata_bytes.push(0);
+                    }
+                    metadata_bytes.extend_from_slice(&v5_tail);
+                    scratch.v5_meta_tail = v5_tail;
                 }
 
                 meta_len = metadata_bytes.len() as u32 - meta_offset;
@@ -4773,7 +6383,8 @@ pub fn extract_v3_frame1_sig_counts(
         return Ok(frame0.signature_counts.clone());
     }
     let mut tx_flags = Vec::with_capacity(frame0.tx_count as usize);
-    let f1 = decode_v3_frame1_borrowed(frame1_bytes, frame0.tx_count, &mut tx_flags)?;
+    let f1 =
+        decode_v3_frame1_borrowed(frame1_bytes, frame0.tx_count, frame0.is_v5(), &mut tx_flags)?;
     let mut msg_r = f1.message_bytes;
     let mut sig_counts = Vec::with_capacity(tx_flags.len());
     let mut msg_scratch = crate::wire_decode::MessageScratch::default();
@@ -4817,19 +6428,34 @@ pub fn extract_v3_frame1_lite_pubkey_ids(
     block_rewards: Option<&ArchiveV2HotRewards>,
 ) -> Result<Vec<u32>, String> {
     let k_id = frame0.block_pubkey_ids.len();
+    let r_id = frame0.reward_only_pubkey_ids.len();
+    let k_raw = frame0.block_pubkey_raws.len();
     let mut used = vec![false; k_id];
+    let mut used_rew = if r_id > 0 {
+        vec![false; r_id]
+    } else {
+        Vec::new()
+    };
     if let Some(rw) = block_rewards {
         for reward in &rw.decoded {
             if let CompactPubkey::Id(id) = reward.pubkey
                 && id >= 1
-                && (id as usize) <= k_id
             {
-                used[(id - 1) as usize] = true;
+                let idx = (id - 1) as usize;
+                if idx < k_id {
+                    used[idx] = true;
+                } else if idx >= k_id + k_raw {
+                    let r_idx = idx - k_id - k_raw;
+                    if r_idx < r_id {
+                        used_rew[r_idx] = true;
+                    }
+                }
             }
         }
     }
     let mut tx_flags = Vec::with_capacity(frame0.tx_count as usize);
-    let f1 = decode_v3_frame1_borrowed(frame1_bytes, frame0.tx_count, &mut tx_flags)?;
+    let f1 =
+        decode_v3_frame1_borrowed(frame1_bytes, frame0.tx_count, frame0.is_v5(), &mut tx_flags)?;
     let mut msg_r = f1.message_bytes;
     let mut msg_scratch = crate::wire_decode::MessageScratch::default();
     for (ti, &flags) in tx_flags.iter().enumerate() {
@@ -4865,6 +6491,19 @@ pub fn extract_v3_frame1_lite_pubkey_ids(
             out.push(frame0.block_pubkey_ids[idx]);
         }
     }
+    if !used_rew.is_empty() {
+        let mut added_rew = false;
+        for (idx, &is_used) in used_rew.iter().enumerate() {
+            if is_used {
+                out.push(frame0.reward_only_pubkey_ids[idx]);
+                added_rew = true;
+            }
+        }
+        if added_rew {
+            out.sort_unstable();
+            out.dedup();
+        }
+    }
     Ok(out)
 }
 
@@ -4882,6 +6521,208 @@ fn decode_tok_override_state_local(r: &mut &[u8]) -> Result<TokenAcctState, Stri
         decimals,
         amount,
     })
+}
+
+/// Magic header for `BlockzillaGetBlockBlobEncoding::V3StoredFrames` (`O4`):
+/// fixed 72-byte `ArchiveV3Frame0Context` + exact `[f0..f3]` compressed lengths, immediately
+/// followed by the verbatim stored compressed `[F0][F1][F2][F3]` zstd frames.
+pub const V3_STORED_FRAMES_MAGIC: [u8; 8] = *b"BZV3FRM1";
+pub const V3_STORED_FRAMES_HEADER_LEN: usize = 72;
+const V3_STORED_FRAMES_FLAG_HAS_REWARDS_ENVELOPE: u32 = 1 << 0;
+
+#[inline]
+pub fn is_v3_stored_frames(bytes: &[u8]) -> bool {
+    bytes.len() >= V3_STORED_FRAMES_HEADER_LEN && bytes[..8] == V3_STORED_FRAMES_MAGIC
+}
+
+/// Encode the fixed 72-byte `BZV3FRM1` header prepended to raw compressed `[F0..F3]` frames.
+pub fn encode_v3_stored_frames_header(
+    ctx: &ArchiveV3Frame0Context,
+    f0_zlen: u32,
+) -> [u8; V3_STORED_FRAMES_HEADER_LEN] {
+    let mut out = [0u8; V3_STORED_FRAMES_HEADER_LEN];
+    out[0..8].copy_from_slice(&V3_STORED_FRAMES_MAGIC);
+    out[8..16].copy_from_slice(&ctx.slot.to_le_bytes());
+    out[16..24].copy_from_slice(&ctx.parent_slot.to_le_bytes());
+    out[24..28].copy_from_slice(&ctx.blockhash_id.to_le_bytes());
+    out[28..32].copy_from_slice(&ctx.previous_blockhash_id.to_le_bytes());
+    out[32..40].copy_from_slice(&ctx.block_time.unwrap_or(i64::MIN).to_le_bytes());
+    out[40..48].copy_from_slice(&ctx.block_height.unwrap_or(u64::MAX).to_le_bytes());
+    out[48..52].copy_from_slice(&ctx.reward_count.to_le_bytes());
+    out[52..56].copy_from_slice(&f0_zlen.to_le_bytes());
+    out[56..60].copy_from_slice(&ctx.slot_stored_lens[0].to_le_bytes());
+    out[60..64].copy_from_slice(&ctx.slot_stored_lens[1].to_le_bytes());
+    out[64..68].copy_from_slice(&ctx.slot_stored_lens[2].to_le_bytes());
+    let flags = if ctx.has_rewards_envelope {
+        V3_STORED_FRAMES_FLAG_HAS_REWARDS_ENVELOPE
+    } else {
+        0
+    };
+    out[68..72].copy_from_slice(&flags.to_le_bytes());
+    out
+}
+
+/// Decode the 72-byte `BZV3FRM1` header and validate that `bytes.len()` matches
+/// `72 + f0_zlen + f1_zlen + f2_zlen + f3_zlen`.
+pub fn decode_v3_stored_frames_header(
+    bytes: &[u8],
+) -> Result<(ArchiveV3Frame0Context, [u32; 4]), String> {
+    if bytes.len() < V3_STORED_FRAMES_HEADER_LEN || bytes[..8] != V3_STORED_FRAMES_MAGIC {
+        return Err("invalid BZV3FRM1 stored-frames header".into());
+    }
+    let flags = u32::from_le_bytes(bytes[68..72].try_into().unwrap());
+    if (flags & !V3_STORED_FRAMES_FLAG_HAS_REWARDS_ENVELOPE) != 0 {
+        return Err(format!("BZV3FRM1 unknown header flags {flags:#x}"));
+    }
+    let f0_zlen = u32::from_le_bytes(bytes[52..56].try_into().unwrap());
+    let f1_zlen = u32::from_le_bytes(bytes[56..60].try_into().unwrap());
+    let f2_zlen = u32::from_le_bytes(bytes[60..64].try_into().unwrap());
+    let f3_zlen = u32::from_le_bytes(bytes[64..68].try_into().unwrap());
+    let total = V3_STORED_FRAMES_HEADER_LEN
+        .checked_add(f0_zlen as usize)
+        .and_then(|n| n.checked_add(f1_zlen as usize))
+        .and_then(|n| n.checked_add(f2_zlen as usize))
+        .and_then(|n| n.checked_add(f3_zlen as usize))
+        .ok_or_else(|| "BZV3FRM1 frame length overflow".to_string())?;
+    if bytes.len() != total {
+        return Err(format!(
+            "BZV3FRM1 length {} differs from expected {total}",
+            bytes.len()
+        ));
+    }
+    let raw_bt = i64::from_le_bytes(bytes[32..40].try_into().unwrap());
+    let raw_bh = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+    let ctx = ArchiveV3Frame0Context {
+        slot: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+        parent_slot: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+        blockhash_id: u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+        previous_blockhash_id: u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+        block_time: (raw_bt != i64::MIN).then_some(raw_bt),
+        block_height: (raw_bh != u64::MAX).then_some(raw_bh),
+        reward_count: u32::from_le_bytes(bytes[48..52].try_into().unwrap()),
+        has_rewards_envelope: (flags & V3_STORED_FRAMES_FLAG_HAS_REWARDS_ENVELOPE) != 0,
+        slot_stored_lens: [f1_zlen, f2_zlen, f3_zlen],
+    };
+    Ok((ctx, [f0_zlen, f1_zlen, f2_zlen, f3_zlen]))
+}
+
+/// Zero-`Vec` streaming reader over `Option<ArchiveV2HotRewards>` at the start of Frame 2 (`I8`).
+///
+/// Decodes one `CompactReward` at a time straight out of `&frame2_raw`, eliminating the ~84 MB
+/// `Vec<CompactReward>` peak allocation on 1.3M-reward epoch-boundary blocks (epochs 500–700).
+pub struct V3RewardsStream<'a> {
+    cursor: &'a [u8],
+    pub num_partitions: Option<u64>,
+    pub total_count: usize,
+    remaining: usize,
+    has_envelope: bool,
+    expect_state_tail: bool,
+}
+
+impl<'a> V3RewardsStream<'a> {
+    /// Open a streaming reward reader on raw uncompressed Frame 2 bytes.
+    pub fn open(
+        frame0: &ArchiveV3Frame0Header,
+        frame2_bytes: &'a [u8],
+        expect_state_tail: bool,
+    ) -> Result<Self, String> {
+        let mut r = frame2_bytes;
+        let has_envelope = match read_u8(&mut r)? {
+            0 => false,
+            1 => true,
+            tag => return Err(format!("invalid Frame 2 rewards Option tag {tag}")),
+        };
+        if has_envelope != frame0.has_rewards_envelope {
+            return Err(format!(
+                "V3 Frame 2 rewards presence ({has_envelope}) differs from Frame 0 ({})",
+                frame0.has_rewards_envelope
+            ));
+        }
+        if !has_envelope {
+            if frame0.reward_count != 0 {
+                return Err(format!(
+                    "V3 Frame 2 omitted rewards but Frame 0 declared {}",
+                    frame0.reward_count
+                ));
+            }
+            return Ok(Self {
+                cursor: r,
+                num_partitions: None,
+                total_count: 0,
+                remaining: 0,
+                has_envelope: false,
+                expect_state_tail,
+            });
+        }
+        let num_partitions = <Option<u64> as SchemaRead<BlockRewardsReadCfg>>::get(&mut r)
+            .map_err(|e| format!("decode Frame 2 rewards num_partitions: {e}"))?;
+        let count_u64 = read_u64(&mut r)?;
+        let total_count = usize::try_from(count_u64)
+            .map_err(|_| "Frame 2 reward count overflows usize".to_string())?;
+        if total_count > 2_097_152 {
+            return Err(format!(
+                "Frame 2 reward count {total_count} exceeds maximum 2,097,152"
+            ));
+        }
+        if frame0.reward_count == ARCHIVE_V3_REWARD_COUNT_DEFERRED {
+            if total_count == 0 {
+                return Err(
+                    "V3 Frame 2 has 0 rewards but Frame 0 deferred non-empty reward count".into(),
+                );
+            }
+        } else if total_count != frame0.reward_count as usize {
+            return Err(format!(
+                "V3 Frame 2 reward count {total_count} differs from Frame 0 {}",
+                frame0.reward_count
+            ));
+        }
+        Ok(Self {
+            cursor: r,
+            num_partitions,
+            total_count,
+            remaining: total_count,
+            has_envelope: true,
+            expect_state_tail,
+        })
+    }
+
+    #[inline]
+    pub const fn has_envelope(&self) -> bool {
+        self.has_envelope
+    }
+
+    #[inline]
+    pub const fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    /// Decode the next `CompactReward` in-place (zero Vec allocation).
+    pub fn next_reward(&mut self) -> Result<Option<CompactReward>, String> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        let reward = <CompactReward as SchemaRead<BlockRewardsReadCfg>>::get(&mut self.cursor)
+            .map_err(|e| format!("decode Frame 2 streaming reward: {e}"))?;
+        self.remaining -= 1;
+        Ok(Some(reward))
+    }
+
+    /// Consume any unread rewards (e.g. when `rewards=false`) and return the Frame 2 per-tx state slice.
+    pub fn finish_into_state_bytes(mut self) -> Result<&'a [u8], String> {
+        while self.next_reward()?.is_some() {}
+        if !self.expect_state_tail {
+            return Ok(&[]);
+        }
+        let state_len = read_u32(&mut self.cursor)? as usize;
+        let state_bytes = read_slice(&mut self.cursor, state_len)?;
+        if !self.cursor.is_empty() {
+            return Err(format!(
+                "BZV3 Frame 2 has {} trailing bytes",
+                self.cursor.len()
+            ));
+        }
+        Ok(state_bytes)
+    }
 }
 
 /// Zero-V2-reserialization streaming cursor over uncompressed V3 Frames 1, 2, and 3.
@@ -4907,8 +6748,109 @@ impl<'a, 's> V3DirectCursor<'a, 's> {
         frame3_bytes: Option<&'a [u8]>,
         scratch: &'s mut V3DecodeScratch,
     ) -> Result<(Self, Option<ArchiveV2HotRewards>), String> {
-        scratch.reset_block(frame0.block_pubkey_ids.len() + frame0.block_pubkey_raws.len());
-        let f1 = decode_v3_frame1_borrowed(frame1_bytes, frame0.tx_count, &mut scratch.tx_flags)?;
+        Self::open_with_keys(frame0, frame1_bytes, frame2_bytes, frame3_bytes, None, scratch)
+    }
+
+    /// Key-source-aware streaming cursor supporting `BZV3 v5` Frame 3 embedded key expansion (`O1`)
+    /// AND zero-`Vec` reward streaming (`I8`). Call [`Self::attach_frame2_state`] with the slice
+    /// returned by [`V3RewardsStream::finish_into_state_bytes`] before calling [`Self::next_tx_into`].
+    pub fn open_with_keys_streaming_rewards(
+        frame0: &'a ArchiveV3Frame0Header,
+        frame1_bytes: &'a [u8],
+        frame2_bytes: Option<&'a [u8]>,
+        frame3_bytes: Option<&'a [u8]>,
+        key_source: Option<crate::v3_v5::V3KeySource<'_>>,
+        scratch: &'s mut V3DecodeScratch,
+    ) -> Result<(Self, Option<V3RewardsStream<'a>>), String> {
+        scratch.reset_block(frame0.tx_pubkey_count());
+        if frame0.is_v5()
+            && frame3_bytes.is_some()
+            && let Some(ks) = key_source
+        {
+            ks.resolve_frame0_tx_keys(frame0, &mut scratch.v5_frame0_tx_keys)?;
+        }
+        let f1 = decode_v3_frame1_borrowed(
+            frame1_bytes,
+            frame0.tx_count,
+            frame0.is_v5(),
+            &mut scratch.tx_flags,
+        )?;
+        let rewards_stream = match frame2_bytes {
+            Some(b) => Some(V3RewardsStream::open(frame0, b, true)?),
+            None => None,
+        };
+        Ok((
+            Self {
+                frame0,
+                scratch,
+                msg_r: f1.message_bytes,
+                state_r: None,
+                trace_r: frame3_bytes,
+                tx_index: 0,
+            },
+            rewards_stream,
+        ))
+    }
+
+    /// Attach Frame 2 per-tx state slice after draining [`V3RewardsStream`].
+    #[inline]
+    pub fn attach_frame2_state(&mut self, state_bytes: &'a [u8]) {
+        self.state_r = Some(state_bytes);
+    }
+
+    /// Lite-mode streaming cursor (`I8`): streams rewards directly from Frame 2 without
+    /// allocating `Vec<CompactReward>`.
+    pub fn open_lite_streaming_rewards(
+        frame0: &'a ArchiveV3Frame0Header,
+        frame1_bytes: &'a [u8],
+        frame2_bytes_for_rewards: Option<&'a [u8]>,
+        scratch: &'s mut V3DecodeScratch,
+    ) -> Result<(Self, Option<V3RewardsStream<'a>>), String> {
+        scratch.reset_block(0);
+        let f1 = decode_v3_frame1_borrowed(
+            frame1_bytes,
+            frame0.tx_count,
+            frame0.is_v5(),
+            &mut scratch.tx_flags,
+        )?;
+        let rewards_stream = match frame2_bytes_for_rewards {
+            Some(b) => Some(V3RewardsStream::open(frame0, b, false)?),
+            None => None,
+        };
+        Ok((
+            Self {
+                frame0,
+                scratch,
+                msg_r: f1.message_bytes,
+                state_r: None,
+                trace_r: None,
+                tx_index: 0,
+            },
+            rewards_stream,
+        ))
+    }
+
+    /// Key-source-aware streaming cursor supporting `BZV3 v5` Frame 3 embedded key expansion (`O1`).
+    pub fn open_with_keys(
+        frame0: &'a ArchiveV3Frame0Header,
+        frame1_bytes: &'a [u8],
+        frame2_bytes: Option<&'a [u8]>,
+        frame3_bytes: Option<&'a [u8]>,
+        key_source: Option<crate::v3_v5::V3KeySource<'_>>,
+        scratch: &'s mut V3DecodeScratch,
+    ) -> Result<(Self, Option<ArchiveV2HotRewards>), String> {
+        scratch.reset_block(frame0.tx_pubkey_count());
+        if frame0.is_v5() && frame3_bytes.is_some()
+            && let Some(ks) = key_source
+        {
+            ks.resolve_frame0_tx_keys(frame0, &mut scratch.v5_frame0_tx_keys)?;
+        }
+        let f1 = decode_v3_frame1_borrowed(
+            frame1_bytes,
+            frame0.tx_count,
+            frame0.is_v5(),
+            &mut scratch.tx_flags,
+        )?;
         let (block_rewards, state_r) = match frame2_bytes {
             Some(b) => {
                 let (rw, sb) = decode_v3_frame2_borrowed(b)?;
@@ -4939,7 +6881,12 @@ impl<'a, 's> V3DirectCursor<'a, 's> {
         scratch: &'s mut V3DecodeScratch,
     ) -> Result<(Self, Option<ArchiveV2HotRewards>), String> {
         scratch.reset_block(0);
-        let f1 = decode_v3_frame1_borrowed(frame1_bytes, frame0.tx_count, &mut scratch.tx_flags)?;
+        let f1 = decode_v3_frame1_borrowed(
+            frame1_bytes,
+            frame0.tx_count,
+            frame0.is_v5(),
+            &mut scratch.tx_flags,
+        )?;
         let block_rewards = match frame2_bytes_for_rewards {
             Some(b) => decode_v3_frame2_rewards_only(frame0, b)?,
             None => None,
@@ -4986,9 +6933,15 @@ impl<'a, 's> V3DirectCursor<'a, 's> {
         msg.decode_current_prefix(&mut self.msg_r)
             .map_err(|e| format!("decode V3 direct tx {ti} message: {e}"))?;
         let sig_count = msg.header.num_required_signatures;
+        let is_v5 = self.frame0.is_v5();
 
         let has_meta = (flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA) != 0 && self.state_r.is_some();
         if has_meta {
+            let tx_pred = if is_v5 {
+                crate::v3_v5::V5TxFrame1Predict::from_message_scratch(msg)
+            } else {
+                crate::v3_v5::V5TxFrame1Predict::default()
+            };
             let sr = self.state_r.as_mut().expect("checked is_some");
             self.scratch.all_keys.clear();
             self.scratch.all_keys.extend_from_slice(&msg.account_keys);
@@ -5022,11 +6975,15 @@ impl<'a, 's> V3DirectCursor<'a, 's> {
             }
 
             // 2. fee
-            let base_fee = u64::from(sig_count) * DEFAULT_LAMPORTS_PER_SIGNATURE;
-            meta.fee = if (mask & META_STATE_BIT_CUSTOM_FEE) != 0 {
-                base_fee.wrapping_add(read_i64(sr)? as u64)
+            let expected_fee = if is_v5 {
+                tx_pred.predicted_fee
             } else {
-                base_fee
+                u64::from(sig_count) * DEFAULT_LAMPORTS_PER_SIGNATURE
+            };
+            meta.fee = if (mask & META_STATE_BIT_CUSTOM_FEE) != 0 {
+                expected_fee.wrapping_add(read_i64(sr)? as u64)
+            } else {
+                expected_fee
             };
 
             // 3. loaded addresses (keep local IDs!)
@@ -5092,11 +7049,21 @@ impl<'a, 's> V3DirectCursor<'a, 's> {
                 }
             } else {
                 let has_pre_ov = (sol_hdr & (1 << 1)) != 0;
-                let inline_ch = (sol_hdr >> 2) as usize;
-                let changed_count = if inline_ch == 63 {
-                    read_u32(sr)? as usize
+                let sol_zero_sum = is_v5 && (sol_hdr & (1 << 2)) != 0;
+                let changed_count = if is_v5 {
+                    let inline_ch = (sol_hdr >> 3) as usize;
+                    if inline_ch == 31 {
+                        read_u32(sr)? as usize
+                    } else {
+                        inline_ch
+                    }
                 } else {
-                    inline_ch
+                    let inline_ch = (sol_hdr >> 2) as usize;
+                    if inline_ch == 63 {
+                        read_u32(sr)? as usize
+                    } else {
+                        inline_ch
+                    }
                 };
                 meta.pre_balances.reserve(self.scratch.all_keys.len());
                 for i in 0..self.scratch.all_keys.len() {
@@ -5133,6 +7100,7 @@ impl<'a, 's> V3DirectCursor<'a, 's> {
                 }
                 meta.post_balances.extend_from_slice(&meta.pre_balances);
                 let mut pos = 0u32;
+                let mut sum_other = 0i128;
                 for ci in 0..changed_count {
                     let d = read_u32(sr)?;
                     pos = if ci == 0 {
@@ -5143,7 +7111,11 @@ impl<'a, 's> V3DirectCursor<'a, 's> {
                         }
                         pos.checked_add(d).ok_or("SOL index overflow")?
                     };
+                    if sol_zero_sum && pos == 0 {
+                        return Err("v5 SOL zero-sum stream must not include account 0".to_string());
+                    }
                     let delta = read_i64(sr)?;
+                    sum_other += i128::from(delta);
                     let slot = meta
                         .post_balances
                         .get_mut(pos as usize)
@@ -5153,10 +7125,22 @@ impl<'a, 's> V3DirectCursor<'a, 's> {
                         .sol_state
                         .insert(self.scratch.all_keys[pos as usize], *slot);
                 }
+                if sol_zero_sum {
+                    let pre0 = *meta
+                        .pre_balances
+                        .first()
+                        .ok_or("v5 SOL zero-sum on empty account list")?;
+                    let post0 = u64::try_from(i128::from(pre0) - i128::from(meta.fee) - sum_other)
+                        .map_err(|_| "v5 SOL zero-sum reconstructed balance out of u64")?;
+                    meta.post_balances[0] = post0;
+                    self.scratch.sol_state.insert(self.scratch.all_keys[0], post0);
+                }
             }
 
-            // 5 & 6. Frame 3: inner_instructions & logs (direct zero-copy slice, local IDs intact!)
-            if let Some(tr) = self.trace_r.as_mut() {
+            // 5 & 6. Frame 3 for v2..v4 (v5 decodes Frame 3 after CU below!)
+            if !is_v5
+                && let Some(tr) = self.trace_r.as_mut()
+            {
                 meta.decode_trace_prefix(tr)
                     .map_err(|e| format!("decode V3 direct tx {ti} trace: {e}"))?;
             }
@@ -5221,6 +7205,10 @@ impl<'a, 's> V3DirectCursor<'a, 's> {
                         max_touched = iu + 1;
                     }
                     let op_code = tag & 0x07;
+                    let allowed_tag_mask: u8 = if op_code == 1 { 0x1F } else { 0x07 };
+                    if (tag & !allowed_tag_mask) != 0 {
+                        return Err(format!("token op tag {tag:#x} has nonzero reserved bits"));
+                    }
                     match op_code {
                         0 => {
                             let delta = read_i64(sr)?;
@@ -5291,6 +7279,11 @@ impl<'a, 's> V3DirectCursor<'a, 's> {
                         }
                         4 => {
                             let pmask = read_u8(sr)?;
+                            if (pmask & !0x03) != 0 {
+                                return Err(format!(
+                                    "token override pmask {pmask:#x} has nonzero reserved bits"
+                                ));
+                            }
                             if self.scratch.pre_tb_gen[iu] == cur_gen {
                                 self.scratch.pre_tb_gen[iu] = 0;
                                 pre_count -= 1;
@@ -5309,6 +7302,78 @@ impl<'a, 's> V3DirectCursor<'a, 's> {
                                 self.scratch.post_tb_gen[iu] = cur_gen;
                                 post_count += 1;
                             }
+                        }
+                        5 if is_v5 => {
+                            if self.scratch.pre_tb_gen[iu] != cur_gen
+                                || self.scratch.post_tb_gen[iu] != cur_gen
+                            {
+                                return Err(
+                                    "v5 token zero-sum op 5 on unpredicted index".to_string(),
+                                );
+                            }
+                            let target_mint = self.scratch.pre_tb_val[iu]
+                                .mint
+                                .ok_or("v5 token zero-sum op 5 missing mint")?;
+                            let mut sum_other = 0i128;
+                            for j in 0..iu {
+                                if self.scratch.pre_tb_gen[j] == cur_gen
+                                    && self.scratch.post_tb_gen[j] == cur_gen
+                                    && self.scratch.pre_tb_val[j].mint == Some(target_mint)
+                                    && self.scratch.post_tb_val[j].mint == Some(target_mint)
+                                {
+                                    sum_other += i128::from(self.scratch.post_tb_val[j].amount)
+                                        - i128::from(self.scratch.pre_tb_val[j].amount);
+                                }
+                            }
+                            let pre_amt = self.scratch.pre_tb_val[iu].amount;
+                            self.scratch.post_tb_val[iu].amount =
+                                u64::try_from(i128::from(pre_amt) - sum_other)
+                                    .map_err(|_| "v5 token zero-sum op 5 balance out of u64")?;
+                        }
+                        6 if is_v5 => {
+                            let mint_idx = read_u32(sr)? as usize;
+                            let bm = self
+                                .frame0
+                                .block_mints
+                                .get(mint_idx)
+                                .ok_or("mint_idx out of bounds")?;
+                            let owner = Some(read_cpk(sr)?);
+                            let amt1 = read_u64(sr)?;
+                            let mut sum_other = 0i128;
+                            for j in 0..iu {
+                                if self.scratch.pre_tb_gen[j] == cur_gen
+                                    && self.scratch.post_tb_gen[j] == cur_gen
+                                    && self.scratch.pre_tb_val[j].mint == Some(bm.mint)
+                                    && self.scratch.post_tb_val[j].mint == Some(bm.mint)
+                                {
+                                    sum_other += i128::from(self.scratch.post_tb_val[j].amount)
+                                        - i128::from(self.scratch.pre_tb_val[j].amount);
+                                }
+                            }
+                            let amt2 = u64::try_from(i128::from(amt1) - sum_other)
+                                .map_err(|_| "v5 token zero-sum op 6 balance out of u64")?;
+                            if self.scratch.pre_tb_gen[iu] != cur_gen {
+                                self.scratch.pre_tb_gen[iu] = cur_gen;
+                                pre_count += 1;
+                            }
+                            self.scratch.pre_tb_val[iu] = TokenAcctState {
+                                mint: Some(bm.mint),
+                                owner,
+                                program_id: bm.program_id,
+                                decimals: bm.decimals,
+                                amount: amt1,
+                            };
+                            if self.scratch.post_tb_gen[iu] != cur_gen {
+                                self.scratch.post_tb_gen[iu] = cur_gen;
+                                post_count += 1;
+                            }
+                            self.scratch.post_tb_val[iu] = TokenAcctState {
+                                mint: Some(bm.mint),
+                                owner,
+                                program_id: bm.program_id,
+                                decimals: bm.decimals,
+                                amount: amt2,
+                            };
                         }
                         other => return Err(format!("invalid token op_code {other}")),
                     }
@@ -5376,10 +7441,60 @@ impl<'a, 's> V3DirectCursor<'a, 's> {
 
             // 13 & 14. compute_units_consumed & cost_units
             if (mask & META_STATE_BIT_COMPUTE_UNITS) != 0 {
-                meta.compute_units_consumed = Some(read_u64(sr)?);
+                meta.compute_units_consumed = Some(if is_v5 && tx_pred.predicted_cu != 0 {
+                    tx_pred.predicted_cu.wrapping_add(read_i64(sr)? as u64)
+                } else {
+                    read_u64(sr)?
+                });
             }
             if (mask & META_STATE_BIT_COST_UNITS) != 0 {
-                meta.cost_units = Some(read_u64(sr)?);
+                meta.cost_units = Some(if is_v5 {
+                    tx_pred
+                        .predicted_cost_units(
+                            meta.compute_units_consumed,
+                            meta.loaded_writable_addresses.len(),
+                        )
+                        .wrapping_add(read_i64(sr)? as u64)
+                } else {
+                    read_u64(sr)?
+                });
+            }
+
+            // 5 & 6. Frame 3 for BZV3 v5 (decoded after `compute_units_consumed` is known!)
+            if is_v5
+                && let Some(tr) = self.trace_r.as_mut()
+            {
+                self.scratch.v5_top_prog_lids.clear();
+                for ix in &msg.instructions {
+                    let lid = match self.scratch.all_keys.get(usize::from(ix.program_id_index)) {
+                        Some(&CompactPubkey::Id(id)) => id,
+                        _ => 0,
+                    };
+                    self.scratch.v5_top_prog_lids.push(lid);
+                }
+                crate::v3_v5::decode_v5_inner_instructions_direct(
+                    tr,
+                    &self.scratch.all_keys,
+                    &self.scratch.v5_frame0_tx_keys,
+                    &mut self.scratch.v5_patches,
+                    &mut self.scratch.v5_cpi_trace,
+                    meta,
+                )
+                .map_err(|e| format!("decode V3 direct v5 tx {ti} inner_instructions: {e}"))?;
+                self.scratch
+                    .v5_log_state
+                    .reset(tx_pred.cu_limit, meta.compute_units_consumed);
+                crate::v3_v5::decode_v5_logs_direct(
+                    tr,
+                    &self.scratch.all_keys,
+                    &self.scratch.v5_frame0_tx_keys,
+                    &self.scratch.v5_top_prog_lids,
+                    &self.scratch.v5_cpi_trace,
+                    &mut self.scratch.v5_log_state,
+                    &mut self.scratch.v5_patches,
+                    meta,
+                )
+                .map_err(|e| format!("decode V3 direct v5 tx {ti} logs: {e}"))?;
             }
         }
 
@@ -5667,15 +7782,26 @@ pub fn v3_frame1_needs_frame2_for_accounts(
     frame1_bytes: &[u8],
     tx_count: u32,
 ) -> Result<bool, String> {
+    v3_frame1_needs_frame2_for_accounts_versioned(frame1_bytes, tx_count, false)
+}
+
+/// Version-aware [`v3_frame1_needs_frame2_for_accounts`] (`is_v5 = true` omits `row_restarts`).
+pub fn v3_frame1_needs_frame2_for_accounts_versioned(
+    frame1_bytes: &[u8],
+    tx_count: u32,
+    is_v5: bool,
+) -> Result<bool, String> {
     let mut r = frame1_bytes;
-    let expected_restarts = tx_count.div_ceil(ARCHIVE_V3_ROW_RESTART_INTERVAL) as usize;
-    let restart_count = read_u32(&mut r)? as usize;
-    if restart_count != expected_restarts {
-        return Err(format!(
-            "Frame 1 row_restarts count {restart_count} differs from expected {expected_restarts}"
-        ));
+    if !is_v5 {
+        let expected_restarts = tx_count.div_ceil(ARCHIVE_V3_ROW_RESTART_INTERVAL) as usize;
+        let restart_count = read_u32(&mut r)? as usize;
+        if restart_count != expected_restarts {
+            return Err(format!(
+                "Frame 1 row_restarts count {restart_count} differs from expected {expected_restarts}"
+            ));
+        }
+        skip_n_varints(&mut r, restart_count * 4)?;
     }
-    skip_n_varints(&mut r, restart_count * 4)?;
     let flag_count = read_u32(&mut r)? as usize;
     if flag_count != tx_count as usize {
         return Err(format!(
@@ -5727,6 +7853,19 @@ fn skip_v3_frame2_block_rewards<'a>(
                     0 => {}
                     1 => {
                         let _ = read_u8(&mut r)?;
+                    }
+                    2 => {
+                        let v = read_u32_track(&mut r, &mut _nm)?;
+                        if v > u32::from(u16::MAX) {
+                            return Err(format!("reward commission_bps overflow {v}"));
+                        }
+                    }
+                    3 => {
+                        let _ = read_u8(&mut r)?;
+                        let v = read_u32_track(&mut r, &mut _nm)?;
+                        if v > u32::from(u16::MAX) {
+                            return Err(format!("reward commission_bps overflow {v}"));
+                        }
                     }
                     t => return Err(format!("invalid reward commission Option tag {t}")),
                 }
@@ -5903,13 +8042,15 @@ where
     E: From<String>,
     F: FnMut(V3TxAccountsRef<'_>) -> Result<(), E>,
 {
+    let is_v5 = frame0.is_v5();
     let need_frame2 = frame2_bytes.is_some();
     let track_tokens = need_frame2 && mode == V3TxAccountScanMode::WithTokenBalances;
-    let max_local_id = frame0.block_pubkey_ids.len() + frame0.block_pubkey_raws.len();
+    let max_local_id = frame0.tx_pubkey_count();
     scratch.reset_block(max_local_id, need_frame2, track_tokens);
 
-    let f1 = decode_v3_frame1_borrowed(frame1_bytes, frame0.tx_count, &mut scratch.tx_flags)
-        .map_err(E::from)?;
+    let f1 =
+        decode_v3_frame1_borrowed(frame1_bytes, frame0.tx_count, is_v5, &mut scratch.tx_flags)
+            .map_err(E::from)?;
     let mut state_r = match frame2_bytes {
         Some(b) => Some(skip_v3_frame2_block_rewards(frame0, b).map_err(E::from)?),
         None => None,
@@ -6028,11 +8169,20 @@ where
                 skip_n_varints(sr, post_n).map_err(E::from)?;
             } else {
                 let has_pre_ov = (sol_hdr & (1 << 1)) != 0;
-                let inline_ch = (sol_hdr >> 2) as usize;
-                let changed_count = if inline_ch == 63 {
-                    read_u32(sr).map_err(E::from)? as usize
+                let changed_count = if is_v5 {
+                    let inline_ch = (sol_hdr >> 3) as usize;
+                    if inline_ch == 31 {
+                        read_u32(sr).map_err(E::from)? as usize
+                    } else {
+                        inline_ch
+                    }
                 } else {
-                    inline_ch
+                    let inline_ch = (sol_hdr >> 2) as usize;
+                    if inline_ch == 63 {
+                        read_u32(sr).map_err(E::from)? as usize
+                    } else {
+                        inline_ch
+                    }
                 };
                 let mut unseen = 0usize;
                 for &pk in &scratch.all_keys {
@@ -6083,7 +8233,14 @@ where
                     for _ in 0..op_count {
                         let tag = read_u8(sr).map_err(E::from)?;
                         let _pd = read_u32(sr).map_err(E::from)?;
-                        match tag & 0x07 {
+                        let op_code = tag & 0x07;
+                        let allowed_tag_mask: u8 = if op_code == 1 { 0x1F } else { 0x07 };
+                        if (tag & !allowed_tag_mask) != 0 {
+                            return Err(E::from(format!(
+                                "token op tag {tag:#x} has nonzero reserved bits"
+                            )));
+                        }
+                        match op_code {
                             0 => skip_n_varints(sr, 1).map_err(E::from)?,
                             1 => {
                                 let kind = (tag >> 3) & 0x03;
@@ -6095,12 +8252,23 @@ where
                             2 | 3 => {}
                             4 => {
                                 let pmask = read_u8(sr).map_err(E::from)?;
+                                if (pmask & !0x03) != 0 {
+                                    return Err(E::from(format!(
+                                        "token override pmask {pmask:#x} has nonzero reserved bits"
+                                    )));
+                                }
                                 if (pmask & 1) != 0 {
                                     skip_tok_override_state(sr).map_err(E::from)?;
                                 }
                                 if (pmask & 2) != 0 {
                                     skip_tok_override_state(sr).map_err(E::from)?;
                                 }
+                            }
+                            5 if is_v5 => {}
+                            6 if is_v5 => {
+                                let _mint_idx = read_u32(sr).map_err(E::from)?;
+                                let _owner = read_cpk(sr).map_err(E::from)?;
+                                skip_n_varints(sr, 1).map_err(E::from)?;
                             }
                             other => {
                                 return Err(E::from(format!("invalid token op_code {other}")));
@@ -6161,7 +8329,14 @@ where
                     if iu + 1 > max_touched {
                         max_touched = iu + 1;
                     }
-                    match tag & 0x07 {
+                    let op_code = tag & 0x07;
+                    let allowed_tag_mask: u8 = if op_code == 1 { 0x1F } else { 0x07 };
+                    if (tag & !allowed_tag_mask) != 0 {
+                        return Err(E::from(format!(
+                            "token op tag {tag:#x} has nonzero reserved bits"
+                        )));
+                    }
+                    match op_code {
                         0 => {
                             skip_n_varints(sr, 1).map_err(E::from)?;
                             if scratch.post_tb_gen[iu] != cur_gen {
@@ -6203,6 +8378,11 @@ where
                         }
                         4 => {
                             let pmask = read_u8(sr).map_err(E::from)?;
+                            if (pmask & !0x03) != 0 {
+                                return Err(E::from(format!(
+                                    "token override pmask {pmask:#x} has nonzero reserved bits"
+                                )));
+                            }
                             scratch.pre_tb_gen[iu] = 0;
                             scratch.post_tb_gen[iu] = 0;
                             if (pmask & 1) != 0 {
@@ -6215,6 +8395,30 @@ where
                                     decode_lite_tok_override_state(sr).map_err(E::from)?;
                                 scratch.post_tb_gen[iu] = cur_gen;
                             }
+                        }
+                        5 if is_v5 => {
+                            if scratch.post_tb_gen[iu] != cur_gen {
+                                return Err(E::from(
+                                    "v5 token zero-sum op 5 on unpredicted index".to_string(),
+                                ));
+                            }
+                        }
+                        6 if is_v5 => {
+                            let mint_idx = read_u32(sr).map_err(E::from)? as usize;
+                            let bm = frame0
+                                .block_mints
+                                .get(mint_idx)
+                                .ok_or_else(|| E::from("mint_idx out of bounds".to_string()))?;
+                            let owner = Some(read_cpk(sr).map_err(E::from)?);
+                            skip_n_varints(sr, 1).map_err(E::from)?;
+                            let st = LiteTokMeta {
+                                mint: Some(bm.mint),
+                                owner,
+                            };
+                            scratch.pre_tb_gen[iu] = cur_gen;
+                            scratch.pre_tb_val[iu] = st;
+                            scratch.post_tb_gen[iu] = cur_gen;
+                            scratch.post_tb_val[iu] = st;
                         }
                         other => return Err(E::from(format!("invalid token op_code {other}"))),
                     }
@@ -6539,12 +8743,14 @@ fn count_v3_block_with_scratch_impl<const USE_AVX2: bool>(
     frame3_bytes: Option<&[u8]>,
     scratch: &mut V3TxAccountScanScratch,
 ) -> Result<V3BlockSummaryCounts, String> {
+    let is_v5 = frame0.is_v5();
     let need_frame2 = frame2_bytes.is_some();
-    let max_local_id = frame0.block_pubkey_ids.len() + frame0.block_pubkey_raws.len();
+    let max_local_id = frame0.tx_pubkey_count();
     let max_local_id_u32 = u32::try_from(max_local_id).map_err(|_| "local pubkey table overflow")?;
     scratch.reset_block(max_local_id, need_frame2, false);
 
-    let f1 = decode_v3_frame1_borrowed(frame1_bytes, frame0.tx_count, &mut scratch.tx_flags)?;
+    let f1 =
+        decode_v3_frame1_borrowed(frame1_bytes, frame0.tx_count, is_v5, &mut scratch.tx_flags)?;
     let mut state_r = match frame2_bytes {
         Some(b) => Some(skip_v3_frame2_block_rewards(frame0, b)?),
         None => None,
@@ -6716,11 +8922,20 @@ fn count_v3_block_with_scratch_impl<const USE_AVX2: bool>(
                 skip_n_varints_mode::<USE_AVX2>(sr, post_n)?;
             } else {
                 let has_pre_ov = (sol_hdr & (1 << 1)) != 0;
-                let inline_ch = (sol_hdr >> 2) as usize;
-                let changed_count = if inline_ch == 63 {
-                    read_u32(sr)? as usize
+                let changed_count = if is_v5 {
+                    let inline_ch = (sol_hdr >> 3) as usize;
+                    if inline_ch == 31 {
+                        read_u32(sr)? as usize
+                    } else {
+                        inline_ch
+                    }
                 } else {
-                    inline_ch
+                    let inline_ch = (sol_hdr >> 2) as usize;
+                    if inline_ch == 63 {
+                        read_u32(sr)? as usize
+                    } else {
+                        inline_ch
+                    }
                 };
                 let mut unseen = 0usize;
                 for &lid in &scratch.local_keys {
@@ -6767,7 +8982,12 @@ fn count_v3_block_with_scratch_impl<const USE_AVX2: bool>(
                 for _ in 0..op_count {
                     let tag = read_u8(sr)?;
                     let _pd = read_u32(sr)?;
-                    match tag & 0x07 {
+                    let op_code = tag & 0x07;
+                    let allowed_tag_mask: u8 = if op_code == 1 { 0x1F } else { 0x07 };
+                    if (tag & !allowed_tag_mask) != 0 {
+                        return Err(format!("token op tag {tag:#x} has nonzero reserved bits"));
+                    }
+                    match op_code {
                         0 => skip_varint(sr)?,
                         1 => {
                             let kind = (tag >> 3) & 0x03;
@@ -6781,12 +9001,23 @@ fn count_v3_block_with_scratch_impl<const USE_AVX2: bool>(
                         2 | 3 => {}
                         4 => {
                             let pmask = read_u8(sr)?;
+                            if (pmask & !0x03) != 0 {
+                                return Err(format!(
+                                    "token override pmask {pmask:#x} has nonzero reserved bits"
+                                ));
+                            }
                             if (pmask & 1) != 0 {
                                 skip_tok_override_state(sr)?;
                             }
                             if (pmask & 2) != 0 {
                                 skip_tok_override_state(sr)?;
                             }
+                        }
+                        5 if is_v5 => {}
+                        6 if is_v5 => {
+                            let _mint_idx = read_u32(sr)?;
+                            let _owner = read_cpk(sr)?;
+                            skip_varint(sr)?;
                         }
                         other => return Err(format!("invalid token op_code {other}")),
                     }
@@ -6810,10 +9041,19 @@ fn count_v3_block_with_scratch_impl<const USE_AVX2: bool>(
         }
 
         if let Some(tr) = trace_r.as_mut() {
-            let inner_opt = count_inner_instructions(tr, &mut _nm)
-                .map_err(|e| format!("count Frame 3 tx {ti} inner_instructions: {e}"))?;
-            skip_logs_fast::<USE_AVX2>(tr)
-                .map_err(|e| format!("count Frame 3 tx {ti} logs: {e}"))?;
+            let inner_opt = if is_v5 {
+                let inner = crate::v3_v5::count_v5_inner_instructions(tr)
+                    .map_err(|e| format!("count Frame 3 v5 tx {ti} inner_instructions: {e}"))?;
+                crate::v3_v5::skip_v5_logs(tr)
+                    .map_err(|e| format!("count Frame 3 v5 tx {ti} logs: {e}"))?;
+                inner
+            } else {
+                let inner = count_inner_instructions(tr, &mut _nm)
+                    .map_err(|e| format!("count Frame 3 tx {ti} inner_instructions: {e}"))?;
+                skip_logs_fast::<USE_AVX2>(tr)
+                    .map_err(|e| format!("count Frame 3 tx {ti} logs: {e}"))?;
+                inner
+            };
             if !is_raw_tx && !raw_metadata {
                 if ((flags & ARCHIVE_V2_TX_FLAG_HAS_INNER_IX) != 0) != inner_opt.is_some() {
                     return Err(format!("tx {ti}: CPI flag differs from metadata"));
@@ -6864,7 +9104,12 @@ pub fn count_v3_block_rows_only(
     scratch: &mut V3TxAccountScanScratch,
 ) -> Result<V3BlockSummaryCounts, String> {
     scratch.tx_flags.clear();
-    let f1 = decode_v3_frame1_borrowed(frame1_bytes, frame0.tx_count, &mut scratch.tx_flags)?;
+    let f1 = decode_v3_frame1_borrowed(
+        frame1_bytes,
+        frame0.tx_count,
+        frame0.is_v5(),
+        &mut scratch.tx_flags,
+    )?;
     let mut chk = f1.message_bytes.len() as u64;
     for &flags in &scratch.tx_flags {
         chk = chk.wrapping_add(u64::from(flags));
@@ -7113,7 +9358,7 @@ fn scan_and_emit_message_local(
     recent_blockhash_shift: i32,
     remap: V3PubkeyRemap<'_>,
     scratch: &mut V3EncodeScratch,
-) -> Result<(u8, usize, usize, bool, bool), String> {
+) -> Result<(u8, usize, usize, bool, bool, crate::v3_v5::V5TxFrame1Predict), String> {
     if mslice.len() > MAX_RECORD_BYTES {
         return Err("message exceeds MAX_RECORD_BYTES".to_string());
     }
@@ -7180,6 +9425,12 @@ fn scan_and_emit_message_local(
     let ix_count = read_seq_len_track::<u8>(&mut r, &mut nm)?;
     scratch.top_prog_idxs.reserve(ix_count);
     let mut has_compact_vote = false;
+    let mut explicit_cu_limit = None;
+    let mut cu_price = None;
+    let mut cb_ix_count = 0u32;
+    let mut non_cb_ix_count = 0u32;
+    let mut vote_ix_count = 0u32;
+    let mut system_ix_count = 0u32;
     for _ in 0..ix_count {
         let prog_idx = read_u8(&mut r)?;
         scratch.top_prog_idxs.push(prog_idx);
@@ -7187,17 +9438,34 @@ fn scan_and_emit_message_local(
         let data_tag = read_u32_track(&mut r, &mut nm)?;
         match data_tag {
             0 | 1 | 2 => {
+                non_cb_ix_count += 1;
                 let _raw = read_byte_slice_track(&mut r, &mut nm)?;
             }
-            3 => skip_compute_budget(&mut r, &mut nm)?,
-            4 => skip_system_instruction(&mut r, &mut nm)?,
+            3 => {
+                cb_ix_count += 1;
+                scan_compute_budget_for_predict(
+                    &mut r,
+                    &mut nm,
+                    &mut explicit_cu_limit,
+                    &mut cu_price,
+                )?;
+            }
+            4 => {
+                non_cb_ix_count += 1;
+                system_ix_count += 1;
+                skip_system_instruction(&mut r, &mut nm)?;
+            }
             5 => {
                 has_compact_vote = true;
+                non_cb_ix_count += 1;
+                vote_ix_count += 1;
                 let hash = skip_vote_state_update(&mut r, &mut nm)?;
                 record_vote_ref(hash, 1, &mut scratch.vote_refs);
             }
             6 => {
                 has_compact_vote = true;
+                non_cb_ix_count += 1;
+                vote_ix_count += 1;
                 let hash = skip_vote_state_update(&mut r, &mut nm)?;
                 let switch = read_vote_hash_ref(&mut r, &mut nm)?;
                 record_vote_ref(hash, 1, &mut scratch.vote_refs);
@@ -7205,6 +9473,8 @@ fn scan_and_emit_message_local(
             }
             7 => {
                 has_compact_vote = true;
+                non_cb_ix_count += 1;
+                vote_ix_count += 1;
                 let hash = skip_vote_state_update(&mut r, &mut nm)?;
                 let block_id_hash = read_vote_hash_ref(&mut r, &mut nm)?;
                 record_vote_ref(hash, 1, &mut scratch.vote_refs);
@@ -7212,6 +9482,8 @@ fn scan_and_emit_message_local(
             }
             8 => {
                 has_compact_vote = true;
+                non_cb_ix_count += 1;
+                vote_ix_count += 1;
                 let hash = skip_vote_state_update(&mut r, &mut nm)?;
                 let block_id_hash = read_vote_hash_ref(&mut r, &mut nm)?;
                 let switch = read_vote_hash_ref(&mut r, &mut nm)?;
@@ -7269,25 +9541,41 @@ fn scan_and_emit_message_local(
     if !r.is_empty() {
         return Err(format!("trailing {} bytes in message", r.len()));
     }
+    let pred = crate::v3_v5::V5TxFrame1Predict::from_counts(
+        header.num_required_signatures,
+        header.num_readonly_signed_accounts,
+        header.num_readonly_unsigned_accounts,
+        key_count,
+        explicit_cu_limit,
+        cu_price,
+        cb_ix_count,
+        non_cb_ix_count,
+        vote_ix_count,
+        system_ix_count,
+    );
     Ok((
         header.num_required_signatures,
         expected_w_len,
         expected_r_len,
         nm,
         has_compact_vote,
+        pred,
     ))
 }
 
 /// Decode one local-ID message from Frame 1, emitting exact resolved V2 message bytes into `out`
-/// while populating `all_keys` and `alt_slots` with local IDs for state prediction!
+/// while populating `all_keys`, `alt_slots`, and (on v5) `top_prog_idxs` with local IDs!
+#[allow(clippy::too_many_arguments)]
 fn decode_message_from_local(
     r: &mut &[u8],
     out: &mut Vec<u8>,
     frame0: &ArchiveV3Frame0Header,
     need_keys: bool,
+    is_v5: bool,
     all_keys: &mut Vec<CompactPubkey>,
     alt_slots: &mut Vec<(CompactPubkey, u8)>,
-) -> Result<(u8, usize, usize), String> {
+    top_prog_idxs_out: &mut Vec<u32>,
+) -> Result<(u8, usize, usize, crate::v3_v5::V5TxFrame1Predict), String> {
     let mut _nm = false;
     let prefix_start = *r;
     let variant = read_u32_track(r, &mut _nm)?;
@@ -7327,28 +9615,61 @@ fn decode_message_from_local(
     }
 
     let ix_count = read_seq_len_track::<u8>(r, &mut _nm)?;
+    let mut explicit_cu_limit = None;
+    let mut cu_price = None;
+    let mut cb_ix_count = 0u32;
+    let mut non_cb_ix_count = 0u32;
+    let mut vote_ix_count = 0u32;
+    let mut system_ix_count = 0u32;
+    if is_v5 && need_keys {
+        top_prog_idxs_out.reserve(ix_count);
+    }
     for _ in 0..ix_count {
-        let _prog = read_u8(r)?;
+        let prog_idx = read_u8(r)?;
+        if is_v5 && need_keys {
+            top_prog_idxs_out.push(u32::from(prog_idx));
+        }
         let _accts = read_byte_slice_track(r, &mut _nm)?;
         let data_tag = read_u32_track(r, &mut _nm)?;
         match data_tag {
             0 | 1 | 2 => {
+                non_cb_ix_count += 1;
                 let _raw = read_byte_slice_track(r, &mut _nm)?;
             }
-            3 => skip_compute_budget(r, &mut _nm)?,
-            4 => skip_system_instruction(r, &mut _nm)?,
+            3 => {
+                cb_ix_count += 1;
+                scan_compute_budget_for_predict(
+                    r,
+                    &mut _nm,
+                    &mut explicit_cu_limit,
+                    &mut cu_price,
+                )?;
+            }
+            4 => {
+                non_cb_ix_count += 1;
+                system_ix_count += 1;
+                skip_system_instruction(r, &mut _nm)?;
+            }
             5 => {
+                non_cb_ix_count += 1;
+                vote_ix_count += 1;
                 let _ = skip_vote_state_update(r, &mut _nm)?;
             }
             6 => {
+                non_cb_ix_count += 1;
+                vote_ix_count += 1;
                 let _ = skip_vote_state_update(r, &mut _nm)?;
                 let _ = read_vote_hash_ref(r, &mut _nm)?;
             }
             7 => {
+                non_cb_ix_count += 1;
+                vote_ix_count += 1;
                 let _ = skip_vote_state_update(r, &mut _nm)?;
                 let _ = read_vote_hash_ref(r, &mut _nm)?;
             }
             8 => {
+                non_cb_ix_count += 1;
+                vote_ix_count += 1;
                 let _ = skip_vote_state_update(r, &mut _nm)?;
                 let _ = read_vote_hash_ref(r, &mut _nm)?;
                 let _ = read_vote_hash_ref(r, &mut _nm)?;
@@ -7396,7 +9717,24 @@ fn decode_message_from_local(
         }
     }
 
-    Ok((header.num_required_signatures, expected_w_len, expected_r_len))
+    let pred = if is_v5 {
+        crate::v3_v5::V5TxFrame1Predict::from_counts(
+            header.num_required_signatures,
+            header.num_readonly_signed_accounts,
+            header.num_readonly_unsigned_accounts,
+            key_count,
+            explicit_cu_limit,
+            cu_price,
+            cb_ix_count,
+            non_cb_ix_count,
+            vote_ix_count,
+            system_ix_count,
+        )
+    } else {
+        crate::v3_v5::V5TxFrame1Predict::default()
+    };
+
+    Ok((header.num_required_signatures, expected_w_len, expected_r_len, pred))
 }
 
 struct ScannedMeta<'a> {
@@ -7628,6 +9966,22 @@ fn rewrite_rewards_pubkeys_advancing(
             1 => {
                 out.push(1);
                 out.push(read_u8(r)?);
+            }
+            2 => {
+                let v = read_u32_track(r, &mut _nm)?;
+                let bps = u16::try_from(v)
+                    .map_err(|_| format!("reward commission_bps overflow {v}"))?;
+                out.push(2);
+                write_u32(out, u32::from(bps));
+            }
+            3 => {
+                let c = read_u8(r)?;
+                let v = read_u32_track(r, &mut _nm)?;
+                let bps = u16::try_from(v)
+                    .map_err(|_| format!("reward commission_bps overflow {v}"))?;
+                out.push(3);
+                out.push(c);
+                write_u32(out, u32::from(bps));
             }
             t => return Err(format!("invalid reward commission Option tag {t}")),
         }
@@ -8590,6 +10944,19 @@ fn skip_rewards(
             1 => {
                 let _ = read_u8(r)?;
             }
+            2 => {
+                let v = read_u32_track(r, nm)?;
+                if v > u32::from(u16::MAX) {
+                    return Err(format!("reward commission_bps overflow {v}"));
+                }
+            }
+            3 => {
+                let _ = read_u8(r)?;
+                let v = read_u32_track(r, nm)?;
+                if v > u32::from(u16::MAX) {
+                    return Err(format!("reward commission_bps overflow {v}"));
+                }
+            }
             t => return Err(format!("invalid reward commission Option tag {t}")),
         }
     }
@@ -8693,17 +11060,52 @@ fn scan_pubkeys_ordered_inner(
     scratch.tx_rows_buf.clear();
     scratch.tx_rows_buf.extend(tx_rows);
     if let Some(ps) = prescan.as_deref_mut() {
-        ps.tx_meta_spans.clear();
+        ps.clear();
         ps.tx_meta_spans
             .resize(tx_count_usize, TxMetaPassASpan::default());
-        ps.block_cpi_prog_idxs.clear();
     }
 
     if let Some(rw) = &header.rewards {
+        if let Some(ps) = prescan.as_deref_mut() {
+            if rw.decoded.len() > 8 {
+                ps.large_rewards = true;
+            } else {
+                for r in &rw.decoded {
+                    let len = usize::from(ps.small_reward_len);
+                    if !ps.small_reward_pks[..len].iter().any(|&(p, _)| p == r.pubkey) {
+                        ps.small_reward_pks[len] = (r.pubkey, false);
+                        ps.small_reward_len += 1;
+                    }
+                }
+            }
+        }
         for r in &rw.decoded {
             on_pk(r.pubkey, false)?;
         }
     }
+
+    let track_small_rew = prescan
+        .as_deref()
+        .is_some_and(|ps| !ps.large_rewards && ps.small_reward_len > 0);
+    let mut small_rew_buf = [(CompactPubkey::Id(0), false); 8];
+    let small_rew_len = if let Some(ps) = prescan.as_deref()
+        && track_small_rew
+    {
+        small_rew_buf = ps.small_reward_pks;
+        usize::from(ps.small_reward_len)
+    } else {
+        0
+    };
+    let mut on_tx_pk = |pk: CompactPubkey, elig: bool| -> Result<(), String> {
+        if small_rew_len > 0 {
+            for slot in &mut small_rew_buf[..small_rew_len] {
+                if slot.0 == pk {
+                    slot.1 = true;
+                }
+            }
+        }
+        on_pk(pk, elig)
+    };
 
     for ti in 0..scratch.tx_rows_buf.len() {
         let row = scratch.tx_rows_buf[ti];
@@ -8715,7 +11117,7 @@ fn scan_pubkeys_ordered_inner(
         let mslice = message_bytes
             .get(m_start..m_end)
             .ok_or_else(|| format!("tx {ti} message slice out of bounds"))?;
-        scan_message_pubkeys_ordered(mslice, &mut on_pk)
+        scan_message_pubkeys_ordered(mslice, &mut on_tx_pk)
             .map_err(|e| format!("scan tx {ti} message pubkeys: {e}"))?;
 
         if (row.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA) != 0 {
@@ -8729,7 +11131,7 @@ fn scan_pubkeys_ordered_inner(
                 .ok_or_else(|| format!("tx {ti} metadata slice out of bounds"))?;
             let span = scan_meta_pubkeys_ordered(
                 dslice,
-                &mut on_pk,
+                &mut on_tx_pk,
                 prescan.as_deref_mut().map(|ps| &mut ps.block_cpi_prog_idxs),
             )
             .map_err(|e| format!("scan tx {ti} metadata pubkeys: {e}"))?;
@@ -8737,6 +11139,11 @@ fn scan_pubkeys_ordered_inner(
                 ps.tx_meta_spans[ti] = span;
             }
         }
+    }
+    if small_rew_len > 0
+        && let Some(ps) = prescan.as_deref_mut()
+    {
+        ps.small_reward_pks = small_rew_buf;
     }
     Ok(())
 }
@@ -8992,6 +11399,19 @@ fn scan_meta_pubkeys_ordered(
             1 => {
                 let _ = read_u8(&mut r)?;
             }
+            2 => {
+                let v = read_u32_track(&mut r, &mut _nm)?;
+                if v > u32::from(u16::MAX) {
+                    return Err(format!("reward commission_bps overflow {v}"));
+                }
+            }
+            3 => {
+                let _ = read_u8(&mut r)?;
+                let v = read_u32_track(&mut r, &mut _nm)?;
+                if v > u32::from(u16::MAX) {
+                    return Err(format!("reward commission_bps overflow {v}"));
+                }
+            }
             t => return Err(format!("invalid reward commission Option tag {t}")),
         }
     }
@@ -9088,14 +11508,30 @@ fn skip_vote_state_update(r: &mut &[u8], nm: &mut bool) -> Result<ArchiveV2VoteH
 
 #[inline]
 fn skip_compute_budget(r: &mut &[u8], nm: &mut bool) -> Result<(), String> {
+    let mut _lim = None;
+    let mut _price = None;
+    scan_compute_budget_for_predict(r, nm, &mut _lim, &mut _price)
+}
+
+#[inline]
+fn scan_compute_budget_for_predict(
+    r: &mut &[u8],
+    nm: &mut bool,
+    explicit_cu_limit: &mut Option<u32>,
+    cu_price: &mut Option<u64>,
+) -> Result<(), String> {
     match read_u32_track(r, nm)? {
         0 => Ok(()),
-        1 | 2 | 4 => {
+        1 | 4 => {
             let _ = read_u32_track(r, nm)?;
             Ok(())
         }
+        2 => {
+            *explicit_cu_limit = Some(read_u32_track(r, nm)?);
+            Ok(())
+        }
         3 => {
-            let _ = read_u64_track(r, nm)?;
+            *cu_price = Some(read_u64_track(r, nm)?);
             Ok(())
         }
         other => Err(format!("invalid compute budget variant {other}")),
@@ -10065,7 +12501,8 @@ fn read_opt_cpk_track(r: &mut &[u8], nm: &mut bool) -> Result<Option<CompactPubk
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
+    use crate::v3_v5::V3KeySource;
+use crate::{
         ARCHIVE_V2_TX_FLAG_HAS_ERROR, ArchiveV2HotInstruction, ArchiveV2HotInstructionData,
         ArchiveV2HotLegacyMessage, ArchiveV2HotV0Message,
     };
@@ -10203,6 +12640,7 @@ mod tests {
                         post_balance: 1_042_000,
                         reward_type: 2,
                         commission: Some(5),
+                        commission_bps: None,
                     }],
                 }),
             },
@@ -10366,6 +12804,7 @@ mod tests {
     #[test]
     fn v3_frame0_v3_rle_signature_counts_and_v2_compat_and_bzf001() {
         let mut h = ArchiveV3Frame0Header {
+            format_version: ARCHIVE_V3_FRAME0_VERSION,
             slot: 345_708_000,
             parent_slot: 345_707_999,
             blockhash_id: 100,
@@ -10378,6 +12817,8 @@ mod tests {
             slot_stored_lens: [120, 80, 200],
             block_pubkey_ids: vec![1, 5, 42, 1000],
             block_pubkey_raws: vec![],
+            reward_only_pubkey_ids: vec![],
+            reward_only_pubkey_raws: vec![],
             block_program_ids: vec![5],
             block_program_raws: vec![],
             block_blockhash_ids: vec![99, 100],
@@ -10401,6 +12842,7 @@ mod tests {
         );
 
         // Legacy v2 compat (empty signature_counts on non-empty block -> emits v2 and decodes back)
+        h.format_version = ARCHIVE_V3_FRAME0_VERSION_V2;
         h.signature_counts.clear();
         assert!(!h.has_signature_counts());
         let enc_v2 = h.encode().unwrap();
@@ -10432,6 +12874,7 @@ mod tests {
     #[test]
     fn v3_frame0_v4_and_bzf003_roundtrip_and_sig_counts_fast_path() {
         let h = ArchiveV3Frame0Header {
+            format_version: ARCHIVE_V3_FRAME0_VERSION_V4,
             slot: 43_200_050,
             parent_slot: 43_200_048,
             blockhash_id: 41,
@@ -10444,6 +12887,8 @@ mod tests {
             slot_stored_lens: [512, 256, 1024],
             block_pubkey_ids: vec![1, 5, 42, 1000],
             block_pubkey_raws: vec![],
+            reward_only_pubkey_ids: vec![],
+            reward_only_pubkey_raws: vec![],
             block_program_ids: vec![5],
             block_program_raws: vec![],
             block_blockhash_ids: vec![-2, 40, 41],
@@ -10499,7 +12944,7 @@ mod tests {
         assert_eq!(dec_v4, h);
 
         // BZF003 cacheline-aligned compact sidecar header & offset math
-        let bzf3 = encode_frame0_v3_header(800, 430_282, 744_000_000);
+        let bzf3 = encode_frame0_v3_header_with_build_id(800, 430_282, 744_000_000, [0x99; 16]);
         assert_eq!(bzf3.len(), 64);
         assert!(is_frame0_v3(&bzf3));
         assert_eq!(
@@ -10508,6 +12953,7 @@ mod tests {
                 epoch: 800,
                 row_count: 430_282,
                 data_bytes: 744_000_000,
+                build_id: [0x99; 16],
             }
         );
         assert_eq!(frame0_v3_offset_entry_pos(0).unwrap(), 64);
@@ -10923,6 +13369,7 @@ mod tests {
                 id_map: Some(V3PubkeyIdRemap::AtomicSlice(&atomic_map)),
                 raw_map: Some(&raw_map),
             },
+            ..Default::default()
         };
 
         let mut scratch_a = V3EncodeScratch::default();
@@ -11085,6 +13532,7 @@ mod tests {
                         post_balance: 995_000,
                         reward_type: 1,
                         commission: None,
+                        commission_bps: None,
                     }],
                 }),
             },
@@ -11161,6 +13609,7 @@ mod tests {
     #[test]
     fn v3_frame0_block_filter_and_tx_sig_slice_range() {
         let f0 = ArchiveV3Frame0Header {
+            format_version: ARCHIVE_V3_FRAME0_VERSION,
             slot: 100,
             parent_slot: 99,
             blockhash_id: 10,
@@ -11173,6 +13622,8 @@ mod tests {
             slot_stored_lens: [1, 2, 3],
             block_pubkey_ids: vec![5, 10, 42, 99],
             block_pubkey_raws: vec![[7u8; 32]],
+            reward_only_pubkey_ids: Vec::new(),
+            reward_only_pubkey_raws: Vec::new(),
             block_program_ids: vec![10, 99],
             block_program_raws: Vec::new(),
             block_blockhash_ids: vec![9, 10],
@@ -11334,6 +13785,7 @@ mod tests {
                 post_balance: 10,
                 reward_type: 1,
                 commission: None,
+                commission_bps: None,
             }],
             loaded_writable_addresses: vec![CompactPubkey::Id(5)],
             loaded_readonly_addresses: vec![CompactPubkey::Id(6)],
@@ -11471,6 +13923,7 @@ mod tests {
                         post_balance: 1_042_000,
                         reward_type: 1,
                         commission: Some(5),
+                        commission_bps: None,
                     }],
                 }),
             },
@@ -11937,6 +14390,7 @@ mod tests {
     #[test]
     fn v3_frame0_matches_filter_raw_matches_full_decode_across_all_predicates() {
         let f0 = ArchiveV3Frame0Header {
+            format_version: ARCHIVE_V3_FRAME0_VERSION_V4,
             slot: 100,
             parent_slot: 99,
             blockhash_id: 1,
@@ -11949,6 +14403,8 @@ mod tests {
             slot_stored_lens: [10, 20, 30],
             block_pubkey_ids: vec![2, 150, 20_000, 1_500_000, 24_000_000],
             block_pubkey_raws: Vec::new(),
+            reward_only_pubkey_ids: Vec::new(),
+            reward_only_pubkey_raws: Vec::new(),
             block_program_ids: vec![150, 1_500_000],
             block_program_raws: Vec::new(),
             block_blockhash_ids: vec![1],
@@ -12037,5 +14493,941 @@ mod tests {
             .unwrap();
             assert_eq!(actual, expected, "filter case {i} mismatch: {flt:?}");
         }
+    }
+
+    #[test]
+    fn i6_mints_override_ownerless_raw_fallback_and_independent_verifier_plus_commission_bps() {
+        let cfg = wincode_leb128_config();
+        let make_msg = |keys: Vec<u32>| {
+            wincode::config::serialize(
+                &ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+                    header: CompactMessageHeader {
+                        num_required_signatures: 1,
+                        num_readonly_signed_accounts: 0,
+                        num_readonly_unsigned_accounts: 1,
+                    },
+                    account_keys: keys.into_iter().map(CompactPubkey::Id).collect(),
+                    recent_blockhash: OwnedCompactRecentBlockhash::Id(1),
+                    instructions: vec![ArchiveV2HotInstruction {
+                        program_id_index: 1,
+                        accounts: vec![0],
+                        data: ArchiveV2HotInstructionData::Raw(vec![1]),
+                    }],
+                }),
+                cfg,
+            )
+            .unwrap()
+        };
+
+        // tx 0: ownerless token balance (epochs 146..255 -> Override path) + commission_bps tx reward
+        let m0 = make_msg(vec![1, 2, 3]);
+        let d0 = wincode::config::serialize(
+            &CompactMetaV1 {
+                err: None,
+                fee: 5_000,
+                pre_balances: vec![10, 20, 30],
+                post_balances: vec![5, 20, 30],
+                inner_instructions: Some(vec![]),
+                logs: None,
+                pre_token_balances: vec![CompactTokenBalance {
+                    account_index: 2,
+                    mint: Some(CompactPubkey::Id(50)),
+                    owner: None, // forces Op 4: Override!
+                    program_id: None,
+                    amount: 100,
+                    decimals: 6,
+                }],
+                post_token_balances: vec![CompactTokenBalance {
+                    account_index: 2,
+                    mint: Some(CompactPubkey::Id(50)),
+                    owner: None,
+                    program_id: None,
+                    amount: 150,
+                    decimals: 6,
+                }],
+                rewards: vec![CompactReward {
+                    pubkey: CompactPubkey::Id(1),
+                    lamports: 1000,
+                    post_balance: 1005,
+                    reward_type: 3,
+                    commission: None,
+                    commission_bps: Some(725),
+                }],
+                loaded_writable_addresses: vec![],
+                loaded_readonly_addresses: vec![],
+                return_data: None,
+                compute_units_consumed: Some(1_000),
+                cost_units: None,
+            },
+            cfg,
+        )
+        .unwrap();
+
+        // tx 1: unsorted token balances -> RawFallback path, plus inner_instructions: None -> incomplete metadata!
+        let m1 = make_msg(vec![1, 2, 3, 4]);
+        let d1 = wincode::config::serialize(
+            &CompactMetaV1 {
+                err: None,
+                fee: 5_000,
+                pre_balances: vec![10, 20, 30, 40],
+                post_balances: vec![5, 20, 30, 40],
+                inner_instructions: None, // missing CPI -> has_incomplete_metadata = true!
+                logs: None,
+                pre_token_balances: vec![
+                    CompactTokenBalance {
+                        account_index: 3,
+                        mint: Some(CompactPubkey::Id(60)),
+                        owner: Some(CompactPubkey::Id(61)),
+                        program_id: Some(CompactPubkey::Id(62)),
+                        amount: 10,
+                        decimals: 9,
+                    },
+                    CompactTokenBalance {
+                        account_index: 2, // out-of-order -> forces TOKEN_OP_RAW_FALLBACK_SENTINEL!
+                        mint: Some(CompactPubkey::Id(70)),
+                        owner: Some(CompactPubkey::Id(71)),
+                        program_id: Some(CompactPubkey::Id(62)),
+                        amount: 20,
+                        decimals: 8,
+                    },
+                ],
+                post_token_balances: vec![],
+                rewards: vec![],
+                loaded_writable_addresses: vec![],
+                loaded_readonly_addresses: vec![],
+                return_data: None,
+                compute_units_consumed: None,
+                cost_units: None,
+            },
+            cfg,
+        )
+        .unwrap();
+
+        let mut message_bytes = Vec::new();
+        let mut metadata_bytes = Vec::new();
+        let mut tx_rows = Vec::new();
+        for (ti, (m, d)) in [(m0, d0), (m1, d1)].into_iter().enumerate() {
+            let mo = message_bytes.len() as u32;
+            message_bytes.extend_from_slice(&m);
+            let doff = metadata_bytes.len() as u32;
+            metadata_bytes.extend_from_slice(&d);
+            tx_rows.push(ArchiveV2HotTxRow {
+                tx_index: ti as u32,
+                flags: ARCHIVE_V2_TX_FLAG_HAS_METADATA,
+                message_offset: mo,
+                message_len: m.len() as u32,
+                metadata_offset: doff,
+                metadata_len: d.len() as u32,
+                signature_count: 1,
+                reserved: [0; 3],
+            });
+        }
+
+        let block = ArchiveV2HotBlockBlob {
+            header: ArchiveV2HotBlockHeader {
+                slot: 433_296_000,
+                parent_slot: 433_295_999,
+                blockhash_id: 1,
+                previous_blockhash_id: 0,
+                block_time: Some(1_760_000_000),
+                block_height: Some(400_000_000),
+                rewards: Some(ArchiveV2HotRewards {
+                    num_partitions: Some(16),
+                    decoded: vec![CompactReward {
+                        pubkey: CompactPubkey::Id(80),
+                        lamports: 9_999,
+                        post_balance: 19_999,
+                        reward_type: 3,
+                        commission: None,
+                        commission_bps: Some(500),
+                    }],
+                }),
+            },
+            tx_count: 2,
+            tx_rows,
+            message_bytes,
+            metadata_bytes,
+            consensus_block_id: None,
+            block_markers: vec![],
+        };
+
+        let mut scratch = V3EncodeScratch::default();
+        let summary = encode_v3_frames_from_hot_block_into_scratch(
+            &block,
+            V3EncodeOptions::default(),
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(summary.has_incomplete_metadata);
+        assert!(!summary.has_vote_refs);
+
+        // All 3 mints (ownerless Override 50, RawFallback 60 & 70) MUST be in Frame 0!
+        assert!(scratch.frame0.contains_mint(CompactPubkey::Id(50)));
+        assert!(scratch.frame0.contains_mint(CompactPubkey::Id(60)));
+        assert!(scratch.frame0.contains_mint(CompactPubkey::Id(70)));
+
+        // Decode back and confirm 100% lossless commission_bps + independent filter verification!
+        let mut dec_scratch = V3DecodeScratch::default();
+        let decoded = decode_v3_frames_to_hot_block_with_scratch(
+            &scratch.frame0,
+            &scratch.frame1_bytes,
+            Some(&scratch.frame2_bytes),
+            Some(&scratch.frame3_bytes),
+            &mut dec_scratch,
+        )
+        .unwrap();
+        assert!(hot_block_has_incomplete_metadata(&decoded).unwrap());
+        let blk_rw = &decoded.header.rewards.as_ref().unwrap().decoded[0];
+        assert_eq!(blk_rw.commission, None);
+        assert_eq!(blk_rw.commission_bps, Some(500));
+
+        let tx0_meta: blockzilla_compact::CompactMetaV1 = wincode::config::deserialize(
+            &decoded.metadata_bytes[..decoded.tx_rows[0].metadata_len as usize],
+            cfg,
+        )
+        .unwrap();
+        assert_eq!(tx0_meta.rewards[0].commission, None);
+        assert_eq!(tx0_meta.rewards[0].commission_bps, Some(725));
+
+        verify_v3_frame0_filters_against_block(&scratch.frame0, &decoded).unwrap();
+
+        // Tampering Frame 0 (empty programs or missing mint) MUST be rejected!
+        let mut bad_prog = scratch.frame0.clone();
+        bad_prog.block_program_ids.clear();
+        assert!(verify_v3_frame0_filters_against_block(&bad_prog, &decoded).is_err());
+
+        let mut bad_mint = scratch.frame0.clone();
+        bad_mint.block_mints.pop();
+        assert!(verify_v3_frame0_filters_against_block(&bad_mint, &decoded).is_err());
+    }
+
+    #[test]
+    fn bzv3_v5_full_roundtrip_o1_o3_i1_i8_and_all_4_decoders() {
+        use blockzilla_compact::{
+            CompactInnerInstruction, CompactInnerInstructions, CompactInstructionError,
+            CompactMetaV1, CompactMessageHeader, CompactReward, CompactTokenBalance,
+            CompactTransactionError, DataArray, DataTable, LogEvent, OwnedCompactAddressTableLookup,
+            OwnedCompactRecentBlockhash,
+        };
+        use crate::v2::{
+            ArchiveV2ComputeBudgetInstructionData, ArchiveV2HotInstruction,
+            ArchiveV2HotInstructionData, ArchiveV2HotLegacyMessage, ArchiveV2HotMessagePayload,
+            ArchiveV2HotV0Message, ArchiveV2SystemInstructionData,
+        };
+
+        let cfg = wincode_leb128_config();
+
+        // Build deterministic 32-byte keys for epoch IDs 1..=25 in flat `registry.bin` format.
+        let mut reg_bytes = Vec::with_capacity(25 * 32);
+        let mut reg_keys = Vec::with_capacity(25);
+        for id in 1u32..=25 {
+            let mut k = [0u8; 32];
+            for (b_i, b) in k.iter_mut().enumerate() {
+                *b = ((id as usize * 37 + b_i * 13 + 7) & 0xff) as u8;
+            }
+            reg_keys.push(k);
+            reg_bytes.extend_from_slice(&k);
+        }
+        let key_of = |id: u32| reg_keys[(id - 1) as usize];
+
+        // Tx 0: ComputeBudget(SetComputeUnitLimit + SetComputeUnitPrice) + DEX swap with:
+        // - Exact predicted priority fee (5000 + ceil(300_000 * 10_000 / 1_000_000) = 8_000)
+        // - SOL zero-sum across 3 accounts (fee payer -508_000, recipient +500_000)
+        // - Token zero-sum (FirstSeen Op 6 across accounts 0 and 1 for mint 10!)
+        // - CPI `ix.data` embedding TWO 32-byte tx keys (key_of(1) and key_of(3))!
+        // - Logs exercising Invoke/Consumed/Success/Return + nested CPI + DataTable embedding key_of(2)!
+        let mut cpi_data = Vec::new();
+        cpi_data.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
+        cpi_data.extend_from_slice(&key_of(1));
+        cpi_data.extend_from_slice(&[0xde, 0xad]);
+        cpi_data.extend_from_slice(&key_of(3));
+        cpi_data.push(0xff);
+
+        let mut log_data_bytes = Vec::new();
+        log_data_bytes.extend_from_slice(&[1, 2, 3, 4]);
+        log_data_bytes.extend_from_slice(&key_of(2));
+        log_data_bytes.extend_from_slice(&[5, 6]);
+
+        let m0 = ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 2,
+            },
+            account_keys: vec![
+                CompactPubkey::Id(1), // fee payer + token acct A
+                CompactPubkey::Id(2), // recipient + token acct B
+                CompactPubkey::Id(3), // DEX program (outer)
+                CompactPubkey::Id(4), // ComputeBudget program
+                CompactPubkey::Id(5), // Token program (CPI)
+            ],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(100),
+            instructions: vec![
+                ArchiveV2HotInstruction {
+                    program_id_index: 3,
+                    accounts: vec![],
+                    data: ArchiveV2HotInstructionData::ComputeBudget(
+                        ArchiveV2ComputeBudgetInstructionData::SetComputeUnitLimit(300_000),
+                    ),
+                },
+                ArchiveV2HotInstruction {
+                    program_id_index: 3,
+                    accounts: vec![],
+                    data: ArchiveV2HotInstructionData::ComputeBudget(
+                        ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(10_000),
+                    ),
+                },
+                ArchiveV2HotInstruction {
+                    program_id_index: 2,
+                    accounts: vec![0, 1, 4],
+                    data: ArchiveV2HotInstructionData::Raw(vec![7, 8, 9]),
+                },
+            ],
+        });
+        let meta0 = CompactMetaV1 {
+            err: None,
+            fee: 8_000, // exact predicted fee!
+            pre_balances: vec![1_000_000, 200_000, 1, 1, 1],
+            post_balances: vec![492_000, 700_000, 1, 1, 1], // -508_000 + 500_000 + 8_000 == 0!
+            inner_instructions: Some(vec![CompactInnerInstructions {
+                index: 2,
+                instructions: vec![CompactInnerInstruction {
+                    program_id_index: 4, // Token program (Id 5)
+                    accounts: vec![0, 1],
+                    data: cpi_data.clone(),
+                    stack_height: Some(2),
+                }],
+            }]),
+            logs: Some(CompactLogStream {
+                events: vec![
+                    LogEvent::Invoke {
+                        program: CompactPubkey::Id(4),
+                        depth: 1,
+                    },
+                    LogEvent::Success {
+                        program: CompactPubkey::Id(4),
+                    },
+                    LogEvent::Invoke {
+                        program: CompactPubkey::Id(4),
+                        depth: 1,
+                    },
+                    LogEvent::Success {
+                        program: CompactPubkey::Id(4),
+                    },
+                    LogEvent::Invoke {
+                        program: CompactPubkey::Id(3),
+                        depth: 1,
+                    },
+                    LogEvent::Invoke {
+                        program: CompactPubkey::Id(5),
+                        depth: 2,
+                    },
+                    LogEvent::Data { data: 0 },
+                    LogEvent::Consumed {
+                        program: CompactPubkey::Id(5),
+                        used: 4_500,
+                        limit: 299_700,
+                    },
+                    LogEvent::Success {
+                        program: CompactPubkey::Id(5),
+                    },
+                    LogEvent::Return {
+                        program: CompactPubkey::Id(3),
+                        data: 0,
+                    },
+                    LogEvent::Consumed {
+                        program: CompactPubkey::Id(3),
+                        used: 12_000,
+                        limit: 300_000,
+                    },
+                    LogEvent::Success {
+                        program: CompactPubkey::Id(3),
+                    },
+                ],
+                strings: Default::default(),
+                data: DataTable {
+                    arrays: vec![DataArray { chunk_count: 1 }],
+                    chunk_lengths: vec![log_data_bytes.len() as u32],
+                    bytes: log_data_bytes.clone(),
+                },
+            }),
+            pre_token_balances: vec![
+                CompactTokenBalance {
+                    account_index: 0,
+                    mint: Some(CompactPubkey::Id(10)),
+                    owner: Some(CompactPubkey::Id(11)),
+                    program_id: Some(CompactPubkey::Id(5)),
+                    amount: 1_000,
+                    decimals: 6,
+                },
+                CompactTokenBalance {
+                    account_index: 1,
+                    mint: Some(CompactPubkey::Id(10)),
+                    owner: Some(CompactPubkey::Id(12)),
+                    program_id: Some(CompactPubkey::Id(5)),
+                    amount: 500,
+                    decimals: 6,
+                },
+            ],
+            post_token_balances: vec![
+                CompactTokenBalance {
+                    account_index: 0,
+                    mint: Some(CompactPubkey::Id(10)),
+                    owner: Some(CompactPubkey::Id(11)),
+                    program_id: Some(CompactPubkey::Id(5)),
+                    amount: 750, // -250
+                    decimals: 6,
+                },
+                CompactTokenBalance {
+                    account_index: 1,
+                    mint: Some(CompactPubkey::Id(10)),
+                    owner: Some(CompactPubkey::Id(12)),
+                    program_id: Some(CompactPubkey::Id(5)),
+                    amount: 750, // +250 -> Op 6 zero-sum!
+                    decimals: 6,
+                },
+            ],
+            rewards: vec![],
+            loaded_writable_addresses: vec![],
+            loaded_readonly_addresses: vec![],
+            return_data: None,
+            compute_units_consumed: Some(12_000),
+            cost_units: Some(13_620),
+        };
+
+        // Tx 1: V0 tx exercising:
+        // - Predicted token state -> Op 5 zero-sum on accounts 0 and 1!
+        // - SOL zero-sum fee-only (0 emitted SOL changes!)
+        // - FailureCustomProgramError predicted log event + explicit fallback program mismatch!
+        // - Loaded ALT keys!
+        let m1 = ArchiveV2HotMessagePayload::V0(ArchiveV2HotV0Message {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![
+                CompactPubkey::Id(1),
+                CompactPubkey::Id(2),
+                CompactPubkey::Id(6), // System program
+            ],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(100),
+            instructions: vec![ArchiveV2HotInstruction {
+                program_id_index: 2,
+                accounts: vec![0, 1],
+                data: ArchiveV2HotInstructionData::System(
+                    ArchiveV2SystemInstructionData::Transfer { lamports: 10 },
+                ),
+            }],
+            address_table_lookups: vec![OwnedCompactAddressTableLookup {
+                account_key: CompactPubkey::Id(7),
+                writable_indexes: vec![0],
+                readonly_indexes: vec![1],
+            }],
+        });
+        let meta1 = CompactMetaV1 {
+            err: Some(CompactTransactionError::InstructionError(
+                0,
+                CompactInstructionError::Custom(42),
+            )),
+            fee: 5_000,
+            pre_balances: vec![492_000, 700_000, 1, 100, 200],
+            post_balances: vec![487_000, 700_000, 1, 100, 200], // fee-only SOL zero-sum!
+            inner_instructions: Some(vec![]),
+            logs: Some(CompactLogStream {
+                events: vec![
+                    LogEvent::Invoke {
+                        program: CompactPubkey::Id(6),
+                        depth: 1,
+                    },
+                    LogEvent::FailureCustomProgramError {
+                        program: CompactPubkey::Id(6),
+                        code: 42,
+                    },
+                    // Deliberate unexpected Invoke program to exercise explicit fallback tag 14
+                    LogEvent::Invoke {
+                        program: CompactPubkey::Id(9),
+                        depth: 1,
+                    },
+                    LogEvent::Success {
+                        program: CompactPubkey::Id(9),
+                    },
+                ],
+                strings: Default::default(),
+                data: DataTable::default(),
+            }),
+            pre_token_balances: vec![
+                CompactTokenBalance {
+                    account_index: 0,
+                    mint: Some(CompactPubkey::Id(10)),
+                    owner: Some(CompactPubkey::Id(11)),
+                    program_id: Some(CompactPubkey::Id(5)),
+                    amount: 750,
+                    decimals: 6,
+                },
+                CompactTokenBalance {
+                    account_index: 1,
+                    mint: Some(CompactPubkey::Id(10)),
+                    owner: Some(CompactPubkey::Id(12)),
+                    program_id: Some(CompactPubkey::Id(5)),
+                    amount: 750,
+                    decimals: 6,
+                },
+            ],
+            post_token_balances: vec![
+                CompactTokenBalance {
+                    account_index: 0,
+                    mint: Some(CompactPubkey::Id(10)),
+                    owner: Some(CompactPubkey::Id(11)),
+                    program_id: Some(CompactPubkey::Id(5)),
+                    amount: 850, // +100
+                    decimals: 6,
+                },
+                CompactTokenBalance {
+                    account_index: 1,
+                    mint: Some(CompactPubkey::Id(10)),
+                    owner: Some(CompactPubkey::Id(12)),
+                    program_id: Some(CompactPubkey::Id(5)),
+                    amount: 650, // -100 -> Op 5 zero-sum on predicted account!
+                    decimals: 6,
+                },
+            ],
+            rewards: vec![],
+            loaded_writable_addresses: vec![CompactPubkey::Id(8)],
+            loaded_readonly_addresses: vec![CompactPubkey::Id(9)],
+            return_data: None,
+            compute_units_consumed: Some(150), // exact System predicted_cu!
+            cost_units: Some(1_770),           // exact predicted_cost_units!
+        };
+
+        // Block rewards include BOTH an overlap key (Id 1, also in txs) AND two reward-only keys (Id 20, Id 21)!
+        let em0 = wincode::config::serialize(&m0, cfg).unwrap();
+        let em1 = wincode::config::serialize(&m1, cfg).unwrap();
+        let ed0 = wincode::config::serialize(&meta0, cfg).unwrap();
+        let ed1 = wincode::config::serialize(&meta1, cfg).unwrap();
+        let mut message_bytes = Vec::new();
+        let mut metadata_bytes = Vec::new();
+        message_bytes.extend_from_slice(&em0);
+        let m1_off = message_bytes.len() as u32;
+        message_bytes.extend_from_slice(&em1);
+        metadata_bytes.extend_from_slice(&ed0);
+        let d1_off = metadata_bytes.len() as u32;
+        metadata_bytes.extend_from_slice(&ed1);
+
+        let orig = ArchiveV2HotBlockBlob {
+            header: ArchiveV2HotBlockHeader {
+                slot: 475_200_123,
+                parent_slot: 475_200_122,
+                blockhash_id: 101,
+                previous_blockhash_id: 100,
+                block_time: Some(1_770_000_000),
+                block_height: Some(450_100_000),
+                rewards: Some(ArchiveV2HotRewards {
+                    num_partitions: Some(1),
+                    decoded: vec![
+                        CompactReward {
+                            pubkey: CompactPubkey::Id(1),
+                            lamports: 13_000,
+                            post_balance: 500_000,
+                            reward_type: 1,
+                            commission: None,
+                            commission_bps: None,
+                        },
+                        CompactReward {
+                            pubkey: CompactPubkey::Id(20),
+                            lamports: 500_000,
+                            post_balance: 1_500_000,
+                            reward_type: 3,
+                            commission: None,
+                            commission_bps: Some(500),
+                        },
+                        CompactReward {
+                            pubkey: CompactPubkey::Id(21),
+                            lamports: 750_000,
+                            post_balance: 2_250_000,
+                            reward_type: 2,
+                            commission: Some(7),
+                            commission_bps: None,
+                        },
+                    ],
+                }),
+            },
+            tx_count: 2,
+            tx_rows: vec![
+                ArchiveV2HotTxRow {
+                    tx_index: 0,
+                    flags: ARCHIVE_V2_TX_FLAG_HAS_METADATA | ARCHIVE_V2_TX_FLAG_HAS_INNER_IX,
+                    message_offset: 0,
+                    message_len: em0.len() as u32,
+                    metadata_offset: 0,
+                    metadata_len: ed0.len() as u32,
+                    signature_count: 1,
+                    reserved: [0; 3],
+                },
+                ArchiveV2HotTxRow {
+                    tx_index: 1,
+                    flags: ARCHIVE_V2_TX_FLAG_HAS_METADATA
+                        | ARCHIVE_V2_TX_FLAG_MESSAGE_V0
+                        | ARCHIVE_V2_TX_FLAG_HAS_ERROR
+                        | ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES
+                        | ARCHIVE_V2_TX_FLAG_HAS_INNER_IX,
+                    message_offset: m1_off,
+                    message_len: em1.len() as u32,
+                    metadata_offset: d1_off,
+                    metadata_len: ed1.len() as u32,
+                    signature_count: 1,
+                    reserved: [0; 3],
+                },
+            ],
+            message_bytes,
+            metadata_bytes,
+            consensus_block_id: Some([0x55; 32]),
+            block_markers: vec![vec![1, 2, 3]],
+        };
+
+        // Encode BOTH v4 and v5 for direct comparison!
+        let mut sc_v4 = V3EncodeScratch::default();
+        encode_v3_frames_from_hot_block_into_scratch(&orig, V3EncodeOptions::default(), &mut sc_v4)
+            .unwrap();
+
+        let key_source = V3KeySource::PostRemapRegistry(&reg_bytes);
+        let mut sc_v5 = V3EncodeScratch::default();
+        let sum_v5 = encode_v3_frames_from_hot_block_into_scratch(
+            &orig,
+            V3EncodeOptions {
+                emit_v5: true,
+                key_source: Some(key_source),
+                ..Default::default()
+            },
+            &mut sc_v5,
+        )
+        .unwrap();
+        assert!(sc_v5.frame0.is_v5());
+        assert!(!sum_v5.has_incomplete_metadata);
+        assert!(sum_v5.has_alpenglow_markers);
+
+        // Verify reward-only split: Ids 20 & 21 live ONLY in `reward_only_pubkey_ids` (disjoint from tx keys!)
+        assert_eq!(sc_v5.frame0.reward_only_pubkey_ids, vec![20, 21]);
+        assert!(!sc_v5.frame0.contains_tx_pubkey_id(20));
+        assert!(sc_v5.frame0.contains_pubkey_id(20));
+        assert!(sc_v5.frame0.contains_tx_pubkey_id(1));
+
+        // Verify O1 + O3 strictly shrink every frame vs v4!
+        assert!(
+            sc_v5.frame1_bytes.len() < sc_v4.frame1_bytes.len(),
+            "O3 Frame 1 should be smaller without row_restarts ({} vs {})",
+            sc_v5.frame1_bytes.len(),
+            sc_v4.frame1_bytes.len()
+        );
+        assert!(
+            sc_v5.frame2_bytes.len() < sc_v4.frame2_bytes.len(),
+            "O1 Frame 2 should be smaller with SOL/token zero-sum + fee/CU prediction ({} vs {})",
+            sc_v5.frame2_bytes.len(),
+            sc_v4.frame2_bytes.len()
+        );
+        assert!(
+            sc_v5.frame3_bytes.len() < sc_v4.frame3_bytes.len(),
+            "O1 Frame 3 should be smaller with embedded key patches + log prediction ({} vs {})",
+            sc_v5.frame3_bytes.len(),
+            sc_v4.frame3_bytes.len()
+        );
+
+        // Verify Frame 0 v5 wire encoding (`encode_frame0_v5_into_buf` == `header.encode_v5()`)
+        let f0_v5_fast = sc_v5.encode_frame0_v5_into_buf().unwrap().to_vec();
+        let f0_v5_hdr = sc_v5.frame0.encode_v5().unwrap();
+        assert_eq!(f0_v5_fast, f0_v5_hdr);
+        assert!(is_v3_frame0(&f0_v5_fast));
+        assert!(is_v3_frame0_v5(&f0_v5_fast));
+        assert_eq!(
+            decode_v3_frame0_v4_sig_counts(&f0_v5_fast).unwrap(),
+            (2, vec![1, 1])
+        );
+
+        let ctx = ArchiveV3Frame0Context {
+            slot: orig.header.slot,
+            parent_slot: orig.header.parent_slot,
+            blockhash_id: orig.header.blockhash_id,
+            previous_blockhash_id: orig.header.previous_blockhash_id,
+            block_time: orig.header.block_time,
+            block_height: orig.header.block_height,
+            reward_count: 3,
+            has_rewards_envelope: true,
+            slot_stored_lens: [0, 0, 0],
+        };
+        let dec_f0 = decode_v3_frame0_with_context(&f0_v5_fast, Some(ctx)).unwrap();
+        assert_eq!(dec_f0, sc_v5.frame0);
+
+        // `I1`: mismatched slot between index row and embedded Frame 0 v5 slot MUST fail closed!
+        let mut wrong_ctx = ctx;
+        wrong_ctx.slot += 1;
+        assert!(decode_v3_frame0_with_context(&f0_v5_fast, Some(wrong_ctx)).is_err());
+
+        // Frame 1 v5 versioned helpers
+        assert!(decode_v3_frame1_has_block_markers_versioned(&sc_v5.frame1_bytes, 2, true).unwrap());
+        assert!(v3_frame1_needs_frame2_for_accounts_versioned(&sc_v5.frame1_bytes, 2, true).unwrap());
+        let f1_decoded = decode_v3_frame1_versioned(&sc_v5.frame1_bytes, 2, true).unwrap();
+        assert!(f1_decoded.row_restarts.is_empty());
+
+        // 1) Decoder 1: Full hot-block decode with `V3KeySource::PostRemapRegistry` & concat decode!
+        let mut dec_scratch = V3DecodeScratch::default();
+        let dec_blob = decode_v3_frames_to_hot_block_with_keys_and_scratch(
+            &dec_f0,
+            &sc_v5.frame1_bytes,
+            Some(&sc_v5.frame2_bytes),
+            Some(&sc_v5.frame3_bytes),
+            Some(key_source),
+            &mut dec_scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            wincode::config::serialize(&dec_blob, cfg).unwrap(),
+            wincode::config::serialize(&orig, cfg).unwrap()
+        );
+        verify_v3_frame0_filters_against_block(&dec_f0, &dec_blob).unwrap();
+
+        let mut concat = Vec::new();
+        concat.extend_from_slice(&f0_v5_fast);
+        concat.extend_from_slice(&sc_v5.frame1_bytes);
+        concat.extend_from_slice(&sc_v5.frame2_bytes);
+        concat.extend_from_slice(&sc_v5.frame3_bytes);
+        let (concat_f0, concat_blob) = decode_v3_concat_uncompressed_with_keys_and_scratch(
+            &concat,
+            Some(ctx),
+            true,
+            true,
+            Some(key_source),
+            &mut dec_scratch,
+        )
+        .unwrap();
+        assert_eq!(concat_f0, dec_f0);
+        assert_eq!(
+            wincode::config::serialize(&concat_blob, cfg).unwrap(),
+            wincode::config::serialize(&orig, cfg).unwrap()
+        );
+
+        // Fail closed when embedded key patches exist but no key_source is supplied!
+        assert!(
+            decode_v3_frames_to_hot_block_with_scratch(
+                &dec_f0,
+                &sc_v5.frame1_bytes,
+                Some(&sc_v5.frame2_bytes),
+                Some(&sc_v5.frame3_bytes),
+                &mut dec_scratch,
+            )
+            .is_err()
+        );
+
+        // 2) Decoder 2: `V3DirectCursor::open_with_keys` using `Frame0Resolved` keys!
+        let f0_resolved_keys: Vec<[u8; 32]> = dec_f0
+            .block_pubkey_ids
+            .iter()
+            .map(|&eid| key_of(eid))
+            .collect();
+        let (mut cursor, cur_rewards) = V3DirectCursor::open_with_keys(
+            &dec_f0,
+            &sc_v5.frame1_bytes,
+            Some(&sc_v5.frame2_bytes),
+            Some(&sc_v5.frame3_bytes),
+            Some(V3KeySource::Frame0Resolved(&f0_resolved_keys)),
+            &mut dec_scratch,
+        )
+        .unwrap();
+        assert_eq!(cur_rewards.as_ref().unwrap().decoded.len(), 3);
+        let mut msg_sc = crate::wire_decode::MessageScratch::default();
+        let mut meta_sc = crate::wire_decode::MetaScratch::default();
+
+        // Check Tx 0 via V3DirectCursor (expanded CPI data, expanded log DataTable, balances, tokens!)
+        let (ti0, _, has_m0) = cursor.next_tx_into(&mut msg_sc, &mut meta_sc).unwrap().unwrap();
+        assert_eq!(ti0, 0);
+        assert!(has_m0);
+        assert_eq!(meta_sc.fee, 8_000);
+        assert_eq!(meta_sc.pre_balances, meta0.pre_balances);
+        assert_eq!(meta_sc.post_balances, meta0.post_balances);
+        assert_eq!(meta_sc.compute_units_consumed, Some(12_000));
+        assert_eq!(meta_sc.cost_units, Some(13_620));
+        assert_eq!(meta_sc.inner_ixs.len(), 1);
+        assert_eq!(meta_sc.inner_ix_data(&meta_sc.inner_ixs[0]), cpi_data.as_slice());
+        assert_eq!(meta_sc.logs.data.bytes, log_data_bytes);
+        assert_eq!(meta_sc.logs.events.len(), 12);
+        assert_eq!(meta_sc.post_token_balances[0].amount, 750);
+        assert_eq!(meta_sc.post_token_balances[1].amount, 750);
+
+        // Check Tx 1 via V3DirectCursor (Op 5 token zero-sum, SOL fee-only zero-sum, CU/cost prediction!)
+        let (ti1, _, has_m1) = cursor.next_tx_into(&mut msg_sc, &mut meta_sc).unwrap().unwrap();
+        assert_eq!(ti1, 1);
+        assert!(has_m1);
+        assert_eq!(meta_sc.fee, 5_000);
+        assert_eq!(meta_sc.pre_balances, meta1.pre_balances);
+        assert_eq!(meta_sc.post_balances, meta1.post_balances);
+        assert_eq!(meta_sc.compute_units_consumed, Some(150));
+        assert_eq!(meta_sc.cost_units, Some(1_770));
+        assert_eq!(meta_sc.post_token_balances[0].amount, 850);
+        assert_eq!(meta_sc.post_token_balances[1].amount, 650);
+        assert_eq!(meta_sc.logs.events.len(), 4);
+        assert!(cursor.next_tx_into(&mut msg_sc, &mut meta_sc).unwrap().is_none());
+        cursor.finish().unwrap();
+
+        // 3) Decoder 3: `visit_v3_block_tx_accounts_with_scratch` (AccountsOnly & WithTokenBalances)
+        let mut scan_sc = V3TxAccountScanScratch::default();
+        let mut visited_txs = 0usize;
+        visit_v3_block_tx_accounts_with_scratch::<String, _>(
+            &dec_f0,
+            &sc_v5.frame1_bytes,
+            Some(&sc_v5.frame2_bytes),
+            V3TxAccountScanMode::WithTokenBalances,
+            &mut scan_sc,
+            |tx_ref| {
+                visited_txs += 1;
+                assert!(!tx_ref.token_mints.is_empty());
+                assert!(!tx_ref.token_owners.is_empty());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(visited_txs, 2);
+
+        // 4) Decoder 4: `count_v3_block_with_scratch` (ZERO key resolution required!)
+        let counts = count_v3_block_with_scratch(
+            &dec_f0,
+            &sc_v5.frame1_bytes,
+            Some(&sc_v5.frame2_bytes),
+            Some(&sc_v5.frame3_bytes),
+            &mut scan_sc,
+        )
+        .unwrap();
+        assert_eq!(counts.transactions, 2);
+        assert_eq!(counts.inner_instructions, 1);
+        assert_eq!(counts.instructions, 5); // 3 outer + 1 inner in tx0, 1 outer in tx1
+
+        // 5) `extract_v3_frame1_lite_pubkey_ids` includes reward-only keys when rewards are passed!
+        let lite_with_rw = extract_v3_frame1_lite_pubkey_ids(
+            &dec_f0,
+            &sc_v5.frame1_bytes,
+            cur_rewards.as_ref(),
+        )
+        .unwrap();
+        assert!(lite_with_rw.contains(&20));
+        assert!(lite_with_rw.contains(&21));
+        let lite_no_rw = extract_v3_frame1_lite_pubkey_ids(&dec_f0, &sc_v5.frame1_bytes, None)
+            .unwrap();
+        assert!(!lite_no_rw.contains(&20));
+        assert!(!lite_no_rw.contains(&21));
+
+        // 6) Prescanned V5 encode matches non-prescanned V5 bit-for-bit!
+        let v2_bytes = wincode::config::serialize(&orig, cfg).unwrap();
+        let mut ks_sc = V3KeyScanScratch::default();
+        let mut prescan = V3BlockPrescan::default();
+        let mut u_ids: Vec<(u32, u32)> = Vec::new();
+        let mut u_raws: Vec<([u8; 32], u32)> = Vec::new();
+        scan_v2_blob_pubkeys_ordered_with_prescan(
+            &v2_bytes,
+            &mut ks_sc,
+            Some(&mut prescan),
+            |pk, elig| {
+                match pk {
+                    CompactPubkey::Id(id) => {
+                        if !u_ids.iter().any(|&(x, _)| x == id) {
+                            u_ids.push((id, u32::from(elig)));
+                        }
+                    }
+                    CompactPubkey::Raw(r) => {
+                        if !u_raws.iter().any(|&(x, _)| x == r) {
+                            u_raws.push((r, u32::from(elig)));
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        let mut sc_v5_pre = V3EncodeScratch::default();
+        encode_v3_frames_from_prescanned_v2_blob_into_scratch(
+            &v2_bytes,
+            V3EncodeOptions {
+                emit_v5: true,
+                key_source: Some(key_source),
+                ..Default::default()
+            },
+            &u_ids,
+            &u_raws,
+            &prescan,
+            &mut sc_v5_pre,
+        )
+        .unwrap();
+        assert_eq!(sc_v5_pre.frame0, sc_v5.frame0);
+        assert_eq!(sc_v5_pre.frame1_bytes, sc_v5.frame1_bytes);
+        assert_eq!(sc_v5_pre.frame2_bytes, sc_v5.frame2_bytes);
+        assert_eq!(sc_v5_pre.frame3_bytes, sc_v5.frame3_bytes);
+
+        // 7) `I11`: Unsorted filter with >8 keys matches both decoded & raw v5 Frame 0!
+        let unsorted_filter = V3Frame0BlockFilter {
+            any_pubkey_ids: vec![999, 888, 777, 666, 555, 444, 333, 222, 111, 5],
+            ..Default::default()
+        };
+        assert!(unsorted_filter.matches(&dec_f0));
+        let mut pk_buf = Vec::new();
+        let mut hdr_buf = ArchiveV3Frame0Header::default();
+        assert!(
+            v3_frame0_matches_filter_raw_with_scratch(
+                &f0_v5_fast,
+                &unsorted_filter,
+                &mut pk_buf,
+                &mut hdr_buf,
+            )
+            .unwrap()
+        );
+        // Program filter over raw v5 Frame 0 skips `reward_only_pubkey_ids` cleanly!
+        let prog_filter = V3Frame0BlockFilter::for_programs([5], []);
+        assert!(
+            v3_frame0_matches_filter_raw_with_scratch(
+                &f0_v5_fast,
+                &prog_filter,
+                &mut pk_buf,
+                &mut hdr_buf,
+            )
+            .unwrap()
+        );
+        let miss_prog = V3Frame0BlockFilter::for_programs([20], []);
+        assert!(
+            !v3_frame0_matches_filter_raw_with_scratch(
+                &f0_v5_fast,
+                &miss_prog,
+                &mut pk_buf,
+                &mut hdr_buf,
+            )
+            .unwrap()
+        );
+
+        // 8) `O4` `BZV3FRM1` stored-frames header roundtrip & `I8` zero-Vec `V3RewardsStream`!
+        let ctx_hdr = ArchiveV3Frame0Context {
+            slot: sc_v5.frame0.slot,
+            parent_slot: sc_v5.frame0.parent_slot,
+            blockhash_id: sc_v5.frame0.blockhash_id,
+            previous_blockhash_id: sc_v5.frame0.previous_blockhash_id,
+            block_time: sc_v5.frame0.block_time,
+            block_height: sc_v5.frame0.block_height,
+            reward_count: sc_v5.frame0.reward_count,
+            has_rewards_envelope: sc_v5.frame0.has_rewards_envelope,
+            slot_stored_lens: [11, 22, 33],
+        };
+        let hdr_bytes = encode_v3_stored_frames_header(&ctx_hdr, 7);
+        let mut fake_env = hdr_bytes.to_vec();
+        fake_env.extend_from_slice(&[0xaa; 7 + 11 + 22 + 33]);
+        assert!(is_v3_stored_frames(&fake_env));
+        let (dec_ctx, lens) = decode_v3_stored_frames_header(&fake_env).unwrap();
+        assert_eq!(dec_ctx, ctx_hdr);
+        assert_eq!(lens, [7, 11, 22, 33]);
+
+        // Zero-Vec `V3RewardsStream` produces exact same rewards & state slice as `decode_v3_frame2`!
+        let (expected_rw, expected_state) = decode_v3_frame2_borrowed(&sc_v5.frame2_bytes).unwrap();
+        let mut rstream = V3RewardsStream::open(&dec_f0, &sc_v5.frame2_bytes, true).unwrap();
+        assert_eq!(rstream.has_envelope(), expected_rw.is_some());
+        let mut streamed_rewards = Vec::new();
+        while let Some(rw) = rstream.next_reward().unwrap() {
+            streamed_rewards.push(rw);
+        }
+        assert_eq!(streamed_rewards, expected_rw.unwrap().decoded);
+        let state_slice = rstream.finish_into_state_bytes().unwrap();
+        assert_eq!(state_slice, expected_state);
     }
 }

@@ -25,7 +25,7 @@ use blockzilla_archive_v2::{
 use blockzilla_primitives::CompactPubkey;
 use serde::{Deserialize, Serialize};
 
-pub const MAX_FAMILY_IDS: usize = 1_048_576;
+pub const MAX_FAMILY_IDS: usize = 2_097_152;
 pub const MAX_TRANSACTIONS: usize = 262_144;
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TABLE_WINDOW: usize = 64 * 1024;
@@ -206,7 +206,7 @@ fn build_v3_slot_references(
         blockhash_id: f0.blockhash_id,
         previous_blockhash_id: f0.previous_blockhash_id,
         signature_counts,
-        pubkeys: pubkey_override.unwrap_or_else(|| f0.block_pubkey_ids.clone()),
+        pubkeys: pubkey_override.unwrap_or_else(|| f0.all_pubkey_ids_sorted().into_owned()),
         blockhashes: f0.block_blockhash_ids.clone(),
         votes: f0
             .block_vote_refs
@@ -1849,6 +1849,7 @@ mod tests {
             post_balance: 2,
             reward_type: 1,
             commission: None,
+            commission_bps: None,
         }
     }
 

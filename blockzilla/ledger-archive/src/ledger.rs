@@ -1115,9 +1115,6 @@ fn map_token_balances(
 }
 
 fn map_reward(slot: u64, reward: &Reward) -> Result<SourceReward> {
-    if reward.commission.is_none() && reward.commission_bps.is_some() {
-        bail!("slot {slot} reward stores commission_bps without a u8 commission");
-    }
     if let (Some(commission), Some(bps)) = (reward.commission, reward.commission_bps) {
         if u16::from(commission).checked_mul(100) != Some(bps) {
             bail!("slot {slot} reward commission {commission} does not match commission_bps {bps}");
@@ -1129,6 +1126,7 @@ fn map_reward(slot: u64, reward: &Reward) -> Result<SourceReward> {
         post_balance: reward.post_balance,
         reward_type: reward_type_code(reward.reward_type),
         commission: reward.commission,
+        commission_bps: reward.commission_bps,
     })
 }
 

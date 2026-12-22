@@ -245,6 +245,31 @@ pub fn decode_archive_v2_sha256(value: &str) -> Result<[u8; 32]> {
     Ok(output)
 }
 
+/// `I5.6` Deterministic previous-epoch hot-prefix seed provenance stored in V3 `generation.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveV3SeedProvenance {
+    pub prev_epoch: Option<u64>,
+    pub top_n: u32,
+    pub key_count: u32,
+    pub sha256: String,
+}
+
+impl ArchiveV3SeedProvenance {
+    pub fn validate(&self) -> Result<()> {
+        decode_archive_v2_sha256(&self.sha256)?;
+        ensure!(
+            self.key_count <= self.top_n,
+            "seed key_count {} exceeds top_n {}",
+            self.key_count,
+            self.top_n
+        );
+        Ok(())
+    }
+}
+
+pub const ARCHIVE_V3_PROVENANCE_DIGEST_DOMAIN: &[u8] = b"blockzilla/archive-v3-provenance-v1\0";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArchiveV3GenerationManifest {
@@ -260,6 +285,18 @@ pub struct ArchiveV3GenerationManifest {
     pub registry_order: String,
     pub tower_sync_canonical: bool,
     pub replay_metadata_provenance: Option<ReplayOverlayProvenance>,
+    /// `I5.6` SHA-256 digest of the V2 source epoch inputs (from source manifest or computed over V2 files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_v2_digest: Option<String>,
+    /// `I5.6` Deterministic previous-epoch hot-prefix seed provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<ArchiveV3SeedProvenance>,
+    /// `I5.6` Converter binary version & git revision (e.g. `0.3.0+abc123def456`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converter_version: Option<String>,
+    /// `I5.6` Inline per-block verification stride (`1` = every block checked, `0` = unchecked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_stride: Option<u64>,
     pub files: Vec<ArchiveV2GenerationFile>,
 }
 
@@ -312,6 +349,22 @@ impl ArchiveV3GenerationManifest {
                 prov.epoch,
                 self.epoch
             );
+        }
+        if let Some(src_digest) = &self.source_v2_digest {
+            decode_archive_v2_sha256(src_digest)?;
+        }
+        if let Some(seed) = &self.seed {
+            seed.validate()?;
+            if let Some(pe) = seed.prev_epoch {
+                ensure!(
+                    self.epoch > 0 && pe == self.epoch - 1,
+                    "seed prev_epoch {pe} inconsistent with manifest epoch {}",
+                    self.epoch
+                );
+            }
+        }
+        if let Some(ver) = &self.converter_version {
+            validate_identity("converter_version", ver)?;
         }
         validate_identity("cluster_id", &self.cluster_id)?;
         validate_identity("generation_id", &self.generation_id)?;
@@ -446,6 +499,51 @@ pub fn compute_archive_v3_generation_digest(
         hash_string(&mut hasher, &file.name)?;
         hasher.update(file.size.to_le_bytes());
         hasher.update(decode_archive_v2_sha256(&file.sha256)?);
+    }
+    if manifest.source_v2_digest.is_some()
+        || manifest.seed.is_some()
+        || manifest.converter_version.is_some()
+        || manifest.verify_stride.is_some()
+    {
+        hasher.update(ARCHIVE_V3_PROVENANCE_DIGEST_DOMAIN);
+        match &manifest.source_v2_digest {
+            None => hasher.update([0u8]),
+            Some(d) => {
+                hasher.update([1u8]);
+                hasher.update(decode_archive_v2_sha256(d)?);
+            }
+        }
+        match &manifest.seed {
+            None => hasher.update([0u8]),
+            Some(seed) => {
+                hasher.update([1u8]);
+                match seed.prev_epoch {
+                    None => hasher.update([0u8]),
+                    Some(pe) => {
+                        hasher.update([1u8]);
+                        hasher.update(pe.to_le_bytes());
+                    }
+                }
+                hasher.update(seed.top_n.to_le_bytes());
+                hasher.update(seed.key_count.to_le_bytes());
+                hasher.update(decode_archive_v2_sha256(&seed.sha256)?);
+            }
+        }
+        match &manifest.converter_version {
+            None => hasher.update([0u8]),
+            Some(ver) => {
+                validate_identity("converter_version", ver)?;
+                hasher.update([1u8]);
+                hash_string(&mut hasher, ver)?;
+            }
+        }
+        match manifest.verify_stride {
+            None => hasher.update([0u8]),
+            Some(stride) => {
+                hasher.update([1u8]);
+                hasher.update(stride.to_le_bytes());
+            }
+        }
     }
     Ok(hex_lower(&hasher.finalize()))
 }
@@ -638,6 +736,10 @@ mod tests {
             registry_order: ARCHIVE_V3_REGISTRY_ORDER_USAGE_SORTED.into(),
             tower_sync_canonical: true,
             replay_metadata_provenance: None,
+            source_v2_digest: None,
+            seed: None,
+            converter_version: None,
+            verify_stride: None,
             files,
         };
         v3.generation_digest = compute_archive_v3_generation_digest(&v3).unwrap();

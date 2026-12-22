@@ -2658,55 +2658,148 @@ pub(super) async fn binary_response_checked(
 
 /// Full self-contained `.bin` bundle from a V3 packed `BZV3RES1` resolution (`BZSLOF2!` or
 /// Definitive V3 `BZSLOF3!` single-GET inline signatures).
+///
+/// `O4` + `I8`: Emits `BlockzillaGetBlockBlobEncoding::V3StoredFrames` (72-byte `BZV3FRM1` header
+/// + verbatim stored compressed `[F0..F3]`) decoding ONLY Frame 0 (~3 KB) on the Worker —
+/// 2.3–2.5× smaller on wire and well under Cloudflare's 128 MB RAM limit even on 1.3M-reward blocks.
 pub(super) async fn binary_response_v3_checked(
     source: &WorkerSource,
     slot: u64,
     resolution: crate::v3_resolution::V3SlotResolutionV1,
 ) -> std::result::Result<Response, String> {
+    let started = now_ms();
     let generation = resolution.locator.generation.clone();
-    let fetched =
-        fetch_v3_checked_block_mode(source, slot, resolution, RouteBlockMode::Full, true).await?;
-    let frames = fetched
-        .v3_frames
-        .ok_or_else(|| "V3 binary resolution missing decoded frames".to_string())?;
-    let Some(FetchedAccess::Full(mut access)) = fetched.access else {
-        return Err("V3 binary resolution requires full access data".to_string());
-    };
-    if access.pubkeys.is_empty() && !access.v3_packed_pubkeys.is_empty() {
-        if frames.frame0.block_pubkey_ids.len() != access.v3_packed_pubkeys.len() {
-            return Err("V3 binary resolution pubkey table length mismatch".to_string());
-        }
-        let mut pubkeys: Vec<blockzilla_archive_v2::ArchiveV2BlockAccessPubkey> = frames
-            .frame0
-            .block_pubkey_ids
-            .iter()
-            .zip(access.v3_packed_pubkeys.iter())
-            .map(|(&id, &pubkey)| blockzilla_archive_v2::ArchiveV2BlockAccessPubkey {
-                id: u32::try_from(id).unwrap_or(u32::MAX),
-                pubkey,
-            })
-            .collect();
-        pubkeys.sort_unstable_by_key(|p| p.id);
-        pubkeys.dedup_by_key(|p| p.id);
-        access.pubkeys = pubkeys;
-    }
-    let blob = super::with_v3_scratch(|scratch| {
-        blockzilla_archive_v2::decode_v3_frames_to_hot_block_with_scratch(
-            &frames.frame0,
-            &frames.frame1_raw,
-            frames.frame2_raw.as_deref(),
-            frames.frame3_raw.as_deref(),
-            scratch,
+    let locator = &resolution.locator;
+    let row: ArchiveV2HotBlockIndexRow = locator.hot.into();
+    let blocks_file = resolution.blocks_file_name();
+    let block_path = epoch_file(&source.archive_prefix, locator.epoch, &blocks_file);
+    let sig_path = epoch_file(
+        &source.signatures_prefix,
+        locator.epoch,
+        blockzilla_archive_v2::ARCHIVE_V2_SIGNATURES_FILE,
+    );
+    let frames_only_len = resolution.frames_only_len()?;
+
+    let (compressed, signatures) = if resolution.inline_signatures {
+        let mut full = pinned_bytes(
+            source,
+            &block_path,
+            row.compressed_offset,
+            row.compressed_len as usize,
+            &locator.blocks,
         )
-    })?;
-    let wincode_bytes = wincode::config::serialize(&blob, wincode_leb128_config())
-        .map_err(|e| format!("serialize V3 binary hot block: {e}"))?;
-    let bundle = stored::encode_bundle_single_pass(
-        slot,
-        BlockzillaGetBlockBlobEncoding::Wincode,
-        &wincode_bytes,
-        Some(&access),
+        .await?;
+        let sig_bytes = full.split_off(frames_only_len);
+        (full, sig_bytes)
+    } else {
+        let sig_offset = locator.signature_offset()?;
+        let sig_len = locator.signature_bytes()?;
+        let (hot_bytes, sig_bytes) = future::try_join(
+            pinned_bytes(
+                source,
+                &block_path,
+                row.compressed_offset,
+                row.compressed_len as usize,
+                &locator.blocks,
+            ),
+            async {
+                if sig_len == 0 {
+                    Ok(Vec::new())
+                } else {
+                    pinned_bytes(source, &sig_path, sig_offset, sig_len, &locator.signatures).await
+                }
+            },
+        )
+        .await?;
+        (hot_bytes, sig_bytes)
+    };
+
+    let (first_raw, f0_zlen) = super::decode_one_zstd_frame_with_consumed(
+        &compressed,
+        MAX_DECODED_BLOCK_BYTES,
+        MAX_DECODED_BLOCK_BYTES,
+    )
+    .map_err(|e| format!("decode resolved V3 zstd slot {slot}: {e}"))?;
+    if !blockzilla_archive_v2::is_v3_frame0(&first_raw) {
+        return Err(format!("slot {slot} R2 block is not V3 Frame 0"));
+    }
+    let f0_ctx = resolution.frame0_context();
+    let f0 = blockzilla_archive_v2::decode_v3_frame0_with_context(&first_raw, Some(f0_ctx))
+        .map_err(|e| format!("decode V3 Frame 0 slot {slot}: {e}"))?;
+    stored::validate_v3_frame0_vs_row(&f0, &row, f0_zlen, frames_only_len)?;
+    if f0_zlen != resolution.frame0_compressed_len as usize {
+        return Err("BZV3RES1 frame0_compressed_len differs from R2 Frame 0".into());
+    }
+    if f0.has_signature_counts() {
+        resolution.verify_against_frame0(&f0, &f0.signature_counts)?;
+    } else {
+        let (_, f1_raw, _, _) = super::decode_v3_frames_raw(
+            &compressed,
+            &f0,
+            first_raw.len(),
+            f0_zlen,
+            MAX_DECODED_BLOCK_BYTES,
+            MAX_DECODED_BLOCK_BYTES,
+            None,
+            super::V3FrameSelection::Frame1Only,
+        )?;
+        let sig_counts = blockzilla_archive_v2::extract_v3_frame1_sig_counts(&f0, &f1_raw)?;
+        resolution.verify_against_frame0(&f0, &sig_counts)?;
+    }
+
+    let expected_sig_bytes = usize::try_from(row.signature_count)
+        .ok()
+        .and_then(|c| c.checked_mul(SIGNATURE_BYTES as usize))
+        .ok_or_else(|| "V3 binary resolution signature byte length overflow".to_string())?;
+    if signatures.len() != expected_sig_bytes {
+        return Err(format!(
+            "V3 binary resolution signature bytes {} differ from expected {expected_sig_bytes}",
+            signatures.len()
+        ));
+    }
+    let flat_bhs =
+        blockzilla_archive_v2::flatten_blockhashes_for_frame0(&f0, &resolution.blockhashes)?;
+    let flat_vhs =
+        blockzilla_archive_v2::flatten_vote_hashes_for_frame0(&f0, &resolution.vote_hashes)?;
+    let mut resolve_flags = blockzilla_archive_v2::V3_BLOCK_RESOLVE_FLAG_HAS_REWARD_PUBKEYS;
+    let sig_counts_opt = if f0.has_signature_counts() {
+        None
+    } else {
+        resolve_flags |= blockzilla_archive_v2::V3_BLOCK_RESOLVE_FLAG_HAS_SIGNATURE_COUNTS;
+        Some(resolution.signature_counts.as_slice())
+    };
+    let resolve_bytes = blockzilla_archive_v2::encode_v3_block_resolve_info_from_slices(
+        resolve_flags,
+        locator.blockhash,
+        locator.previous_blockhash,
+        &resolution.pubkeys,
+        &flat_bhs,
+        &flat_vhs,
+        &signatures,
+        sig_counts_opt,
     )?;
+
+    let f0_zlen_u32 = u32::try_from(f0_zlen).map_err(|_| "Frame 0 length exceeds u32".to_string())?;
+    let hdr = blockzilla_archive_v2::encode_v3_stored_frames_header(&f0_ctx, f0_zlen_u32);
+    let mut stored_frames =
+        Vec::with_capacity(blockzilla_archive_v2::V3_STORED_FRAMES_HEADER_LEN + compressed.len());
+    stored_frames.extend_from_slice(&hdr);
+    stored_frames.extend_from_slice(&compressed);
+
+    let bundle = stored::encode_bundle_with_resolve_info(
+        slot,
+        BlockzillaGetBlockBlobEncoding::V3StoredFrames,
+        &stored_frames,
+        BlockzillaGetBlockBlobEncoding::V3ResolveInfo,
+        Some(&resolve_bytes),
+    )?;
+    source.record_elapsed(
+        "v3_binary_stored_frames",
+        started,
+        bundle.len() as u64,
+        "v3_stored_frames_zero_decode",
+        None,
+    );
     let mut response =
         block_bundle_response_profiled(bundle, source.profile.as_ref()).map_err(|e| e.to_string())?;
     response

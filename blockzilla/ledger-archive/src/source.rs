@@ -196,6 +196,7 @@ pub(crate) struct SourceReward {
     pub post_balance: u64,
     pub reward_type: i32,
     pub commission: Option<u8>,
+    pub commission_bps: Option<u16>,
 }
 
 /// `entry_end_idx` is the cumulative entry count after the component.

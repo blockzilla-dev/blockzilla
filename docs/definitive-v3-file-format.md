@@ -22,16 +22,16 @@ Every byte in Definitive V3 is governed by six physical laws measured on live Cl
 
 Legacy V3 required **14–15 files** per epoch. Definitive V3 collapses R2 serving to **4–5 files** (+ `generation.json`), `bz-2` to **5–6 small files**, and NAS archival to **8–10 files**:
 
-| File | Format / Magic | Size (`ep1100` est.) | R2 | `bz-2` | NAS | Role |
+| File | Format / Magic | Typical Size (`ep100`–`ep1100`) | R2 | `bz-2` | NAS | Role |
 | :--- | :--- | ---: | :-: | :-: | :-: | :--- |
-| **`blocks.zstd`** *(or `blocks-000.zstd ..`)* | `[F0 v4][F1][F2][F3][raw_sigs]` | ~55 GiB *(or `≤ 4 GiB` single-part shards)* | ✅ | ❌ | ✅ | Single-GET block store (produced blocks only, 0 skipped slots, trailing uncompressed Ed25519 sigs). Default **4 GiB (`2^32 - 1`) sharding** eliminates R2 multipart overhead (`< 5 GiB` single-PUT ceiling). |
-| **`slot_offsets.bin`** | `BZSLOF3!` (`128 B` + `slots × 32 B`) | **13.18 MiB** | ✅ | ✅ | ✅ | Universal O(1) dense slot index + epoch metadata header (replaces 5 legacy files!). |
-| **`registry.bin`** | Raw `N × 32 B` (`first-seen + Top-65k`) | ~150 MiB | ✅ | ✅ | ✅ | Epoch pubkey dictionary (`id` → byte `(id - 1) << 5`; 2 MiB prefix hits ~75% of lookups). |
+| **`blocks-000.zstd ..`** *(or `blocks.zstd`)* | `[F0 v5][F1 v5][F2 v5][F3 v5][raw_sigs]` | ~7.5–107 GiB (`≤ 4 GiB` single-part shards; inline sigs avg ~32.6 GiB) | ✅ | ❌ | ✅ | Single-GET block store (produced blocks only, 0 skipped slots, trailing uncompressed Ed25519 sigs). Default **4 GiB (`2^32 - 1`) sharding** eliminates R2 multipart overhead (`< 5 GiB` single-PUT ceiling). |
+| **`slot_offsets.bin`** | `BZSLOF3!` (`128 B` + `slots × 32 B`) | **13.18 MiB** | ✅ | ✅ | ✅ | Universal O(1) dense slot index + epoch metadata header + `I4` `build_id` & registry SHA-256 prefixes (replaces 5 legacy files!). |
+| **`registry.bin`** | Raw `N × 32 B` (`first-seen + Top-65k`) | ~150 MiB – **1.14 GiB** (`1,137 MiB` on `ep800`) | ✅ | ✅ | ✅ | Epoch pubkey dictionary (`id` → byte `(id - 1) << 5`; 2 MiB prefix hits ~75% of lookups). |
 | **`blockhash_registry.bin`** | `BZBHR001` (`32 B` + `(tail + blocks) × 32 B`) | ~13.8 MiB | ✅ | ✅ | ✅ | Merged predecessor tail + epoch blockhashes (1-GET contiguous `[-151..=0]` lookback window). |
-| **`vote_hash_registry.bin`** | `BZVHR002` (`64 B` + `blocks × {32,64} B`) | **0 B** (`ep100`/`1100`) · 12.9 MiB (`ep500`) · 26.3 MiB (`ep800`) | Cond.¹ | Cond.¹ | Cond.¹ | Cacheline-aligned vote bank/block-id hashes. **Omitted completely** when `vote_hash_row_len == 0`! |
-| **`generation.json`** | `schema_version = 3` JSON manifest | ~2 KiB | ✅ | ❌ | ✅ | SHA-256 integrity manifest binding all files + `generation_digest`. |
-| **`frame0.zstd`** | `BZF003` (`64 B` + `(blocks+1)×8 B` + F0 v4 Zstd) | ~150 MiB – 1.0 GiB | ❌ | ✅ | Opt. | `bz-2` Frame-0-only counterpart of `blocks.zstd` (powers 1-RTT resolution & 0%-FP filters). |
-| **`registry.mphf`** | Verified MPHF bijection over `registry.bin` | ~2–15 MiB | ❌ | ✅ | ✅ | Reverse `pubkey → epoch_id` O(1) lookup for address/program filtering. |
+| **`vote_hash_registry.bin`** | `BZVHR002` (`64 B` + `blocks × {32,64} B`) | **0 B** (`ep100`/`1100`) · 12.9 MiB (`ep500`) · 26.3 MiB (`ep800`) | Cond.¹ | Cond.¹ | Cond.¹ | Cacheline-aligned vote bank/block-id hashes (+ `I4` `build_id`). **Omitted completely** when `vote_hash_row_len == 0`! |
+| **`generation.json`** | `schema_version = 3` JSON manifest | ~2 KiB | ✅ | ❌ | ✅ | Full-epoch SHA-256 seal binding every file + `generation_digest` + `I5` provenance (`source_v2_digest`, `seed_source`, `converter_version`, `verify_stride`). |
+| **`frame0.zstd`** | `BZF003` (`64 B` + `(blocks+1)×8 B` + F0 v5 Zstd) | ~150 MiB – 1.0 GiB | Opt. | ✅ | Opt. | Frame-0-only projection of `blocks*.zstd` (+ `I4` `build_id`; powers 1-RTT resolution & 0%-FP filters). |
+| **`registry.mphf`** | Compact MPHF **v3** (`1 B` tag, `5.3 B/key`, `O8`) | ~15–**185 MiB** (`185 MiB` on `ep800`, `-57%` vs v2 `436 MiB`; ~129 GiB all epochs) | Opt. | ✅ | ✅ | Reverse `pubkey → epoch_id` O(1) lookup, always verified against full 32-byte key in `registry.bin`. |
 | **`poh.wincode`** | `BZPOH001` (`40 B` + framed records) | ~5–10 GiB | ❌ | ❌ | ✅ | Archival PoH chain verification (not served by Solana RPC). |
 | **`shredding.wincode`** | `BZSHR001` (`32 B` + framed records) | ~100–500 MiB | ❌ | ❌ | ✅ | Archival shred boundaries (not served by Solana RPC). |
 | **`registry_counts.bin`** | `N` minimal LEB128 `u32` counts | ~5–50 MiB | ❌ | ❌ | ✅ | Seeds next epoch's `Top-65,536` hot pubkey prefix. |
@@ -43,7 +43,7 @@ Legacy V3 required **14–15 files** per epoch. Definitive V3 collapses R2 servi
 
 | Deleted Legacy File | Former Size | Why Eliminated / How Recomputed |
 | :--- | ---: | :--- |
-| `signatures.bin` | 5–15 GiB | Inlined uncompressed at the tail of each block in `blocks.zstd` → cuts cold `getBlock` from **2 R2 GETs → 1 R2 GET**. |
+| `signatures.bin` | ~32.6 GiB avg *(up to ~55 GiB)* | Inlined uncompressed at the tail of each block in `blocks*.zstd` → cuts cold `getBlock` from **2 R2 GETs → 1 R2 GET**. |
 | `archive-v2-blocks.index` | ~22 MiB | 100% superseded by `BZSLOF3!` `slot_offsets.bin` (`13.18 MiB`, O(1) instead of binary search). |
 | `archive-v2-meta.wincode` | ~120 B | Flags (`FIRST_SEEN`, `REPLAY_BACKFILLED`, `COMPACT_HOT_PAYLOAD`), `zstd_level`, `epoch`, `first_slot` moved into `BZSLOF3!` header. |
 | `prev_blockhash_tail.bin` | ~12 KiB | Merged into `BZBHR001` `blockhash_registry.bin` (0 duplicate boundary hash, 1 contiguous Wave-2 prefetch). |
@@ -100,23 +100,27 @@ Total size at `432,000` slots: **`13,824,128 B` (`13.18 MiB`)** (down from `52.7
 | `8` | `2` | 2 | `version` | `3u16` |
 | `10` | `2` | 2 | `header_len` | `128u16` (universal V1/V2/V3 header length) |
 | `12` | `2` | 2 | `row_len` | `32u16` |
-| `14` | `2` | 2 | `flags` | Bitfield: `0=CANONICAL_V3`, `1=COMPACT_HOT_PAYLOAD`, `2=INLINE_SIGNATURES`, `3=FRAME0_V4`, `4=BOUNDARY_ID_ZERO`, `5=FIRST_SEEN_REGISTRY`, `6=REPLAY_BACKFILLED`, `7=SHARDED_BLOCKS`; bits `8..15` zero |
+| `14` | `2` | 2 | `flags` | Bitfield: `0=CANONICAL_V3`, `1=COMPACT_HOT_PAYLOAD`, `2=INLINE_SIGNATURES`, `3=FRAME0_V4`, `4=BOUNDARY_ID_ZERO`, `5=FIRST_SEEN_REGISTRY`, `6=REPLAY_BACKFILLED`, `7=SHARDED_BLOCKS`, **`8=FRAME0_V5`** (mutually exclusive with bit 3); bits `9..11` zero; **bits `12..15` advisory** (readers ignore unknown bits, `I11`) |
 | `16` | `4` | 4 | `epoch` | `u32` (up to `4.29B` epochs) |
 | `20` | `4` | 4 | `slot_count` | `u32` (`1..=4,194,303`, Alpenglow-safe) |
 | `24` | `8` | 8 | `first_slot` | `u64` (explicit start slot; immune to future `slots_per_epoch` transitions) |
 | `32` | `4` | 4 | `block_count` | `u32` (`1..=slot_count`) |
 | `36` | `4` | 4 | `registry_pubkey_count` | `u32` (`registry.bin` bytes `= count * 32`) |
 | `40` | `8` | 8 | `blocks_bytes` | `u64` (exact total byte size of `blocks.zstd` or sum of all `blocks-NNN.zstd` shards; `1..=(1<<42)-1`, up to `4 TiB`) |
-| `48` | `4` | 4 | `prev_last_slot_delta` | `u32` (`0` for epoch `0`; else `prev_last_slot = first_slot - prev_last_slot_delta`) |
+| `48` | `4` | 4 | `prev_last_slot_delta` | `u32` (`0` for epoch `0`; **strictly `> 0`** for `epoch > 0`, `I11`; `prev_last_slot = first_slot - prev_last_slot_delta`) |
 | `52` | `4` | 4 | `first_block_height_block_id` | `u32` (`u32::MAX` if all `None`; `0` on modern epochs; else `< block_count`) |
 | `56` | `8` | 8 | `first_block_height` | `u64` (`0` if `first_block_height_block_id == u32::MAX`) |
-| *—* | *—* | *—* | *Cacheline 1 boundary (`byte 64`)* | *Hot lookup state fits in Cacheline 0; Cacheline 1 carries time/aux geometry + headroom* |
+| *—* | *—* | *—* | *Cacheline 1 boundary (`byte 64`)* | *Hot lookup state fits in Cacheline 0; Cacheline 1 carries time/aux geometry + `I4` cross-file binding* |
 | `64` | `8` | 8 | `base_block_time` | `i64` (Unix seconds anchor for `row.block_time_delta`; `0` if all `None`) |
 | `72` | `2` | 2 | `blockhash_tail_count` | `u16` (`0..=300`; mirrors `BZBHR001` so cold Workers skip the 32 B header RTT!) |
 | `74` | `1` | 1 | `vote_hash_row_len` | `u8` (`0` = omitted, `32` = bank-only `BZVHR002`, `64` = dual `BZVHR002`, `65` = legacy compat) |
-| `75` | `1` | 1 | `zstd_level` | `i8` (`3`, `6`, or `-1`) |
+| `75` | `1` | 1 | `zstd_level` | `i8` (non-zero in `-7..=22`; archival canonical default `6`, `I11`) |
 | `76` | `2` | 2 | `shard_count` | `u16` (`0` = monolithic `blocks.zstd`; `1..=1024` = sharded `blocks-000.zstd .. blocks-{shard_count-1:03}.zstd` when `FLAG_SHARDED_BLOCKS` is set) |
-| `78` | `50` | 2 | `reserved` | `[0u8; 50]` (reserved for future epoch-level metadata / Alpenglow params) |
+| `78` | `16` | 2 | `build_id` | `[u8; 16]` (`I4` content-addressed conversion ID mirrored in `BZF003` & `BZVHR002`; all-zero in legacy pre-`I4` epochs) |
+| `94` | `8` | 2 | `registry_sha256_prefix` | `[u8; 8]` (`I4` first 8 B of SHA-256(`registry.bin`)) |
+| `102` | `8` | 2 | `blockhash_registry_sha256_prefix` | `[u8; 8]` (`I4` first 8 B of SHA-256(`blockhash_registry.bin`)) |
+| `110` | `8` | 2 | `vote_hash_registry_sha256_prefix` | `[u8; 8]` (`I4` first 8 B of SHA-256(`vote_hash_registry.bin`); zero if omitted) |
+| `118` | `10` | 2 | `reserved` | `[0u8; 10]` (reserved zero headroom; readers tolerate non-zero only if guarded by advisory flags) |
 
 #### Fixed Row (`32 B/slot` — 2 Rows/Cacheline, 128 Rows/4 KiB Page, 2,048 Rows/64 KiB Edge Page)
 
@@ -130,7 +134,7 @@ Row for `slot` sits at byte offset `128 + (slot - first_slot) * 32`.
 | `16` | `4` | 4 | `f1_len` | `u32`: exact Zstd Frame 1 byte length |
 | `20` | `4` | 4 | `f2_len` | `u32`: exact Zstd Frame 2 byte length |
 | `24` | `4` | 4 | `f3_len` | `u32`: exact Zstd Frame 3 byte length (**eliminates forward scan & page-boundary 2nd R2 RTT!**) |
-| `28` | `4` | 4 | `sig_count_and_flags` | `u32`: bits `0..24` = `signature_count` (`0..16.7M`); bits `24..26` = `rewards_kind` (`0=None`, `1=Some([])`, `2=Some(rows in F2)`); bit `26` = `has_alpenglow_markers`; bits `27..31` = zero |
+| `28` | `4` | 4 | `sig_count_and_flags` | `u32`: bits `0..24` = `signature_count` (`0..524,288` reader limit, `0..16.7M` wire width); bits `24..26` = `rewards_kind` (`0=None`, `1=Some([])`, `2=Some(rows in F2)`); bit `26` = `has_alpenglow_markers`; **bit `27` = `INCOMPLETE_METADATA`** (`I6`: set when any tx lacks metadata/CPI or on incomplete epochs such as 157; Frame-0 filters MUST NOT skip this row); bits `28..31` = zero |
 
 > **Why `block_time_delta: i32` + explicit `f3_len: u32` beats `block_time: i64` + derived `f3_len`:**
 > Storing raw `block_time: i64` wastes 4 bytes of identical high zeros on all 432,000 rows (`1.73 MiB/ep`) AND forces every R2 lookup to peek forward to the next non-zero row for `next_offset` — causing a **2nd sequential R2 RTT** on row `2,047` of every `64 KiB` Edge page and across multi-thousand-slot network halts. Using signed `i32` delta from `header.base_block_time` covers `±68 years` (vs `~2 day` epoch span, `>11,400×` margin, handles negative clock skew), frees 4 bytes inside the exact same `32 B` power-of-2 row, and makes **every single row 100% self-contained in 1 single O(1) read**!
@@ -164,28 +168,36 @@ blocks.zstd / blocks-{shard_id:03}.zstd [row.byte_offset .. row.byte_offset + co
 
 ---
 
-### 4.3 Frame 0 v4 (`BZV3 v4`, Inside Zstd Frame 0)
+### 4.3 Frame 0 v5 (`BZV3 v5`, Current Default; v4 Retained for Read Compat)
 
-Stripped of all 10 fields already owned by `BZSLOF3!`, strictly registry-only (`0` raw pubkeys verified across `4,006/4,006` mainnet blocks), priority-ordered for early-stop decoding:
+Frame 0 v5 (`SLOT_INDEX_FLAG_FRAME0_V5 = 1 << 8`) extends v4 with three zero-overhead upgrades decided before bulk conversion:
+1. **Self-verifying `slot: u64` LEB128 (`I1-lite`):** Immediately after `b"BZV3" + 5u8`, Frame 0 embeds its own `slot` and decoders verify `f0.slot == ctx.slot` (`BZSLOF3!` row slot), preventing silent cross-block swaps at 0% decode cost. *(Per-frame zstd checksums and `sig_hash_8b` are intentionally omitted to avoid the 10–20% permanent decode slowdown; archival integrity is sealed via PoH verification + full-epoch SHA-256 in `generation.json` + `I4` cross-file `build_id`/digests. `ruzstd` in Worker & WASM still verifies frame checksums whenever a frame carries one.)*
+2. **Disjoint `reward_only_pubkey_ids` (`I8`):** Transaction-referenced pubkeys (`block_pubkey_ids`) stay separate from pubkeys referenced *only* by block rewards (`reward_only_pubkey_ids`), making account filters exact for transactions and allowing `rewards=false` requests on 1.3M-reward epoch-boundary blocks (epochs 500–700) to skip resolving >1M reward keys. Local IDs map deterministically as `1..=K_tx_id` (`block_pubkey_ids`), `..+K_tx_raw` (`block_pubkey_raws`), `..+K_rew_id` (`reward_only_pubkey_ids`), `..+K_rew_raw` (`reward_only_pubkey_raws`).
+3. **100%-complete `block_mints` (`I6`):** Every token mint (including `Override` and `RawFallback` token-balance paths) is recorded in `block_mints` and independently cross-checked by `verify`.
 
 ```text
-Fixed Prefix (9 B):
+Fixed Prefix (v5):
   [0..4]  magic: [u8; 4] = b"BZV3"
-  [4]     version: u8    = 4
-  [5..9]  tx_count: u32 LE                      # Fixed 4 B LE so /v3/header & RLE prealloc are O(1)!
+  [4]     version: u8    = 5                    # (v4 omits `slot` and `reward_only_pubkey_ids`)
+  [...]   slot: varint u64                      # LEB128; MUST equal BZSLOF3! row slot (`I1-lite`)
+  [...]   tx_count: u32 LE                      # Fixed 4 B LE so /v3/header & RLE prealloc are O(1)
 
 Variable Tables (Priority-Ordered, Strict Minimal LEB128):
   1. signature_counts RLE (FIRST — early-stop /v3/signatures & single-tx sig offset in ~30-150 B!):
        run_count: varint u32
        runs: [(run_len: varint u32 (>=1), sig_count: u8); run_count]   # sum(run_len) == tx_count
 
-  2. block_pubkey_ids (0%-FP account filter & 1-based local pubkey table 1..=K):
+  2a. block_pubkey_ids (0%-FP tx account filter & 1-based local pubkey table 1..=K_tx):
        count: varint u32
-       gaps: [varint u32; count]                # strictly ascending epoch registry.bin IDs (gap[0]=id[0], gap[k]=id[k]-id[k-1])
+       gaps: [varint u32; count]                # strictly ascending epoch registry.bin IDs
+
+  2b. reward_only_pubkey_ids (v5 only; disjoint epoch registry IDs referenced ONLY by block rewards):
+       count: varint u32
+       gaps: [varint u32; count]                # strictly ascending, strictly disjoint from 2a
 
   3. block_program_lids (0%-FP invoked program filter — 1-based LOCAL IDs into block_pubkey_ids!):
        count: varint u32
-       lid_gaps: [varint u32; count]            # strictly ascending 1..=K local IDs (epoch_id = block_pubkey_ids[lid - 1])
+       lid_gaps: [varint u32; count]            # strictly ascending 1..=K_tx local IDs
 
   4. block_blockhash_ids (O(1) tx recent_blockhash resolver set):
        count: varint u32
@@ -193,12 +205,11 @@ Variable Tables (Priority-Ordered, Strict Minimal LEB128):
 
   5. block_vote_refs (bit-packed gap + 2-bit presence_mask — 1 B per consecutive vote ref!):
        count: varint u32
-       packed: [varint u32; count]              # (gap << 2) | presence_mask (mask in {1,2,3}; gap[0]=bid[0], gap[k]>=1)
+       packed: [varint u32; count]              # (gap << 2) | presence_mask (mask in {1,2,3})
 
-  6. block_mints (0%-FP token mint filter & Frame 2 shared mint table):
+  6. block_mints (100%-complete 0%-FP token mint filter & Frame 2 shared mint table):
        count: varint u32
        mints: [(mint_lid: varint u32, token_program_lid: varint u32, decimals: u8); count]
-         # mint_lid in 1..=K; token_program_lid == 0 => None, 1..=K => Some(Id(lid))
 ```
 
 #### Measured Mainnet Frame 0 v3 → v4 Gains (4,006 Sampled Blocks Across `ep100, 500, 800, 1100`)
@@ -220,7 +231,7 @@ Replaces both `frame0.index` (`BZF001`) and `BZF002` (`16 B/row`) with a **cache
 
 | Region | Offset | Size | Alignment | Contents |
 | :--- | ---: | ---: | :---: | :--- |
-| **Fixed Header** | `0` | `64 B` | 64 | `[0..8] b"BZF003\0\0"`, `[8..10] ver=3u16`, `[10..12] hdr_len=64u16`, `[12..14] flags=0u16`, `[14..16] res=0u16`, `[16..20] epoch: u32`, `[20..24] row_count: u32`, `[24..32] data_bytes: u64`, `[32..64] reserved zero` |
+| **Fixed Header** | `0` | `64 B` | 64 | `[0..8] b"BZF003\0\0"`, `[8..10] ver=3u16`, `[10..12] hdr_len=64u16`, `[12..14] flags=0u16`, `[14..16] res=0u16`, `[16..20] epoch: u32`, `[20..24] row_count: u32`, `[24..32] data_bytes: u64`, **`[32..48] build_id: [u8; 16]` (`I4`)**, `[48..64] reserved zero` |
 | **Fixed Offset Table** | `64` | `(row_count + 1) × 8 B` | 64 / 8 | `f0_offsets: [u64; row_count + 1]` (~`3.3 MiB/ep`; absolute file offsets starting at `64 + (row_count + 1) * 8`, final sentinel `== file_len`). Reading 16 B at `64 + block_id * 8` yields `[off, next_off)` (`next_off - off == slot_offsets.f0_len`)! |
 | **Variable Payloads** | `64 + (row_count + 1) × 8` | `data_bytes` | — | Concatenated verbatim Frame 0 v4 Zstd frames (`0` recompression from `blocks.zstd`!). |
 
@@ -247,7 +258,8 @@ Audit of `1,685,556` real mainnet blocks (`ep100, 500, 800, 1100`) uncovered two
 | `14` | `2` | 2 | `flags` | `0u16` (reserved zero) |
 | `16` | `4` | 4 | `epoch` | `u32` |
 | `20` | `4` | 4 | `block_count` | `u32` |
-| `24` | `40` | 8 | `reserved` | `[0u8; 40]` |
+| `24` | `16` | 8 | `build_id` | `[u8; 16]` (`I4` conversion ID matching `slot_offsets.bin`; all-zero in pre-`I4` epochs) |
+| `40` | `24` | 8 | `reserved` | `[0u8; 24]` |
 | `64` | `block_count × row_len` | 64 | `rows` | `[u8; 32]` (`bank_hash`) or `[[u8; 32]; 2]` (`[bank_hash, block_id_hash]`); `[0; 32]` = `None` |
 
 ---
@@ -255,21 +267,35 @@ Audit of `1,685,556` real mainnet blocks (`ep100, 500, 800, 1100`) uncovered two
 ### 4.6 `blockhash_registry.bin` (`BZBHR001`) & `registry.bin` — Already Optimal
 
 - **`blockhash_registry.bin` (`BZBHR001`):** `32 B` header (`magic`, `ver=1`, `tail_count`, `flags`, `epoch`, `prev_last_slot`) + `(tail_count + block_count) × 32 B` hashes. Every hash is 32-byte aligned, zero duplicate boundary hash, 1-GET contiguous `[-151..=0]` lookback window across epoch boundaries (empirically verified: **`0 / 148,586`** tx blockhashes fall outside `[0..=150]` across `ep100/500/800/1100`). Mirroring `tail_count` + `BOUNDARY_ID_ZERO` in `BZSLOF3!` eliminates even the initial 32 B header RTT on cold Workers.
-- **`registry.bin`:** Raw `N × 32 B` pubkeys (`first-seen` seeded with `Top-65,536` / `2 MiB` from `prev_epoch/registry_counts.bin`). 32-byte aligned (`(id - 1) << 5`), zero header overhead (`registry_pubkey_count` lives in `BZSLOF3!`).
+- **`registry.bin`:** Raw `N × 32 B` pubkeys (`first-seen` seeded with `Top-65,536` / `2 MiB` from `prev_epoch/registry_counts.bin`). **Deterministic seed rule (`I5`):** sort `prev_epoch` keys strictly by **`(count DESC, pubkey_bytes ASC)`** so V2 and V3 seed sources yield bit-identical IDs. 32-byte aligned (`(id - 1) << 5`), zero header overhead (`registry_pubkey_count` lives in `BZSLOF3!`).
+- **`registry.mphf` (Compact v3, `O8`):** `5.3 B/key` (`4 B` epoch ID + `1 B` fingerprint tag + `0.3 B` hash function, `-57%` vs v2 `12.3 B/key`, shrinking all-epoch MPHFs from ~`299 GiB` → ~`129 GiB`). Every lookup verifies the full 32-byte pubkey against `registry.bin` (0% FP/FN).
 
 ---
 
-## 5. Deep Audit of Frames 1, 2, and 3 (Keep Unchanged vs Micro-Polish Trade-Off)
+## 5. `BZV3 v5` Frame 1, Frame 2, and Frame 3 Optimizations (`O1` + `O3` + `I3`)
 
-We audited every remaining field inside Frames 1, 2, and 3 with the exact same mindset:
+Full mainnet review across 529 random blocks of 18 epochs (`100..1100`) proved that lossless prediction and embedded key patching across Frames 1–3 cut the four compressed frames an **additional `-16%` to `-21%`** from epoch 800 onward (`-13%` / **`~4.9 TiB`** across all 1,114 epochs, on top of v4):
 
-| Frame | Remaining Minor Redundancies Found | Est. Savings Post-Zstd | Verdict |
-| :---: | :--- | :---: | :--- |
-| **Frame 1** (`Ledger`) | 1. `restart_count` (known from `tx_count.div_ceil(32)`), `row_restarts[0]` (always `0,0,0,0`), `flag_count` (known from `tx_count`).<br>2. `sig_delta` in `CompactRowRestart` (recomputable from Frame 0 RLE `signature_counts`).<br>3. `tx_flags` stored as per-tx varints instead of RLE (99.9% identical runs). | `< 0.12%` of `blocks.zstd` *(Zstd already crushes repeated `tx_flags` & zeros to bits!)* | **KEEP UNCHANGED** — Preserves **zero-recompression splicing** of existing V3 epochs and keeps `CompactRowRestart` self-contained for Frame 1-only `SURGICAL_TX` jumps! |
-| **Frame 2** (`State`) | 1. `block_rewards` leading `0x00` byte when `rewards_kind == 0` (`1 B/blk`).<br>2. `state_len: varint u32` (`2–3 B/blk`, redundant with Frame 2 Zstd `content_size`). | `< 0.02%` of `blocks.zstd` | **KEEP UNCHANGED** — `block_rewards` `Option` preserves `num_partitions` cleanly and `state_len` enables framing validation on concatenated frames. |
-| **Frame 3** (`Trace`) | None — pure concatenated `(Option<InnerIx>, Option<CompactLogStream>)`, zero wrapper overhead. | `0.00%` | **ALREADY OPTIMAL.** |
+| Frame | `BZV3 v5` Codec Rule | Lossless Invariant / Gain |
+| :---: | :--- | :--- |
+| **Frame 1 v5** (`Ledger`, `O3`) | Removes unused 32-tx `row_restarts` table (`-0.2%` to `-2%` of Frame 1). | Single-pass sequential decode; `tx_flags` + self-delimiting `message_bytes` + consensus tail unchanged. |
+| **Frame 2 v5** (`State`, `O1` + `I3`) | 1. Predicts `fee`, `compute_units_consumed`, and `cost_units` from Frame 1 (`ComputeBudget` + sig count); encodes only non-predicted deltas.<br>2. Elides the last SOL balance change via zero-sum ($\sum \Delta \text{lamports} + \text{fee} = 0$) and zero-sum token balance deltas (`-2.9%` to `-10.1%` of Frame 2).<br>3. `CompactReward` supports `commission_bps: Option<u16>` via Option tag `2` (bps only) / `3` (both) for mainnet epochs `>= 1003` (`I3`).<br>4. Streaming `V3RewardsStream` decodes one `CompactReward` at a time (`0 B` `Vec` peak on 1.3M-reward epoch-boundary blocks, `I8`). | 100% lossless round-trip verified on 529/529 real mainnet blocks + synthetic `commission_bps` fixtures. |
+| **Frame 3 v5** (`Trace`, `O1`) | 1. Replaces 32-byte transaction account keys inside CPI `ix.data` and `CompactLogStream.data.bytes` with 2-byte `(gap, acct_idx)` patches using **only** the transaction's own account list (`-8.8%` to `-27.8%` of Frame 3; zero extra key lookups!).<br>2. Predicts `Invoke`, `Consumed`, `Success`, `Failure`, `FailureCustomProgramError`, and `Return` log program IDs & CU budgets from call-stack order (`-8.2%` to `-9.2%` additional on Frame 3). | Exact bit-for-bit reconstruction with explicit lossless fallback flags when a prediction misses. |
 
-**Bottom line:** 99.85%+ of all achievable size, alignment, and RTT wins live in **`BZSLOF3!`, `blocks.zstd` (inline sigs), Frame 0 v4, `BZF003`, and `BZVHR002`** — while leaving Frames 1, 2, and 3 100% byte-identical enables fast streaming zero-recompression upgrades AND zero regression risk on the complex transaction/state decoder!
+### `O4` Wire Format for `GET /block/:slot.bin` (`BlockzillaGetBlockBlobEncoding::V3StoredFrames`)
+Instead of decoding Frames 1..3 and re-serializing uncompressed Wincode on the Worker (`2.3–2.5×` wire bloat and Cloudflare 1102 OOM on 600k–1.3M-reward epoch-boundary blocks), Definitive V3 emits **`BlockzillaGetBlockBlobEncoding::V3StoredFrames` (tag `2`)**: a fixed **72-byte `BZV3FRM1` header** (`magic`, `slot`, `parent_slot`, `blockhash_id`, `previous_blockhash_id`, `block_time`, `block_height`, `reward_count`, `[f0..f3]` compressed lengths, `flags`) immediately followed by the verbatim stored compressed `[F0][F1][F2][F3]` zstd frames. The Worker decodes ONLY Frame 0 (`~3 KB`), while `@blockzilla/get-block-client` WASM decodes selective frames directly.
+
+### Historical Data Repairs & Documented V2 Gaps (`I3`)
+- **CAR Repair Overlay (`BZCARR01`, `extract-car-repairs`):** Streams Old Faithful CAR files during conversion with three modes (`--mode rewards-bps | logs | all`):
+  - **Recommended bulk-conversion plan:** Run `--mode rewards-bps` on **epochs `1003..=1030` only** (scans only the first ~300–380 reward blocks per epoch to recover `commission_bps`). Skip CAR log re-reading for bulk conversion — pre-replay epochs preserve V2's log strings verbatim (accepting the `0.017%` trailing log whitespace lost by the pre-`fa756abec` parser until replay is ready).
+- **Seven Missing-Log Epochs (`150, 151, 152, 154, 155, 157, 289`):** When merging a `BZRMO001` replay overlay (`--replay-metadata-overlay`), empty log lists on these 7 epochs (and empty CPI lists on `157`) are treated as absent so replayed data populates them; un-replayed blocks set `BZSLOF3!` row bit `27` (`INCOMPLETE_METADATA`).
+
+### Documented `getBlock` REST / JSON-RPC Behavior Differences (`I11`)
+The edge Worker's `getBlock` route intentionally differs from vanilla Solana RPC in four ways to preserve zero-copy cache streaming and compact responses:
+1. Omitting `encoding` defaults to `"base64"` (JSON-RPC `getBlock` currently supports `encoding: "base64"` only).
+2. `maxSupportedTransactionVersion` is validated (`0 | 1 | 2`) at request parsing, while the cached `/v1/block/:slot.json` payload serves all transaction versions in a single cache variant.
+3. Skipped slots return `{"jsonrpc":"2.0","result":null,"id":...}` rather than Solana JSON-RPC error `-32007`/`-32009`.
+4. `numRewardPartitions: null` is always emitted when reward partition count is absent.
 
 ---
 

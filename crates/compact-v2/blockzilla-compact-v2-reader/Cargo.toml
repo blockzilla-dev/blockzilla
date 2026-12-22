@@ -25,6 +25,9 @@ portable-registry = [
     "blockzilla-archive-v2/portable-registry",
     "blockzilla-compact/portable-registry",
 ]
+# Opt-in cross-language LLVM ThinLTO with C `libzstd` (compile with `CC=clang` and
+# `RUSTFLAGS="-C linker-plugin-lto -C linker=clang -C link-arg=-fuse-ld=lld"`).
+zstd-thin-lto = ["zstd/thin-lto"]
 
 [dependencies]
 # The reader must decode known-program log variants, including in isolated builds.

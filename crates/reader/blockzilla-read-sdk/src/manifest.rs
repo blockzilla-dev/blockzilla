@@ -5,7 +5,7 @@ use blockzilla_archive_v2::{
     ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION,
     ARCHIVE_V3_GENERATION_FORMAT_VERSION, ARCHIVE_V3_GENERATION_MANIFEST_SCHEMA_VERSION,
     ARCHIVE_V3_SLOT_OFFSETS_FILE, ArchiveV2GenerationFile, ArchiveV3GenerationManifest,
-    ReplayOverlayProvenance, compute_archive_v3_generation_digest,
+    ArchiveV3SeedProvenance, ReplayOverlayProvenance, compute_archive_v3_generation_digest,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -57,6 +57,14 @@ pub struct GenerationManifest {
     pub tower_sync_canonical: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_metadata_provenance: Option<ReplayOverlayProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_v2_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<ArchiveV3SeedProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converter_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_stride: Option<u64>,
     pub files: Vec<GenerationFile>,
 }
 
@@ -126,6 +134,10 @@ impl GenerationManifest {
             registry_order,
             tower_sync_canonical,
             replay_metadata_provenance: self.replay_metadata_provenance.clone(),
+            source_v2_digest: self.source_v2_digest.clone(),
+            seed: self.seed.clone(),
+            converter_version: self.converter_version.clone(),
+            verify_stride: self.verify_stride,
             files: self
                 .files
                 .iter()
@@ -156,6 +168,10 @@ impl GenerationManifest {
             || self.registry_order.is_some()
             || self.tower_sync_canonical.is_some()
             || self.replay_metadata_provenance.is_some()
+            || self.source_v2_digest.is_some()
+            || self.seed.is_some()
+            || self.converter_version.is_some()
+            || self.verify_stride.is_some()
         {
             return Err(Error::InvalidManifest(
                 "schema_version 1 manifest cannot carry Canonical V3 fields".into(),
@@ -329,6 +345,10 @@ pub(crate) fn synthesize_trusted_manifest(
         registry_order: None,
         tower_sync_canonical: None,
         replay_metadata_provenance: None,
+        source_v2_digest: None,
+        seed: None,
+        converter_version: None,
+        verify_stride: None,
         files,
     };
     manifest.generation_digest = compute_generation_digest(&manifest)?;
@@ -455,6 +475,10 @@ mod tests {
             registry_order: None,
             tower_sync_canonical: None,
             replay_metadata_provenance: None,
+            source_v2_digest: None,
+            seed: None,
+            converter_version: None,
+            verify_stride: None,
             files: vec![
                 GenerationFile {
                     name: "z".into(),
@@ -496,6 +520,10 @@ mod tests {
             registry_order: None,
             tower_sync_canonical: None,
             replay_metadata_provenance: None,
+            source_v2_digest: None,
+            seed: None,
+            converter_version: None,
+            verify_stride: None,
             files: vec![GenerationFile {
                 name: GENERATION_MANIFEST_FILE.into(),
                 size: 1,
@@ -531,6 +559,10 @@ mod tests {
             registry_order: Some("usage-sorted".into()),
             tower_sync_canonical: Some(true),
             replay_metadata_provenance: None,
+            source_v2_digest: None,
+            seed: None,
+            converter_version: None,
+            verify_stride: None,
             files,
         };
         manifest.generation_digest = compute_generation_digest(&manifest).unwrap();

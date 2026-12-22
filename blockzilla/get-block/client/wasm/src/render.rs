@@ -18,9 +18,11 @@ use std::collections::HashSet;
 use blockzilla_archive_v2::{
     ARCHIVE_V2_TX_FLAG_HAS_ERROR, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
     ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK, ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK,
-    ArchiveV2BlockAccessBlob, ArchiveV2ComputeBudgetInstructionData, ArchiveV2HotBlockBlob,
+    ArchiveV2BlockAccessBlob, ArchiveV2BlockAccessBlockhash, ArchiveV2BlockAccessPubkey,
+    ArchiveV2BlockAccessVoteHash, ArchiveV2ComputeBudgetInstructionData, ArchiveV2HotBlockBlob,
     ArchiveV2HotBlockHeader, ArchiveV2HotRewards, ArchiveV2HotTxRow, ArchiveV2SystemInstructionData,
-    ArchiveV2VoteHashRef, ArchiveV2VoteLockoutOffset, deserialize_archive_v2_hot_block_blob,
+    ArchiveV2VoteHashRef, ArchiveV2VoteLockoutOffset, WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
+    decode_v3_tx_bundle_borrowed, deserialize_archive_v2_hot_block_blob,
     deserialize_archive_v2_hot_block_blob_borrowed_current,
     wire_decode::{MessageKind, MessageScratch, MetaScratch, ScratchIxData},
 };
@@ -58,6 +60,7 @@ pub(crate) struct OpenedBlock {
 }
 
 impl OpenedBlock {
+    #[allow(dead_code)]
     pub(crate) fn from_hot_blob(
         expected_slot: u64,
         uncompressed_len: usize,
@@ -73,6 +76,24 @@ impl OpenedBlock {
             blob.message_bytes,
             blob.metadata_bytes,
             access_bytes,
+        )
+    }
+
+    pub(crate) fn from_hot_blob_with_access(
+        expected_slot: u64,
+        uncompressed_len: usize,
+        blob: ArchiveV2HotBlockBlob,
+        access: ArchiveV2BlockAccessBlob,
+    ) -> Result<Self, String> {
+        Self::from_parts_with_access(
+            expected_slot,
+            uncompressed_len,
+            blob.header,
+            blob.tx_count,
+            blob.tx_rows,
+            blob.message_bytes,
+            blob.metadata_bytes,
+            access,
         )
     }
 
@@ -145,6 +166,29 @@ impl OpenedBlock {
         if !access.vote_hashes.windows(2).all(|w| w[0].block_id <= w[1].block_id) {
             access.vote_hashes.sort_unstable_by_key(|e| e.block_id);
         }
+        Self::from_parts_with_access(
+            expected_slot,
+            uncompressed_len,
+            header,
+            tx_count,
+            tx_rows,
+            message_bytes,
+            metadata_bytes,
+            access,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts_with_access(
+        expected_slot: u64,
+        uncompressed_len: usize,
+        header: ArchiveV2HotBlockHeader,
+        tx_count: u32,
+        tx_rows: Vec<ArchiveV2HotTxRow>,
+        message_bytes: Vec<u8>,
+        metadata_bytes: Vec<u8>,
+        access: ArchiveV2BlockAccessBlob,
+    ) -> Result<Self, String> {
 
         if expected_slot != 0 && header.slot != expected_slot {
             return Err(format!(
@@ -478,6 +522,111 @@ pub(crate) fn render_tx_json(
         )?;
     }
     Ok(w.into_inner())
+}
+
+/// Decode a V3 unresolved single-transaction bundle (`BZV3TX01` + inline flat `V3TxResolveInfo`)
+/// directly into canonical Solana RPC `getTransaction` JSON bytes:
+/// `{"slot":...,"blockTime":...,"transaction":...,"meta":...,"version":...}`.
+pub(crate) fn render_v3_tx_bundle_json(
+    bundle_bytes: &[u8],
+    encoding_json: bool,
+    include_rewards: bool,
+) -> Result<Vec<u8>, String> {
+    let tx = decode_v3_tx_bundle_borrowed(bundle_bytes)?;
+    let resolve = tx
+        .resolve_info
+        .as_ref()
+        .ok_or_else(|| "BZV3TX01 bundle lacks resolve_info required for decoding".to_string())?;
+
+    let mut pubkeys = Vec::with_capacity(resolve.pubkey_count);
+    for (idx, chunk) in resolve.pubkeys_raw.chunks_exact(32).enumerate() {
+        pubkeys.push(ArchiveV2BlockAccessPubkey {
+            id: (idx + 1) as u32,
+            pubkey: chunk.try_into().unwrap(),
+        });
+    }
+    let blockhashes = match resolve.recent_blockhash {
+        Some(bh) => vec![ArchiveV2BlockAccessBlockhash {
+            id: 1,
+            blockhash: bh,
+        }],
+        None => Vec::new(),
+    };
+    let vote_hashes: Vec<ArchiveV2BlockAccessVoteHash> = resolve
+        .vote_hashes
+        .iter()
+        .enumerate()
+        .map(|(idx, vh)| ArchiveV2BlockAccessVoteHash {
+            block_id: (idx + 1) as u32,
+            bank_hash: vh.bank_hash,
+            block_id_hash: vh.block_id_hash,
+        })
+        .collect();
+
+    let access = ArchiveV2BlockAccessBlob {
+        version: WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
+        flags: 0,
+        blockhash: [0u8; 32],
+        previous_blockhash: [0u8; 32],
+        signature_counts: vec![tx.signature_count],
+        signatures: tx.signatures.to_vec(),
+        pubkeys,
+        blockhashes,
+        vote_hashes,
+    };
+
+    let mut row_flags = 0u32;
+    if !tx.metadata_bytes.is_empty() {
+        row_flags |= ARCHIVE_V2_TX_FLAG_HAS_METADATA;
+    }
+    if (tx.flags & blockzilla_archive_v2::V3_TX_FLAG_HAS_ERROR) != 0 {
+        row_flags |= ARCHIVE_V2_TX_FLAG_HAS_ERROR;
+    }
+    let row = ArchiveV2HotTxRow {
+        tx_index: tx.tx_index,
+        flags: row_flags,
+        message_offset: 0,
+        message_len: tx.message_bytes.len() as u32,
+        metadata_offset: 0,
+        metadata_len: tx.metadata_bytes.len() as u32,
+        signature_count: tx.signature_count,
+        reserved: [0; 3],
+    };
+    let header = ArchiveV2HotBlockHeader {
+        slot: tx.slot,
+        parent_slot: 0,
+        blockhash_id: 0,
+        previous_blockhash_id: 0,
+        block_time: tx.block_time,
+        block_height: None,
+        rewards: None,
+    };
+    let block = OpenedBlock::from_parts_with_access(
+        tx.slot,
+        tx.message_bytes.len() + tx.metadata_bytes.len(),
+        header,
+        1,
+        vec![row],
+        tx.message_bytes.to_vec(),
+        tx.metadata_bytes.to_vec(),
+        access,
+    )?;
+
+    let inner = render_tx_json(&block, 0, encoding_json, include_rewards)?;
+    let tail = inner
+        .strip_prefix(b"{")
+        .ok_or_else(|| "internal error: tx JSON missing opening brace".to_string())?;
+    let mut out = JsonByteWriter::with_capacity(64 + inner.len());
+    out.raw(b"{\"slot\":");
+    out.u64(tx.slot);
+    out.raw(b",\"blockTime\":");
+    match tx.block_time {
+        Some(bt) => out.i64(bt),
+        None => out.raw(b"null"),
+    }
+    out.raw(b",");
+    out.raw(tail);
+    Ok(out.into_inner())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -908,6 +1057,10 @@ fn write_compact_rewards(
         }
         w.raw(b",\"commission\":");
         w.option_u8(reward.commission);
+        if let Some(bps) = reward.commission_bps {
+            w.raw(b",\"commissionBps\":");
+            w.u64(u64::from(bps));
+        }
         w.raw(b"}");
     }
     w.raw(b"]");
@@ -1520,7 +1673,7 @@ fn stream_metadata_scratch_value(
                 w.raw(b",\"accounts\":");
                 w.u8_array(ix.accounts);
                 w.raw(b",\"data\":");
-                w.quoted_base58_bytes(ix.data);
+                w.quoted_base58_bytes(meta.inner_ix_data(ix));
                 w.raw(b",\"stackHeight\":");
                 w.option_u64(ix.stack_height.map(u64::from));
                 w.raw(b"}");

@@ -239,10 +239,15 @@ fn verify_signature_block<S: RangeSource>(
     sequence: usize,
     block: BorrowedDecodedBlock<'_>,
 ) -> SignatureResult<SignatureBlockReport> {
+    let expected_tx_count = if block.index_row.tx_count == 0 && reader.is_definitive_v3() {
+        block.tx_count()
+    } else {
+        block.index_row.tx_count
+    };
     if block.index_row.block_id as usize != sequence
         || block.header().slot != block.index_row.slot
-        || block.tx_count() != block.index_row.tx_count
-        || block.tx_rows_len() != block.index_row.tx_count as usize
+        || block.tx_count() != expected_tx_count
+        || block.tx_rows_len() != expected_tx_count as usize
     {
         return Err(ArchiveSignatureError::Invalid(format!(
             "block {sequence} identity or transaction count differs from its index row"
@@ -256,7 +261,7 @@ fn verify_signature_block<S: RangeSource>(
                 "block {sequence} signature byte length overflow"
             ))
         })?;
-    let admitted_from_rows = usize::try_from(block.index_row.tx_count)
+    let admitted_from_rows = usize::try_from(expected_tx_count)
         .ok()
         .and_then(|count| count.checked_mul(u8::MAX as usize))
         .and_then(|count| count.checked_mul(SIGNATURE_BYTES))

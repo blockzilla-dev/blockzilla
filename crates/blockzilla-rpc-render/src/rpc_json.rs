@@ -287,6 +287,10 @@ pub fn write_compact_reward<R: RpcKeyResolver>(
     }
     w.raw(b",\"commission\":");
     w.option_u8(reward.commission);
+    if let Some(bps) = reward.commission_bps {
+        w.raw(b",\"commissionBps\":");
+        w.u64(u64::from(bps));
+    }
     w.raw(b"}");
     Ok(())
 }
@@ -767,7 +771,7 @@ pub fn write_metadata_scratch<R: RpcKeyResolver>(
                 w.raw(b",\"accounts\":");
                 w.u8_array(ix.accounts);
                 w.raw(b",\"data\":");
-                w.quoted_base58_bytes(ix.data);
+                w.quoted_base58_bytes(meta.inner_ix_data(ix));
                 w.raw(b",\"stackHeight\":");
                 w.option_u64(ix.stack_height.map(u64::from));
                 w.raw(b"}");
@@ -1052,4 +1056,70 @@ pub fn encode_single_tx_bundle_v1<R: RpcKeyResolver>(
     wincode::config::serialize_into(&mut out, &borrowed, wincode_leb128_config())
         .map_err(|e| format!("encode SingleTxBundleV1: {e}"))?;
     Ok(out)
+}
+
+struct RpcKeyResolverTxLookup<'a, R: RpcKeyResolver>(&'a mut R);
+
+impl<R: RpcKeyResolver> blockzilla_archive_v2::V3TxResolveLookup for RpcKeyResolverTxLookup<'_, R> {
+    #[inline]
+    fn resolve_pubkey(&mut self, pk: CompactPubkey) -> Result<[u8; 32], String> {
+        self.0.resolve_compact_pubkey(pk)
+    }
+
+    #[inline]
+    fn resolve_recent_blockhash_id(&mut self, id: i32) -> Result<[u8; 32], String> {
+        self.0
+            .resolve_recent_blockhash(&OwnedCompactRecentBlockhash::Id(id))
+    }
+
+    #[inline]
+    fn resolve_vote_hash_block_id(
+        &self,
+        block_id: u32,
+        is_block_id_hash: bool,
+        collect: bool,
+    ) -> Result<[u8; 32], String> {
+        let kind = if is_block_id_hash {
+            crate::VoteHashKind::BlockId
+        } else if collect {
+            crate::VoteHashKind::Bank
+        } else {
+            crate::VoteHashKind::Aux
+        };
+        self.0
+            .resolve_vote_hash_ref(blockzilla_archive_v2::ArchiveV2VoteHashRef::Block(block_id), kind)
+    }
+}
+
+/// Single-pass V3 unresolved single-transaction bundle (`BZV3TX01`) serializer shared by the
+/// Cloudflare Worker (`GET /v1/block/:slot/:txIndex.bin`) and live transaction streams.
+///
+/// Leaves both `message_bytes` and `metadata_bytes` in compact unresolved form, rewriting all
+/// pubkey IDs to dense 1-based tx-local indices (`1..=S` = `static_account_keys` in exact order,
+/// `S+1..=K` = extra ALT/loaded/metadata keys) with a flat `[u8; 32]` `V3TxResolveInfo` sidecar
+/// — zero `u32`/`i32` IDs on the wire, zero `wire_message` reconstruction, and zero Ed25519 work.
+///
+/// Pass `resolver = None` for `?resolve=skip` / `?access=skip` (preserves global epoch IDs).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_v3_tx_bundle_unresolved<R: RpcKeyResolver>(
+    slot: u64,
+    block_time: Option<i64>,
+    tx_index: u32,
+    signature_count: u8,
+    signatures: &[u8],
+    current_message_slice: &[u8],
+    current_meta_slice: Option<&[u8]>,
+    resolver: Option<&mut R>,
+) -> Result<Vec<u8>, String> {
+    let mut adapter = resolver.map(RpcKeyResolverTxLookup);
+    blockzilla_archive_v2::build_v3_tx_bundle_from_current_slices(
+        slot,
+        rpc_block_time(block_time),
+        tx_index,
+        signature_count,
+        signatures,
+        current_message_slice,
+        current_meta_slice,
+        adapter.as_mut(),
+    )
 }

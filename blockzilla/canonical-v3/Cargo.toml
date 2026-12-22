@@ -9,6 +9,15 @@ publish = false
 description = "Audit, upgrade, and verify Canonical Compact V3 epochs"
 autobins = false
 
+[features]
+default = []
+# Opt-in cross-language LLVM ThinLTO with C `libzstd` (requires `CC=clang` + `lld`).
+zstd-thin-lto = [
+    "zstd/thin-lto",
+    "blockzilla-compact-v2-reader/zstd-thin-lto",
+    "blockzilla-read-sdk/zstd-thin-lto",
+]
+
 [[bin]]
 name = "blockzilla-canonical-v3"
 path = "src/main.rs"
@@ -16,17 +25,19 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.104"
 blockzilla-archive-v2 = { path = "../../crates/compact-v2/blockzilla-archive-v2", default-features = false, features = ["known-program-logs", "native-registry"], version = "0.3.0" }
-blockzilla-compact = { path = "../../crates/compact-v2/blockzilla-compact", default-features = false, features = ["known-program-logs"], version = "0.3.0" }
+blockzilla-compact = { path = "../../crates/compact-v2/blockzilla-compact", default-features = false, features = ["known-program-logs", "log-parser"], version = "0.3.0" }
 blockzilla-compact-v2-reader = { path = "../../crates/compact-v2/blockzilla-compact-v2-reader", version = "0.3.0" }
 blockzilla-primitives = { path = "../../crates/blockzilla-primitives", default-features = false, version = "0.3.0" }
 blockzilla-program-logs = { path = "../../crates/parser/blockzilla-program-logs", default-features = false, features = ["known-program-logs"], version = "0.3.0" }
 blockzilla-read-sdk = { path = "../../crates/reader/blockzilla-read-sdk", version = "0.3.0" }
 blockzilla-registry = { path = "../../crates/compact-v2/blockzilla-registry", default-features = false, features = ["native-registry"], version = "0.3.0" }
-blockzilla-solana-wire = { path = "../../crates/blockzilla-solana-wire", default-features = false, version = "0.3.0" }
+blockzilla-solana-wire = { path = "../../crates/blockzilla-solana-wire", default-features = false, features = ["protobuf", "zstd-native"], version = "0.3.0" }
 clap = { version = "4.6.6", features = ["derive"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"] }
 hex = "0.4.3"
 minicbor = { version = "2.3.0", default-features = false, features = ["alloc"] }
+prost = "0.14.4"
+rayon = "1.11.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = { version = "0.11.0", default-features = false }

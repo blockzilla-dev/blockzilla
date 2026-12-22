@@ -24,6 +24,7 @@ jobs:
       - run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt
       - run: cargo fmt --all -- --check
       - run: cargo test --locked --workspace --all-targets
+      - run: cargo test --locked -p blockzilla-get-block --features worker --lib
       - run: cargo run --locked -p blockzilla-sample-block-bench -- 1
   stream:
     runs-on: ubuntu-latest

@@ -10,6 +10,7 @@ import {
   createClient,
   loadDecoder,
   parseBlockBundle,
+  parseV3TxBundle,
 } from './index.mjs';
 
 function encodeLeb128U64(n) {
@@ -278,6 +279,88 @@ test('createClient fetches /block/:slot.bin, sends Bearer auth, and handles HTTP
     () => client.getBlock(999_999_999),
     (err) => err instanceof BlockzillaHttpError && err.status === 404,
   );
+});
+
+test('parseV3TxBundle and decodeV3Tx decode flat V3TxResolveInfo without IDs', async () => {
+  const payer = new Uint8Array(32).fill(1);
+  const program = new Uint8Array(32).fill(2);
+  const recentBh = new Uint8Array(32).fill(7);
+  const sig = new Uint8Array(64).fill(0x42);
+
+  // ArchiveV2HotMessagePayload::Legacy with dense tx-local IDs 1..=2 and recent_blockhash Id(1)
+  const msgBytes = concatBytes(
+    encodeLeb128U64(0), // Legacy
+    Uint8Array.of(1, 0, 1),
+    encodeLeb128U64(2),
+    encodeLeb128U64(1),
+    encodeLeb128U64(2),
+    encodeLeb128U64(0),
+    encodeLeb128I64(1),
+    encodeLeb128U64(1),
+    Uint8Array.of(1),
+    encodeVecBytes(Uint8Array.of(0)),
+    encodeLeb128U64(0),
+    encodeVecBytes(Uint8Array.of(0xde, 0xad, 0xbe, 0xef)),
+  );
+  const metaBytes = concatBytes(
+    Uint8Array.of(0),
+    encodeLeb128U64(5_000),
+    encodeLeb128U64(2), encodeLeb128U64(1_000_000), encodeLeb128U64(1),
+    encodeLeb128U64(2), encodeLeb128U64(995_000), encodeLeb128U64(1),
+    Uint8Array.of(1), encodeLeb128U64(0),
+    Uint8Array.of(0),
+    encodeLeb128U64(0),
+    encodeLeb128U64(0),
+    encodeLeb128U64(0),
+    encodeLeb128U64(0),
+    encodeLeb128U64(0),
+    Uint8Array.of(0),
+    Uint8Array.of(1), encodeLeb128U64(1_234),
+    Uint8Array.of(1), encodeLeb128U64(4_567),
+  );
+
+  const header = new Uint8Array(40);
+  header.set(new TextEncoder().encode('BZV3TX01'), 0);
+  const dv = new DataView(header.buffer);
+  // flags: HAS_METADATA(4) | HAS_RESOLVE_INFO(16) | HAS_BLOCK_TIME(32) | HAS_RECENT_BLOCKHASH(64)
+  header[8] = 4 | 16 | 32 | 64;
+  header[9] = 1; // signature_count
+  dv.setUint16(10, 2, true); // static_account_count
+  dv.setBigUint64(12, 475_000_000n, true); // slot
+  dv.setBigInt64(20, 1_760_000_000n, true); // block_time
+  dv.setUint32(28, 7, true); // tx_index
+  dv.setUint32(32, msgBytes.length, true);
+  dv.setUint32(36, metaBytes.length, true);
+
+  const resolveHdr = new Uint8Array(6);
+  const rdv = new DataView(resolveHdr.buffer);
+  rdv.setUint32(0, 2, true); // pubkey_count
+  rdv.setUint16(4, 0, true); // vote_hash_count
+
+  const txBundle = concatBytes(header, sig, msgBytes, metaBytes, resolveHdr, payer, program, recentBh);
+  const parsed = parseV3TxBundle(txBundle);
+  assert.equal(parsed.magic, 'BZV3TX01');
+  assert.equal(parsed.slot, 475_000_000);
+  assert.equal(parsed.txIndex, 7);
+  assert.equal(parsed.staticAccountCount, 2);
+  assert.equal(parsed.version, 'legacy');
+  assert.equal(parsed.resolveInfo.pubkeyCount, 2);
+  assert.equal(parsed.resolveInfo.staticAccounts.length, 2);
+  assert.deepEqual(parsed.resolveInfo.staticAccounts[0], payer);
+  assert.deepEqual(parsed.resolveInfo.staticAccounts[1], program);
+  assert.deepEqual(parsed.resolveInfo.recentBlockhash, recentBh);
+
+  const decoder = await loadDecoder();
+  const decodedJson = decoder.decodeV3Tx(txBundle, { encoding: 'json' });
+  assert.equal(decodedJson.slot, 475_000_000);
+  assert.equal(decodedJson.blockTime, 1_760_000_000);
+  assert.equal(decodedJson.version, 'legacy');
+  assert.equal(decodedJson.transaction.message.accountKeys.length, 2);
+  assert.equal(decodedJson.meta.fee, 5_000);
+
+  const decodedB64 = decoder.decodeV3Tx(txBundle, { encoding: 'base64' });
+  assert.equal(decodedB64.transaction[1], 'base64');
+  assert.equal(decodedB64.meta.computeUnitsConsumed, 1_234);
 });
 
 test(

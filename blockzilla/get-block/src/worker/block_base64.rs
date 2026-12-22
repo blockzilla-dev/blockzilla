@@ -238,20 +238,41 @@ async fn stream_full_v3_direct_into(
 
     let mut scratch_guard = ScratchGuard(Some(super::take_v3_scratch()));
     let v3_scratch = scratch_guard.0.as_mut().expect("checked");
-    let (mut cursor, block_rewards) = blockzilla_archive_v2::V3DirectCursor::open(
-        &v3.frame0,
-        &v3.frame1_raw,
-        v3.frame2_raw.as_deref(),
-        v3.frame3_raw.as_deref(),
-        v3_scratch,
-    )?;
+    let mut resolver = Resolver::new_v3_for_frame0(source, full_access, &v3.frame0);
+    let key_lookup = |pk: CompactPubkey| -> std::result::Result<[u8; 32], String> {
+        match pk {
+            CompactPubkey::Raw(k) => Ok(k),
+            CompactPubkey::Id(id) => {
+                super::full_access_lookup_pubkey_for_frame0(full_access, &v3.frame0, id)
+                    .ok_or_else(|| format!("missing V5 pubkey id {id}"))
+            }
+        }
+    };
+    let key_source = v3
+        .frame0
+        .is_v5()
+        .then_some(blockzilla_archive_v2::V3KeySource::Resolver(&key_lookup));
+    let (mut cursor, rewards_stream) =
+        blockzilla_archive_v2::V3DirectCursor::open_with_keys_streaming_rewards(
+            &v3.frame0,
+            &v3.frame1_raw,
+            v3.frame2_raw.as_deref(),
+            v3.frame3_raw.as_deref(),
+            key_source,
+            v3_scratch,
+        )?;
 
-    let mut resolver = Resolver::new_v3_local(source, full_access, &v3.frame0.block_pubkey_raws);
     write_block_header_fields(writer, fetched, access);
-    if config.rewards {
-        writer.raw(b",\"rewards\":");
-        stream_rewards_value(writer, &mut resolver, block_rewards.as_ref()).await?;
-        stream_reward_partitions(writer, block_rewards.as_ref());
+    if let Some(mut rstream) = rewards_stream {
+        if config.rewards {
+            writer.raw(b",\"rewards\":");
+            super::stream_v3_rewards_stream(writer, &mut resolver, &mut rstream).await?;
+            super::stream_v3_rewards_partitions(writer, &rstream);
+        }
+        let state_bytes = rstream.finish_into_state_bytes()?;
+        cursor.attach_frame2_state(state_bytes);
+    } else if config.rewards {
+        writer.raw(b",\"rewards\":[]");
     }
     writer.raw(b",\"transactions\":[");
 

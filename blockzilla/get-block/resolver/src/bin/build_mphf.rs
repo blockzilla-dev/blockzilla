@@ -4,23 +4,34 @@ use std::{path::PathBuf, time::Instant};
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let registry_path = PathBuf::from(
-        args.next()
-            .context("usage: build_mphf <registry.bin> <registry.mphf>")?,
-    );
-    let output_path = PathBuf::from(
-        args.next()
-            .context("usage: build_mphf <registry.bin> <registry.mphf>")?,
-    );
+    let mut use_v2 = false;
+    let mut positional = Vec::new();
+    for arg in &mut args {
+        if arg == "--v2" {
+            use_v2 = true;
+        } else {
+            positional.push(PathBuf::from(arg));
+        }
+    }
     ensure!(
-        args.next().is_none(),
-        "usage: build_mphf <registry.bin> <registry.mphf>"
+        positional.len() == 2,
+        "usage: build_mphf [--v2] <registry.bin> <registry.mphf>"
     );
+    let registry_path = &positional[0];
+    let output_path = &positional[1];
 
     let started = Instant::now();
-    let index = KeyIndex::build_from_registry_file_low_memory(&registry_path)?;
+    let index = if use_v2 {
+        KeyIndex::build_from_registry_file_low_memory(registry_path)?
+    } else {
+        KeyIndex::build_from_registry_file_low_memory_v3_with_threads(registry_path, None)?
+    };
     let tmp_path = output_path.with_extension("mphf.tmp");
-    index.write(&tmp_path)?;
+    if use_v2 {
+        index.write(&tmp_path)?;
+    } else {
+        index.write_v3(&tmp_path)?;
+    }
     std::fs::rename(&tmp_path, &output_path)
         .with_context(|| format!("rename {} -> {}", tmp_path.display(), output_path.display()))?;
     let bytes = std::fs::metadata(&output_path)?.len();

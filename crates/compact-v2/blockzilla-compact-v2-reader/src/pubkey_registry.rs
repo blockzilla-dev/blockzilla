@@ -74,7 +74,36 @@ pub struct MmapPubkeyRegistry {
 unsafe impl Send for MmapPubkeyRegistry {}
 unsafe impl Sync for MmapPubkeyRegistry {}
 
+impl std::fmt::Debug for MmapPubkeyRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MmapPubkeyRegistry")
+            .field("entries", &self.entries)
+            .field("byte_len", &self.byte_len)
+            .finish()
+    }
+}
+
 impl MmapPubkeyRegistry {
+    /// Zero-copy flat byte view (`entries * 32` bytes) of `registry.bin`.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        if self.byte_len == 0 {
+            return &[];
+        }
+        // SAFETY: `base_ptr` points to immutable read-only memory of `byte_len` bytes.
+        unsafe { std::slice::from_raw_parts(self.base_ptr, self.byte_len) }
+    }
+
+    /// Zero-copy slice view of all `entries` 32-byte pubkeys in `registry.bin` order.
+    #[inline]
+    pub fn as_keys_slice(&self) -> &[[u8; 32]] {
+        if self.entries == 0 {
+            return &[];
+        }
+        // SAFETY: `base_ptr` points to immutable read-only memory of `entries * 32` bytes
+        // (`byte_len == entries * 32`), and `[u8; 32]` has alignment 1.
+        unsafe { std::slice::from_raw_parts(self.base_ptr.cast::<[u8; 32]>(), self.entries as usize) }
+    }
     fn from_backing(backing: RegistryBacking, entries: u32) -> Self {
         let (base_ptr, byte_len): (*const u8, usize) = match &backing {
             RegistryBacking::Empty => (std::ptr::NonNull::<u8>::dangling().as_ptr() as *const u8, 0),

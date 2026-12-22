@@ -224,10 +224,29 @@ pub trait ArchiveV2WireRewriteVisitor {
         Ok(id)
     }
 
+    /// Called once with the static `account_keys` length before rewriting static keys in a message.
+    fn on_static_account_count(&mut self, _count: usize) {}
+
     /// Called for vote-state hashes and TowerSync block-id hashes. Switch-proof hashes are parsed
     /// and preserved but are intentionally not emitted.
     fn vote_hash_block_id(&mut self, _block_id: u32) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Rewrites an `ArchiveV2VoteHashRef::Block(block_id)` reference in place.
+    /// `is_block_id_hash` is true for TowerSync's `block_id_hash` field and false for
+    /// bank/switch-proof hashes; `collect` is true for bank/block-id hashes and false for
+    /// switch-proof hashes.
+    fn rewrite_vote_hash_block_id(
+        &mut self,
+        block_id: u32,
+        _is_block_id_hash: bool,
+        collect: bool,
+    ) -> anyhow::Result<u32> {
+        if collect {
+            self.vote_hash_block_id(block_id)?;
+        }
+        Ok(block_id)
     }
 
     fn rollback(&mut self, checkpoint: Self::Checkpoint);
@@ -1409,6 +1428,7 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
         )?;
 
         let account_count = self.sequence_len::<CompactPubkey>("message v1 account-key count")?;
+        self.visitor.on_static_account_count(account_count);
         for _ in 0..account_count {
             self.pubkey(ArchiveV2WireReferenceClass::Eligible)?;
         }
@@ -1431,6 +1451,7 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
         self.scalar::<u8>("message readonly unsigned account count")?;
 
         let account_count = self.sequence_len::<CompactPubkey>("message account-key count")?;
+        self.visitor.on_static_account_count(account_count);
         for _ in 0..account_count {
             self.pubkey(ArchiveV2WireReferenceClass::Eligible)?;
         }
@@ -1516,12 +1537,12 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
                 3 => self.vote_state_update(true),
                 4 => {
                     self.vote_state_update(true)?;
-                    self.vote_hash_ref(false)
+                    self.vote_hash_ref(false, false)
                 }
                 5 => self.vote_tower_sync(),
                 6 => {
                     self.vote_tower_sync()?;
-                    self.vote_hash_ref(false)
+                    self.vote_hash_ref(false, false)
                 }
                 tag => Err(ArchiveV2WireRewriteError::fallback(
                     ArchiveV2WireFallbackReason::UnsupportedInstructionVariant(tag),
@@ -1537,12 +1558,12 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
                 5 => self.vote_state_update(true),
                 6 => {
                     self.vote_state_update(true)?;
-                    self.vote_hash_ref(false)
+                    self.vote_hash_ref(false, false)
                 }
                 7 => self.vote_tower_sync(),
                 8 => {
                     self.vote_tower_sync()?;
-                    self.vote_hash_ref(false)
+                    self.vote_hash_ref(false, false)
                 }
                 tag => Err(ArchiveV2WireRewriteError::fallback(
                     ArchiveV2WireFallbackReason::UnsupportedInstructionVariant(tag),
@@ -1610,7 +1631,7 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
             self.scalar::<u64>("vote lockout offset")?;
             self.scalar::<u8>("vote lockout confirmation count")?;
         }
-        self.vote_hash_ref(collect_hash)?;
+        self.vote_hash_ref(collect_hash, false)?;
         if self.option_tag("vote timestamp")? {
             self.scalar::<i64>("vote timestamp value")?;
         }
@@ -1619,18 +1640,24 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
 
     fn vote_tower_sync(&mut self) -> ArchiveV2WireRewriteResult<()> {
         self.vote_state_update(true)?;
-        self.vote_hash_ref(true)
+        self.vote_hash_ref(true, true)
     }
 
-    fn vote_hash_ref(&mut self, collect: bool) -> ArchiveV2WireRewriteResult<()> {
+    fn vote_hash_ref(
+        &mut self,
+        collect: bool,
+        is_block_id_hash: bool,
+    ) -> ArchiveV2WireRewriteResult<()> {
         match self.enum_tag("vote hash reference variant")? {
             0 => Ok(()),
             1 => {
-                let block_id = self.scalar::<u32>("vote hash block id")?;
+                let block_id = self.get::<u32>("vote hash block id")?;
+                let rewritten = self
+                    .visitor
+                    .rewrite_vote_hash_block_id(block_id, is_block_id_hash, collect)
+                    .map_err(ArchiveV2WireRewriteError::visitor)?;
+                self.put_small(&rewritten, "vote hash block id")?;
                 if collect {
-                    self.visitor
-                        .vote_hash_block_id(block_id)
-                        .map_err(ArchiveV2WireRewriteError::visitor)?;
                     self.stats.vote_hash_block_ids += 1;
                 }
                 Ok(())
@@ -1888,8 +1915,24 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
             self.scalar::<i64>("metadata reward lamports")?;
             self.scalar::<u64>("metadata reward post balance")?;
             self.scalar::<i32>("metadata reward type")?;
-            if self.option_tag("metadata reward commission option")? {
-                self.scalar::<u8>("metadata reward commission")?;
+            let tag = self.scalar::<u8>("metadata reward commission tag")?;
+            match tag {
+                0 => {}
+                1 => {
+                    self.scalar::<u8>("metadata reward commission")?;
+                }
+                2 => {
+                    self.scalar::<u16>("metadata reward commission_bps")?;
+                }
+                3 => {
+                    self.scalar::<u8>("metadata reward commission")?;
+                    self.scalar::<u16>("metadata reward commission_bps")?;
+                }
+                other => {
+                    return Err(ArchiveV2WireRewriteError::invalid_value(format_args!(
+                        "metadata reward commission tag has invalid value {other}"
+                    )));
+                }
             }
         }
         Ok(())
@@ -3200,6 +3243,7 @@ mod tests {
                 post_balance: 44,
                 reward_type: -2,
                 commission: Some(5),
+                commission_bps: None,
             }],
             loaded_writable_addresses: vec![pk(207, offset)],
             loaded_readonly_addresses: vec![pk(208, offset)],

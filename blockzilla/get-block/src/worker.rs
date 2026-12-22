@@ -76,12 +76,13 @@ const SIGNATURE_BYTES: u64 = 64;
 const SLOTS_PER_EPOCH: u64 = 432_000;
 
 const BLOCK_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+const NULL_ROUTE_CACHE_CONTROL: &str = "public, max-age=60";
 const INFO_CACHE_CONTROL: &str = "public, max-age=30";
 const ERROR_CACHE_CONTROL: &str = "no-store";
 const RPC_API_KEYS_BINDING: &str = "BZ_RPC_API_KEYS";
 const RPC_METRICS_BINDING: &str = "BZ_RPC_METRICS";
-const MAX_ARCHIVE_RANGE_BYTES: usize = 48 * 1024 * 1024;
-const MAX_DECODED_BLOCK_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ARCHIVE_RANGE_BYTES: usize = 80 * 1024 * 1024;
+const MAX_DECODED_BLOCK_BYTES: usize = 96 * 1024 * 1024;
 const MAX_CACHED_RANGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Canonical zone hostname used for Cache API keys so `archive.blockzilla.dev`,
@@ -1189,10 +1190,11 @@ async fn handle_v3_fast_route(
     if allow_index_and_auth_cache(profile.as_ref()) {
         source.cache = Some(ArchiveCache::new(
             req.url()?.origin().ascii_serialization(),
-            archive_cache_generation(&env),
+            archive_cache_generation_for_epoch(&env, slot / SLOTS_PER_EPOCH),
             ctx,
         ));
     }
+    let mut is_null_result = false;
     let body_bytes: Vec<u8> = match kind {
         "frame0" => {
             let query_pubkey = req
@@ -1219,6 +1221,7 @@ async fn handle_v3_fast_route(
                 {
                     foundation_first::Frame0Lookup::Found(bytes) => bz2_bytes = Some(bytes),
                     foundation_first::Frame0Lookup::NotFound => {
+                        is_null_result = true;
                         bz2_bytes = Some(br#"{"jsonrpc":"2.0","result":null,"id":1}"#.to_vec());
                     }
                     foundation_first::Frame0Lookup::Unavailable => {}
@@ -1236,7 +1239,18 @@ async fn handle_v3_fast_route(
                 .await
                 {
                     Ok(Some(v)) => v,
-                    Ok(None) => json!({ "jsonrpc": "2.0", "result": null, "id": 1 }),
+                    Ok(None) => {
+                        is_null_result = true;
+                        json!({ "jsonrpc": "2.0", "result": null, "id": 1 })
+                    }
+                    Err(err) if is_epoch_unavailable_error(&err) => {
+                        return json_error_profiled(
+                            404,
+                            "epoch_not_found",
+                            clean_epoch_unavailable_message(&err),
+                            profile.as_ref(),
+                        );
+                    }
                     Err(err) => {
                         return json_error_profiled(500, "v3_frame0_error", &err, profile.as_ref());
                     }
@@ -1268,6 +1282,7 @@ async fn handle_v3_fast_route(
                         }
                     }
                     foundation_first::Frame0Lookup::NotFound => {
+                        is_null_result = true;
                         bz2_bytes = Some(br#"{"jsonrpc":"2.0","result":null,"id":1}"#.to_vec());
                     }
                     foundation_first::Frame0Lookup::Unavailable => {}
@@ -1298,7 +1313,18 @@ async fn handle_v3_fast_route(
                         w.raw(b"},\"id\":1}");
                         w.into_inner()
                     }
-                    Ok(None) => br#"{"jsonrpc":"2.0","result":null,"id":1}"#.to_vec(),
+                    Ok(None) => {
+                        is_null_result = true;
+                        br#"{"jsonrpc":"2.0","result":null,"id":1}"#.to_vec()
+                    }
+                    Err(err) if is_epoch_unavailable_error(&err) => {
+                        return json_error_profiled(
+                            404,
+                            "epoch_not_found",
+                            clean_epoch_unavailable_message(&err),
+                            profile.as_ref(),
+                        );
+                    }
                     Err(err) => {
                         return json_error_profiled(500, "v3_header_error", &err, profile.as_ref());
                     }
@@ -1410,6 +1436,7 @@ async fn handle_v3_fast_route(
                         }
                     }
                     foundation_first::Frame0Lookup::NotFound => {
+                        is_null_result = true;
                         bz2_bytes = Some(br#"{"jsonrpc":"2.0","result":null,"id":1}"#.to_vec());
                     }
                     foundation_first::Frame0Lookup::Unavailable => {}
@@ -1454,7 +1481,18 @@ async fn handle_v3_fast_route(
                         w.raw(b"]},\"id\":1}");
                         w.into_inner()
                     }
-                    Ok(None) => br#"{"jsonrpc":"2.0","result":null,"id":1}"#.to_vec(),
+                    Ok(None) => {
+                        is_null_result = true;
+                        br#"{"jsonrpc":"2.0","result":null,"id":1}"#.to_vec()
+                    }
+                    Err(err) if is_epoch_unavailable_error(&err) => {
+                        return json_error_profiled(
+                            404,
+                            "epoch_not_found",
+                            clean_epoch_unavailable_message(&err),
+                            profile.as_ref(),
+                        );
+                    }
                     Err(err) => {
                         return json_error_profiled(
                             500,
@@ -1473,6 +1511,8 @@ async fn handle_v3_fast_route(
         body_bytes,
         if profile.is_some() {
             ERROR_CACHE_CONTROL
+        } else if is_null_result {
+            NULL_ROUTE_CACHE_CONTROL
         } else {
             BLOCK_CACHE_CONTROL
         },
@@ -1640,13 +1680,14 @@ async fn handle_authenticated_direct_block(
             profile.as_ref(),
         );
     }
+    let epoch_gen = archive_cache_generation_for_epoch(env, request.slot / SLOTS_PER_EPOCH);
     let cache_key = if profile.is_none() {
         let mut key = canonical_block_cache_key(
             &req,
             request,
             mode,
             access_mode,
-            &archive_cache_generation(env),
+            &epoch_gen,
         )?;
         if client_binary || json_hint {
             key.push_str("&client=");
@@ -1751,7 +1792,7 @@ async fn handle_authenticated_direct_block(
             if allow_index_and_auth_cache(profile.as_ref()) {
                 source.cache = Some(ArchiveCache::new(
                     CANONICAL_CACHE_ORIGIN.to_owned(),
-                    archive_cache_generation(env),
+                    epoch_gen.clone(),
                     ctx.clone(),
                 ));
             }
@@ -2137,6 +2178,18 @@ async fn handle_authenticated_direct_block(
                         "not_found",
                     )
                 }
+                Err(err) if is_epoch_unavailable_error(&err) => {
+                    source.record_elapsed("route_total", route_started, 0, "json_epoch_not_found", None);
+                    (
+                        json_error_profiled(
+                            404,
+                            "epoch_not_found",
+                            clean_epoch_unavailable_message(&err),
+                            profile.as_ref(),
+                        )?,
+                        "not_found",
+                    )
+                }
                 Err(err) => {
                     console_error!("block route failed for slot {}: {}", request.slot, err);
                     source.record_elapsed("route_total", route_started, 0, "json_error", None);
@@ -2267,6 +2320,24 @@ async fn handle_authenticated_direct_block(
                                 404,
                                 "block_unavailable",
                                 "This archive has no block for the requested slot",
+                                profile.as_ref(),
+                            )?,
+                            "not_found",
+                        )
+                    }
+                    Err(err) if is_epoch_unavailable_error(&err) => {
+                        source.record_elapsed(
+                            "route_total",
+                            route_started,
+                            0,
+                            "wincode_epoch_not_found",
+                            None,
+                        );
+                        (
+                            json_error_profiled(
+                                404,
+                                "epoch_not_found",
+                                clean_epoch_unavailable_message(&err),
                                 profile.as_ref(),
                             )?,
                             "not_found",
@@ -2539,6 +2610,40 @@ fn archive_cache_generation(env: &worker::Env) -> String {
     api_key_digest(&format!("direct-render-v4-base64\0{identity}"))
 }
 
+/// Per-epoch cache generation (`I8`): mixes optional `BZ_EPOCH_GENERATIONS` overrides
+/// (comma-separated `epoch=tag`, e.g. `500=v2,800=v3`) so repairing a single epoch invalidates
+/// ONLY that epoch's edge cache keys without evicting all other epochs.
+pub(super) fn archive_cache_generation_for_epoch(env: &worker::Env, epoch: u64) -> String {
+    let base = archive_cache_generation(env);
+    let Some(overrides) = optional_var(env, "BZ_EPOCH_GENERATIONS") else {
+        return base;
+    };
+    let needle = epoch.to_string();
+    for entry in overrides.split(',') {
+        let trimmed = entry.trim();
+        if let Some((ep, tag)) = trimmed.split_once('=')
+            && ep.trim() == needle
+            && !tag.trim().is_empty()
+        {
+            return api_key_digest(&format!("{base}\0epoch={needle}\0ver={}", tag.trim()));
+        }
+    }
+    base
+}
+
+#[inline]
+fn is_epoch_unavailable_error(err: &str) -> bool {
+    err.starts_with("epoch_not_available:")
+}
+
+#[inline]
+fn clean_epoch_unavailable_message(err: &str) -> &str {
+    err.strip_prefix("epoch_not_available:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Requested epoch is not available in this archive")
+}
+
 pub(super) fn canonical_block_bin_cache_key(generation: &str, slot: u64) -> String {
     let identity = direct_cache_identity(
         generation,
@@ -2746,10 +2851,14 @@ fn block_bin_access_mode(req: &Request) -> BlockBinAccessMode {
         url.query_pairs().any(|(key, value)| {
             let key = key.as_ref();
             let value = value.as_ref();
-            (matches!(key, "access" | "includeAccess")
-                && matches!(value, "0" | "false" | "no" | "none" | "skip"))
-                || (matches!(key, "noAccess" | "skipAccess")
-                    && matches!(value, "" | "1" | "true" | "yes"))
+            (matches!(
+                key,
+                "access" | "includeAccess" | "resolve" | "resolveInfo" | "includeResolve"
+            ) && matches!(value, "0" | "false" | "no" | "none" | "skip"))
+                || (matches!(
+                    key,
+                    "noAccess" | "skipAccess" | "noResolve" | "skipResolve"
+                ) && matches!(value, "" | "1" | "true" | "yes"))
         })
     });
     if skip_access {
@@ -3879,15 +3988,31 @@ fn materialize_v3_frames_for_tx(fetched: &mut FetchedHotBlock) -> std::result::R
     let Some(v3) = fetched.v3_frames.take() else {
         return Ok(());
     };
-    let blob = with_v3_scratch(|scratch| {
-        decode_v3_frames_to_hot_block_with_scratch(
-            &v3.frame0,
-            &v3.frame1_raw,
-            v3.frame2_raw.as_deref(),
-            v3.frame3_raw.as_deref(),
-            scratch,
-        )
-    })?;
+    let blob = {
+        let full_opt = fetched.access.as_ref().and_then(FetchedAccess::full);
+        let lookup = |pk: CompactPubkey| -> std::result::Result<[u8; 32], String> {
+            match pk {
+                CompactPubkey::Raw(k) => Ok(k),
+                CompactPubkey::Id(id) => full_opt
+                    .and_then(|fa| full_access_lookup_pubkey_for_frame0(fa, &v3.frame0, id))
+                    .ok_or_else(|| format!("missing V5 pubkey id {id}")),
+            }
+        };
+        let key_source = v3
+            .frame0
+            .is_v5()
+            .then_some(blockzilla_archive_v2::V3KeySource::Resolver(&lookup));
+        with_v3_scratch(|scratch| {
+            blockzilla_archive_v2::decode_v3_frames_to_hot_block_with_keys_and_scratch(
+                &v3.frame0,
+                &v3.frame1_raw,
+                v3.frame2_raw.as_deref(),
+                v3.frame3_raw.as_deref(),
+                key_source,
+                scratch,
+            )
+        })?
+    };
     fetched.block = HotBlockData::from(blob);
     if let Some(FetchedAccess::Full(full)) = fetched.access.as_mut() {
         if full.signature_counts.is_empty() {
@@ -3899,16 +4024,15 @@ fn materialize_v3_frames_for_tx(fetched: &mut FetchedHotBlock) -> std::result::R
                 .collect();
         }
         if full.pubkeys.is_empty() && !full.v3_packed_pubkeys.is_empty() {
-            if full.v3_packed_pubkeys.len() != v3.frame0.block_pubkey_ids.len() {
+            let all_ids = v3.frame0.all_pubkey_ids_sorted();
+            if full.v3_packed_pubkeys.len() != all_ids.len() {
                 return Err(format!(
                     "V3 packed pubkey count {} differs from Frame 0 ID count {}",
                     full.v3_packed_pubkeys.len(),
-                    v3.frame0.block_pubkey_ids.len()
+                    all_ids.len()
                 ));
             }
-            full.pubkeys = v3
-                .frame0
-                .block_pubkey_ids
+            full.pubkeys = all_ids
                 .iter()
                 .zip(full.v3_packed_pubkeys.iter())
                 .map(|(&id, &pubkey)| ArchiveV2BlockAccessPubkey { id, pubkey })
@@ -5282,6 +5406,12 @@ pub(super) fn decode_one_zstd_frame_with_consumed(
         if out.len() > max_decoded_bytes {
             return Err(format!("decoded block exceeds {max_decoded_bytes} bytes"));
         }
+        // `I1`: `ruzstd` parses frame checksums without verifying them automatically; enforce equality!
+        if let Some(expected) = decoder.decoder.get_checksum_from_data()
+            && decoder.decoder.get_calculated_checksum() != Some(expected)
+        {
+            return Err("zstd-decode frame checksum mismatch".into());
+        }
         let rem_len = decoder.into_inner().len();
         (out, compressed.len() - rem_len)
     };
@@ -5608,6 +5738,12 @@ pub(super) fn decode_zstd_frame_reusable(
             }
         } else if out.len() > max_decoded_bytes {
             return Err(format!("decoded block exceeds {max_decoded_bytes} bytes"));
+        }
+        // `I1`: Enforce zstd frame content checksum verification whenever the frame carries one.
+        if let Some(expected) = decoder.decoder.get_checksum_from_data()
+            && decoder.decoder.get_calculated_checksum() != Some(expected)
+        {
+            return Err("zstd-decode frame checksum mismatch".into());
         }
         if reject_trailing && !decoder.into_inner().is_empty() {
             return Err("compressed range contains bytes after its zstd frame".into());
@@ -6093,37 +6229,26 @@ async fn stream_get_block_lite_v3_direct_into(
     } else {
         None
     };
-    let (mut cursor, block_rewards) = blockzilla_archive_v2::V3DirectCursor::open_lite(
-        &v3.frame0,
-        &v3.frame1_raw,
-        rewards_frame2,
-        v3_scratch,
-    )?;
+    let (mut cursor, rewards_stream) =
+        blockzilla_archive_v2::V3DirectCursor::open_lite_streaming_rewards(
+            &v3.frame0,
+            &v3.frame1_raw,
+            rewards_frame2,
+            v3_scratch,
+        )?;
 
-    let mut resolver = if full_access.pubkey_count() == v3.frame0.block_pubkey_ids.len() {
-        Resolver::new_v3_local(source, full_access, &v3.frame0.block_pubkey_raws)
-    } else {
-        let mut local_to_access = vec![u32::MAX; v3.frame0.block_pubkey_ids.len()];
-        let mut j = 0usize;
-        for (i, &gid) in v3.frame0.block_pubkey_ids.iter().enumerate() {
-            if j < full_access.pubkeys.len() && full_access.pubkeys[j].id == gid {
-                local_to_access[i] = j as u32;
-                j += 1;
-            }
-        }
-        Resolver::new_v3_local_sparse(
-            source,
-            full_access,
-            &v3.frame0.block_pubkey_raws,
-            local_to_access,
-        )
-    };
+    let mut resolver = Resolver::new_v3_for_frame0(source, full_access, &v3.frame0);
 
     write_block_header_fields(w, fetched, access);
     if config.rewards {
         w.raw(b",\"rewards\":");
-        stream_rewards_value(w, &mut resolver, block_rewards.as_ref()).await?;
-        stream_reward_partitions(w, block_rewards.as_ref());
+        if let Some(mut rstream) = rewards_stream {
+            stream_v3_rewards_stream(w, &mut resolver, &mut rstream).await?;
+            stream_v3_rewards_partitions(w, &rstream);
+        } else {
+            w.raw(b"[]");
+            w.raw(b",\"numRewardPartitions\":null");
+        }
     }
     w.raw(b",\"transactions\":[");
 
@@ -6723,7 +6848,7 @@ fn stream_metadata_scratch_value(
                 w.raw(b",\"accounts\":");
                 w.u8_array(ix.accounts);
                 w.raw(b",\"data\":");
-                w.quoted_base58_bytes(ix.data);
+                w.quoted_base58_bytes(meta.inner_ix_data(ix));
                 w.raw(b",\"stackHeight\":");
                 w.option_u64(ix.stack_height.map(u64::from));
                 w.raw(b"}");
@@ -6867,8 +6992,7 @@ fn stream_log_messages_value(
                 Ok(pk) => pk,
                 Err(()) => {
                     w.rollback(mark);
-                    w.raw(b"[]");
-                    return Ok(());
+                    return Err("unresolved log pubkey reference".to_string());
                 }
             }
         };
@@ -6882,8 +7006,7 @@ fn stream_log_messages_value(
                     .is_err()
                 {
                     w.rollback(mark);
-                    w.raw(b"[]");
-                    return Ok(());
+                    return Err("unresolved nested log pubkey reference".to_string());
                 }
                 checked_nested_pubkeys = true;
             }
@@ -7710,8 +7833,52 @@ fn stream_compact_reward_value(
     }
     w.raw(b",\"commission\":");
     w.option_u8(reward.commission);
+    if let Some(bps) = reward.commission_bps {
+        w.raw(b",\"commissionBps\":");
+        w.u64(u64::from(bps));
+    }
     w.raw(b"}");
     Ok(())
+}
+
+/// Zero-`Vec` streaming Frame 2 rewards renderer (`I8`): decodes one `CompactReward` at a time
+/// directly from Frame 2 bytes and flushes JSON chunks every 1,024 rows (~84 MB RAM saved on
+/// 1.3M-reward epoch-boundary blocks).
+async fn stream_v3_rewards_stream(
+    w: &mut JsonByteWriter,
+    resolver: &mut Resolver<'_>,
+    stream: &mut blockzilla_archive_v2::V3RewardsStream<'_>,
+) -> std::result::Result<(), String> {
+    if !stream.has_envelope() {
+        w.raw(b"[]");
+        return Ok(());
+    }
+    w.raw(b"[");
+    let mut index = 0usize;
+    while let Some(reward) = stream.next_reward()? {
+        if index > 0 {
+            w.raw(b",");
+        }
+        stream_compact_reward_value(w, resolver, &reward)?;
+        if index & 0x3ff == 0x3ff {
+            w.flush_chunk_async().await?;
+        }
+        index += 1;
+    }
+    w.raw(b"]");
+    Ok(())
+}
+
+fn stream_v3_rewards_partitions(
+    w: &mut JsonByteWriter,
+    stream: &blockzilla_archive_v2::V3RewardsStream<'_>,
+) {
+    w.raw(b",\"numRewardPartitions\":");
+    w.option_u64(if stream.has_envelope() {
+        stream.num_partitions
+    } else {
+        None
+    });
 }
 
 async fn stream_rewards_value(
@@ -7750,6 +7917,10 @@ async fn stream_rewards_value(
         }
         w.raw(b",\"commission\":");
         w.option_u8(reward.commission);
+        if let Some(bps) = reward.commission_bps {
+            w.raw(b",\"commissionBps\":");
+            w.u64(u64::from(bps));
+        }
         w.raw(b"}");
         if index & 0x3ff == 0x3ff {
             w.flush_chunk_async().await?;
@@ -8491,11 +8662,41 @@ const PUBKEY_QUOTED_STRIDE: usize = five8::BASE58_ENCODED_32_MAX_LEN + 3;
 // bounded to normal blocks so huge reward blocks stay well inside Worker RAM.
 const MAX_CACHED_RESOLVER_PUBKEYS: usize = 16_384;
 
+/// Look up an epoch pubkey ID in `FullAccessData` for `BZV3 v5` Frame 3 key expansion.
+pub(super) fn full_access_lookup_pubkey_for_frame0(
+    access: &FullAccessData,
+    f0: &ArchiveV3Frame0Header,
+    id: u32,
+) -> Option<[u8; 32]> {
+    if !access.v3_packed_pubkeys.is_empty() {
+        if f0.reward_only_pubkey_ids.is_empty() {
+            return f0
+                .block_pubkey_ids
+                .binary_search(&id)
+                .ok()
+                .and_then(|idx| access.v3_packed_pubkeys.get(idx).copied());
+        }
+        let all = f0.all_pubkey_ids_sorted();
+        return all
+            .binary_search(&id)
+            .ok()
+            .and_then(|idx| access.v3_packed_pubkeys.get(idx).copied());
+    }
+    access
+        .pubkeys
+        .binary_search_by_key(&id, |entry| entry.id)
+        .ok()
+        .map(|idx| access.pubkeys[idx].pubkey)
+}
+
 struct Resolver<'a> {
     access: Option<&'a FullAccessData>,
     v3_local_direct: bool,
+    v3_tx_id_len: usize,
     v3_local_raws: &'a [[u8; 32]],
+    v3_reward_raws: &'a [[u8; 32]],
     v3_local_to_access: Vec<u32>,
+    v3_rew_id_to_access: Vec<u32>,
     pubkey_hash: Vec<(u32, u32)>,
     pubkey_hash_mask: usize,
     pubkey_quoted_b58: Vec<u8>,
@@ -8520,8 +8721,11 @@ impl<'a> Resolver<'a> {
         Self {
             access,
             v3_local_direct: false,
+            v3_tx_id_len: 0,
             v3_local_raws: &[],
+            v3_reward_raws: &[],
             v3_local_to_access: Vec::new(),
+            v3_rew_id_to_access: Vec::new(),
             pubkey_hash: Vec::new(),
             pubkey_hash_mask: 0,
             pubkey_quoted_b58: Vec::new(),
@@ -8556,10 +8760,99 @@ impl<'a> Resolver<'a> {
         Self {
             access,
             v3_local_direct: false,
+            v3_tx_id_len: 0,
             v3_local_raws: &[],
+            v3_reward_raws: &[],
             v3_local_to_access: Vec::new(),
+            v3_rew_id_to_access: Vec::new(),
             pubkey_hash,
             pubkey_hash_mask,
+            pubkey_quoted_b58: Vec::new(),
+            allow_quoted_cache: true,
+            log_buf: String::new(),
+            #[cfg(test)]
+            log_spans: Vec::new(),
+        }
+    }
+
+    /// Unified O(1) V3 local pubkey resolver supporting `BZV3 v2..v4` (zero-alloc direct indexing),
+    /// `BZV3 v5` disjoint `reward_only_pubkey_ids` / `reward_only_pubkey_raws`, AND Lite sparse subsets.
+    pub(super) fn new_v3_for_frame0(
+        source: &'a WorkerSource,
+        access: &'a FullAccessData,
+        f0: &'a ArchiveV3Frame0Header,
+    ) -> Self {
+        let tx_ids = &f0.block_pubkey_ids;
+        let rew_ids = &f0.reward_only_pubkey_ids;
+        // Fast zero-alloc path: no reward-only keys and exact 1:1 dense access table!
+        if rew_ids.is_empty()
+            && f0.reward_only_pubkey_raws.is_empty()
+            && access.pubkey_count() == tx_ids.len()
+        {
+            return Self::new_v3_local(source, access, &f0.block_pubkey_raws);
+        }
+        // Build O(1) index maps for tx IDs and (when present in `access`) reward-only IDs.
+        let mut tx_to_access = vec![u32::MAX; tx_ids.len()];
+        let mut rew_to_access = vec![u32::MAX; rew_ids.len()];
+        if !access.v3_packed_pubkeys.is_empty() {
+            // `v3_packed_pubkeys` is in exact `f0.all_pubkey_ids_sorted()` order: single O(N) merge!
+            let (mut i, mut j, mut out_idx) = (0usize, 0usize, 0usize);
+            while i < tx_ids.len() && j < rew_ids.len() {
+                if tx_ids[i] < rew_ids[j] {
+                    tx_to_access[i] = out_idx as u32;
+                    i += 1;
+                } else {
+                    rew_to_access[j] = out_idx as u32;
+                    j += 1;
+                }
+                out_idx += 1;
+            }
+            while i < tx_ids.len() {
+                tx_to_access[i] = out_idx as u32;
+                i += 1;
+                out_idx += 1;
+            }
+            while j < rew_ids.len() {
+                rew_to_access[j] = out_idx as u32;
+                j += 1;
+                out_idx += 1;
+            }
+        } else {
+            // `access.pubkeys` is sorted ascending by global epoch ID (full or Lite sparse subset).
+            let pks = &access.pubkeys;
+            let mut j = 0usize;
+            for (i, &gid) in tx_ids.iter().enumerate() {
+                while j < pks.len() && pks[j].id < gid {
+                    j += 1;
+                }
+                if j < pks.len() && pks[j].id == gid {
+                    tx_to_access[i] = j as u32;
+                    j += 1;
+                }
+            }
+            if !rew_ids.is_empty() {
+                let mut rj = 0usize;
+                for (i, &gid) in rew_ids.iter().enumerate() {
+                    while rj < pks.len() && pks[rj].id < gid {
+                        rj += 1;
+                    }
+                    if rj < pks.len() && pks[rj].id == gid {
+                        rew_to_access[i] = rj as u32;
+                        rj += 1;
+                    }
+                }
+            }
+        }
+        Self {
+            access: Some(access),
+            v3_local_direct: true,
+            v3_tx_id_len: tx_ids.len(),
+            v3_local_raws: &f0.block_pubkey_raws,
+            v3_reward_raws: &f0.reward_only_pubkey_raws,
+            v3_local_to_access: tx_to_access,
+            v3_rew_id_to_access: rew_to_access,
+            pubkey_hash: Vec::new(),
+            pubkey_hash_mask: 0,
             pubkey_quoted_b58: Vec::new(),
             allow_quoted_cache: true,
             log_buf: String::new(),
@@ -8579,31 +8872,11 @@ impl<'a> Resolver<'a> {
         Self {
             access: Some(access),
             v3_local_direct: true,
+            v3_tx_id_len: access.pubkey_count(),
             v3_local_raws,
+            v3_reward_raws: &[],
             v3_local_to_access: Vec::new(),
-            pubkey_hash: Vec::new(),
-            pubkey_hash_mask: 0,
-            pubkey_quoted_b58: Vec::new(),
-            allow_quoted_cache: true,
-            log_buf: String::new(),
-            #[cfg(test)]
-            log_spans: Vec::new(),
-        }
-    }
-
-    /// Sparse O(1) resolver for V3 Lite direct streaming where only a Frame-1 subset of
-    /// `f0.block_pubkey_ids` was fetched into `access.pubkeys`.
-    fn new_v3_local_sparse(
-        _source: &'a WorkerSource,
-        access: &'a FullAccessData,
-        v3_local_raws: &'a [[u8; 32]],
-        v3_local_to_access: Vec<u32>,
-    ) -> Self {
-        Self {
-            access: Some(access),
-            v3_local_direct: true,
-            v3_local_raws,
-            v3_local_to_access,
+            v3_rew_id_to_access: Vec::new(),
             pubkey_hash: Vec::new(),
             pubkey_hash_mask: 0,
             pubkey_quoted_b58: Vec::new(),
@@ -8616,7 +8889,9 @@ impl<'a> Resolver<'a> {
 
     #[inline(always)]
     fn total_pubkey_slots(&self) -> usize {
-        self.access.map_or(0, FullAccessData::pubkey_count) + self.v3_local_raws.len()
+        self.access.map_or(0, FullAccessData::pubkey_count)
+            + self.v3_local_raws.len()
+            + self.v3_reward_raws.len()
     }
 
     #[inline(always)]
@@ -8631,17 +8906,29 @@ impl<'a> Resolver<'a> {
     fn find_pubkey_slot(&self, id: u32) -> Option<usize> {
         if self.v3_local_direct {
             let local_idx = id.checked_sub(1)? as usize;
-            if self.v3_local_to_access.is_empty() {
+            if self.v3_local_to_access.is_empty() && self.v3_rew_id_to_access.is_empty() {
                 return (local_idx < self.total_pubkey_slots()).then_some(local_idx);
             }
-            let k_id = self.v3_local_to_access.len();
+            let k_id = self.v3_tx_id_len;
             if local_idx < k_id {
                 let mapped = self.v3_local_to_access[local_idx];
                 return (mapped != u32::MAX).then_some(mapped as usize);
             }
-            let raw_idx = local_idx - k_id;
-            return (raw_idx < self.v3_local_raws.len())
-                .then_some(self.access?.pubkeys.len() + raw_idx);
+            let after_tx_id = local_idx - k_id;
+            let k_raw = self.v3_local_raws.len();
+            let access_n = self.access?.pubkey_count();
+            if after_tx_id < k_raw {
+                return Some(access_n + after_tx_id);
+            }
+            let after_tx_raw = after_tx_id - k_raw;
+            let r_id = self.v3_rew_id_to_access.len();
+            if after_tx_raw < r_id {
+                let mapped = self.v3_rew_id_to_access[after_tx_raw];
+                return (mapped != u32::MAX).then_some(mapped as usize);
+            }
+            let rew_raw_idx = after_tx_raw - r_id;
+            return (rew_raw_idx < self.v3_reward_raws.len())
+                .then_some(access_n + k_raw + rew_raw_idx);
         }
         if !self.pubkey_hash.is_empty() && id != u32::MAX {
             let mut pos = mix_pubkey_id(id) & self.pubkey_hash_mask;
@@ -8672,18 +8959,19 @@ impl<'a> Resolver<'a> {
     #[inline(always)]
     fn slot_pubkey_bytes(&self, slot: usize) -> Option<&[u8; 32]> {
         let access = self.access?;
-        if !access.v3_packed_pubkeys.is_empty() {
-            let n = access.v3_packed_pubkeys.len();
-            if slot < n {
-                return Some(&access.v3_packed_pubkeys[slot]);
-            }
-            return self.v3_local_raws.get(slot - n);
+        let access_n = access.pubkey_count();
+        if slot < access_n {
+            return if !access.v3_packed_pubkeys.is_empty() {
+                Some(&access.v3_packed_pubkeys[slot])
+            } else {
+                Some(&access.pubkeys[slot].pubkey)
+            };
         }
-        let pubkeys = &access.pubkeys;
-        if slot < pubkeys.len() {
-            Some(&pubkeys[slot].pubkey)
+        let raw_idx = slot - access_n;
+        if raw_idx < self.v3_local_raws.len() {
+            Some(&self.v3_local_raws[raw_idx])
         } else {
-            self.v3_local_raws.get(slot - pubkeys.len())
+            self.v3_reward_raws.get(raw_idx - self.v3_local_raws.len())
         }
     }
 
@@ -11608,8 +11896,11 @@ mod tests {
             pubkey_hash: Vec::new(),
             pubkey_hash_mask: 0,
             v3_local_direct: false,
+            v3_tx_id_len: 0,
             v3_local_raws: &[],
+            v3_reward_raws: &[],
             v3_local_to_access: Vec::new(),
+            v3_rew_id_to_access: Vec::new(),
             pubkey_quoted_b58: Vec::new(),
             allow_quoted_cache: true,
             log_buf: String::new(),
@@ -11730,9 +12021,11 @@ mod tests {
         };
         let mut w3 = JsonByteWriter::with_capacity(64);
         w3.raw(b"{\"logs\":");
-        stream_log_messages_value(&mut w3, &mut resolver, Some(&missing_stream)).unwrap();
-        w3.raw(b"}");
-        assert_eq!(w3.into_inner(), br#"{"logs":[]}"#);
+        // `I8`: An unresolved log pubkey must fail closed instead of silently returning `logMessages: []`.
+        let err = stream_log_messages_value(&mut w3, &mut resolver, Some(&missing_stream))
+            .expect_err("unresolved log pubkey must return Err");
+        assert!(err.contains("unresolved log pubkey"), "unexpected err: {err}");
+        assert_eq!(w3.into_inner(), br#"{"logs":"#);
     }
 
     #[test]
@@ -11915,6 +12208,27 @@ mod tests {
                 off += len;
             }
             assert_eq!(off, all.len());
+
+            // `I1`: Verify `ruzstd` rejects a corrupted checksum on frames that carry one.
+            let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+            enc.set_pledged_src_size(Some(p1.len() as u64)).unwrap();
+            enc.include_checksum(true).unwrap();
+            std::io::Write::write_all(&mut enc, p1).unwrap();
+            let valid_csum = enc.finish().unwrap();
+            assert_eq!(
+                decode_one_zstd_frame_with_consumed(&valid_csum, 4 * 1024 * 1024, 1024 * 1024)
+                    .unwrap()
+                    .0,
+                p1
+            );
+            let mut bad_csum = valid_csum.clone();
+            *bad_csum.last_mut().unwrap() ^= 0x01;
+            let err1 = decode_one_zstd_frame_with_consumed(&bad_csum, 4 * 1024 * 1024, 1024 * 1024)
+                .expect_err("corrupted zstd checksum must be rejected by ruzstd");
+            assert!(err1.contains("checksum"), "unexpected err: {err1}");
+            let err2 = decode_zstd_frame_reusable(&bad_csum, 4 * 1024 * 1024, 1024 * 1024, None, true)
+                .expect_err("corrupted zstd checksum must be rejected by ruzstd reusable");
+            assert!(err2.contains("checksum"), "unexpected err: {err2}");
         }
     }
 }

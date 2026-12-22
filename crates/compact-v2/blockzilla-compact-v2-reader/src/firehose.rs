@@ -14,7 +14,7 @@ use std::{
     collections::BinaryHeap,
     fmt,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::sync_channel,
     },
@@ -26,14 +26,17 @@ use crossbeam_queue::ArrayQueue;
 use crossbeam_utils::CachePadded;
 
 use blockzilla_archive_v2::{
-    ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD, ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS,
-    ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader, ArchiveV2HotBlockIndex,
-    ArchiveV2HotBlockIndexRow, ArchiveV3Frame0Header, BorrowedArchiveV2HotBlockBlobWithoutRewards,
-    V3BlockSummaryCounts, V3DecodeScratch, V3Frame0BlockFilter, V3TxAccountScanScratch,
-    archive_v3_blocks_file_name, archive_v3_blocks_shard_file_name, count_v3_block_rows_only,
-    count_v3_block_with_scratch, decode_v3_concat_uncompressed_with_scratch, decode_v3_frame0_into,
-    decode_v3_frame0_into_with_context, decode_v3_frames_to_hot_block_with_scratch,
-    deserialize_archive_v2_hot_block_blob_borrowed_current_without_rewards,
+    ARCHIVE_V3_FRAME0_VERSION_V5, ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD,
+    ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS, ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader,
+    ArchiveV2HotBlockIndex, ArchiveV2HotBlockIndexRow, ArchiveV3Frame0Header,
+    BorrowedArchiveV2HotBlockBlobWithoutRewards, V3BlockSummaryCounts, V3DecodeScratch,
+    V3Frame0BlockFilter, V3KeySource, V3TxAccountScanScratch, archive_v3_blocks_file_name,
+    archive_v3_blocks_shard_file_name, count_v3_block_rows_only, count_v3_block_with_scratch,
+    decode_v3_concat_uncompressed_with_keys_and_scratch, decode_v3_concat_uncompressed_with_scratch,
+    decode_v3_frame0_into, decode_v3_frame0_into_with_context,
+    decode_v3_frame0_prefix_with_context, decode_v3_frames_to_hot_block_with_keys_and_scratch,
+    decode_v3_frames_to_hot_block_with_scratch,
+    deserialize_archive_v2_hot_block_blob_borrowed_current_without_rewards, is_v3_frame0_v5,
     parse_slot_offsets_v3_file, slot_offsets_v3_shard_lengths,
 };
 use blockzilla_model::BlockCounts;
@@ -46,6 +49,66 @@ use crate::{
     manifest::{BLOCK_INDEX_FILE, BLOCKS_FILE, REGISTRY_FILE, V3_BLOCKS_FILE, V3_SLOT_OFFSETS_FILE},
     reader::parse_and_validate_index,
 };
+
+/// Resolve Frame 0 transaction pubkeys for BZV3 v5 Frame 3 decoding over HTTP,
+/// caching the hot 2 MiB `registry.bin` prefix (`65,536` keys) across all workers
+/// and coalescing cold ID runs.
+fn resolve_firehose_v3_frame0_pubkeys(
+    http: &HttpRangeSource,
+    registry_entries: u32,
+    prefix_cache: &OnceLock<Vec<u8>>,
+    frame0: &ArchiveV3Frame0Header,
+) -> Result<Vec<[u8; 32]>, SourceError> {
+    const HOT_PREFIX_KEYS: usize = 65_536;
+    let prefix = prefix_cache.get_or_init(|| {
+        let entries = (registry_entries as usize).min(HOT_PREFIX_KEYS);
+        if entries == 0 {
+            return Vec::new();
+        }
+        http.read_range(REGISTRY_FILE, 0, entries * 32)
+            .unwrap_or_default()
+    });
+    let prefix_entries = prefix.len() / 32;
+    let ids = &frame0.block_pubkey_ids;
+    let mut out = Vec::with_capacity(ids.len() + frame0.block_pubkey_raws.len());
+    let mut i = 0usize;
+    while i < ids.len() {
+        let id = ids[i];
+        if id == 0 || id > registry_entries {
+            return Err(SourceError::Protocol(format!(
+                "slot {} V3 Frame 0 pubkey id {id} out of range 1..={registry_entries}",
+                frame0.slot
+            )));
+        }
+        let idx = (id - 1) as usize;
+        if idx < prefix_entries {
+            let mut pk = [0u8; 32];
+            pk.copy_from_slice(&prefix[idx * 32..(idx + 1) * 32]);
+            out.push(pk);
+            i += 1;
+        } else {
+            let run_start = i;
+            let mut run_end = i + 1;
+            while run_end < ids.len()
+                && ids[run_end] == ids[run_end - 1].saturating_add(1)
+                && (run_end - run_start) < 256
+            {
+                run_end += 1;
+            }
+            let run_len = run_end - run_start;
+            let off = u64::from(id - 1) * 32;
+            let bytes = http.read_range(REGISTRY_FILE, off, run_len * 32)?;
+            for chunk in bytes.chunks_exact(32) {
+                let mut pk = [0u8; 32];
+                pk.copy_from_slice(chunk);
+                out.push(pk);
+            }
+            i = run_end;
+        }
+    }
+    out.extend_from_slice(&frame0.block_pubkey_raws);
+    Ok(out)
+}
 
 /// Public Solana Foundation Compact V2 archive object base URL.
 ///
@@ -1447,7 +1510,7 @@ where
                 if !v3_header.canonical_v3()
                     || !v3_header.compact_hot_payload()
                     || !v3_header.inline_signatures()
-                    || !v3_header.frame0_v4()
+                    || !(v3_header.frame0_v4() || v3_header.frame0_v5())
                 {
                     return Err(SourceError::Protocol(format!(
                         "slot_offsets.bin missing required Definitive V3 flags: {:#x}",
@@ -1656,8 +1719,15 @@ where
 
     // Fast short-circuit when a Definitive/Canonical V3 Frame 0 filter proves
     // 0 blocks can ever match (e.g. a target mint absent from registry.bin):
-    // download 0 bytes from `blocks*.zstd` and deliver empty V3Skipped blocks in order.
+    // download 0 bytes from `blocks*.zstd` and deliver empty V3Skipped blocks in order,
+    // UNLESS any selected block carries `INCOMPLETE_METADATA` (in which case readers must decode it).
+    let any_selected_incomplete_metadata = slot_offsets_v3.as_ref().is_some_and(|so| {
+        so.entries
+            .get(start_row..start_row + selected_rows.len())
+            .is_some_and(|slice| slice.iter().any(|e| e.row.has_incomplete_metadata()))
+    });
     if compact_hot_payload
+        && !any_selected_incomplete_metadata
         && frame0_filter.as_ref().is_some_and(|f| f.impossible)
     {
         let stream_start = Instant::now();
@@ -1672,6 +1742,7 @@ where
                 .and_then(|so| so.entries.get(start_row + idx).map(|e| e.parent_slot))
                 .unwrap_or(row.slot.saturating_sub(1));
             let f0 = ArchiveV3Frame0Header {
+                format_version: 0,
                 slot: row.slot,
                 parent_slot,
                 blockhash_id: 0,
@@ -1684,6 +1755,8 @@ where
                 slot_stored_lens: [0; 3],
                 block_pubkey_ids: Vec::new(),
                 block_pubkey_raws: Vec::new(),
+                reward_only_pubkey_ids: Vec::new(),
+                reward_only_pubkey_raws: Vec::new(),
                 block_program_ids: Vec::new(),
                 block_program_raws: Vec::new(),
                 block_blockhash_ids: Vec::new(),
@@ -1825,6 +1898,8 @@ where
     let decode_queue_ref = &decode_queue;
     let ordered_ref = &ordered_slots;
     let http_ref = &http;
+    let reg_prefix_cache: OnceLock<Vec<u8>> = OnceLock::new();
+    let reg_prefix_ref = &reg_prefix_cache;
     let setup_ref = &setup;
     let slot_offsets_v3_ref = slot_offsets_v3.as_ref();
     let frame0_filter_ref = frame0_filter.as_ref();
@@ -1988,6 +2063,7 @@ where
                                         ))
                                     })?;
                                     if let Some(filter) = frame0_filter_ref
+                                        && !entry.row.has_incomplete_metadata()
                                         && !filter.matches(&v3_f0)
                                     {
                                         skipped_blocks_by_frame0.fetch_add(1, Ordering::Relaxed);
@@ -2079,7 +2155,25 @@ where
                                                 dec_bytes,
                                             )
                                         } else {
-                                            let mut block =
+                                            let mut block = if v3_f0.format_version
+                                                == ARCHIVE_V3_FRAME0_VERSION_V5
+                                                && f3_slice.is_some()
+                                            {
+                                                let resolved = resolve_firehose_v3_frame0_pubkeys(
+                                                    http_ref,
+                                                    registry_entries,
+                                                    reg_prefix_ref,
+                                                    &v3_f0,
+                                                )?;
+                                                decode_v3_frames_to_hot_block_with_keys_and_scratch(
+                                                    &v3_f0,
+                                                    &v3_f1_buf[..f1_raw_len],
+                                                    f2_slice,
+                                                    f3_slice,
+                                                    Some(V3KeySource::Frame0Resolved(&resolved)),
+                                                    &mut v3_scratch,
+                                                )
+                                            } else {
                                                 decode_v3_frames_to_hot_block_with_scratch(
                                                     &v3_f0,
                                                     &v3_f1_buf[..f1_raw_len],
@@ -2087,12 +2181,13 @@ where
                                                     f3_slice,
                                                     &mut v3_scratch,
                                                 )
-                                                .map_err(|e| {
-                                                    SourceError::Protocol(format!(
-                                                        "slot {} Definitive V3 decode: {e}",
-                                                        row.slot
-                                                    ))
-                                                })?;
+                                            }
+                                            .map_err(|e| {
+                                                SourceError::Protocol(format!(
+                                                    "slot {} Definitive V3 decode: {e}",
+                                                    row.slot
+                                                ))
+                                            })?;
                                             block.header.rewards = None;
                                             (
                                                 FirehoseBlockPayload::V3Compact {
@@ -2135,12 +2230,39 @@ where
                                             )));
                                         }
                                         let (f0_dec, mut block) =
-                                            decode_v3_concat_uncompressed_with_scratch(
-                                                &decompressed[..unc_len],
-                                                true,
-                                                true,
-                                                &mut v3_scratch,
-                                            )
+                                            if is_v3_frame0_v5(&decompressed[..unc_len]) {
+                                                let mut peek = &decompressed[..unc_len];
+                                                let f0_peek = decode_v3_frame0_prefix_with_context(
+                                                    &mut peek, None,
+                                                )
+                                                .map_err(|e| {
+                                                    SourceError::Protocol(format!(
+                                                        "slot {} V3 frame0 peek: {e}",
+                                                        row.slot
+                                                    ))
+                                                })?;
+                                                let resolved = resolve_firehose_v3_frame0_pubkeys(
+                                                    http_ref,
+                                                    registry_entries,
+                                                    reg_prefix_ref,
+                                                    &f0_peek,
+                                                )?;
+                                                decode_v3_concat_uncompressed_with_keys_and_scratch(
+                                                    &decompressed[..unc_len],
+                                                    None,
+                                                    true,
+                                                    true,
+                                                    Some(V3KeySource::Frame0Resolved(&resolved)),
+                                                    &mut v3_scratch,
+                                                )
+                                            } else {
+                                                decode_v3_concat_uncompressed_with_scratch(
+                                                    &decompressed[..unc_len],
+                                                    true,
+                                                    true,
+                                                    &mut v3_scratch,
+                                                )
+                                            }
                                             .map_err(|e| {
                                                 SourceError::Protocol(format!(
                                                     "slot {} V3 decode: {e}",
@@ -2288,7 +2410,26 @@ where
                                                     unc_len as u64,
                                                 )
                                             } else {
-                                                let mut block =
+                                                let mut block = if v3_f0.format_version
+                                                    == ARCHIVE_V3_FRAME0_VERSION_V5
+                                                    && f3_slice.is_some()
+                                                {
+                                                    let resolved =
+                                                        resolve_firehose_v3_frame0_pubkeys(
+                                                            http_ref,
+                                                            registry_entries,
+                                                            reg_prefix_ref,
+                                                            &v3_f0,
+                                                        )?;
+                                                    decode_v3_frames_to_hot_block_with_keys_and_scratch(
+                                                        &v3_f0,
+                                                        &v3_f1_buf[..f1_raw_len],
+                                                        f2_slice,
+                                                        f3_slice,
+                                                        Some(V3KeySource::Frame0Resolved(&resolved)),
+                                                        &mut v3_scratch,
+                                                    )
+                                                } else {
                                                     decode_v3_frames_to_hot_block_with_scratch(
                                                         &v3_f0,
                                                         &v3_f1_buf[..f1_raw_len],
@@ -2296,12 +2437,13 @@ where
                                                         f3_slice,
                                                         &mut v3_scratch,
                                                     )
-                                                    .map_err(|e| {
-                                                        SourceError::Protocol(format!(
-                                                            "slot {} V3 selective decode: {e}",
-                                                            row.slot
-                                                        ))
-                                                    })?;
+                                                }
+                                                .map_err(|e| {
+                                                    SourceError::Protocol(format!(
+                                                        "slot {} V3 selective decode: {e}",
+                                                        row.slot
+                                                    ))
+                                                })?;
                                                 block.header.rewards = None;
                                                 (
                                                     FirehoseBlockPayload::V3Compact {
