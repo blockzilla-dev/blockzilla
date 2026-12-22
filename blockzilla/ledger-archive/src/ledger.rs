@@ -739,38 +739,22 @@ fn progress(message: impl std::fmt::Display) {
 }
 
 fn load_rooted_block(blockstore: &Blockstore, slot: u64) -> Result<SlotData> {
+    let meta = blockstore
+        .meta(slot)
+        .with_context(|| format!("read SlotMeta for slot {slot}"))?
+        .ok_or_else(|| SlotReadFailure::new(3, format!("slot {slot} is absent")))?;
+    if !meta.is_full() {
+        return Err(SlotReadFailure::new(5, format!("slot {slot} is not full")).into());
+    }
+    let start_index = u64::from(meta.replay_fec_set_index);
     let (components, ranges, is_full) = blockstore
-        .get_slot_components_with_shred_info(slot, 0, false)
+        .get_slot_components_with_shred_info(slot, start_index, false)
         .with_context(|| format!("read shreds for slot {slot}"))?;
     if !is_full {
         return Err(SlotReadFailure::new(5, format!("slot {slot} is not full")).into());
     }
-    if components.len() != ranges.len() {
-        bail!("slot {slot} component count does not match its shred ranges");
-    }
-
-    let mut markers = Vec::new();
-    let mut raw_entries = Vec::new();
-    let mut raw_components = Vec::with_capacity(components.len());
-    for (component, range) in components.into_iter().zip(ranges) {
-        let entry_count = match component {
-            BlockComponent::EntryBatch(entries) => {
-                let count = u64::try_from(entries.len()).context("entry batch exceeds u64")?;
-                raw_entries.extend(entries);
-                count
-            }
-            BlockComponent::BlockMarker(marker) => {
-                let bytes = wincode::serialize(&marker)
-                    .with_context(|| format!("serialize a block marker in slot {slot}"))?;
-                markers.push(bytes);
-                0
-            }
-        };
-        raw_components.push(RawComponent {
-            entry_count,
-            shred_range_end: range.end,
-        });
-    }
+    let (markers, raw_entries, raw_components) =
+        collect_effective_components(slot, components, ranges)?;
     let shredding = crate::source::shred_groups(&raw_components)
         .with_context(|| format!("shred ranges for slot {slot}"))?;
 
@@ -875,13 +859,83 @@ fn consensus_block_id(blockstore: &Blockstore, slot: u64, has_markers: bool) -> 
     copy32(hash.as_ref())
 }
 
-fn read_markers(blockstore: &Blockstore, slot: u64) -> Result<Vec<Vec<u8>>> {
-    let (components, _, _) = blockstore
-        .get_slot_components_with_shred_info(slot, 0, false)
-        .with_context(|| format!("read markers for slot {slot}"))?;
+fn collect_effective_components(
+    slot: u64,
+    components: Vec<BlockComponent>,
+    ranges: Vec<std::ops::Range<u32>>,
+) -> Result<(
+    Vec<Vec<u8>>,
+    Vec<solana_entry::entry::Entry>,
+    Vec<RawComponent>,
+)> {
+    if components.len() != ranges.len() {
+        bail!("slot {slot} component count does not match its shred ranges");
+    }
+
     let mut markers = Vec::new();
+    let mut raw_entries = Vec::new();
+    let mut raw_components = Vec::with_capacity(components.len());
+    let mut saw_parent_marker = false;
+    let mut saw_update_parent = false;
+
+    for (component, range) in components.into_iter().zip(ranges) {
+        let entry_count = match component {
+            BlockComponent::EntryBatch(entries) => {
+                let count = u64::try_from(entries.len()).context("entry batch exceeds u64")?;
+                raw_entries.extend(entries);
+                count
+            }
+            BlockComponent::BlockMarker(marker) => {
+                if marker.is_update_parent() {
+                    if saw_update_parent {
+                        bail!("slot {slot} has multiple UpdateParent markers");
+                    }
+                    saw_update_parent = true;
+                    saw_parent_marker = true;
+                    // Discard any abandoned pre-UpdateParent entries, markers, and shred ranges.
+                    markers.clear();
+                    raw_entries.clear();
+                    raw_components.clear();
+                } else if marker.is_parent_marker() {
+                    if saw_parent_marker {
+                        bail!("slot {slot} has multiple parent markers");
+                    }
+                    saw_parent_marker = true;
+                }
+                let bytes = wincode::serialize(&marker)
+                    .with_context(|| format!("serialize a block marker in slot {slot}"))?;
+                markers.push(bytes);
+                0
+            }
+        };
+        raw_components.push(RawComponent {
+            entry_count,
+            shred_range_end: range.end,
+        });
+    }
+
+    Ok((markers, raw_entries, raw_components))
+}
+
+fn collect_effective_markers(slot: u64, components: Vec<BlockComponent>) -> Result<Vec<Vec<u8>>> {
+    let mut markers = Vec::new();
+    let mut saw_parent_marker = false;
+    let mut saw_update_parent = false;
     for component in components {
         if let BlockComponent::BlockMarker(marker) = component {
+            if marker.is_update_parent() {
+                if saw_update_parent {
+                    bail!("slot {slot} has multiple UpdateParent markers");
+                }
+                saw_update_parent = true;
+                saw_parent_marker = true;
+                markers.clear();
+            } else if marker.is_parent_marker() {
+                if saw_parent_marker {
+                    bail!("slot {slot} has multiple parent markers");
+                }
+                saw_parent_marker = true;
+            }
             markers.push(
                 wincode::serialize(&marker)
                     .with_context(|| format!("serialize a block marker in slot {slot}"))?,
@@ -889,6 +943,17 @@ fn read_markers(blockstore: &Blockstore, slot: u64) -> Result<Vec<Vec<u8>>> {
         }
     }
     Ok(markers)
+}
+
+fn read_markers(blockstore: &Blockstore, slot: u64) -> Result<Vec<Vec<u8>>> {
+    let start_index = blockstore
+        .meta(slot)
+        .with_context(|| format!("read SlotMeta for slot {slot}"))?
+        .map_or(0, |meta| u64::from(meta.replay_fec_set_index));
+    let (components, _, _) = blockstore
+        .get_slot_components_with_shred_info(slot, start_index, false)
+        .with_context(|| format!("read markers for slot {slot}"))?;
+    collect_effective_markers(slot, components)
 }
 
 fn map_transaction(
@@ -1085,9 +1150,6 @@ fn map_token_balances(
 }
 
 fn map_reward(slot: u64, reward: &Reward) -> Result<SourceReward> {
-    if reward.commission.is_none() && reward.commission_bps.is_some() {
-        bail!("slot {slot} reward stores commission_bps without a u8 commission");
-    }
     if let (Some(commission), Some(bps)) = (reward.commission, reward.commission_bps) {
         if u16::from(commission).checked_mul(100) != Some(bps) {
             bail!("slot {slot} reward commission {commission} does not match commission_bps {bps}");
@@ -1099,6 +1161,7 @@ fn map_reward(slot: u64, reward: &Reward) -> Result<SourceReward> {
         post_balance: reward.post_balance,
         reward_type: reward_type_code(reward.reward_type),
         commission: reward.commission,
+        commission_bps: reward.commission_bps,
     })
 }
 
@@ -1326,4 +1389,339 @@ fn copy32(bytes: &[u8]) -> Result<[u8; 32]> {
 
 fn copy64(bytes: &[u8]) -> Result<[u8; 64]> {
     <[u8; 64]>::try_from(bytes).map_err(|_| anyhow!("signature is not 64 bytes"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solana_entry::block_component::{BlockHeaderV1, VersionedBlockMarker};
+    use solana_hash::Hash;
+
+    #[test]
+    fn parallel_slot_loads_stay_in_order_and_run_once() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        let seen = Mutex::new(Vec::new());
+        let load = |slot| {
+            seen.lock().expect("seen").push(slot);
+            std::thread::sleep(Duration::from_millis((slot % 5) * 2));
+            if slot == 9 {
+                bail!("slot 9 failed");
+            }
+            Ok(slot)
+        };
+        let got = with_ordered_loads(4, &load, |loads| {
+            for slot in 0..16 {
+                loads.submit(slot)?;
+            }
+            let mut got = Vec::new();
+            for slot in 0..9 {
+                got.push(loads.take(slot)?);
+            }
+            let error = loads.take(9).unwrap_err();
+            assert!(error.to_string().contains("slot 9 failed"), "{error:#}");
+            Ok(got)
+        })
+        .unwrap();
+        assert_eq!(got, (0..9).collect::<Vec<_>>());
+        let mut seen = seen.into_inner().expect("seen");
+        seen.sort();
+        assert_eq!(seen, (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn one_read_thread_loads_on_the_caller() {
+        let load = |slot| Ok(slot + 1);
+        let value = with_ordered_loads(1, &load, |loads| loads.take(4)).unwrap();
+        assert_eq!(value, 5);
+    }
+
+    #[test]
+    fn read_only_options_do_not_create_a_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = read_only_options(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("does not exist"), "{error:#}");
+        assert!(!dir.path().join(BLOCKSTORE_DIRECTORY_ROCKS_LEVEL).exists());
+    }
+
+    #[cfg(feature = "bounded-ledger-read")]
+    #[test]
+    fn bounded_sdk_default_preserves_the_original_open_file_setting() {
+        let mut options = BlockstoreOptions::default();
+        assert_eq!(options.max_open_files_for_access().unwrap(), -1);
+        options.access_type = AccessType::ReadOnly;
+        assert_eq!(options.max_open_files_for_access().unwrap(), -1);
+    }
+
+    #[cfg(feature = "bounded-ledger-read")]
+    #[test]
+    fn bounded_sdk_primary_modes_ignore_the_read_only_file_cap() {
+        let mut options = BlockstoreOptions::default();
+        options.read_only_max_open_files = std::num::NonZeroUsize::new(64);
+        for access in [AccessType::Primary, AccessType::PrimaryForMaintenance] {
+            options.access_type = access;
+            assert_eq!(options.max_open_files_for_access().unwrap(), -1);
+        }
+    }
+
+    #[cfg(feature = "bounded-ledger-read")]
+    #[test]
+    fn bounded_sdk_reader_caps_files_and_rejects_integer_overflow() {
+        let mut options = BlockstoreOptions::default();
+        options.access_type = AccessType::ReadOnly;
+        options.read_only_max_open_files = std::num::NonZeroUsize::new(64);
+        assert_eq!(options.max_open_files_for_access().unwrap(), 64);
+        options.read_only_max_open_files = std::num::NonZeroUsize::new(usize::MAX);
+        assert_eq!(
+            options.max_open_files_for_access().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn read_only_options_require_readonly_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let rocks = dir.path().join(BLOCKSTORE_DIRECTORY_ROCKS_LEVEL);
+        std::fs::create_dir(&rocks).unwrap();
+        let options = read_only_options(dir.path()).unwrap();
+        assert_eq!(options.num_rocksdb_compaction_threads.get(), 1);
+        assert_eq!(options.num_rocksdb_flush_threads.get(), 1);
+        #[cfg(feature = "bounded-ledger-read")]
+        assert_eq!(options.max_open_files_for_access().unwrap(), 64);
+        assert_eq!(options.access_type, AccessType::ReadOnly);
+        assert!(reject_non_readonly(&AccessType::Primary).is_err());
+        assert!(reject_non_readonly(&AccessType::PrimaryForMaintenance).is_err());
+        assert!(reject_non_readonly(&AccessType::ReadOnly).is_ok());
+    }
+
+    #[test]
+    fn agave_header_marker_roundtrips_the_parent_block_id() {
+        let parent = [0x3c; 32];
+        let marker = VersionedBlockMarker::from_block_header(BlockHeaderV1 {
+            parent_slot: 40,
+            parent_block_id: Hash::new_from_array(parent),
+        });
+        let bytes = wincode::serialize(&marker).unwrap();
+        assert_eq!(
+            blockzilla_solana_wire::blockmarker::parent_consensus_block_id(&[bytes]),
+            Some(parent)
+        );
+    }
+
+    #[test]
+    fn known_transaction_error_maps_and_bailout_fails() {
+        assert!(matches!(
+            map_transaction_error(&TransactionError::AccountInUse).unwrap(),
+            CompactTransactionError::AccountInUse
+        ));
+        assert!(map_transaction_error(&TransactionError::BailOut).is_err());
+        assert!(map_instruction_error(&InstructionError::BailOut).is_err());
+        assert!(matches!(
+            map_instruction_error(&InstructionError::BorshIoError).unwrap(),
+            CompactInstructionError::BorshIoError(ref message) if message.is_empty()
+        ));
+    }
+
+    #[test]
+    fn a_slot_that_is_not_root_has_no_readable_footer() {
+        assert!(!in_window_footer_is_readable(false, false));
+        assert!(!in_window_footer_is_readable(false, true));
+        assert!(!in_window_footer_is_readable(true, false));
+        assert!(in_window_footer_is_readable(true, true));
+    }
+
+    #[test]
+    fn epoch_zero_and_epoch_1079_have_fixed_slot_ranges() {
+        assert_eq!(epoch_slot_range(0).unwrap(), (0, 431_999));
+        assert_eq!(epoch_slot_range(1079).unwrap(), (466_128_000, 466_559_999));
+        assert_eq!(
+            epoch_output_dir(Path::new("/tmp/example-archive-output"), 0),
+            PathBuf::from("/tmp/example-archive-output/epoch-0")
+        );
+        assert_eq!(
+            epoch_output_dir(Path::new("/tmp/example-archive-output"), 1079),
+            PathBuf::from("/tmp/example-archive-output/epoch-1079")
+        );
+    }
+
+    #[test]
+    fn an_epoch_that_overflows_u64_is_refused() {
+        let error = epoch_slot_range(u64::MAX).unwrap_err();
+        assert!(
+            error.to_string().contains("epoch start overflows"),
+            "{error:#}"
+        );
+
+        let epoch = u64::MAX / SLOTS_PER_EPOCH;
+        let start_slot = epoch * SLOTS_PER_EPOCH;
+        let result = epoch_slot_range(epoch);
+        if start_slot <= u64::MAX - (SLOTS_PER_EPOCH - 1) {
+            assert_eq!(
+                result.unwrap(),
+                (start_slot, start_slot + SLOTS_PER_EPOCH - 1)
+            );
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("epoch end overflows"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_epoch_must_sit_between_the_first_stored_slot_and_the_last_root() {
+        let error =
+            ensure_epoch_is_stored(1078, 465_696_000, 466_127_999, 465_818_301, 468_118_000)
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("starts at slot 465696000")
+                && error
+                    .to_string()
+                    .contains("ledger starts at slot 465818301"),
+            "{error:#}"
+        );
+
+        let error =
+            ensure_epoch_is_stored(1083, 467_856_000, 468_287_999, 465_818_301, 468_118_000)
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("ends at slot 468287999")
+                && error.to_string().contains("last root is slot 468118000"),
+            "{error:#}"
+        );
+
+        ensure_epoch_is_stored(1079, 466_128_000, 466_559_999, 465_818_301, 468_118_000).unwrap();
+        ensure_epoch_is_stored(1079, 466_128_000, 466_559_999, 466_128_000, 466_559_999).unwrap();
+    }
+
+    #[test]
+    fn a_published_archive_file_blocks_a_new_epoch_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = epoch_output_dir(dir.path(), 1079);
+        ensure_no_published_archive_file(&output).unwrap();
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(
+            output.join(format!("{ARCHIVE_V2_BLOCKS_FILE}.tmp")),
+            b"partial",
+        )
+        .unwrap();
+        ensure_no_published_archive_file(&output).unwrap();
+        std::fs::write(output.join(ARCHIVE_V2_BLOCKS_FILE), b"x").unwrap();
+        let error = ensure_no_published_archive_file(&output).unwrap_err();
+        assert!(
+            error.to_string().contains("archive-v2-blocks.zstd"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn reward_type_codes_keep_the_archive_numbers() {
+        assert_eq!(reward_type_code(Some(RewardType::Fee)), 1);
+        assert_eq!(reward_type_code(Some(RewardType::Rent)), 2);
+        assert_eq!(reward_type_code(Some(RewardType::Staking)), 3);
+        assert_eq!(reward_type_code(Some(RewardType::Voting)), 4);
+        assert_eq!(reward_type_code(Some(RewardType::DeactivatedStake)), 5);
+        assert_eq!(reward_type_code(Some(RewardType::VATDebit)), 6);
+    }
+
+    #[test]
+    fn update_parent_discards_abandoned_entries_markers_and_shred_ranges() {
+        use solana_entry::block_component::{BlockFooterV1, UpdateParentV1};
+        use solana_entry::entry::Entry;
+
+        let old_parent = [0x11; 32];
+        let new_parent = [0x22; 32];
+        let abandoned_tick = Entry::new(&Hash::new_from_array([0x33; 32]), 4, Vec::new());
+        let kept_entry = Entry::new(&Hash::new_from_array([0x44; 32]), 8, Vec::new());
+        let kept_hash = kept_entry.hash;
+
+        let header = VersionedBlockMarker::from_block_header(BlockHeaderV1 {
+            parent_slot: 40,
+            parent_block_id: Hash::new_from_array(old_parent),
+        });
+        let update_parent = VersionedBlockMarker::from_update_parent(UpdateParentV1 {
+            new_parent_slot: 39,
+            new_parent_block_id: Hash::new_from_array(new_parent),
+        });
+        let footer = VersionedBlockMarker::from_block_footer(BlockFooterV1 {
+            bank_hash: Hash::new_from_array([0x55; 32]),
+            block_producer_time_nanos: 123_456,
+            block_user_agent: b"test".to_vec(),
+            block_final_cert: None,
+            skip_reward_cert: None,
+            notar_reward_cert: None,
+        });
+
+        let components = vec![
+            BlockComponent::BlockMarker(header),
+            BlockComponent::EntryBatch(vec![abandoned_tick]),
+            BlockComponent::BlockMarker(update_parent),
+            BlockComponent::EntryBatch(vec![kept_entry]),
+            BlockComponent::BlockMarker(footer),
+        ];
+        let ranges = vec![0..32, 32..64, 64..96, 96..128, 128..160];
+
+        let (markers, entries, raw_components) =
+            collect_effective_components(41, components.clone(), ranges).unwrap();
+        assert_eq!(markers.len(), 2);
+        assert_eq!(
+            blockzilla_solana_wire::blockmarker::parent_consensus_block_id(&markers),
+            Some(new_parent)
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].hash, kept_hash);
+        assert_eq!(entries[0].num_hashes, 8);
+        assert_eq!(raw_components.len(), 3);
+        let groups = crate::source::shred_groups(&raw_components).unwrap();
+        assert_eq!(groups[0].entry_end_idx, 0);
+        assert_eq!(groups[0].shred_end_idx, 95);
+        assert_eq!(groups[1].entry_end_idx, 1);
+        assert_eq!(groups[1].shred_end_idx, 127);
+        assert_eq!(groups[2].entry_end_idx, 1);
+        assert_eq!(groups[2].shred_end_idx, 159);
+
+        let only_markers = collect_effective_markers(41, components).unwrap();
+        assert_eq!(only_markers, markers);
+    }
+
+    #[test]
+    fn duplicate_update_parent_or_header_after_update_parent_is_rejected() {
+        use solana_entry::block_component::UpdateParentV1;
+
+        let u1 = VersionedBlockMarker::from_update_parent(UpdateParentV1 {
+            new_parent_slot: 39,
+            new_parent_block_id: Hash::new_from_array([0x22; 32]),
+        });
+        let u2 = VersionedBlockMarker::from_update_parent(UpdateParentV1 {
+            new_parent_slot: 38,
+            new_parent_block_id: Hash::new_from_array([0x33; 32]),
+        });
+        let dup_err = collect_effective_components(
+            41,
+            vec![
+                BlockComponent::BlockMarker(u1.clone()),
+                BlockComponent::BlockMarker(u2),
+            ],
+            vec![0..32, 32..64],
+        )
+        .unwrap_err();
+        assert!(dup_err.to_string().contains("multiple UpdateParent"), "{dup_err:#}");
+
+        let late_hdr = VersionedBlockMarker::from_block_header(BlockHeaderV1 {
+            parent_slot: 39,
+            parent_block_id: Hash::new_from_array([0x44; 32]),
+        });
+        let hdr_err = collect_effective_components(
+            41,
+            vec![
+                BlockComponent::BlockMarker(u1),
+                BlockComponent::BlockMarker(late_hdr),
+            ],
+            vec![0..32, 32..64],
+        )
+        .unwrap_err();
+        assert!(hdr_err.to_string().contains("multiple parent markers"), "{hdr_err:#}");
+    }
 }

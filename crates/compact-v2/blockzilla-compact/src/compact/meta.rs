@@ -1,9 +1,15 @@
+use std::mem::MaybeUninit;
+
 use anyhow::Result;
 use blockzilla_solana_wire::stored_transaction::{
     InstructionError as StoredInstructionError, StoredTransactionError,
 };
 use serde::{Deserialize, Serialize};
-use wincode::{SchemaRead, SchemaWrite};
+use wincode::{
+    ReadError, ReadResult, SchemaRead, SchemaWrite, WriteResult,
+    config::ConfigCore,
+    io::{Reader, Writer},
+};
 
 use crate::CompactLogStream;
 use blockzilla_primitives::CompactPubkey;
@@ -362,13 +368,101 @@ pub struct CompactTokenBalance {
     pub decimals: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+/// Wire tag constants for trailing `(commission, commission_bps)` in [`CompactReward`]:
+/// - `0`: `(None, None)` (1 B — byte-identical to legacy V2)
+/// - `1, c: u8`: `(Some(c), None)` (2 B — byte-identical to legacy V2, epochs 0..=1002)
+/// - `2, bps: u16`: `(None, Some(bps))` (2–3 B — SIMD-0291 basis points, epochs 1003+)
+/// - `3, c: u8, bps: u16`: `(Some(c), Some(bps))` (3–4 B — lossless if both are present)
+pub const COMPACT_REWARD_COMMISSION_TAG_NONE: u8 = 0;
+pub const COMPACT_REWARD_COMMISSION_TAG_PCT: u8 = 1;
+pub const COMPACT_REWARD_COMMISSION_TAG_BPS: u8 = 2;
+pub const COMPACT_REWARD_COMMISSION_TAG_BOTH: u8 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactReward {
     pub pubkey: CompactPubkey,
     pub lamports: i64,
     pub post_balance: u64,
     pub reward_type: i32,
     pub commission: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commission_bps: Option<u16>,
+}
+
+unsafe impl<C: ConfigCore> SchemaWrite<C> for CompactReward {
+    type Src = Self;
+
+    #[inline]
+    fn size_of(src: &Self::Src) -> WriteResult<usize> {
+        let mut size = <CompactPubkey as SchemaWrite<C>>::size_of(&src.pubkey)?;
+        size += <i64 as SchemaWrite<C>>::size_of(&src.lamports)?;
+        size += <u64 as SchemaWrite<C>>::size_of(&src.post_balance)?;
+        size += <i32 as SchemaWrite<C>>::size_of(&src.reward_type)?;
+        size += match (src.commission, src.commission_bps) {
+            (None, None) => 1,
+            (Some(_), None) => 2,
+            (None, Some(bps)) => 1 + <u16 as SchemaWrite<C>>::size_of(&bps)?,
+            (Some(_), Some(bps)) => 2 + <u16 as SchemaWrite<C>>::size_of(&bps)?,
+        };
+        Ok(size)
+    }
+
+    #[inline]
+    fn write(mut writer: impl Writer, src: &Self::Src) -> WriteResult<()> {
+        <CompactPubkey as SchemaWrite<C>>::write(writer.by_ref(), &src.pubkey)?;
+        <i64 as SchemaWrite<C>>::write(writer.by_ref(), &src.lamports)?;
+        <u64 as SchemaWrite<C>>::write(writer.by_ref(), &src.post_balance)?;
+        <i32 as SchemaWrite<C>>::write(writer.by_ref(), &src.reward_type)?;
+        match (src.commission, src.commission_bps) {
+            (None, None) => writer.write(&[COMPACT_REWARD_COMMISSION_TAG_NONE])?,
+            (Some(c), None) => writer.write(&[COMPACT_REWARD_COMMISSION_TAG_PCT, c])?,
+            (None, Some(bps)) => {
+                writer.write(&[COMPACT_REWARD_COMMISSION_TAG_BPS])?;
+                <u16 as SchemaWrite<C>>::write(writer.by_ref(), &bps)?;
+            }
+            (Some(c), Some(bps)) => {
+                writer.write(&[COMPACT_REWARD_COMMISSION_TAG_BOTH, c])?;
+                <u16 as SchemaWrite<C>>::write(writer.by_ref(), &bps)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+unsafe impl<'de, C: ConfigCore> SchemaRead<'de, C> for CompactReward {
+    type Dst = Self;
+
+    #[inline]
+    fn read(mut reader: impl Reader<'de>, dst: &mut MaybeUninit<Self::Dst>) -> ReadResult<()> {
+        let pubkey = <CompactPubkey as SchemaRead<'de, C>>::get(reader.by_ref())?;
+        let lamports = <i64 as SchemaRead<'de, C>>::get(reader.by_ref())?;
+        let post_balance = <u64 as SchemaRead<'de, C>>::get(reader.by_ref())?;
+        let reward_type = <i32 as SchemaRead<'de, C>>::get(reader.by_ref())?;
+        let tag = reader.take_byte()?;
+        let (commission, commission_bps) = match tag {
+            COMPACT_REWARD_COMMISSION_TAG_NONE => (None, None),
+            COMPACT_REWARD_COMMISSION_TAG_PCT => (Some(reader.take_byte()?), None),
+            COMPACT_REWARD_COMMISSION_TAG_BPS => {
+                let bps = <u16 as SchemaRead<'de, C>>::get(reader.by_ref())?;
+                (None, Some(bps))
+            }
+            COMPACT_REWARD_COMMISSION_TAG_BOTH => {
+                let c = reader.take_byte()?;
+                let bps = <u16 as SchemaRead<'de, C>>::get(reader.by_ref())?;
+                (Some(c), Some(bps))
+            }
+            other => return Err(ReadError::InvalidTagEncoding(usize::from(other))),
+        };
+        dst.write(Self {
+            pubkey,
+            lamports,
+            post_balance,
+            reward_type,
+            commission,
+            commission_bps,
+        });
+        Ok(())
+    }
 }
 
 #[cfg(feature = "protobuf")]
@@ -1257,6 +1351,7 @@ mod protobuf_meta {
     ) -> Result<CompactReward> {
         let pk = decode_pubkey_base58(&rw.pubkey).context("reward pubkey parse")?;
         let commission = rw.commission.parse::<u8>().ok();
+        let commission_bps = rw.commission_bps.parse::<u16>().ok();
 
         Ok(CompactReward {
             pubkey: index.compact(&pk),
@@ -1264,6 +1359,7 @@ mod protobuf_meta {
             post_balance: rw.post_balance,
             reward_type: rw.reward_type,
             commission,
+            commission_bps,
         })
     }
 
@@ -1365,6 +1461,7 @@ mod protobuf_meta {
                     post_balance: 1_000,
                     reward_type: 1,
                     commission: "7".to_owned(),
+                    commission_bps: String::new(),
                 }],
                 loaded_writable_addresses: vec![system.to_vec(), token.to_vec()],
                 loaded_readonly_addresses: vec![compute_budget.to_vec()],
@@ -1395,6 +1492,67 @@ mod protobuf_meta {
                 compact,
                 CompactTransactionError::InstructionError(0, CompactInstructionError::Custom(0))
             ));
+        }
+
+        #[test]
+        fn compact_reward_commission_tags_roundtrip_and_preserve_v2_bytes() {
+            let cfg = blockzilla_primitives::wincode_leb128_config();
+            let cases = [
+                (None, None, vec![0u8]),
+                (Some(7), None, vec![1u8, 7]),
+                (None, Some(0), vec![2u8, 0]),
+                (None, Some(725), vec![2u8, 0xd5, 0x05]),
+                (None, Some(10_000), vec![2u8, 0x90, 0x4e]),
+                (Some(7), Some(725), vec![3u8, 7, 0xd5, 0x05]),
+            ];
+            for (commission, commission_bps, expected_tail) in cases {
+                let r = CompactReward {
+                    pubkey: CompactPubkey::Id(42),
+                    lamports: 123_456,
+                    post_balance: 999_999,
+                    reward_type: 3,
+                    commission,
+                    commission_bps,
+                };
+                let bytes = wincode::config::serialize(&r, cfg).unwrap();
+                assert!(
+                    bytes.ends_with(&expected_tail),
+                    "tail mismatch for ({commission:?}, {commission_bps:?}): {bytes:?}"
+                );
+                let decoded: CompactReward =
+                    wincode::config::deserialize_exact(&bytes, cfg).unwrap();
+                assert_eq!(decoded, r);
+            }
+
+            // Invalid tag >= 4 must fail closed.
+            let mut bad = wincode::config::serialize(
+                &CompactReward {
+                    pubkey: CompactPubkey::Id(1),
+                    lamports: 1,
+                    post_balance: 2,
+                    reward_type: 1,
+                    commission: None,
+                    commission_bps: None,
+                },
+                cfg,
+            )
+            .unwrap();
+            *bad.last_mut().unwrap() = 4;
+            assert!(wincode::config::deserialize_exact::<CompactReward, _>(&bad, cfg).is_err());
+
+            // Protobuf field 6 (`commission_bps`) decodes cleanly alongside `commission: None`.
+            let index = KeyIndex::build(vec![[0u8; 32]]);
+            let proto_rw = Reward {
+                pubkey: "11111111111111111111111111111111".to_owned(),
+                lamports: 5_000,
+                post_balance: 50_000,
+                reward_type: 3,
+                commission: String::new(),
+                commission_bps: "725".to_owned(),
+            };
+            let compact = compact_reward(&proto_rw, &index).unwrap();
+            assert_eq!(compact.commission, None);
+            assert_eq!(compact.commission_bps, Some(725));
         }
 
         #[test]

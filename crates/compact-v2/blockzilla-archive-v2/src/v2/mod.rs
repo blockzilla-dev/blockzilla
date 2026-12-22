@@ -19,7 +19,7 @@ use blockzilla_compact::{
 };
 use blockzilla_primitives::{
     BoundedHistoricalSourceWincodeLeb128Config, CompactPubkey, HistoricalSourceWincodeLeb128Config,
-    historical_source_wincode_leb128_config, wincode_leb128_config,
+    WincodeLeb128Config, historical_source_wincode_leb128_config, wincode_leb128_config,
 };
 
 mod archive;
@@ -27,6 +27,21 @@ pub use archive::*;
 
 mod block_time_gaps;
 pub use block_time_gaps::*;
+
+mod canonical_v3;
+pub use canonical_v3::*;
+
+pub mod generation_manifest;
+pub use generation_manifest::*;
+
+pub mod layout;
+pub use layout::*;
+
+mod replay_overlay;
+pub use replay_overlay::*;
+
+mod slot_offsets;
+pub use slot_offsets::*;
 
 /// Maximum one-sequence allocation admitted by the Archive V2 object decoders.
 ///
@@ -43,7 +58,9 @@ pub mod wire_decode;
 pub const WINCODE_LOG_ARCHIVE_V2_VERSION: u16 = 2;
 pub const WINCODE_LOG_ARCHIVE_KEYS_FREQUENCY_SORTED: u32 = 1 << 0;
 pub const WINCODE_ARCHIVE_V2_VERSION: u16 = 2;
+pub const WINCODE_ARCHIVE_V3_VERSION: u16 = 3;
 pub const WINCODE_ARCHIVE_V2_HOT_BLOCK_VERSION: u16 = 2;
+pub const WINCODE_ARCHIVE_V3_HOT_BLOCK_VERSION: u16 = 3;
 pub const WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION: u16 = 2;
 /// Maximum serialized size of one block-local access payload.
 ///
@@ -59,6 +76,25 @@ pub const WINCODE_ARCHIVE_V2_FLAG_NO_REGISTRY: u32 = 1 << 1;
 pub const WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY: u32 = 1 << 2;
 /// Registry counts include every typed `CompactPubkey` reference, including rewards and logs.
 pub const WINCODE_ARCHIVE_V2_FLAG_ALL_PUBKEY_REF_COUNTS: u32 = 1 << 3;
+/// Canonical V3 metadata flag indicating at least one tx has replay-backfilled metadata.
+pub const WINCODE_ARCHIVE_V3_FLAG_HAS_REPLAY_BACKFILLED_METADATA: u32 = 1 << 4;
+pub const WINCODE_ARCHIVE_V3_KNOWN_META_FLAGS: u32 = WINCODE_ARCHIVE_V2_FLAG_LEB128
+    | WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY
+    | WINCODE_ARCHIVE_V3_FLAG_HAS_REPLAY_BACKFILLED_METADATA
+    | crate::WINCODE_ARCHIVE_V3_FLAG_COMPACT_HOT_PAYLOAD;
+pub const ARCHIVE_V3_ZSTD_LEVEL: i32 = 3;
+pub const ARCHIVE_V3_ZSTD_LEVEL_HIGH_DENSITY: i32 = 6;
+pub const ARCHIVE_V3_ZSTD_LEVEL_FAST_DECODE: i32 = -1;
+
+/// Returns `true` iff `level` is an admitted Canonical V3 zstd compression profile (`3 | 6 | -1`).
+pub const fn is_valid_archive_v3_zstd_level(level: i32) -> bool {
+    matches!(
+        level,
+        ARCHIVE_V3_ZSTD_LEVEL
+            | ARCHIVE_V3_ZSTD_LEVEL_HIGH_DENSITY
+            | ARCHIVE_V3_ZSTD_LEVEL_FAST_DECODE
+    )
+}
 pub const ARCHIVE_V2_HOT_TX_ROW_LEN: usize = 28;
 
 /// Manifest marker for the current typed transaction-error encoding.
@@ -69,14 +105,6 @@ pub const CURRENT_TYPED_ERRORS_MARKER_BYTES: &[u8] =
 pub const CURRENT_TYPED_ERRORS_MARKER_SIZE: u64 = CURRENT_TYPED_ERRORS_MARKER_BYTES.len() as u64;
 pub const CURRENT_TYPED_ERRORS_MARKER_SHA256: &str =
     "f49c05f2021856a66542da4b84e31b2567b653a113acd05e0a0791cd620f0305";
-
-/// Manifest marker for the message grammar with unknown System and Vote fallbacks.
-pub const ARCHIVE_V2_POST_UNKNOWN_FALLBACKS_MARKER_FILE: &str =
-    "archive-v2-message-schema-post-unknown-fallbacks-v1.marker";
-pub const ARCHIVE_V2_POST_UNKNOWN_FALLBACKS_MARKER_BYTES: &[u8] =
-    include_bytes!("../../assets/archive-v2-message-schema-post-unknown-fallbacks-v1.marker");
-pub const ARCHIVE_V2_POST_UNKNOWN_FALLBACKS_MARKER_SHA256: &str =
-    "c870c4b0940b05b7bd18a134fba496c5c376f539ef7668f137112526d5c61edd";
 
 /// Header for the log-only wincode benchmark format.
 ///
@@ -498,6 +526,14 @@ impl<'a> BorrowedArchiveV2BlockMarkers<'a> {
         })
     }
 
+    pub fn iter_strict(&self) -> impl ExactSizeIterator<Item = &'a [u8]> {
+        let mut records = self.records;
+        (0..self.count).map(move |_| {
+            read_block_marker::<WincodeLeb128Config>(&mut records)
+                .expect("validated strict block marker")
+        })
+    }
+
     pub fn to_vec(&self) -> Vec<Vec<u8>> {
         self.iter().map(<[u8]>::to_vec).collect()
     }
@@ -598,6 +634,9 @@ pub struct ArchiveV2HotBlockHeader {
     pub previous_blockhash_id: u32,
     pub block_time: Option<i64>,
     pub block_height: Option<u64>,
+    /// Compact block rewards. `None` is the canonical compact representation of
+    /// an empty rewards list with no reward partitions (`rewards: []`,
+    /// `numRewardPartitions: null`).
     pub rewards: Option<ArchiveV2HotRewards>,
 }
 
@@ -907,6 +946,120 @@ pub fn deserialize_archive_v2_hot_block_blob_borrowed_current_without_rewards(
     })
 }
 
+/// Serialize one Canonical V3 hot block using strict minimal LEB128 and mandatory consensus tail.
+pub fn serialize_archive_v3_hot_block_blob(block: &ArchiveV2HotBlockBlob) -> WriteResult<Vec<u8>> {
+    wincode::config::serialize(block, wincode_leb128_config())
+}
+
+/// Decode one Canonical V3 hot block using strict minimal LEB128 and mandatory consensus tail.
+pub fn deserialize_archive_v3_hot_block_blob(bytes: &[u8]) -> ReadResult<ArchiveV2HotBlockBlob> {
+    let mut remaining = bytes;
+    let block =
+        <ArchiveV2HotBlockBlob as SchemaRead<WincodeLeb128Config>>::get(remaining.by_ref())?;
+    if !remaining.is_empty() {
+        return Err(wincode::error::trailing_bytes());
+    }
+    Ok(block)
+}
+
+/// Decode one Canonical V3 hot block borrowing contiguous regions with strict minimal LEB128
+/// and mandatory consensus tail.
+pub fn deserialize_archive_v3_hot_block_blob_borrowed(
+    bytes: &[u8],
+) -> ReadResult<BorrowedArchiveV2HotBlockBlob<'_>> {
+    let mut remaining = bytes;
+    let (header, tx_count, tx_rows, message_bytes, metadata_bytes) =
+        <(
+            ArchiveV2HotBlockHeader,
+            u32,
+            &[ArchiveV2HotTxRowWire],
+            &[u8],
+            &[u8],
+        ) as SchemaRead<WincodeLeb128Config>>::get(remaining.by_ref())?;
+    let (consensus_block_id, block_markers) =
+        read_required_consensus_tail::<WincodeLeb128Config>(&mut remaining)?;
+    if !remaining.is_empty() {
+        return Err(wincode::error::trailing_bytes());
+    }
+    Ok(BorrowedArchiveV2HotBlockBlob {
+        header,
+        tx_count,
+        tx_rows,
+        message_bytes,
+        metadata_bytes,
+        consensus_block_id,
+        block_markers,
+    })
+}
+
+/// Decode one Canonical V3 hot block borrowing contiguous regions and discarding rewards,
+/// using strict minimal LEB128 and mandatory consensus tail.
+pub fn deserialize_archive_v3_hot_block_blob_borrowed_without_rewards(
+    bytes: &[u8],
+) -> ReadResult<BorrowedArchiveV2HotBlockBlobWithoutRewards<'_>> {
+    let mut remaining = bytes;
+    let header = <ArchiveV2HotBlockHeaderWithoutRewardsPrefix as SchemaRead<
+        '_,
+        WincodeLeb128Config,
+    >>::get(remaining.by_ref())?;
+
+    let rewards_field_start = remaining;
+    let _rewards =
+        <Option<DiscardedArchiveV2HotRewards> as SchemaRead<'_, WincodeLeb128Config>>::get(
+            remaining.by_ref(),
+        )?;
+    let rewards_field_len = rewards_field_start.len() - remaining.len();
+    let rewards_field_bytes = &rewards_field_start[..rewards_field_len];
+
+    let (tx_count, tx_rows, message_bytes, metadata_bytes): (
+        u32,
+        &[ArchiveV2HotTxRowWire],
+        &[u8],
+        &[u8],
+    ) = <(u32, &[ArchiveV2HotTxRowWire], &[u8], &[u8]) as SchemaRead<WincodeLeb128Config>>::get(
+        remaining.by_ref(),
+    )?;
+    let (consensus_block_id, block_markers) =
+        read_required_consensus_tail::<WincodeLeb128Config>(&mut remaining)?;
+    if !remaining.is_empty() {
+        return Err(wincode::error::trailing_bytes());
+    }
+    Ok(BorrowedArchiveV2HotBlockBlobWithoutRewards {
+        header: ArchiveV2HotBlockHeader {
+            slot: header.slot,
+            parent_slot: header.parent_slot,
+            blockhash_id: header.blockhash_id,
+            previous_blockhash_id: header.previous_blockhash_id,
+            block_time: header.block_time,
+            block_height: header.block_height,
+            rewards: None,
+        },
+        tx_count,
+        tx_rows,
+        message_bytes,
+        metadata_bytes,
+        rewards_field_bytes,
+        consensus_block_id,
+        block_markers,
+    })
+}
+
+fn read_required_consensus_tail<'a, C: Config>(
+    bytes: &mut &'a [u8],
+) -> ReadResult<(Option<[u8; 32]>, BorrowedArchiveV2BlockMarkers<'a>)> {
+    let consensus_block_id = <Option<[u8; 32]> as SchemaRead<'a, C>>::get(bytes.by_ref())?;
+    let count = C::LengthEncoding::read_prealloc_check::<Vec<u8>>(bytes.by_ref())?;
+    let start = *bytes;
+    for _ in 0..count {
+        read_block_marker::<C>(bytes)?;
+    }
+    let records = &start[..start.len() - bytes.len()];
+    Ok((
+        consensus_block_id,
+        BorrowedArchiveV2BlockMarkers { records, count },
+    ))
+}
+
 fn read_optional_consensus_tail<'a, C: Config>(
     bytes: &mut &'a [u8],
 ) -> ReadResult<(Option<[u8; 32]>, BorrowedArchiveV2BlockMarkers<'a>)> {
@@ -983,6 +1136,7 @@ mod hot_block_slot_time_tests {
             post_balance: 10_000 + u64::from(marker),
             reward_type: i32::from(marker),
             commission: Some(marker),
+            commission_bps: None,
         }
     }
 
@@ -1498,12 +1652,23 @@ mod hot_block_slot_time_tests {
             .expect("unique reward bytes occur in the block");
         let commission_tag = reward_start + encoded_reward.len() - 2;
         assert_eq!(bytes[commission_tag], 1);
-        bytes[commission_tag] = 2;
+        bytes[commission_tag] = 4;
 
         assert!(deserialize_archive_v2_hot_block_blob_borrowed_current(&bytes).is_err());
         assert!(
             deserialize_archive_v2_hot_block_blob_borrowed_current_without_rewards(&bytes).is_err()
         );
+
+        // SIMD-0291 basis-points reward (tag 2) must round-trip cleanly in both decoders.
+        let mut bps_reward = reward_fixture(77);
+        bps_reward.commission = None;
+        bps_reward.commission_bps = Some(725);
+        let mut bps_block = current_hot_block_fixture();
+        bps_block.header.rewards = Some(ArchiveV2HotRewards {
+            num_partitions: Some(16),
+            decoded: vec![bps_reward],
+        });
+        assert_exact_rewards_field(bps_block);
     }
 
     #[test]
@@ -1728,6 +1893,15 @@ pub const ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES: u32 = 1 << 7;
 pub const ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES: u32 = 1 << 8;
 pub const ARCHIVE_V2_TX_FLAG_HAS_ERROR: u32 = 1 << 9;
 pub const ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX: u32 = 1 << 10;
+pub const ARCHIVE_V3_TX_FLAG_METADATA_REPLAY_BACKFILLED: u32 = 1 << 11;
+pub const ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED: u32 = 1 << 12;
+pub const ARCHIVE_V3_TX_FLAG_LOGS_REPLAY_BACKFILLED: u32 = 1 << 13;
+pub const ARCHIVE_V3_TX_FLAG_TOKEN_BALANCES_REPLAY_BACKFILLED: u32 = 1 << 14;
+pub const ARCHIVE_V3_REPLAY_PROVENANCE_TX_FLAGS: u32 = ARCHIVE_V3_TX_FLAG_METADATA_REPLAY_BACKFILLED
+    | ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED
+    | ARCHIVE_V3_TX_FLAG_LOGS_REPLAY_BACKFILLED
+    | ARCHIVE_V3_TX_FLAG_TOKEN_BALANCES_REPLAY_BACKFILLED;
+pub const ARCHIVE_V3_KNOWN_TX_FLAGS: u32 = (1 << 15) - 1;
 
 #[derive(Debug, Serialize, Deserialize, SchemaRead, SchemaWrite)]
 pub enum ArchiveV2HotMetaRecord {
@@ -2060,13 +2234,93 @@ pub struct WincodeArchiveV2NoRegistryTokenBalance {
     pub decimals: u8,
 }
 
-#[derive(Debug, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WincodeArchiveV2NoRegistryReward {
     pub pubkey: [u8; 32],
     pub lamports: i64,
     pub post_balance: u64,
     pub reward_type: i32,
     pub commission: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commission_bps: Option<u16>,
+}
+
+unsafe impl<C: wincode::config::ConfigCore> SchemaWrite<C> for WincodeArchiveV2NoRegistryReward {
+    type Src = Self;
+
+    #[inline]
+    fn size_of(src: &Self::Src) -> WriteResult<usize> {
+        let mut size = 32usize;
+        size += <i64 as SchemaWrite<C>>::size_of(&src.lamports)?;
+        size += <u64 as SchemaWrite<C>>::size_of(&src.post_balance)?;
+        size += <i32 as SchemaWrite<C>>::size_of(&src.reward_type)?;
+        size += match (src.commission, src.commission_bps) {
+            (None, None) => 1,
+            (Some(_), None) => 2,
+            (None, Some(bps)) => 1 + <u16 as SchemaWrite<C>>::size_of(&bps)?,
+            (Some(_), Some(bps)) => 2 + <u16 as SchemaWrite<C>>::size_of(&bps)?,
+        };
+        Ok(size)
+    }
+
+    #[inline]
+    fn write(mut writer: impl wincode::io::Writer, src: &Self::Src) -> WriteResult<()> {
+        writer.write(&src.pubkey)?;
+        <i64 as SchemaWrite<C>>::write(writer.by_ref(), &src.lamports)?;
+        <u64 as SchemaWrite<C>>::write(writer.by_ref(), &src.post_balance)?;
+        <i32 as SchemaWrite<C>>::write(writer.by_ref(), &src.reward_type)?;
+        match (src.commission, src.commission_bps) {
+            (None, None) => writer.write(&[0u8])?,
+            (Some(c), None) => writer.write(&[1u8, c])?,
+            (None, Some(bps)) => {
+                writer.write(&[2u8])?;
+                <u16 as SchemaWrite<C>>::write(writer.by_ref(), &bps)?;
+            }
+            (Some(c), Some(bps)) => {
+                writer.write(&[3u8, c])?;
+                <u16 as SchemaWrite<C>>::write(writer.by_ref(), &bps)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+unsafe impl<'de, C: wincode::config::ConfigCore> SchemaRead<'de, C>
+    for WincodeArchiveV2NoRegistryReward
+{
+    type Dst = Self;
+
+    #[inline]
+    fn read(mut reader: impl Reader<'de>, dst: &mut MaybeUninit<Self::Dst>) -> ReadResult<()> {
+        let pubkey = reader.take_array::<32>()?;
+        let lamports = <i64 as SchemaRead<'de, C>>::get(reader.by_ref())?;
+        let post_balance = <u64 as SchemaRead<'de, C>>::get(reader.by_ref())?;
+        let reward_type = <i32 as SchemaRead<'de, C>>::get(reader.by_ref())?;
+        let tag = reader.take_byte()?;
+        let (commission, commission_bps) = match tag {
+            0 => (None, None),
+            1 => (Some(reader.take_byte()?), None),
+            2 => (
+                None,
+                Some(<u16 as SchemaRead<'de, C>>::get(reader.by_ref())?),
+            ),
+            3 => {
+                let c = reader.take_byte()?;
+                let bps = <u16 as SchemaRead<'de, C>>::get(reader.by_ref())?;
+                (Some(c), Some(bps))
+            }
+            other => return Err(wincode::ReadError::InvalidTagEncoding(usize::from(other))),
+        };
+        dst.write(Self {
+            pubkey,
+            lamports,
+            post_balance,
+            reward_type,
+            commission,
+            commission_bps,
+        });
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, SchemaRead, SchemaWrite)]
@@ -2096,6 +2350,14 @@ pub struct BlockzillaGetBlockBundleV1 {
 pub enum BlockzillaGetBlockBlobEncoding {
     Wincode,
     ZstdWincode,
+    /// `O4` Definitive V3 stored-frames payload: 72-byte `BZV3FRM1` context header followed
+    /// directly by the verbatim stored compressed `[F0][F1][F2][F3]` zstd frames (~2.3–2.5×
+    /// smaller on wire and zero Frame 1..3 decode/re-serialization on the Worker).
+    V3StoredFrames,
+    /// Flat V3 resolve info (`BZV3RSV1`): zero-ID packed `[u8; 32]` pubkeys, blockhashes,
+    /// vote hashes, and raw signatures aligned 1:1 with V3 Frame 0. Shared by `getBlock` `.bin`
+    /// and live block streams.
+    V3ResolveInfo,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, SchemaRead, SchemaWrite)]

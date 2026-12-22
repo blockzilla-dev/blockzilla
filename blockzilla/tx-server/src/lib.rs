@@ -746,6 +746,9 @@ fn finalize_tx_status_from_matches(
                 });
             }
         }
+        MessageStatusHintV1::RecentSlot(hint_slot) => {
+            matches.retain(|(loc, _)| u64::from(loc.slot) >= hint_slot);
+        }
     }
 
     let mut occurrences = Vec::with_capacity(matches.len());

@@ -10,12 +10,12 @@ use blockzilla_archive_v2::{
     ARCHIVE_V2_TX_FLAG_HAS_ERROR, ARCHIVE_V2_TX_FLAG_HAS_INNER_IX,
     ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES, ARCHIVE_V2_TX_FLAG_HAS_LOGS,
     ARCHIVE_V2_TX_FLAG_HAS_METADATA, ARCHIVE_V2_TX_FLAG_HAS_RETURN_DATA,
-    ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES, ARCHIVE_V2_TX_FLAG_MESSAGE_V0,
-    ArchiveV2BlockAccessBlob, ArchiveV2BlockAccessBlockhash, ArchiveV2BlockAccessPubkey,
-    ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader, ArchiveV2HotBlockIndexRow,
-    ArchiveV2HotInstruction, ArchiveV2HotInstructionData, ArchiveV2HotLegacyMessage,
-    ArchiveV2HotMessagePayload, ArchiveV2HotRewards, ArchiveV2HotTxRow, ArchiveV2HotV0Message,
-    ArchiveV2HotV1Message, BlockzillaGetBlockBlobEncoding, BlockzillaGetBlockBundleV1,
+    ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES, ARCHIVE_V2_TX_FLAG_MESSAGE_V0, ArchiveV2BlockAccessBlob,
+    ArchiveV2BlockAccessBlockhash, ArchiveV2BlockAccessPubkey, ArchiveV2HotBlockBlob,
+    ArchiveV2HotBlockHeader, ArchiveV2HotBlockIndexRow, ArchiveV2HotInstruction,
+    ArchiveV2HotInstructionData, ArchiveV2HotLegacyMessage, ArchiveV2HotMessagePayload,
+    ArchiveV2HotRewards, ArchiveV2HotTxRow, ArchiveV2HotV0Message, ArchiveV2HotV1Message,
+    BlockzillaGetBlockBlobEncoding, BlockzillaGetBlockBundleV1,
     WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
 };
 use blockzilla_compact::{
@@ -107,7 +107,9 @@ pub fn encode_archive_payload(
     payload: &ArchiveBlockPayloadV1,
     zstd_level: i32,
 ) -> Result<EncodedChunkBlock> {
-    payload.validate().context("validate archive block payload")?;
+    payload
+        .validate()
+        .context("validate archive block payload")?;
     ensure!(
         payload.transactions.len() <= MAX_TRANSACTIONS,
         "slot {} has {} transactions, limit is {MAX_TRANSACTIONS}",
@@ -126,7 +128,9 @@ pub fn encode_archive_payload(
     for (tx_index, tx) in payload.transactions.iter().enumerate() {
         let parsed = tx_reuse
             .deserialize_transaction(&tx.wire_bytes)
-            .map_err(|err| anyhow::anyhow!("decode tx {tx_index} in slot {}: {err}", payload.slot))?;
+            .map_err(|err| {
+                anyhow::anyhow!("decode tx {tx_index} in slot {}: {err}", payload.slot)
+            })?;
         ensure!(
             parsed.signatures.len() <= usize::from(u8::MAX),
             "slot {} tx {tx_index} has more than 255 signatures",
@@ -177,7 +181,9 @@ pub fn encode_archive_payload(
     {
         let parsed = tx_reuse
             .deserialize_transaction(&tx.wire_bytes)
-            .map_err(|err| anyhow::anyhow!("decode tx {tx_index} in slot {}: {err}", payload.slot))?;
+            .map_err(|err| {
+                anyhow::anyhow!("decode tx {tx_index} in slot {}: {err}", payload.slot)
+            })?;
         let sig_count = u8::try_from(parsed.signatures.len())
             .context("transaction has more than 255 signatures")?;
         signature_counts.push(sig_count);
@@ -551,12 +557,20 @@ fn compact_proto_reward(reward: &ProtoReward, key_index: &KeyIndex) -> Result<Co
                 .with_context(|| format!("invalid reward commission '{}'", reward.commission))?,
         )
     };
+    let commission_bps = if reward.commission_bps.is_empty() {
+        None
+    } else {
+        Some(reward.commission_bps.parse::<u16>().with_context(|| {
+            format!("invalid reward commission_bps '{}'", reward.commission_bps)
+        })?)
+    };
     Ok(CompactReward {
         pubkey: key_index.compact(&pubkey_bytes),
         lamports: reward.lamports,
         post_balance: reward.post_balance,
         reward_type: reward.reward_type,
         commission,
+        commission_bps,
     })
 }
 

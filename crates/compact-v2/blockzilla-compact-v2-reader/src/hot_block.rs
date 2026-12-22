@@ -8,11 +8,12 @@
 use std::{borrow::Cow, io::Read};
 
 use blockzilla_archive_v2::{
-    ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS, ArchiveV2BlockAccessBlob, ArchiveV2BlockAccessBlockhash,
-    ArchiveV2BlockAccessPubkey, ArchiveV2HotBlockIndex, ArchiveV2HotBlockIndexRow,
-    ArchiveV2HotInstructionData, ArchiveV2HotMessagePayload, BlockzillaGetBlockBlobEncoding,
-    BlockzillaGetBlockBundleV1, BorrowedArchiveV2HotBlockBlob,
-    WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION, WINCODE_BLOCKZILLA_GET_BLOCK_BUNDLE_VERSION,
+    ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS, ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD,
+    ArchiveV2BlockAccessBlob, ArchiveV2BlockAccessBlockhash, ArchiveV2BlockAccessPubkey,
+    ArchiveV2HotBlockIndex, ArchiveV2HotBlockIndexRow, ArchiveV2HotInstructionData,
+    ArchiveV2HotMessagePayload, BlockzillaGetBlockBlobEncoding, BlockzillaGetBlockBundleV1,
+    BorrowedArchiveV2HotBlockBlob, WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
+    WINCODE_BLOCKZILLA_GET_BLOCK_BUNDLE_VERSION,
     deserialize_archive_v2_hot_block_blob_borrowed_current_with_preallocation_limit,
     parse_archive_v2_hot_block_index_bytes,
 };
@@ -137,17 +138,17 @@ impl<'a> SlicePubkeyRegistry<'a> {
         self.bytes
     }
 
-    #[inline]
-    pub fn get(&self, id: u32) -> Option<[u8; 32]> {
-        self.get_ref(id).copied()
-    }
-
-    #[inline]
+    #[inline(always)]
     pub fn get_ref(&self, id: u32) -> Option<&'a [u8; 32]> {
         let index = usize::try_from(id).ok()?.checked_sub(1)?;
         let start = index.checked_mul(32)?;
         let end = start.checked_add(32)?;
         self.bytes.get(start..end)?.try_into().ok()
+    }
+
+    #[inline]
+    pub fn get(&self, id: u32) -> Option<[u8; 32]> {
+        self.get_ref(id).copied()
     }
 
     #[inline]
@@ -172,7 +173,10 @@ pub fn parse_hot_block_index(
 ) -> Result<ArchiveV2HotBlockIndex, HotBlockDecodeError> {
     let index = parse_archive_v2_hot_block_index_bytes(index_bytes)
         .map_err(|error| HotBlockDecodeError::InvalidIndex(error.to_string()))?;
-    if index.flags != 0 && index.flags != ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS {
+    if index.flags != 0
+        && index.flags != ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS
+        && index.flags != ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD
+    {
         return Err(HotBlockDecodeError::UnsupportedFlags(index.flags));
     }
     if index.blob_file_bytes != expected_blob_len as u64 {
@@ -244,7 +248,10 @@ pub fn hot_block_payload_bytes<'a>(
     flags: u32,
     row: &ArchiveV2HotBlockIndexRow,
 ) -> Result<Cow<'a, [u8]>, HotBlockDecodeError> {
-    if flags != 0 && flags != ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS {
+    if flags != 0
+        && flags != ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS
+        && flags != ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD
+    {
         return Err(HotBlockDecodeError::UnsupportedFlags(flags));
     }
     let offset = usize::try_from(row.compressed_offset).map_err(|_| {
@@ -281,20 +288,55 @@ pub fn hot_block_payload_bytes<'a>(
         return Ok(Cow::Borrowed(slice));
     }
 
-    let first_frame_len = zstd::zstd_safe::find_frame_compressed_size(slice).map_err(|code| {
-        HotBlockDecodeError::ZstdFrame {
-            slot: row.slot,
-            message: zstd::zstd_safe::get_error_name(code).to_string(),
+    if flags == ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD {
+        let mut offset = 0usize;
+        for frame_idx in 0..4 {
+            let rem = slice
+                .get(offset..)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| HotBlockDecodeError::ZstdFrame {
+                    slot: row.slot,
+                    message: format!("truncated 4-frame V3 block before frame {frame_idx}"),
+                })?;
+            let flen = zstd::zstd_safe::find_frame_compressed_size(rem).map_err(|code| {
+                HotBlockDecodeError::ZstdFrame {
+                    slot: row.slot,
+                    message: zstd::zstd_safe::get_error_name(code).to_string(),
+                }
+            })?;
+            offset = offset
+                .checked_add(flen)
+                .ok_or_else(|| HotBlockDecodeError::ZstdFrame {
+                    slot: row.slot,
+                    message: "4-frame V3 frame offset overflow".into(),
+                })?;
         }
-    })?;
-    if first_frame_len != slice.len() {
-        return Err(HotBlockDecodeError::ZstdFrame {
-            slot: row.slot,
-            message: format!(
-                "first zstd frame is {first_frame_len} bytes; index row contains {} bytes",
-                slice.len()
-            ),
-        });
+        if offset != slice.len() {
+            return Err(HotBlockDecodeError::ZstdFrame {
+                slot: row.slot,
+                message: format!(
+                    "4-frame V3 payload consumes {offset} bytes; index row contains {} bytes",
+                    slice.len()
+                ),
+            });
+        }
+    } else {
+        let first_frame_len =
+            zstd::zstd_safe::find_frame_compressed_size(slice).map_err(|code| {
+                HotBlockDecodeError::ZstdFrame {
+                    slot: row.slot,
+                    message: zstd::zstd_safe::get_error_name(code).to_string(),
+                }
+            })?;
+        if first_frame_len != slice.len() {
+            return Err(HotBlockDecodeError::ZstdFrame {
+                slot: row.slot,
+                message: format!(
+                    "first zstd frame is {first_frame_len} bytes; index row contains {} bytes",
+                    slice.len()
+                ),
+            });
+        }
     }
     let decoded = zstd::bulk::decompress(slice, expected).map_err(|error| {
         HotBlockDecodeError::ZstdFrame {
@@ -485,6 +527,17 @@ pub fn decode_get_block_blob(
             }
             Ok(input.to_vec())
         }
+        BlockzillaGetBlockBlobEncoding::V3StoredFrames => {
+            Err(HotBlockDecodeError::DeserializeBlock(
+                "V3StoredFrames payload requires V3 stored-frames decoding with block access keys"
+                    .to_string(),
+            ))
+        }
+        BlockzillaGetBlockBlobEncoding::V3ResolveInfo => {
+            Err(HotBlockDecodeError::DeserializeBlock(
+                "V3ResolveInfo is a block-access encoding, not a hot-block encoding".to_string(),
+            ))
+        }
         BlockzillaGetBlockBlobEncoding::ZstdWincode => {
             let first_frame_len =
                 zstd::zstd_safe::find_frame_compressed_size(input).map_err(|code| {
@@ -570,5 +623,166 @@ pub fn decode_block_access_blob(
         _ => Err(HotBlockDecodeError::DeserializeBlock(format!(
             "unsupported archive block access version {version}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blockzilla_archive_v2::{
+        ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader, ArchiveV2HotLegacyMessage,
+        ArchiveV2HotTxRow, ArchiveV2SystemInstructionData, write_archive_v2_hot_block_index,
+    };
+    use blockzilla_compact::CompactMessageHeader;
+    use blockzilla_primitives::{encode_pubkey_base58, wincode_leb128_config};
+
+    #[test]
+    fn slice_registry_resolves_one_based_ids_and_rejects_unaligned() {
+        assert!(SlicePubkeyRegistry::new(&[0u8; 31]).is_err());
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[1u8; 32]);
+        raw.extend_from_slice(&[2u8; 32]);
+        let reg = SlicePubkeyRegistry::new(&raw).unwrap();
+        assert_eq!(reg.len(), 2);
+        assert_eq!(reg.get(0), None);
+        assert_eq!(reg.get(1), Some([1u8; 32]));
+        assert_eq!(
+            reg.resolve_compact(&CompactPubkey::Id(2)).unwrap(),
+            [2u8; 32]
+        );
+        assert!(reg.resolve_compact(&CompactPubkey::Id(3)).is_err());
+        assert_eq!(
+            reg.resolve_compact(&CompactPubkey::raw([9u8; 32])).unwrap(),
+            [9u8; 32]
+        );
+    }
+
+    #[test]
+    fn hot_block_index_zstd_payload_and_message_roundtrip() {
+        let key_a = [4u8; 32];
+        let mut reg_bytes = Vec::new();
+        reg_bytes.extend_from_slice(&key_a);
+        let reg = SlicePubkeyRegistry::new(&reg_bytes).unwrap();
+
+        let msg = ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![CompactPubkey::Id(1)],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(-1),
+            instructions: vec![],
+        });
+        let msg_bytes = wincode::config::serialize(&msg, wincode_leb128_config()).unwrap();
+
+        let meta = CompactMetaV1 {
+            err: None,
+            fee: 5_000,
+            pre_balances: Vec::new(),
+            post_balances: Vec::new(),
+            inner_instructions: None,
+            logs: None,
+            pre_token_balances: Vec::new(),
+            post_token_balances: Vec::new(),
+            rewards: Vec::new(),
+            loaded_writable_addresses: Vec::new(),
+            loaded_readonly_addresses: Vec::new(),
+            return_data: None,
+            compute_units_consumed: None,
+            cost_units: None,
+        };
+        let meta_bytes = wincode::config::serialize(&meta, wincode_leb128_config()).unwrap();
+
+        let tx_row = ArchiveV2HotTxRow {
+            tx_index: 0,
+            flags: 0,
+            signature_count: 1,
+            reserved: [0; 3],
+            message_offset: 0,
+            message_len: msg_bytes.len() as u32,
+            metadata_offset: 0,
+            metadata_len: meta_bytes.len() as u32,
+        };
+        let blob = ArchiveV2HotBlockBlob {
+            header: ArchiveV2HotBlockHeader {
+                slot: 100,
+                parent_slot: 99,
+                blockhash_id: 1,
+                previous_blockhash_id: 0,
+                block_time: Some(1_700_000_000),
+                block_height: Some(80),
+                rewards: None,
+            },
+            tx_count: 1,
+            tx_rows: vec![tx_row],
+            message_bytes: msg_bytes,
+            metadata_bytes: meta_bytes,
+            consensus_block_id: None,
+            block_markers: Vec::new(),
+        };
+        let raw_block = wincode::config::serialize(&blob, wincode_leb128_config()).unwrap();
+        let compressed = zstd::bulk::compress(&raw_block, 1).unwrap();
+
+        let index_path =
+            std::env::temp_dir().join(format!("hot-block-sdk-test-{}.index", std::process::id()));
+        let row = ArchiveV2HotBlockIndexRow {
+            block_id: 0,
+            slot: 100,
+            compressed_offset: 0,
+            compressed_len: compressed.len() as u32,
+            uncompressed_len: raw_block.len() as u32,
+            tx_count: 1,
+            first_tx_ordinal: 0,
+            first_signature_ordinal: 0,
+            signature_count: 1,
+        };
+        write_archive_v2_hot_block_index(&index_path, compressed.len() as u64, 1, 0, &[row])
+            .unwrap();
+        let index_bytes = std::fs::read(&index_path).unwrap();
+        std::fs::remove_file(&index_path).unwrap();
+
+        let parsed =
+            parse_hot_block_index(&index_bytes, compressed.len(), HotBlockLimits::BANK_STREAM)
+                .unwrap();
+        let decoded_payload =
+            hot_block_payload_bytes(&compressed, parsed.flags, &parsed.rows[0]).unwrap();
+        let hot =
+            deserialize_hot_block_validated(&decoded_payload, &parsed.rows[0], Some(99)).unwrap();
+        let decoded_row = hot.tx_rows().next().unwrap();
+        let decoded_msg = decode_hot_message(
+            &hot.message_bytes[decoded_row.message_offset as usize
+                ..decoded_row.message_offset as usize + decoded_row.message_len as usize],
+        )
+        .unwrap();
+        let ArchiveV2HotMessagePayload::Legacy(legacy) = decoded_msg else {
+            panic!("expected legacy");
+        };
+        assert_eq!(reg.resolve_compact(&legacy.account_keys[0]).unwrap(), key_a);
+        assert_eq!(
+            resolve_hot_blockhash(&legacy.recent_blockhash, None, None, Some([8u8; 32])).unwrap(),
+            [8u8; 32]
+        );
+        let decoded_meta = decode_hot_meta(
+            &hot.metadata_bytes[decoded_row.metadata_offset as usize
+                ..decoded_row.metadata_offset as usize + decoded_row.metadata_len as usize],
+        )
+        .unwrap();
+        assert_eq!(decoded_meta.fee, 5_000);
+        assert_eq!(
+            encode_pubkey_base58(&key_a),
+            encode_pubkey_base58(&[4u8; 32])
+        );
+    }
+
+    #[test]
+    fn instruction_reconstruction_handles_system_without_vote_hashes() {
+        let data = ArchiveV2HotInstructionData::System(ArchiveV2SystemInstructionData::Transfer {
+            lamports: 42,
+        });
+        let raw = try_reconstruct_hot_instruction_bytes(&data, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw.len(), 12);
     }
 }

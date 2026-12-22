@@ -9,13 +9,12 @@
 use std::{borrow::Cow, fmt};
 
 use blockzilla_archive_v2::{
-    ArchiveV2ComputeBudgetInstructionData, ArchiveV2HotInstructionData,
-    ArchiveV2SystemInstructionData, ArchiveV2VoteHashRef, ArchiveV2VoteStateUpdate,
-    ArchiveV2VoteTowerSync,
+    ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN, ArchiveV2ComputeBudgetInstructionData,
+    ArchiveV2HotInstructionData, ArchiveV2SystemInstructionData, ArchiveV2VoteHashRef,
+    ArchiveV2VoteStateUpdate, ArchiveV2VoteTowerSync, decode_vote_hash_registry_header_v2,
+    decode_vote_hash_row_v2, is_vote_hash_registry_v2,
 };
 use blockzilla_compact::CompactMessageHeader;
-#[cfg(not(target_arch = "wasm32"))]
-use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use thiserror::Error;
 
 const VERSIONED_MESSAGE_PREFIX: u8 = 0x80;
@@ -202,6 +201,8 @@ pub enum SignedMessageError {
     VoteHashRegistryByteLimit { actual: usize, maximum: usize },
     #[error("vote-hash registry length {actual} is not a multiple of 65")]
     InvalidVoteHashRegistryLength { actual: usize },
+    #[error("invalid BZVHR002 vote-hash registry header or layout: {message}")]
+    InvalidVoteHashRegistryHeader { message: String },
     #[error("vote-hash registry has {records} records, which exceeds the u32 block-id range")]
     VoteHashRegistryTooLarge { records: usize },
     #[error("cannot reserve {records} vote-hash registry records")]
@@ -388,110 +389,6 @@ pub fn serialize_signed_message_into(
     Ok(())
 }
 
-/// Verify every Ed25519 signature over the same serialized message.
-///
-/// Signer public key `i` must match signature `i`. The function rejects empty
-/// and unequal lists, and it reports the first signature that does not verify.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn verify_ed25519_signatures(
-    signed_message: &[u8],
-    signer_pubkeys: &[[u8; 32]],
-    signatures: &[[u8; 64]],
-) -> Result<(), SignedMessageError> {
-    if signatures.is_empty() {
-        return Err(SignedMessageError::NoSignatures);
-    }
-    if signer_pubkeys.len() != signatures.len() {
-        return Err(SignedMessageError::SignerSignatureCountMismatch {
-            signer_pubkeys: signer_pubkeys.len(),
-            signatures: signatures.len(),
-        });
-    }
-    verify_ed25519_signatures_from(signed_message, signer_pubkeys, signatures, 0)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn verify_ed25519_signature(signer: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool {
-    let Ok(verifying_key) = VerifyingKey::from_bytes(signer) else {
-        return false;
-    };
-    let signature = Ed25519Signature::from_bytes(signature);
-    verifying_key.verify_strict(message, &signature).is_ok()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn verify_ed25519_signatures_from(
-    signed_message: &[u8],
-    signer_pubkeys: &[[u8; 32]],
-    signatures: &[[u8; 64]],
-    first_unverified: usize,
-) -> Result<(), SignedMessageError> {
-    for (signer_index, (signer, signature)) in signer_pubkeys
-        .iter()
-        .zip(signatures)
-        .enumerate()
-        .skip(first_unverified)
-    {
-        if !verify_ed25519_signature(signer, signature, signed_message) {
-            return Err(SignedMessageError::SignatureVerificationFailed { signer_index });
-        }
-    }
-    Ok(())
-}
-
-/// Select with the first signer, then verify the remaining signatures.
-///
-/// The first signature is the candidate oracle because one valid signer is
-/// enough to prove the exact signed bytes. After it selects one unique byte
-/// form, the remaining signers are checked against those same bytes. Missing,
-/// extra, invalid, absent, and non-unique proofs are errors.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn select_signed_message_candidate_ed25519(
-    message: &SignedMessageCandidates<'_>,
-    max_combinations: usize,
-    signatures: &[[u8; 64]],
-) -> Result<SelectedSignedMessage, SignedMessageError> {
-    let required = usize::from(message.header.num_required_signatures);
-    if signatures.len() != required {
-        return Err(SignedMessageError::RequiredSignatureCountMismatch {
-            required,
-            signatures: signatures.len(),
-        });
-    }
-    let first_signature = signatures.first().ok_or(SignedMessageError::NoSignatures)?;
-    let signer_pubkeys = message.static_account_keys.get(..required).ok_or(
-        SignedMessageError::RequiredSignaturesExceedStaticKeys {
-            required: message.header.num_required_signatures,
-            static_keys: message.static_account_keys.len(),
-        },
-    )?;
-    let first_signer = signer_pubkeys
-        .first()
-        .ok_or(SignedMessageError::NoSignatures)?;
-    // `verify_ed25519_signature` uses `ed25519_dalek::VerifyingKey::verify_strict`,
-    // which rejects weak/small-order public keys, small-order R points, and
-    // non-canonical scalars. In the prime-order subgroup, one `(signer, sig)`
-    // pair cannot verify two distinct messages without a SHA-512 mod-L
-    // collision, so we can stop at the first verified candidate whenever each
-    // instruction's candidate byte slices are pairwise distinct.
-    let distinct_candidates = message.instructions.iter().all(|ix| {
-        ix.data_candidates.len() <= 1
-            || ix.data_candidates.iter().enumerate().all(|(i, a)| {
-                ix.data_candidates[i + 1..]
-                    .iter()
-                    .all(|b| a.bytes != b.bytes)
-            })
-    });
-    let selected = select_signed_message_candidate_inner(
-        message,
-        max_combinations,
-        distinct_candidates,
-        |signed_message| verify_ed25519_signature(first_signer, first_signature, signed_message),
-    )?;
-    verify_ed25519_signatures_from(&selected.signed_message, signer_pubkeys, signatures, 1)?;
-    Ok(selected)
-}
-
 /// Select the only whole-message candidate accepted by `verify`.
 ///
 /// Candidate combinations are enumerated in instruction order and candidate
@@ -510,7 +407,7 @@ where
     select_signed_message_candidate_inner(message, max_combinations, false, verify)
 }
 
-fn select_signed_message_candidate_inner<F>(
+pub(super) fn select_signed_message_candidate_inner<F>(
     message: &SignedMessageCandidates<'_>,
     max_combinations: usize,
     stop_on_first_verified: bool,
@@ -830,12 +727,60 @@ fn increment_candidate_choices(
 
 impl VoteHashRegistry {
     /// Decode and validate a complete `vote_hash_registry.bin` image.
+    ///
+    /// Supports both Definitive V3 `BZVHR002` (`64 B` cacheline-aligned header + `32 B` bank-only
+    /// or `64 B` dual rows) and legacy unaligned `65 B/row` images.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SignedMessageError> {
         if bytes.len() > MAX_VOTE_HASH_REGISTRY_BYTES {
             return Err(SignedMessageError::VoteHashRegistryByteLimit {
                 actual: bytes.len(),
                 maximum: MAX_VOTE_HASH_REGISTRY_BYTES,
             });
+        }
+        if is_vote_hash_registry_v2(bytes) {
+            let hdr = decode_vote_hash_registry_header_v2(bytes, None).map_err(|err| {
+                SignedMessageError::InvalidVoteHashRegistryHeader {
+                    message: err.to_string(),
+                }
+            })?;
+            let expected = hdr.expected_file_bytes().ok_or_else(|| {
+                SignedMessageError::InvalidVoteHashRegistryHeader {
+                    message: "BZVHR002 expected file size overflow".into(),
+                }
+            })?;
+            if bytes.len() as u64 != expected {
+                return Err(SignedMessageError::InvalidVoteHashRegistryHeader {
+                    message: format!(
+                        "BZVHR002 length {} != expected {expected} (blocks={}, row_len={})",
+                        bytes.len(),
+                        hdr.block_count,
+                        hdr.row_len
+                    ),
+                });
+            }
+            let records = usize::try_from(hdr.block_count).map_err(|_| {
+                SignedMessageError::VoteHashRegistryTooLarge {
+                    records: usize::MAX,
+                }
+            })?;
+            if u32::try_from(records).is_err() {
+                return Err(SignedMessageError::VoteHashRegistryTooLarge { records });
+            }
+            let mut rows = Vec::new();
+            rows.try_reserve_exact(records)
+                .map_err(|_| SignedMessageError::VoteHashRegistryAllocation { records })?;
+            let row_len = usize::from(hdr.row_len);
+            for chunk in bytes[ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN..].chunks_exact(row_len) {
+                let (bank_hash, block_id_hash) = decode_vote_hash_row_v2(chunk, hdr.row_len)
+                    .map_err(|err| SignedMessageError::InvalidVoteHashRegistryHeader {
+                        message: err.to_string(),
+                    })?;
+                rows.push(VoteHashRow {
+                    bank_hash,
+                    block_id_hash,
+                });
+            }
+            return Ok(Self { rows });
         }
         if !bytes.len().is_multiple_of(VOTE_HASH_RECORD_LEN) {
             return Err(SignedMessageError::InvalidVoteHashRegistryLength {
@@ -873,6 +818,23 @@ impl VoteHashRegistry {
         }
         Ok(Self { rows })
     }
+    /// Resolve one block-local vote hash by reference without copying.
+    #[inline(always)]
+    pub fn resolve_vote_hash_ref(
+        &self,
+        block_id: u32,
+        kind: VoteHashKind,
+    ) -> Result<&[u8; 32], SignedMessageError> {
+        let row = usize::try_from(block_id)
+            .ok()
+            .and_then(|index| self.rows.get(index))
+            .ok_or(SignedMessageError::MissingVoteHash { block_id, kind })?;
+        let value = match kind {
+            VoteHashKind::Bank => row.bank_hash.as_ref(),
+            VoteHashKind::BlockId => row.block_id_hash.as_ref(),
+        };
+        value.ok_or(SignedMessageError::MissingVoteHash { block_id, kind })
+    }
 }
 
 impl VoteHashResolver for VoteHashRegistry {
@@ -881,15 +843,7 @@ impl VoteHashResolver for VoteHashRegistry {
         block_id: u32,
         kind: VoteHashKind,
     ) -> Result<[u8; 32], SignedMessageError> {
-        let row = usize::try_from(block_id)
-            .ok()
-            .and_then(|index| self.rows.get(index))
-            .ok_or(SignedMessageError::MissingVoteHash { block_id, kind })?;
-        let value = match kind {
-            VoteHashKind::Bank => row.bank_hash,
-            VoteHashKind::BlockId => row.block_id_hash,
-        };
-        value.ok_or(SignedMessageError::MissingVoteHash { block_id, kind })
+        self.resolve_vote_hash_ref(block_id, kind).copied()
     }
 }
 
@@ -919,6 +873,125 @@ pub fn reconstruct_instruction_data(
         .expect("one checked candidate")
         .bytes
         .into_owned())
+}
+
+/// Reconstruct the unique canonical Solana instruction bytes for one Canonical V3
+/// instruction, including `VoteTowerSync` and `VoteTowerSyncSwitch`.
+pub fn reconstruct_instruction_data_canonical<'a>(
+    data: &'a ArchiveV2HotInstructionData,
+    vote_hashes: Option<&dyn VoteHashResolver>,
+) -> Result<Cow<'a, [u8]>, SignedMessageError> {
+    match data {
+        ArchiveV2HotInstructionData::Raw(bytes)
+        | ArchiveV2HotInstructionData::UnknownSystem(bytes)
+        | ArchiveV2HotInstructionData::UnknownVote(bytes) => Ok(Cow::Borrowed(bytes.as_slice())),
+        ArchiveV2HotInstructionData::VoteTowerSync(tower) => Ok(Cow::Owned(
+            vote_tower_sync_instruction_bytes(14, tower, vote_hashes)?,
+        )),
+        ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
+            tower,
+            switch_proof_hash,
+        } => {
+            let mut out = vote_tower_sync_instruction_bytes(15, tower, vote_hashes)?;
+            out.extend_from_slice(&resolve_aux_hash(*switch_proof_hash)?);
+            Ok(Cow::Owned(out))
+        }
+        other => Ok(Cow::Owned(reconstruct_instruction_data(
+            other,
+            vote_hashes,
+        )?)),
+    }
+}
+
+/// Append canonical on-chain instruction bytes directly into `out` without
+/// per-instruction heap allocations. For `VoteTowerSync*`, emits the canonical
+/// `serde_tower_sync` wire form accepted by the Solana Vote program.
+pub fn reconstruct_canonical_instruction_data_into(
+    data: &ArchiveV2HotInstructionData,
+    vote_hashes: Option<&dyn VoteHashResolver>,
+    out: &mut Vec<u8>,
+) -> Result<(), SignedMessageError> {
+    let push_vote_update = |variant: u32,
+                            update: &ArchiveV2VoteStateUpdate,
+                            out: &mut Vec<u8>|
+     -> Result<(), SignedMessageError> {
+        push_u32_le(out, variant);
+        push_u64_le(out, update.root.unwrap_or(u64::MAX));
+        push_short_vec_len(out, update.lockout_offsets.len())?;
+        for lockout in &update.lockout_offsets {
+            push_var_u64(out, lockout.offset);
+            out.push(lockout.confirmation_count);
+        }
+        out.extend_from_slice(&resolve_vote_hash_ref(
+            update.hash,
+            VoteHashKind::Bank,
+            vote_hashes,
+        )?);
+        push_option_i64(out, update.timestamp);
+        Ok(())
+    };
+
+    match data {
+        ArchiveV2HotInstructionData::Raw(bytes)
+        | ArchiveV2HotInstructionData::UnknownSystem(bytes)
+        | ArchiveV2HotInstructionData::UnknownVote(bytes) => {
+            out.extend_from_slice(bytes);
+        }
+        ArchiveV2HotInstructionData::ComputeBudget(value) => match value {
+            ArchiveV2ComputeBudgetInstructionData::Unused => out.push(0),
+            ArchiveV2ComputeBudgetInstructionData::RequestHeapFrame(bytes) => {
+                out.push(1);
+                out.extend_from_slice(&bytes.to_le_bytes());
+            }
+            ArchiveV2ComputeBudgetInstructionData::SetComputeUnitLimit(units) => {
+                out.push(2);
+                out.extend_from_slice(&units.to_le_bytes());
+            }
+            ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(price) => {
+                out.push(3);
+                out.extend_from_slice(&price.to_le_bytes());
+            }
+            ArchiveV2ComputeBudgetInstructionData::SetLoadedAccountsDataSizeLimit(bytes) => {
+                out.push(4);
+                out.extend_from_slice(&bytes.to_le_bytes());
+            }
+        },
+        ArchiveV2HotInstructionData::System(value) => {
+            let bytes = system_instruction_bytes(value)?;
+            out.extend_from_slice(&bytes);
+        }
+        ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(update) => {
+            push_vote_update(12, update, out)?;
+        }
+        ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch {
+            update,
+            switch_proof_hash,
+        } => {
+            push_vote_update(13, update, out)?;
+            out.extend_from_slice(&resolve_aux_hash(*switch_proof_hash)?);
+        }
+        ArchiveV2HotInstructionData::VoteTowerSync(tower) => {
+            push_vote_update(14, &tower.update, out)?;
+            out.extend_from_slice(&resolve_vote_hash_ref(
+                tower.block_id_hash,
+                VoteHashKind::BlockId,
+                vote_hashes,
+            )?);
+        }
+        ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
+            tower,
+            switch_proof_hash,
+        } => {
+            push_vote_update(15, &tower.update, out)?;
+            out.extend_from_slice(&resolve_vote_hash_ref(
+                tower.block_id_hash,
+                VoteHashKind::BlockId,
+                vote_hashes,
+            )?);
+            out.extend_from_slice(&resolve_aux_hash(*switch_proof_hash)?);
+        }
+    }
+    Ok(())
 }
 
 /// Return all possible exact on-chain byte forms retained by Compact V2.
@@ -1081,97 +1154,6 @@ fn vote_tower_sync_instruction_bytes(
         vote_hashes,
     )?);
     Ok(out)
-}
-
-/// Append canonical on-chain instruction bytes directly into `out` without
-/// per-instruction heap allocations. For `VoteTowerSync*`, emits the canonical
-/// `serde_tower_sync` wire form accepted by the Solana Vote program.
-pub fn reconstruct_canonical_instruction_data_into(
-    data: &ArchiveV2HotInstructionData,
-    vote_hashes: Option<&dyn VoteHashResolver>,
-    out: &mut Vec<u8>,
-) -> Result<(), SignedMessageError> {
-    let push_vote_update = |variant: u32,
-                            update: &ArchiveV2VoteStateUpdate,
-                            out: &mut Vec<u8>|
-     -> Result<(), SignedMessageError> {
-        push_u32_le(out, variant);
-        push_u64_le(out, update.root.unwrap_or(u64::MAX));
-        push_short_vec_len(out, update.lockout_offsets.len())?;
-        for lockout in &update.lockout_offsets {
-            push_var_u64(out, lockout.offset);
-            out.push(lockout.confirmation_count);
-        }
-        out.extend_from_slice(&resolve_vote_hash_ref(
-            update.hash,
-            VoteHashKind::Bank,
-            vote_hashes,
-        )?);
-        push_option_i64(out, update.timestamp);
-        Ok(())
-    };
-
-    match data {
-        ArchiveV2HotInstructionData::Raw(bytes)
-        | ArchiveV2HotInstructionData::UnknownSystem(bytes)
-        | ArchiveV2HotInstructionData::UnknownVote(bytes) => {
-            out.extend_from_slice(bytes);
-        }
-        ArchiveV2HotInstructionData::ComputeBudget(value) => match value {
-            ArchiveV2ComputeBudgetInstructionData::Unused => out.push(0),
-            ArchiveV2ComputeBudgetInstructionData::RequestHeapFrame(bytes) => {
-                out.push(1);
-                out.extend_from_slice(&bytes.to_le_bytes());
-            }
-            ArchiveV2ComputeBudgetInstructionData::SetComputeUnitLimit(units) => {
-                out.push(2);
-                out.extend_from_slice(&units.to_le_bytes());
-            }
-            ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(price) => {
-                out.push(3);
-                out.extend_from_slice(&price.to_le_bytes());
-            }
-            ArchiveV2ComputeBudgetInstructionData::SetLoadedAccountsDataSizeLimit(bytes) => {
-                out.push(4);
-                out.extend_from_slice(&bytes.to_le_bytes());
-            }
-        },
-        ArchiveV2HotInstructionData::System(value) => {
-            let bytes = system_instruction_bytes(value)?;
-            out.extend_from_slice(&bytes);
-        }
-        ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(update) => {
-            push_vote_update(12, update, out)?;
-        }
-        ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch {
-            update,
-            switch_proof_hash,
-        } => {
-            push_vote_update(13, update, out)?;
-            out.extend_from_slice(&resolve_aux_hash(*switch_proof_hash)?);
-        }
-        ArchiveV2HotInstructionData::VoteTowerSync(tower) => {
-            push_vote_update(14, &tower.update, out)?;
-            out.extend_from_slice(&resolve_vote_hash_ref(
-                tower.block_id_hash,
-                VoteHashKind::BlockId,
-                vote_hashes,
-            )?);
-        }
-        ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
-            tower,
-            switch_proof_hash,
-        } => {
-            push_vote_update(15, &tower.update, out)?;
-            out.extend_from_slice(&resolve_vote_hash_ref(
-                tower.block_id_hash,
-                VoteHashKind::BlockId,
-                vote_hashes,
-            )?);
-            out.extend_from_slice(&resolve_aux_hash(*switch_proof_hash)?);
-        }
-    }
-    Ok(())
 }
 
 fn historical_tower_sync_instruction_bytes(
@@ -1379,4 +1361,172 @@ fn push_system_seed(out: &mut Vec<u8>, seed: &str) -> Result<(), SignedMessageEr
     push_u64_le(out, len);
     out.extend_from_slice(seed.as_bytes());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_vector_lengths_match_canonical_boundaries() {
+        for (length, expected) in [
+            (0, vec![0]),
+            (127, vec![0x7f]),
+            (128, vec![0x80, 0x01]),
+            (16_383, vec![0xff, 0x7f]),
+            (16_384, vec![0x80, 0x80, 0x01]),
+            (65_535, vec![0xff, 0xff, 0x03]),
+        ] {
+            let mut bytes = Vec::new();
+            push_message_short_vec_len(&mut bytes, length, "fixture").unwrap();
+            assert_eq!(bytes, expected, "length {length}");
+        }
+
+        assert_eq!(
+            push_message_short_vec_len(&mut Vec::new(), 65_536, "fixture"),
+            Err(SignedMessageError::ShortVecLengthTooLarge {
+                field: "fixture",
+                actual: 65_536,
+            })
+        );
+    }
+
+    #[test]
+    fn candidate_selection_uses_one_exact_whole_message() {
+        let keys = [[1; 32], [9; 32]];
+        let choices = [
+            InstructionDataCandidate {
+                encoding: InstructionDataEncoding::VoteTowerCanonical,
+                bytes: vec![0xaa].into(),
+            },
+            InstructionDataCandidate {
+                encoding: InstructionDataEncoding::VoteTowerHistorical,
+                bytes: vec![0xbb].into(),
+            },
+        ];
+        let candidate_instructions = [SignedInstructionCandidates {
+            program_id_index: 1,
+            accounts: &[0],
+            data_candidates: &choices,
+        }];
+        let message = SignedMessageCandidates {
+            version: SignedMessageVersion::Legacy,
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 0,
+            },
+            static_account_keys: &keys,
+            recent_blockhash: [2; 32],
+            instructions: &candidate_instructions,
+        };
+        let selected_instruction = [SignedInstruction {
+            program_id_index: 1,
+            accounts: &[0],
+            data: &[0xbb],
+        }];
+        let expected_message = serialize_signed_message(&SignedMessage {
+            version: SignedMessageVersion::Legacy,
+            header: message.header,
+            static_account_keys: &keys,
+            recent_blockhash: [2; 32],
+            instructions: &selected_instruction,
+        })
+        .unwrap();
+
+        let selected = select_signed_message_candidate(&message, 2, |bytes| {
+            bytes == expected_message.as_slice()
+        })
+        .unwrap();
+        assert_eq!(selected.instruction_data, vec![vec![0xbb]]);
+        assert_eq!(selected.signed_message, expected_message);
+    }
+
+    #[test]
+    fn typed_instruction_candidates_use_exact_wire_bytes() {
+        let raw = ArchiveV2HotInstructionData::UnknownSystem(vec![9, 8, 7]);
+        assert_eq!(reconstruct_instruction_data(&raw, None).unwrap(), [9, 8, 7]);
+
+        let price = ArchiveV2HotInstructionData::ComputeBudget(
+            ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(10_000),
+        );
+        assert_eq!(
+            reconstruct_instruction_data(&price, None).unwrap(),
+            [3, 0x10, 0x27, 0, 0, 0, 0, 0, 0]
+        );
+
+        let transfer =
+            ArchiveV2HotInstructionData::System(ArchiveV2SystemInstructionData::Transfer {
+                lamports: 0x0102,
+            });
+        let mut expected = 2u32.to_le_bytes().to_vec();
+        expected.extend_from_slice(&0x0102u64.to_le_bytes());
+        assert_eq!(
+            reconstruct_instruction_data(&transfer, None).unwrap(),
+            expected
+        );
+
+        assert!(matches!(
+            VoteHashRegistry::from_bytes(&[4; VOTE_HASH_RECORD_LEN]),
+            Err(SignedMessageError::InvalidVoteHashRegistryFlags {
+                block_id: 0,
+                flags: 4
+            })
+        ));
+    }
+
+    #[test]
+    fn vote_hash_registry_decodes_bzvhr002_bank_only_and_dual() {
+        use blockzilla_archive_v2::{
+            ARCHIVE_V3_VOTE_HASH_ROW_LEN_BANK_ONLY, ARCHIVE_V3_VOTE_HASH_ROW_LEN_DUAL,
+            ArchiveV3VoteHashRegistryHeader, encode_vote_hash_registry_header_v2,
+            encode_vote_hash_row_v2,
+        };
+
+        let hdr32 = ArchiveV3VoteHashRegistryHeader {
+            epoch: 500,
+            block_count: 2,
+            row_len: ARCHIVE_V3_VOTE_HASH_ROW_LEN_BANK_ONLY,
+            build_id: [0u8; 16],
+        };
+        let mut bytes32 = encode_vote_hash_registry_header_v2(&hdr32)
+            .unwrap()
+            .to_vec();
+        encode_vote_hash_row_v2(Some([0x11; 32]), None, 32, &mut bytes32).unwrap();
+        encode_vote_hash_row_v2(None, None, 32, &mut bytes32).unwrap();
+        let reg32 = VoteHashRegistry::from_bytes(&bytes32).unwrap();
+        assert_eq!(
+            reg32.resolve_vote_hash(0, VoteHashKind::Bank).unwrap(),
+            [0x11; 32]
+        );
+        assert!(reg32.resolve_vote_hash(0, VoteHashKind::BlockId).is_err());
+        assert!(reg32.resolve_vote_hash(1, VoteHashKind::Bank).is_err());
+
+        let hdr64 = ArchiveV3VoteHashRegistryHeader {
+            epoch: 900,
+            block_count: 1,
+            row_len: ARCHIVE_V3_VOTE_HASH_ROW_LEN_DUAL,
+            build_id: [0u8; 16],
+        };
+        let mut bytes64 = encode_vote_hash_registry_header_v2(&hdr64)
+            .unwrap()
+            .to_vec();
+        encode_vote_hash_row_v2(Some([0xaa; 32]), Some([0xbb; 32]), 64, &mut bytes64).unwrap();
+        let reg64 = VoteHashRegistry::from_bytes(&bytes64).unwrap();
+        assert_eq!(
+            reg64.resolve_vote_hash(0, VoteHashKind::Bank).unwrap(),
+            [0xaa; 32]
+        );
+        assert_eq!(
+            reg64.resolve_vote_hash(0, VoteHashKind::BlockId).unwrap(),
+            [0xbb; 32]
+        );
+
+        let mut truncated = bytes64.clone();
+        truncated.pop();
+        assert!(matches!(
+            VoteHashRegistry::from_bytes(&truncated),
+            Err(SignedMessageError::InvalidVoteHashRegistryHeader { .. })
+        ));
+    }
 }

@@ -1,8 +1,9 @@
 use std::{fmt, time::Duration};
 
 use blockzilla_source::RangeSource as SharedRangeSource;
+pub use blockzilla_source_http::HttpObjectPathLayout;
 use blockzilla_source_http::{
-    HttpObjectPathLayout, HttpRangeSource as SharedHttpRangeSource,
+    HttpRangeSource as SharedHttpRangeSource,
     HttpRangeSourceOptions as SharedHttpRangeSourceOptions,
 };
 use url::Url;
@@ -22,6 +23,9 @@ pub struct HttpRangeSourceOptions {
     /// Bearer tokens must not travel over cleartext. This escape hatch is only
     /// for a trusted local development server.
     pub allow_insecure_http: bool,
+    /// Remote object URL layout (`GatewayV1` by default; use `FlatEpoch` or
+    /// `FlatObjects` for direct R2 / CDN sharded V3 object buckets).
+    pub object_path_layout: HttpObjectPathLayout,
 }
 
 impl Default for HttpRangeSourceOptions {
@@ -31,6 +35,7 @@ impl Default for HttpRangeSourceOptions {
             request_timeout: Duration::from_secs(120),
             max_manifest_bytes: DEFAULT_MAX_MANIFEST_BYTES,
             allow_insecure_http: false,
+            object_path_layout: HttpObjectPathLayout::GatewayV1,
         }
     }
 }
@@ -75,7 +80,8 @@ impl HttpRangeSource {
             request_timeout: options.request_timeout,
             max_manifest_bytes: options.max_manifest_bytes,
             allow_insecure_http: options.allow_insecure_http,
-            object_path_layout: HttpObjectPathLayout::GatewayV1,
+            object_path_layout: options.object_path_layout,
+            ..SharedHttpRangeSourceOptions::default()
         };
         let inner = SharedHttpRangeSource::with_options(base_url, epoch, bearer_token, shared)
             .map_err(map_source_error)?;

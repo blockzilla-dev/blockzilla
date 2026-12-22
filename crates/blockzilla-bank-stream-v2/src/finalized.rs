@@ -21,12 +21,10 @@ impl From<&BankIdentity> for BlockId {
 
 impl fmt::Display for BlockId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}:{}",
-            self.slot,
-            bs58::encode(self.blockhash).into_string()
-        )
+        let mut out = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+        let len = five8::encode_32(&self.blockhash, &mut out) as usize;
+        let b58 = std::str::from_utf8(&out[..len]).expect("Base58 is ASCII");
+        write!(f, "{}:{}", self.slot, b58)
     }
 }
 
@@ -62,7 +60,7 @@ mod tests {
             blockhash: [0; 32],
         };
         assert_eq!(id.to_string().parse::<BlockId>().unwrap(), id);
-        let encoded = bs58::encode(id.blockhash).into_string();
+        let encoded = crate::encode_hash(&id.blockhash);
         for invalid in [
             format!("{}:{encoded}", SAFE + 1),
             format!("01:{encoded}"),

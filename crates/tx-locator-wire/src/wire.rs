@@ -45,8 +45,15 @@ pub const TX_REQ_FLAG_SUPPORT_V2: u8 = 1 << 3;
 // `GetTransactionStatusRequestV1` (alias `GetMessageStatusRequestV1`) bitflags
 pub const MSG_STATUS_FLAG_INCLUDE_SIGNATURE: u8 = 1 << 0;
 pub const MSG_STATUS_FLAG_SEARCH_HISTORY: u8 = 1 << 1;
+pub const MSG_STATUS_FLAG_INCLUDE_VOTES: u8 = 1 << 2;
 pub const TX_STATUS_FLAG_INCLUDE_SIGNATURE: u8 = MSG_STATUS_FLAG_INCLUDE_SIGNATURE;
 pub const TX_STATUS_FLAG_SEARCH_HISTORY: u8 = MSG_STATUS_FLAG_SEARCH_HISTORY;
+pub const TX_STATUS_FLAG_INCLUDE_VOTES: u8 = MSG_STATUS_FLAG_INCLUDE_VOTES;
+
+/// First mainnet slot under Alpenglow (`epoch 1065`) where on-chain vote transactions ceased.
+/// Any transaction with `slot >= ALPENGLOW_FIRST_SLOT` or `recent_slot >= ALPENGLOW_FIRST_SLOT`
+/// cannot be a vote transaction, so vote shards can be skipped in O(1).
+pub const ALPENGLOW_FIRST_SLOT: u64 = 1065 * 432_000;
 
 // `GetTransactionStatusResponseV1::status` values
 pub const MSG_STATUS_FOUND: u8 = 0;
@@ -398,13 +405,20 @@ pub struct GetTransactionsRequestV1 {
     pub inline_offset_deltas: Vec<u32>,
 }
 
-/// Scope hint for `getMessageStatus`.
+/// Scope hint for `getTransactionStatus` / `getMessageStatus`.
 #[derive(Debug, Clone, PartialEq, Eq, SchemaWrite, SchemaRead)]
 pub enum MessageStatusHintV1 {
     None,
     Slot(u64),
-    SlotRange { start_slot: u64, span: u64 },
+    SlotRange {
+        start_slot: u64,
+        span: u64,
+    },
     RecentBlockhash([u8; 32]),
+    /// Slot linked to the transaction's `recent_blockhash` (e.g. `context.slot` returned by
+    /// `getLatestBlockhash`). Directly time-ordered: enables O(1) expiry & tip-ring checks
+    /// without maintaining a 32-byte `blockhash -> slot` lookup table.
+    RecentSlot(u64),
 }
 
 /// Binary `wincode` request for `getMessageStatus`.
@@ -437,6 +451,33 @@ pub type TransactionStatusHintV1 = MessageStatusHintV1;
 pub type GetTransactionStatusRequestV1 = GetMessageStatusRequestV1;
 pub type TransactionOccurrenceV1 = MessageOccurrenceV1;
 pub type GetTransactionStatusResponseV1 = GetMessageStatusResponseV1;
+
+#[derive(Debug, SchemaWrite)]
+struct BorrowedMessageStatusResponseV1<'a> {
+    version: u8,
+    status: u8,
+    context_slot: u64,
+    occurrences: &'a [MessageOccurrenceV1],
+}
+
+/// Encode a [`GetMessageStatusResponseV1`] wire payload directly from a borrowed slice of
+/// occurrences (e.g. a stack-inline `SmallVec`), producing byte-identical Wincode V1 output
+/// without allocating an intermediate `Vec<MessageOccurrenceV1>`.
+#[inline]
+pub fn encode_message_status_response_slice(
+    version: u8,
+    status: u8,
+    context_slot: u64,
+    occurrences: &[MessageOccurrenceV1],
+) -> io::Result<Vec<u8>> {
+    let borrowed = BorrowedMessageStatusResponseV1 {
+        version,
+        status,
+        context_slot,
+        occurrences,
+    };
+    encode_wincode(&borrowed)
+}
 
 impl GetMessageStatusResponseV1 {
     /// True when this status response is permanently final and safe for immutable edge caching:
@@ -529,9 +570,11 @@ impl RecentBlockhashesV1 {
         if len == 0 {
             return RecentBlockhashCheck::Unknown;
         }
-        // Scan newest-first so active in-flight blockhashes hit within the first few entries.
+        let target_head = u64::from_ne_bytes(blockhash[0..8].try_into().unwrap());
+        // Scan newest-first checking 8-byte prefix in a single register before full 32B compare.
         for (rev_age, &(slot, ref bh)) in self.entries.iter().rev().enumerate() {
-            if bh == blockhash {
+            let head = u64::from_ne_bytes(bh[0..8].try_into().unwrap());
+            if head == target_head && bh == blockhash {
                 if rev_age < SOLANA_VALID_BLOCKHASH_AGE {
                     return RecentBlockhashCheck::Valid {
                         slot,
@@ -554,6 +597,73 @@ impl RecentBlockhashesV1 {
             RecentBlockhashCheck::Expired {
                 slot: None,
                 last_valid_slot: None,
+                tip_slot: self.tip_slot,
+            }
+        } else {
+            RecentBlockhashCheck::Unknown
+        }
+    }
+
+    /// Oldest non-expired block slot in this window (`entries[len - 150].0`) once at least
+    /// `SOLANA_VALID_BLOCKHASH_AGE` (150) non-skipped blocks are loaded.
+    #[inline]
+    pub fn oldest_valid_slot(&self) -> Option<u64> {
+        let len = self.entries.len();
+        if len >= SOLANA_VALID_BLOCKHASH_AGE {
+            Some(self.entries[len - SOLANA_VALID_BLOCKHASH_AGE].0)
+        } else {
+            None
+        }
+    }
+
+    /// Check whether a `recent_slot` (the slot linked to a transaction's `recent_blockhash`) is
+    /// still inside Solana's active 150-non-skipped-block confirmation window or definitively
+    /// expired. Runs in O(1) integer comparison with zero 32-byte blockhash table lookup.
+    pub fn check_recent_slot(&self, recent_slot: u64) -> RecentBlockhashCheck {
+        let len = self.entries.len();
+        if len == 0 {
+            return RecentBlockhashCheck::Unknown;
+        }
+        if let Some(valid_floor_slot) = self.oldest_valid_slot() {
+            if recent_slot >= valid_floor_slot {
+                return RecentBlockhashCheck::Valid {
+                    slot: recent_slot,
+                    tip_slot: self.tip_slot,
+                };
+            }
+            // Definitively expired (< 150th-most-recent non-skipped block). If `recent_slot` is
+            // still within the extended 300-block window, compute exact `last_valid_slot` via
+            // branchless lower-bound search (compiles to `csel`/`cmov`).
+            let last_valid_slot = if recent_slot >= self.entries[0].0 {
+                let mut base = 0usize;
+                let mut size = len;
+                while size > 1 {
+                    let half = size >> 1;
+                    let mid = base + half;
+                    base = if self.entries[mid].0 <= recent_slot {
+                        mid
+                    } else {
+                        base
+                    };
+                    size -= half;
+                }
+                self.entries
+                    .get(base + SOLANA_VALID_BLOCKHASH_AGE)
+                    .map(|&(s, _)| s)
+            } else {
+                None
+            };
+            return RecentBlockhashCheck::Expired {
+                slot: Some(recent_slot),
+                last_valid_slot,
+                tip_slot: self.tip_slot,
+            };
+        }
+        // Under-filled ring (< 150 blocks loaded): a slot >= oldest loaded entry is known valid;
+        // anything older must fail open (`Unknown`).
+        if recent_slot >= self.entries[0].0 {
+            RecentBlockhashCheck::Valid {
+                slot: recent_slot,
                 tip_slot: self.tip_slot,
             }
         } else {
@@ -3238,6 +3348,109 @@ mod tests {
         assert_eq!(
             RecentBlockhashesV1::default().check_blockhash(&[0xff; 32]),
             RecentBlockhashCheck::Unknown
+        );
+
+        // `check_recent_slot`: O(1) skipped-slot-exact expiry checks matching `check_blockhash`.
+        assert_eq!(ring2.oldest_valid_slot(), Some(entries[50].0));
+        assert_eq!(
+            ring2.check_recent_slot(entries[199].0),
+            RecentBlockhashCheck::Valid {
+                slot: entries[199].0,
+                tip_slot: tip
+            }
+        );
+        // Slightly ahead of cached tip (e.g. 1.5s edge cache skew) still reports Valid.
+        assert_eq!(
+            ring2.check_recent_slot(tip + 4),
+            RecentBlockhashCheck::Valid {
+                slot: tip + 4,
+                tip_slot: tip
+            }
+        );
+        assert_eq!(
+            ring2.check_recent_slot(entries[50].0),
+            RecentBlockhashCheck::Valid {
+                slot: entries[50].0,
+                tip_slot: tip
+            }
+        );
+        assert_eq!(
+            ring2.check_recent_slot(entries[49].0),
+            RecentBlockhashCheck::Expired {
+                slot: Some(entries[49].0),
+                last_valid_slot: Some(entries[199].0),
+                tip_slot: tip
+            }
+        );
+        assert_eq!(
+            ring2.check_recent_slot(10),
+            RecentBlockhashCheck::Expired {
+                slot: Some(10),
+                last_valid_slot: None,
+                tip_slot: tip
+            }
+        );
+        // Under-filled ring fails open for older slots, returns Valid for loaded tip slots.
+        let small_ring = RecentBlockhashesV1::new(entries[199].0, entries[180..].to_vec());
+        assert_eq!(small_ring.oldest_valid_slot(), None);
+        assert_eq!(
+            small_ring.check_recent_slot(entries[190].0),
+            RecentBlockhashCheck::Valid {
+                slot: entries[190].0,
+                tip_slot: tip
+            }
+        );
+        assert_eq!(
+            small_ring.check_recent_slot(entries[10].0),
+            RecentBlockhashCheck::Unknown
+        );
+
+        // `MessageStatusHintV1::RecentSlot` + `TX_STATUS_FLAG_INCLUDE_VOTES` Wincode roundtrip.
+        let status_req = GetTransactionStatusRequestV1 {
+            version: WIRE_VERSION_V1,
+            flags: TX_STATUS_FLAG_SEARCH_HISTORY | TX_STATUS_FLAG_INCLUDE_VOTES,
+            message_hash: [0x5a; 32],
+            hint: MessageStatusHintV1::RecentSlot(entries[199].0),
+        };
+        let enc_req = encode_wincode(&status_req).unwrap();
+        let dec_req: GetTransactionStatusRequestV1 = decode_wincode_bounded(&enc_req).unwrap();
+        assert_eq!(dec_req, status_req);
+    }
+
+    #[test]
+    fn encode_message_status_response_slice_is_byte_identical_to_owned_wincode() {
+        let occs = vec![
+            MessageOccurrenceV1 {
+                locator: TxLocator::try_new(430_000_012, 42).unwrap().raw(),
+                commitment: COMMITMENT_FINALIZED,
+                err_flag: TX_ERR_OK,
+                signature: None,
+            },
+            MessageOccurrenceV1 {
+                locator: TxLocator::try_new(430_000_013, 7).unwrap().raw(),
+                commitment: COMMITMENT_CONFIRMED,
+                err_flag: TX_ERR_FAILED,
+                signature: Some([0x77u8; 64]),
+            },
+        ];
+        let owned = GetMessageStatusResponseV1 {
+            version: WIRE_VERSION_V1,
+            status: MSG_STATUS_FOUND,
+            context_slot: 430_000_099,
+            occurrences: occs.clone(),
+        };
+        let owned_bytes = owned.to_wincode_bytes().unwrap();
+        let slice_bytes = encode_message_status_response_slice(
+            WIRE_VERSION_V1,
+            MSG_STATUS_FOUND,
+            430_000_099,
+            &occs,
+        )
+        .unwrap();
+        assert_eq!(slice_bytes, owned_bytes);
+        assert_eq!(
+            GetMessageStatusResponseV1::from_wincode_bytes(&slice_bytes).unwrap(),
+            owned
         );
     }
 }

@@ -44,7 +44,7 @@ pub(super) async fn block(
             None,
         );
     };
-    let Ok(permit) = state.permits.clone().try_acquire_owned() else {
+    let Some(permit) = acquire_permit(&state).await else {
         return unavailable(
             &state,
             slot,

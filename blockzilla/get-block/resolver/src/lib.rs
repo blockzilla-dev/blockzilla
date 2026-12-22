@@ -7,15 +7,43 @@ pub mod http;
 pub mod ledger_compact;
 pub mod native_archive;
 pub mod recent;
+pub mod slot_refs;
+pub mod tls;
 
 use anyhow::Result;
+use blockzilla_archive_v2::ArchiveV3Frame0Header;
 use blockzilla_get_block::foundation_protocol::{PendingLocatorV1, ResolveRequestV1};
 use blockzilla_get_block::slot_resolution::ResolutionV1;
+use blockzilla_get_block::v3_resolution::V3SlotResolutionV1;
 
 pub struct Resolved {
     pub resolution: ResolutionV1,
     pub pread_calls: u64,
     pub pread_bytes: u64,
+}
+
+pub struct ResolvedV3 {
+    pub resolution: V3SlotResolutionV1,
+    pub pread_calls: u64,
+    pub pread_bytes: u64,
+}
+
+pub struct Frame0Read {
+    pub frame0: ArchiveV3Frame0Header,
+    pub compressed_len: u32,
+    pub uncompressed_len: u32,
+    pub frame0_compressed_len: u32,
+    pub frame0_uncompressed_len: usize,
+    pub blockhash: [u8; 32],
+    pub previous_blockhash: [u8; 32],
+    pub first_signature_ordinal: u64,
+    pub signature_count: u32,
+    /// Absolute byte offset of inline raw signatures inside `blocks.zstd` / `blocks-NNN.zstd` (`BZSLOF3!`), else `None`.
+    pub inline_signatures_offset: Option<u64>,
+    /// True when the epoch stores blocks under short name `blocks.zstd`.
+    pub blocks_short_name: bool,
+    /// Optional `4 GiB` single-part shard index (`blocks-NNN.zstd`) for sharded `BZSLOF3!` epochs.
+    pub shard_id: Option<u16>,
 }
 
 /// Separate the immutable file catalog from HTTP and cache tests.
@@ -31,7 +59,61 @@ pub trait ResolutionCatalog: Send + Sync + 'static {
     fn archived_blockhash(&self, _slot: u64) -> Result<Option<[u8; 32]>> {
         Ok(None)
     }
+    /// Whether an epoch has an admitted `registry.mphf` reverse pubkey index.
+    fn has_pubkey_index(&self, _epoch: u64) -> bool {
+        false
+    }
+    /// Exact O(1) pubkey -> 1-based epoch registry ID lookup (verified against `registry.bin`).
+    fn lookup_pubkey_id(&self, _epoch: u64, _key: &[u8; 32]) -> Result<Option<u32>> {
+        Ok(None)
+    }
     fn resolve(&self, request: &ResolveRequestV1) -> Result<Resolved>;
+    /// Whether this slot's epoch has a local `frame0` or `slot-refs` sidecar allowing
+    /// `GET /v1/block/{slot}` to return a complete resolution directly in 1 RTT.
+    fn has_slot_refs(&self, _slot: u64) -> bool {
+        false
+    }
+    /// Whether this slot's epoch has a local `BZF001` V3 `frame0.{index,zstd}` sidecar.
+    fn has_frame0(&self, _slot: u64) -> bool {
+        false
+    }
+    /// Telemetry label for direct 1-RTT resolution (`"FRAME0"` vs `"SLOT_REFS"`).
+    fn direct_cache_label(&self, slot: u64) -> &'static str {
+        if self.has_frame0(slot) {
+            "FRAME0"
+        } else {
+            "SLOT_REFS"
+        }
+    }
+    /// Resolve all block-local pubkeys, blockhashes, and vote hashes directly from the
+    /// epoch's `frame0` or `slot-refs` sidecar + `mmap` registries in a single lookup.
+    fn resolve_slot_direct(&self, _slot: u64) -> Result<Option<Resolved>> {
+        Ok(None)
+    }
+    /// Resolve into the V3-native packed `BZV3RES1` format directly from `frame0.{index,zstd}` + `mmap`.
+    fn resolve_v3_slot_direct(&self, _slot: u64) -> Result<Option<ResolvedV3>> {
+        Ok(None)
+    }
+    /// Zero-R2 direct read of V3 Frame 0 + blockhash/previousBlockhash from `mmap`ped `frame0.{index,zstd}`.
+    fn read_frame0_direct(&self, _slot: u64) -> Result<Option<Frame0Read>> {
+        Ok(None)
+    }
+    /// Batch-resolve arbitrary `(pubkey_ids, blockhash_ids, vote_ids)` directly from the
+    /// epoch's `mmap`ped registries into a raw binary `BZIR` payload.
+    fn resolve_ids_batch(
+        &self,
+        _epoch: u64,
+        _pubkey_ids: &[u32],
+        _blockhash_ids: &[i32],
+        _vote_ids: &[u32],
+    ) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    /// Read the 256-row `archive-v2-blocks.index` page covering `slot` directly from
+    /// `mmap` into a raw binary `BZIP` v1 payload (`< 1 µs`, zero syscalls).
+    fn read_index_page(&self, _slot: u64) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
 }
 
 impl ResolutionCatalog for catalog::Catalog {
@@ -50,7 +132,40 @@ impl ResolutionCatalog for catalog::Catalog {
     fn archived_blockhash(&self, slot: u64) -> Result<Option<[u8; 32]>> {
         self.archived_blockhash(slot)
     }
+    fn has_pubkey_index(&self, epoch: u64) -> bool {
+        self.has_pubkey_index(epoch)
+    }
+    fn lookup_pubkey_id(&self, epoch: u64, key: &[u8; 32]) -> Result<Option<u32>> {
+        self.lookup_pubkey_id(epoch, key)
+    }
     fn resolve(&self, request: &ResolveRequestV1) -> Result<Resolved> {
         self.resolve(request)
+    }
+    fn has_slot_refs(&self, slot: u64) -> bool {
+        self.has_slot_refs(slot)
+    }
+    fn has_frame0(&self, slot: u64) -> bool {
+        self.has_frame0(slot)
+    }
+    fn resolve_slot_direct(&self, slot: u64) -> Result<Option<Resolved>> {
+        self.resolve_slot_direct(slot)
+    }
+    fn resolve_v3_slot_direct(&self, slot: u64) -> Result<Option<ResolvedV3>> {
+        self.resolve_v3_slot_direct(slot)
+    }
+    fn read_frame0_direct(&self, slot: u64) -> Result<Option<Frame0Read>> {
+        self.read_frame0_direct(slot)
+    }
+    fn resolve_ids_batch(
+        &self,
+        epoch: u64,
+        pubkey_ids: &[u32],
+        blockhash_ids: &[i32],
+        vote_ids: &[u32],
+    ) -> Result<Option<Vec<u8>>> {
+        self.resolve_ids_batch(epoch, pubkey_ids, blockhash_ids, vote_ids)
+    }
+    fn read_index_page(&self, slot: u64) -> Result<Option<Vec<u8>>> {
+        self.read_index_page(slot)
     }
 }

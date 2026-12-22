@@ -1,0 +1,35 @@
+{
+  "name": "@blockzilla/get-block-client",
+  "version": "0.1.0",
+  "description": "Zero-dependency client-side WASM SIMD128 decoder and HTTP client for Blockzilla GET /block/:slot.bin Compact V2 bundles",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.mts",
+      "import": "./index.mjs"
+    },
+    "./wasm": "./dist/get_block_client.wasm"
+  },
+  "files": [
+    "index.mjs",
+    "index.d.mts",
+    "dist/get_block_client.wasm",
+    "README.md"
+  ],
+  "scripts": {
+    "build:wasm": "./build.sh",
+    "test": "node --test test.mjs"
+  },
+  "keywords": [
+    "solana",
+    "blockzilla",
+    "getBlock",
+    "compact-v2",
+    "wasm",
+    "simd128"
+  ]
+}

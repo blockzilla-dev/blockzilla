@@ -5,12 +5,10 @@ use crate::rpc_access::{
     parse_bearer_key, public_get_block_enabled,
 };
 use crate::storage_metrics::{StorageBackend, StorageMetrics, StorageSnapshot};
-mod base58;
 mod block_base64;
 mod bundle_object;
 #[cfg(feature = "cli")]
 pub mod client;
-mod fast_base64;
 mod foundation_archive;
 mod foundation_first;
 mod native_block;
@@ -25,6 +23,8 @@ mod tx_render;
 mod unified_rpc;
 mod vote_proof;
 use base64::Engine as _;
+#[cfg(test)]
+use base64::engine::general_purpose::STANDARD as BASE64;
 use blockzilla_archive_v2::{
     ARCHIVE_V2_BLOCK_ACCESS_FILE, ARCHIVE_V2_BLOCKS_FILE, ARCHIVE_V2_GET_BLOCK_INDEX_FILE,
     ARCHIVE_V2_GET_BLOCK_INDEX_ROW_LEN, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
@@ -32,10 +32,14 @@ use blockzilla_archive_v2::{
     ArchiveV2BlockAccessBlob, ArchiveV2BlockAccessBlockhash, ArchiveV2BlockAccessPubkey,
     ArchiveV2GetBlockIndexRow, ArchiveV2HotBlockBlob, ArchiveV2HotBlockIndexRow,
     ArchiveV2HotInstructionData, ArchiveV2HotMessagePayload, ArchiveV2HotTxRow,
-    ArchiveV2VoteHashRef, BlockzillaGetBlockBlobEncoding, BlockzillaGetBlockBundleV1,
-    WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION, WINCODE_BLOCKZILLA_GET_BLOCK_BUNDLE_VERSION,
-    deserialize_archive_v2_hot_block_blob,
+    ArchiveV2VoteHashRef, ArchiveV3Frame0Header, BlockzillaGetBlockBlobEncoding,
+    BlockzillaGetBlockBundleV1, V3DecodeScratch, WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
+    WINCODE_BLOCKZILLA_GET_BLOCK_BUNDLE_VERSION, decode_v3_concat_uncompressed_with_scratch,
+    decode_v3_frame0, decode_v3_frames_to_hot_block_with_scratch,
+    deserialize_archive_v2_hot_block_blob, is_v3_frame0,
 };
+#[cfg(test)]
+use blockzilla_archive_v2::{ArchiveV2VoteStateUpdate, ArchiveV2VoteTowerSync};
 use blockzilla_compact::{
     CompactInnerInstructions, CompactInstructionError as InstructionError, CompactLogStream,
     CompactMetaV1, CompactReturnData, CompactReward, CompactTokenBalance, CompactTransactionConfig,
@@ -64,33 +68,296 @@ use wasm_bindgen::JsValue;
 use wincode::{SchemaRead, io::Reader};
 use worker::{
     AnalyticsEngineDataPointBuilder, AnalyticsEngineDataset, Bucket, Cache, Fetch, Headers, Method,
-    Range as R2Range, Request, RequestInit, Response, Result, console_error, event,
+    Range as R2Range, Request, RequestInit, Response, Result, RouteContext, Router, console_error,
+    event,
 };
 
 const SIGNATURE_BYTES: u64 = 64;
 const SLOTS_PER_EPOCH: u64 = 432_000;
 
 const BLOCK_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+const NULL_ROUTE_CACHE_CONTROL: &str = "public, max-age=60";
 const INFO_CACHE_CONTROL: &str = "public, max-age=30";
 const ERROR_CACHE_CONTROL: &str = "no-store";
 const RPC_API_KEYS_BINDING: &str = "BZ_RPC_API_KEYS";
 const RPC_METRICS_BINDING: &str = "BZ_RPC_METRICS";
-const MAX_ARCHIVE_RANGE_BYTES: usize = 48 * 1024 * 1024;
-const MAX_DECODED_BLOCK_BYTES: usize = 64 * 1024 * 1024;
-const MAX_CACHED_RANGE_BYTES: usize = 1024 * 1024;
+const MAX_ARCHIVE_RANGE_BYTES: usize = 80 * 1024 * 1024;
+const MAX_DECODED_BLOCK_BYTES: usize = 96 * 1024 * 1024;
+const MAX_CACHED_RANGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Canonical zone hostname used for Cache API keys so `archive.blockzilla.dev`,
+/// `getblock.blockzilla.dev`, `gettransaction.blockzilla.dev`, and V3 routes share one edge cache
+/// namespace (strictly partitioned by publication `generation`).
+pub(super) const CANONICAL_CACHE_ORIGIN: &str = "https://archive.blockzilla.dev";
+
+/// Extract the raw query string (without leading `?` or trailing `#fragment`) directly from
+/// `web_sys::Request::url()`, avoiding `url::Url` / IDNA / ICU parsing on hot paths.
+pub(super) fn raw_request_query(req: &Request) -> Option<String> {
+    let raw_url = req.inner().url();
+    let (_, after_q) = raw_url.split_once('?')?;
+    let query = after_q.split_once('#').map_or(after_q, |(q, _)| q);
+    (!query.is_empty()).then(|| query.to_owned())
+}
+
+pub(super) fn percent_decode_query_component(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+pub(super) fn iter_query_pairs(
+    query: &str,
+) -> impl Iterator<Item = (std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> {
+    query.split('&').filter(|s| !s.is_empty()).map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (
+            percent_decode_query_component(k),
+            percent_decode_query_component(v),
+        )
+    })
+}
+
+pub(super) fn push_form_urlencoded(out: &mut String, input: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'*' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+    }
+}
+
+pub(super) fn append_query_param(url: &mut String, first: bool, key: &str, value: &str) {
+    url.push(if first { '?' } else { '&' });
+    push_form_urlencoded(url, key);
+    url.push('=');
+    push_form_urlencoded(url, value);
+}
+
+#[cfg(test)]
+fn split_authority_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority
+            .bytes()
+            .any(|b| !b.is_ascii_graphic() || matches!(b, b'/' | b'?' | b'#' | b'\\'))
+    {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &authority[..=close + 1];
+        if close == 0
+            || !rest[..close]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return None;
+        }
+        let after = &rest[close + 1..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            let p = after.strip_prefix(':')?;
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(p.parse::<u16>().ok()?)
+        };
+        return Some((host, port));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (h, Some(p.parse::<u16>().ok()?))
+        }
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    Some((host, port))
+}
+
+#[cfg(test)]
+pub(super) fn parse_ascii_endpoint_origin(
+    endpoint: &str,
+    allowed_paths: &[&str],
+    allow_test_loopback: bool,
+) -> std::result::Result<String, ()> {
+    if endpoint.contains('?') || endpoint.contains('#') {
+        return Err(());
+    }
+    let (scheme, rest, default_port) = if let Some(rest) = endpoint.strip_prefix("https://") {
+        ("https", rest, 443u16)
+    } else if let Some(rest) = endpoint.strip_prefix("http://") {
+        ("http", rest, 80u16)
+    } else {
+        return Err(());
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if !allowed_paths.contains(&path) {
+        return Err(());
+    }
+    let (host, port) = split_authority_host_port(authority).ok_or(())?;
+    let host_lower = host.to_ascii_lowercase();
+    let is_loopback = cfg!(test)
+        && allow_test_loopback
+        && scheme == "http"
+        && matches!(host_lower.as_str(), "127.0.0.1" | "localhost" | "[::1]");
+    if scheme != "https" && !is_loopback {
+        return Err(());
+    }
+    let mut origin = String::with_capacity(scheme.len() + 3 + host_lower.len() + 6);
+    origin.push_str(scheme);
+    origin.push_str("://");
+    origin.push_str(&host_lower);
+    if let Some(p) = port
+        && p != default_port
+    {
+        origin.push(':');
+        origin.push_str(&p.to_string());
+    }
+    Ok(origin)
+}
 
 // Only immutable archive bytes enter this cache. Keys include the complete
 // source identity and an explicit publication generation. No request handles,
 // credentials, API-key records, or customer data are retained here.
 thread_local! {
-    static ARCHIVE_BYTES: RefCell<ArchiveByteCache> = RefCell::new(ArchiveByteCache::new(4 * 1024 * 1024, 512));
+    static ARCHIVE_BYTES: RefCell<ArchiveByteCache> = RefCell::new(ArchiveByteCache::new(8 * 1024 * 1024, 512));
+    static OBJECT_SIZE_CACHE: RefCell<rustc_hash::FxHashMap<String, u64>> =
+        RefCell::new(rustc_hash::FxHashMap::default());
+}
+
+const OBJECT_SIZE_CACHE_MAX_ENTRIES: usize = 512;
+
+fn get_cached_object_size(generation: &str, path: &str) -> Option<u64> {
+    let key = format!("{generation}\0{path}");
+    OBJECT_SIZE_CACHE.with(|cell| cell.borrow().get(&key).copied())
+}
+
+fn put_cached_object_size(generation: &str, path: &str, size: u64) {
+    let key = format!("{generation}\0{path}");
+    OBJECT_SIZE_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() >= OBJECT_SIZE_CACHE_MAX_ENTRIES && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, size);
+    });
+}
+
+struct PendingCachePuts {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    context: Rc<worker::Context>,
+    #[cfg(target_arch = "wasm32")]
+    entries: RefCell<Vec<(String, JsValue)>>,
+}
+
+impl PendingCachePuts {
+    fn new(context: Rc<worker::Context>) -> Self {
+        Self {
+            context,
+            #[cfg(target_arch = "wasm32")]
+            entries: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn flush(&self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let batch = self.entries.take();
+            if batch.is_empty() {
+                return;
+            }
+            let js_entries = js_sys::Array::new_with_length(batch.len() as u32);
+            for (idx, (key, resp)) in batch.into_iter().enumerate() {
+                let pair = js_sys::Array::of2(&JsValue::from_str(&key), &resp);
+                js_entries.set(idx as u32, pair.into());
+            }
+            let promise = bzCachePutBatch(&js_entries);
+            self.context.wait_until(async move {
+                let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+            });
+        }
+    }
+}
+
+impl Drop for PendingCachePuts {
+    fn drop(&mut self) {
+        self.flush();
+    }
 }
 
 #[derive(Clone)]
 struct ArchiveCache {
     origin: String,
     generation: String,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     context: Rc<worker::Context>,
+    pending_puts: Rc<PendingCachePuts>,
+}
+
+impl ArchiveCache {
+    fn new(origin: String, generation: String, context: Rc<worker::Context>) -> Self {
+        let pending_puts = Rc::new(PendingCachePuts::new(context.clone()));
+        Self {
+            origin,
+            generation,
+            context,
+            pending_puts,
+        }
+    }
+
+    fn flush_pending(&self) {
+        self.pending_puts.flush();
+    }
 }
 
 fn base58_32(bytes: &[u8; 32]) -> String {
@@ -100,507 +367,231 @@ fn base58_32(bytes: &[u8; 32]) -> String {
     unsafe { String::from_utf8_unchecked(buf[..len].to_vec()) }
 }
 
-const JSON_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+#[cfg(test)]
+fn base58_64(bytes: &[u8; 64]) -> String {
+    let mut buf = [0u8; five8::BASE58_ENCODED_64_MAX_LEN];
+    let len = five8::encode_64(bytes, &mut buf) as usize;
+    // five8 writes only Bitcoin base58 alphabet bytes, which are valid UTF-8.
+    unsafe { String::from_utf8_unchecked(buf[..len].to_vec()) }
+}
 
+use blockzilla_rpc_render::JSON_STREAM_CHUNK_BYTES;
+
+/// Async Worker streaming adapter over the shared `blockzilla_rpc_render::JsonByteWriter`.
+/// Inherits branchless `U8_DEC_LUT`, `JSON_ESCAPE_LUT`, SIMD Base64 (NEON/SSSE3/WASM SIMD128),
+/// and lazy 256-slot Base58 pubkey quote caching via `Deref`/`DerefMut`.
 struct JsonByteWriter {
-    output: JsonByteOutput,
-    // One bounded request-local table; it holds completed immutable encodings,
-    // never request handles or live I/O. Allocate only when a key is written.
-    encoded_keys: Vec<EncodedJsonKey>,
+    inner: blockzilla_rpc_render::JsonByteWriter,
+    channel: Option<JsonChannelSink>,
 }
 
-#[derive(Clone, Copy)]
-struct EncodedJsonKey {
-    key: [u8; 32],
-    quoted: [u8; five8::BASE58_ENCODED_32_MAX_LEN + 2],
-    len: u8,
+/// Number of full 128 KiB streaming chunks emitted before yielding one macrotask turn
+/// (`setTimeout(resolve, 0)`) on Cloudflare Workers so large 2–7 MB block renders never starve
+/// co-resident requests' R2 or `bz-2` I/O completions on the single-threaded V8 isolate.
+#[cfg(target_arch = "wasm32")]
+const STREAM_YIELD_EVERY_CHUNKS: u8 = 4;
+
+struct JsonChannelSink {
+    sender: mpsc::Sender<std::result::Result<Vec<u8>, worker::Error>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    sent_bytes: usize,
+    #[cfg(target_arch = "wasm32")]
+    chunks_since_yield: u8,
+    failed: bool,
 }
 
-const ENCODED_JSON_KEYS: usize = 256;
-const EMPTY_ENCODED_JSON_KEY: EncodedJsonKey = EncodedJsonKey {
-    key: [0; 32],
-    quoted: [0; five8::BASE58_ENCODED_32_MAX_LEN + 2],
-    len: 0,
-};
+impl std::ops::Deref for JsonByteWriter {
+    type Target = blockzilla_rpc_render::JsonByteWriter;
 
-enum JsonByteOutput {
-    Buffered(Vec<u8>),
-    Channel {
-        sender: mpsc::Sender<std::result::Result<Vec<u8>, worker::Error>>,
-        current: Vec<u8>,
-        threshold: usize,
-        len: usize,
-        sent_bytes: usize,
-        max_capacity: usize,
-        failed: bool,
-    },
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
-const JSON_STREAM_CHUNK_HEADROOM: usize = 16 * 1024;
+impl std::ops::DerefMut for JsonByteWriter {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
 
 impl JsonByteWriter {
+    #[inline]
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            output: JsonByteOutput::Buffered(Vec::with_capacity(capacity)),
-            encoded_keys: Vec::new(),
+            inner: blockzilla_rpc_render::JsonByteWriter::with_capacity(capacity),
+            channel: None,
         }
     }
 
+    #[inline]
+    fn with_capacity_unindexed(capacity: usize) -> Self {
+        Self {
+            inner: blockzilla_rpc_render::JsonByteWriter::with_capacity_unindexed(capacity),
+            channel: None,
+        }
+    }
+
+    #[inline]
     fn channel(
         threshold: usize,
         sender: mpsc::Sender<std::result::Result<Vec<u8>, worker::Error>>,
     ) -> Self {
-        let threshold = threshold.max(1024);
-        let initial_cap = threshold.saturating_add(JSON_STREAM_CHUNK_HEADROOM);
         Self {
-            output: JsonByteOutput::Channel {
+            inner: blockzilla_rpc_render::JsonByteWriter::streaming(threshold),
+            channel: Some(JsonChannelSink {
                 sender,
-                current: Vec::with_capacity(initial_cap),
-                threshold,
-                len: 0,
                 sent_bytes: 0,
-                max_capacity: initial_cap,
+                #[cfg(target_arch = "wasm32")]
+                chunks_since_yield: 0,
                 failed: false,
-            },
-            encoded_keys: Vec::new(),
+            }),
         }
     }
 
+    #[inline]
     fn into_inner(self) -> Vec<u8> {
-        match self.output {
-            JsonByteOutput::Buffered(out) => out,
-            JsonByteOutput::Channel { .. } => Vec::new(),
-        }
-    }
-
-    #[inline]
-    fn clear_buffer(&mut self) {
-        if let JsonByteOutput::Buffered(out) = &mut self.output {
-            out.clear();
-        }
-    }
-
-    #[inline]
-    fn as_bytes(&self) -> &[u8] {
-        match &self.output {
-            JsonByteOutput::Buffered(out) => out.as_slice(),
-            JsonByteOutput::Channel { .. } => &[],
-        }
-    }
-
-    fn len(&self) -> usize {
-        match &self.output {
-            JsonByteOutput::Buffered(out) => out.len(),
-            JsonByteOutput::Channel { len, .. } => *len,
-        }
-    }
-
-    fn pending_bytes(&self) -> usize {
-        match &self.output {
-            JsonByteOutput::Buffered(bytes) => bytes.len(),
-            JsonByteOutput::Channel { current, .. } => current.len(),
-        }
-    }
-
-    #[cfg_attr(not(any(test, feature = "cli")), allow(dead_code))]
-    fn capacity(&self) -> usize {
-        match &self.output {
-            JsonByteOutput::Buffered(out) => out.capacity(),
-            JsonByteOutput::Channel { max_capacity, .. } => *max_capacity,
-        }
-    }
-
-    #[inline]
-    fn mark(&self) -> (usize, usize) {
-        match &self.output {
-            JsonByteOutput::Buffered(out) => (out.len(), out.len()),
-            JsonByteOutput::Channel { current, len, .. } => (current.len(), *len),
-        }
-    }
-
-    #[inline]
-    fn rollback(&mut self, (buf_len, total_len): (usize, usize)) {
-        match &mut self.output {
-            JsonByteOutput::Buffered(out) => out.truncate(buf_len),
-            JsonByteOutput::Channel { current, len, .. } => {
-                current.truncate(buf_len);
-                *len = total_len;
-            }
-        }
-    }
-
-    #[inline]
-    fn raw(&mut self, bytes: &[u8]) {
-        self.write_raw(bytes);
-    }
-
-    #[inline]
-    fn write_json_escaped_inner(&mut self, value: &str) {
-        let bytes = value.as_bytes();
-        let mut start = 0usize;
-        for (i, &b) in bytes.iter().enumerate() {
-            if b >= 0x20 && b != b'"' && b != b'\\' {
-                continue;
-            }
-            if i > start {
-                self.raw(&bytes[start..i]);
-            }
-            match b {
-                b'"' => self.raw(b"\\\""),
-                b'\\' => self.raw(b"\\\\"),
-                0x08 => self.raw(b"\\b"),
-                0x0c => self.raw(b"\\f"),
-                b'\n' => self.raw(b"\\n"),
-                b'\r' => self.raw(b"\\r"),
-                b'\t' => self.raw(b"\\t"),
-                other => {
-                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                    let esc = [
-                        b'\\',
-                        b'u',
-                        b'0',
-                        b'0',
-                        HEX[(other >> 4) as usize],
-                        HEX[(other & 0x0f) as usize],
-                    ];
-                    self.raw(&esc);
-                }
-            }
-            start = i + 1;
-        }
-        if start < bytes.len() {
-            self.raw(&bytes[start..]);
-        }
-    }
-
-    #[inline]
-    fn fast_json_str(&mut self, value: &str) {
-        self.raw(b"\"");
-        self.write_json_escaped_inner(value);
-        self.raw(b"\"");
-    }
-
-    #[inline]
-    fn hex_u32(&mut self, mut value: u32) {
-        if value == 0 {
-            self.raw(b"0");
-            return;
-        }
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut buf = [0u8; 8];
-        let mut pos = 8usize;
-        while value != 0 {
-            pos -= 1;
-            buf[pos] = HEX[(value & 0x0f) as usize];
-            value >>= 4;
-        }
-        self.raw(&buf[pos..]);
-    }
-
-    fn base64_bytes(&mut self, input: &[u8]) -> std::result::Result<(), String> {
-        match &mut self.output {
-            JsonByteOutput::Buffered(out) => {
-                fast_base64::encode_into_vec(input, out)?;
-            }
-            JsonByteOutput::Channel {
-                current,
-                len,
-                max_capacity,
-                ..
-            } => {
-                let written = fast_base64::encode_into_vec(input, current)?;
-                *len = len.saturating_add(written);
-                *max_capacity = (*max_capacity).max(current.capacity());
-            }
-        }
-        Ok(())
-    }
-
-    fn json<T: Serialize + ?Sized>(&mut self, value: &T) -> std::result::Result<(), String> {
-        serde_json::to_writer(&mut *self, value).map_err(|err| err.to_string())
-    }
-
-    #[inline(always)]
-    fn with_buf(&mut self, f: impl FnOnce(&mut Vec<u8>)) {
-        match &mut self.output {
-            JsonByteOutput::Buffered(out) => f(out),
-            JsonByteOutput::Channel {
-                current,
-                len,
-                max_capacity,
-                ..
-            } => {
-                let before = current.len();
-                f(current);
-                let added = current.len().saturating_sub(before);
-                *len = len.saturating_add(added);
-                *max_capacity = (*max_capacity).max(current.capacity());
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn u64(&mut self, value: u64) {
-        let mut buffer = itoa::Buffer::new();
-        self.raw(buffer.format(value).as_bytes());
-    }
-
-    #[inline(always)]
-    fn i64(&mut self, value: i64) {
-        let mut buffer = itoa::Buffer::new();
-        self.raw(buffer.format(value).as_bytes());
-    }
-
-    #[inline(always)]
-    fn option_i64(&mut self, value: Option<i64>) {
-        if let Some(value) = value {
-            self.i64(value);
+        if self.channel.is_some() {
+            Vec::new()
         } else {
-            self.raw(b"null");
+            self.inner.into_inner()
         }
     }
 
-    #[inline(always)]
-    fn option_u64(&mut self, value: Option<u64>) {
-        if let Some(value) = value {
-            self.u64(value);
-        } else {
-            self.raw(b"null");
-        }
-    }
-
-    #[inline(always)]
-    fn option_u8(&mut self, value: Option<u8>) {
-        if let Some(value) = value {
-            self.u64(u64::from(value));
-        } else {
-            self.raw(b"null");
-        }
-    }
-
-    fn base58_32(&mut self, bytes: &[u8; 32]) {
-        if self.encoded_keys.is_empty() {
-            self.encoded_keys
-                .resize(ENCODED_JSON_KEYS, EMPTY_ENCODED_JSON_KEY);
-        }
-        // Public keys are normally distributed. A collision changes only the
-        // hit rate: every lookup compares all 32 bytes before reuse.
-        let hash = u32::from_le_bytes(bytes[..4].try_into().expect("four bytes"))
-            ^ u32::from_le_bytes(bytes[12..16].try_into().expect("four bytes"))
-            ^ u32::from_le_bytes(bytes[28..].try_into().expect("four bytes"));
-        let index = (hash.wrapping_mul(0x9e37_79b1) >> 24) as usize;
-        let entry = &mut self.encoded_keys[index];
-        if entry.len == 0 || entry.key != *bytes {
-            let output: &mut [u8; five8::BASE58_ENCODED_32_MAX_LEN] = (&mut entry.quoted
-                [1..five8::BASE58_ENCODED_32_MAX_LEN + 1])
-                .try_into()
-                .expect("fixed Base58 buffer");
-            let len = five8::encode_32(bytes, output) as usize;
-            entry.key = *bytes;
-            entry.quoted[0] = b'"';
-            entry.quoted[len + 1] = b'"';
-            entry.len = (len + 2) as u8;
-        }
-        Self::append_output(&mut self.output, &entry.quoted[..entry.len as usize]);
-    }
-
-    fn base58_64(&mut self, bytes: &[u8; 64]) {
-        let mut quoted = [b'"'; five8::BASE58_ENCODED_64_MAX_LEN + 2];
-        let output: &mut [u8; five8::BASE58_ENCODED_64_MAX_LEN] = (&mut quoted
-            [1..five8::BASE58_ENCODED_64_MAX_LEN + 1])
-            .try_into()
-            .expect("fixed Base58 buffer");
-        let len = five8::encode_64(bytes, output) as usize;
-        quoted[len + 1] = b'"';
-        self.raw(&quoted[..len + 2]);
-    }
-
-    fn quoted_base58_bytes(&mut self, bytes: &[u8]) {
-        let n = bytes.len();
-        match n {
-            0 => self.raw(b"\"\""),
-            1..=31 => {
-                let pad = 32 - n;
-                let mut padded = [0u8; 32];
-                padded[pad..].copy_from_slice(bytes);
-                let mut quoted = [b'"'; five8::BASE58_ENCODED_32_MAX_LEN + 2];
-                let output: &mut [u8; five8::BASE58_ENCODED_32_MAX_LEN] = (&mut quoted
-                    [1..five8::BASE58_ENCODED_32_MAX_LEN + 1])
-                    .try_into()
-                    .expect("fixed Base58 buffer");
-                let len = five8::encode_32(&padded, output) as usize;
-                quoted[pad] = b'"';
-                quoted[len + 1] = b'"';
-                self.raw(&quoted[pad..len + 2]);
-            }
-            32 => self.base58_32(bytes.try_into().expect("checked 32-byte base58 input")),
-            33..=63 => {
-                let pad = 64 - n;
-                let mut padded = [0u8; 64];
-                padded[pad..].copy_from_slice(bytes);
-                let mut quoted = [b'"'; five8::BASE58_ENCODED_64_MAX_LEN + 2];
-                let output: &mut [u8; five8::BASE58_ENCODED_64_MAX_LEN] = (&mut quoted
-                    [1..five8::BASE58_ENCODED_64_MAX_LEN + 1])
-                    .try_into()
-                    .expect("fixed Base58 buffer");
-                let len = five8::encode_64(&padded, output) as usize;
-                quoted[pad] = b'"';
-                quoted[len + 1] = b'"';
-                self.raw(&quoted[pad..len + 2]);
-            }
-            64 => self.base58_64(bytes.try_into().expect("checked 64-byte base58 input")),
-            _ => {
-                self.with_buf(|buf| {
-                    buf.push(b'"');
-                    base58::encode_into(bytes, |chunk| buf.extend_from_slice(chunk));
-                    buf.push(b'"');
-                });
-            }
-        }
-    }
-
-    fn quoted_ui_amount(&mut self, digits: &[u8], decimals: u8) {
-        self.with_buf(|buf| {
-            buf.push(b'"');
-            if decimals == 0 || digits == b"0" {
-                buf.extend_from_slice(digits);
-            } else if digits.len() > usize::from(decimals) {
-                let split = digits.len() - usize::from(decimals);
-                buf.extend_from_slice(&digits[..split]);
-                let mut end = digits.len();
-                while end > split && digits[end - 1] == b'0' {
-                    end -= 1;
-                }
-                if end > split {
-                    buf.push(b'.');
-                    buf.extend_from_slice(&digits[split..end]);
-                }
-            } else {
-                // u8 decimals cap the fractional field at 255 digits.
-                let mut output = [b'0'; 257];
-                output[1] = b'.';
-                let start = 2 + usize::from(decimals) - digits.len();
-                output[start..start + digits.len()].copy_from_slice(digits);
-                let mut end = start + digits.len();
-                while output[end - 1] == b'0' {
-                    end -= 1;
-                }
-                buf.extend_from_slice(&output[..end]);
-            }
-            buf.push(b'"');
-        });
-    }
-
-    #[inline]
-    fn u8_array(&mut self, values: &[u8]) {
-        if values.is_empty() {
-            self.raw(b"[]");
-            return;
-        }
-        self.with_buf(|buf| {
-            buf.reserve(values.len() * 4 + 2);
-            buf.push(b'[');
-            for (index, &v) in values.iter().enumerate() {
-                if index > 0 {
-                    buf.push(b',');
-                }
-                if v >= 100 {
-                    buf.push(b'0' + v / 100);
-                    let rem = v % 100;
-                    buf.push(b'0' + rem / 10);
-                    buf.push(b'0' + rem % 10);
-                } else if v >= 10 {
-                    buf.push(b'0' + v / 10);
-                    buf.push(b'0' + v % 10);
-                } else {
-                    buf.push(b'0' + v);
-                }
-            }
-            buf.push(b']');
-        });
-    }
-
-    #[inline]
-    fn u64_array(&mut self, values: &[u64]) {
-        if values.is_empty() {
-            self.raw(b"[]");
-            return;
-        }
-        self.with_buf(|buf| {
-            buf.reserve(values.len() * 21 + 2);
-            buf.push(b'[');
-            let mut it = itoa::Buffer::new();
-            for (index, &value) in values.iter().enumerate() {
-                if index > 0 {
-                    buf.push(b',');
-                }
-                buf.extend_from_slice(it.format(value).as_bytes());
-            }
-            buf.push(b']');
-        });
-    }
-
-    #[inline(always)]
-    fn write_raw(&mut self, bytes: &[u8]) {
-        Self::append_output(&mut self.output, bytes);
-    }
-
-    #[inline(always)]
-    fn append_output(output: &mut JsonByteOutput, bytes: &[u8]) {
-        match output {
-            JsonByteOutput::Buffered(out) => out.extend_from_slice(bytes),
-            JsonByteOutput::Channel {
-                current,
-                len,
-                max_capacity,
-                ..
-            } => {
-                *len = len.saturating_add(bytes.len());
-                // Flush points are asynchronous and remain at record
-                // boundaries. Splitting this synchronous append did not bound
-                // the chunk: after threshold it copied one byte per iteration.
-                current.extend_from_slice(bytes);
-                *max_capacity = (*max_capacity).max(current.capacity());
-            }
-        }
+    #[cfg(test)]
+    fn sent_bytes(&self) -> usize {
+        self.channel.as_ref().map_or(0, |c| c.sent_bytes)
     }
 
     async fn flush_chunk_async(&mut self) -> std::result::Result<(), String> {
-        if let JsonByteOutput::Channel {
-            sender,
-            current,
-            threshold,
-            sent_bytes,
-            max_capacity,
-            failed,
-            ..
-        } = &mut self.output
-        {
-            if *failed || current.is_empty() {
-                return Ok(());
+        let Some(sink) = self.channel.as_mut() else {
+            return Ok(());
+        };
+        if sink.failed {
+            return Ok(());
+        }
+        let Some(chunk) = self.inner.take_chunk() else {
+            return Ok(());
+        };
+        let chunk_len = chunk.len();
+        if sink.sender.send(Ok(chunk)).await.is_err() {
+            sink.failed = true;
+            return Err("response stream closed before chunk could be sent".to_string());
+        }
+        sink.sent_bytes = sink.sent_bytes.saturating_add(chunk_len);
+        #[cfg(target_arch = "wasm32")]
+        if chunk_len >= JSON_STREAM_CHUNK_BYTES {
+            sink.chunks_since_yield = sink.chunks_since_yield.saturating_add(1);
+            if sink.chunks_since_yield >= STREAM_YIELD_EVERY_CHUNKS {
+                sink.chunks_since_yield = 0;
+                let _ = wasm_bindgen_futures::JsFuture::from(bzYieldEventLoop()).await;
             }
-            let chunk = std::mem::take(current);
-            *current = Vec::with_capacity(threshold.saturating_add(JSON_STREAM_CHUNK_HEADROOM));
-            *max_capacity = (*max_capacity).max(current.capacity());
-            let chunk_len = chunk.len();
-            if sender.send(Ok(chunk)).await.is_err() {
-                *failed = true;
-                return Err("response stream closed before chunk could be sent".to_string());
-            }
-            *sent_bytes = sent_bytes.saturating_add(chunk_len);
         }
         Ok(())
     }
 }
 
 impl Write for JsonByteWriter {
+    #[inline]
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.write_raw(buf);
-        Ok(buf.len())
+        self.inner.write(buf)
     }
 
+    #[inline]
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod json_writer_tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[test]
+    fn channel_preserves_record_bytes_and_flush_boundaries() {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let mut writer = JsonByteWriter::channel(1024, sender);
+        let prefix = vec![b'a'; 1017];
+        let record = vec![b'b'; 2301];
+        writer.raw(&prefix);
+        writer.raw(&record);
+        assert_eq!(writer.pending_bytes(), prefix.len() + record.len());
+        assert_eq!(writer.sent_bytes(), 0);
+        writer.flush_chunk_async().now_or_never().unwrap().unwrap();
+        let chunk = receiver.next().now_or_never().unwrap().unwrap().unwrap();
+        assert_eq!(chunk, [prefix, record].concat());
+        assert_eq!(writer.pending_bytes(), 0);
+        assert_eq!(writer.len(), chunk.len());
+        assert_eq!(writer.sent_bytes(), chunk.len());
+    }
+
+    #[test]
+    fn closed_channel_aborts_without_claiming_delivery() {
+        let (sender, receiver) = mpsc::channel(1);
+        let mut writer = JsonByteWriter::channel(1024, sender);
+        writer.raw(b"{\"unfinished\":");
+        drop(receiver);
+        let error = writer
+            .flush_chunk_async()
+            .now_or_never()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains("response stream closed"));
+        assert_eq!(writer.sent_bytes(), 0);
+    }
+
+    #[test]
+    fn key_memo_is_lazy_bounded_and_collision_safe() {
+        let mut writer = JsonByteWriter::with_capacity(0);
+        assert_eq!(writer.key_cache_entries(), 0);
+        let mut collision = [0; 32];
+        collision[4] = 255; // Same hash words as the all-zero key.
+        let keys = [[0; 32], collision, [0; 32], [255; 32], [1; 32], collision];
+        let mut expected = Vec::new();
+        for key in &keys {
+            writer.base58_32(key);
+            expected.extend_from_slice(&serde_json::to_vec(&base58_32(key)).unwrap());
+        }
+        for value in 0u32..1024 {
+            let mut key = [99; 32];
+            key[..4].copy_from_slice(&value.to_le_bytes());
+            writer.base58_32(&key);
+            expected.extend_from_slice(&serde_json::to_vec(&base58_32(&key)).unwrap());
+        }
+        assert_eq!(writer.key_cache_entries(), 256);
+        assert!(blockzilla_rpc_render::JsonByteWriter::key_cache_entry_bytes() * 256 <= 20 * 1024);
+        assert_eq!(writer.into_inner(), expected);
+    }
+
+    #[test]
+    fn quoted_signatures_match_reference_without_allocating_key_memo() {
+        for signature in [[0; 64], [1; 64], [255; 64]] {
+            let mut writer = JsonByteWriter::with_capacity(0);
+            writer.base58_64(&signature);
+            assert_eq!(writer.key_cache_entries(), 0);
+            assert_eq!(
+                writer.into_inner(),
+                serde_json::to_vec(&base58_64(&signature)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn decimal_strings_match_existing_rpc_formatter_for_all_u8_scales() {
+        for decimals in 0u8..=255 {
+            for amount in [0u64, 1, 5, 10, 100, 123_456, 1_000_000_000, u64::MAX] {
+                let mut digits = itoa::Buffer::new();
+                let mut writer = JsonByteWriter::with_capacity(0);
+                writer.quoted_ui_amount(digits.format(amount).as_bytes(), decimals);
+                assert_eq!(
+                    writer.into_inner(),
+                    serde_json::to_vec(&ui_amount_string(amount, decimals)).unwrap(),
+                    "amount={amount} decimals={decimals}"
+                );
+            }
+        }
     }
 }
 
@@ -802,6 +793,7 @@ struct ProfileHandle(Rc<RefCell<RequestProfile>>);
 struct RequestProfile {
     started_ms: f64,
     source_ranges_only: bool,
+    warm_caches: bool,
     events: Vec<ProfileEvent>,
 }
 
@@ -831,12 +823,26 @@ impl ProfileHandle {
         Self(Rc::new(RefCell::new(RequestProfile {
             started_ms: now_ms(),
             source_ranges_only,
+            warm_caches: false,
+            events: Vec::new(),
+        })))
+    }
+
+    fn with_warm_caches() -> Self {
+        Self(Rc::new(RefCell::new(RequestProfile {
+            started_ms: now_ms(),
+            source_ranges_only: false,
+            warm_caches: true,
             events: Vec::new(),
         })))
     }
 
     fn source_ranges_only(&self) -> bool {
         self.0.borrow().source_ranges_only
+    }
+
+    fn warm_caches(&self) -> bool {
+        self.0.borrow().warm_caches
     }
 
     fn record_elapsed(
@@ -878,7 +884,13 @@ impl ProfileHandle {
             .collect::<Vec<_>>();
         json!({
             "totalMs": round_ms((now_ms() - profile.started_ms).max(0.0)),
-            "cacheMode": if profile.source_ranges_only { "source" } else { "full" },
+            "cacheMode": if profile.source_ranges_only {
+                "source"
+            } else if profile.warm_caches {
+                "warm"
+            } else {
+                "full"
+            },
             "events": profile.events.iter().take(32).cloned().collect::<Vec<_>>(),
             "eventsTruncated": profile.events.len() > 32,
             "summary": summary,
@@ -907,224 +919,31 @@ impl ProfileHandle {
     }
 }
 
-/// Canonical zone hostname used for Cache API keys so `archive.blockzilla.dev`,
-/// `getblock.blockzilla.dev`, and `gettransaction.blockzilla.dev` share one edge cache.
-pub(super) const CANONICAL_CACHE_ORIGIN: &str = "https://archive.blockzilla.dev";
-
-/// Extract the raw query string (without leading `?` or trailing `#fragment`) directly from
-/// `web_sys::Request::url()`, avoiding `url::Url` / IDNA / ICU parsing on hot paths.
-pub(super) fn raw_request_query(req: &Request) -> Option<String> {
-    let raw_url = req.inner().url();
-    let (_, after_q) = raw_url.split_once('?')?;
-    let query = after_q.split_once('#').map_or(after_q, |(q, _)| q);
-    (!query.is_empty()).then(|| query.to_owned())
-}
-
-pub(super) fn percent_decode_query_component(raw: &str) -> std::borrow::Cow<'_, str> {
-    if !raw.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
-        return std::borrow::Cow::Borrowed(raw);
-    }
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                let hi = (bytes[i + 1] as char).to_digit(16);
-                let lo = (bytes[i + 2] as char).to_digit(16);
-                if let (Some(h), Some(l)) = (hi, lo) {
-                    out.push(((h << 4) | l) as u8);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
-}
-
-pub(super) fn iter_query_pairs(
-    query: &str,
-) -> impl Iterator<Item = (std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> {
-    query.split('&').filter(|s| !s.is_empty()).map(|pair| {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        (
-            percent_decode_query_component(k),
-            percent_decode_query_component(v),
-        )
-    })
-}
-
-pub(super) fn push_form_urlencoded(out: &mut String, input: &str) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for &b in input.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'*' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            _ => {
-                out.push('%');
-                out.push(HEX[(b >> 4) as usize] as char);
-                out.push(HEX[(b & 0x0f) as usize] as char);
-            }
-        }
-    }
-}
-
-pub(super) fn append_query_param(url: &mut String, first: bool, key: &str, value: &str) {
-    url.push(if first { '?' } else { '&' });
-    push_form_urlencoded(url, key);
-    url.push('=');
-    push_form_urlencoded(url, value);
-}
-
-fn split_authority_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
-    if authority.is_empty()
-        || authority.contains('@')
-        || authority
-            .bytes()
-            .any(|b| !b.is_ascii_graphic() || matches!(b, b'/' | b'?' | b'#' | b'\\'))
-    {
-        return None;
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let close = rest.find(']')?;
-        let host = &authority[..=close + 1];
-        if close == 0
-            || !rest[..close]
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
-            return None;
-        }
-        let after = &rest[close + 1..];
-        let port = if after.is_empty() {
-            None
-        } else {
-            let p = after.strip_prefix(':')?;
-            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            Some(p.parse::<u16>().ok()?)
-        };
-        return Some((host, port));
-    }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => {
-            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            (h, Some(p.parse::<u16>().ok()?))
-        }
-        None => (authority, None),
-    };
-    if host.is_empty()
-        || host.starts_with('.')
-        || host.contains("..")
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-    {
-        return None;
-    }
-    Some((host, port))
-}
-
-pub(super) fn parse_ascii_endpoint_origin(
-    endpoint: &str,
-    allowed_paths: &[&str],
-    allow_test_loopback: bool,
-) -> std::result::Result<String, ()> {
-    if endpoint.contains('?') || endpoint.contains('#') {
-        return Err(());
-    }
-    let (scheme, rest, default_port) = if let Some(rest) = endpoint.strip_prefix("https://") {
-        ("https", rest, 443u16)
-    } else if let Some(rest) = endpoint.strip_prefix("http://") {
-        ("http", rest, 80u16)
-    } else {
-        return Err(());
-    };
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    if !allowed_paths.contains(&path) {
-        return Err(());
-    }
-    let (host, port) = split_authority_host_port(authority).ok_or(())?;
-    let host_lower = host.to_ascii_lowercase();
-    let is_loopback = cfg!(test)
-        && allow_test_loopback
-        && scheme == "http"
-        && matches!(host_lower.as_str(), "127.0.0.1" | "localhost" | "[::1]");
-    if scheme != "https" && !is_loopback {
-        return Err(());
-    }
-    let mut origin = String::with_capacity(scheme.len() + 3 + host_lower.len() + 6);
-    origin.push_str(scheme);
-    origin.push_str("://");
-    origin.push_str(&host_lower);
-    if let Some(p) = port
-        && p != default_port
-    {
-        origin.push(':');
-        origin.push_str(&p.to_string());
-    }
-    Ok(origin)
-}
-
-fn is_valid_ascii_origin(origin: &str) -> bool {
-    let (default_port, authority) = if let Some(rest) = origin.strip_prefix("https://") {
-        (443u16, rest)
-    } else if let Some(rest) = origin.strip_prefix("http://") {
-        (80u16, rest)
-    } else {
-        return false;
-    };
-    let Some((host, port)) = split_authority_host_port(authority) else {
-        return false;
-    };
-    if host.bytes().any(|b| b.is_ascii_uppercase()) {
-        return false;
-    }
-    if let Some(p) = port
-        && (p == default_port || p == 0)
-    {
-        return false;
-    }
-    true
-}
-
 fn request_profile(req: &Request) -> Option<ProfileHandle> {
-    let query = raw_request_query(req)?;
-    let mut source_only = false;
-    for (key, value) in iter_query_pairs(&query) {
-        if matches!(key.as_ref(), "debug" | "profile")
+    let url = req.url().ok()?;
+    let enabled = url.query_pairs().any(|(key, value)| {
+        matches!(key.as_ref(), "debug" | "profile")
             && matches!(value.as_ref(), "1" | "true" | "yes" | "on")
-        {
-            return Some(ProfileHandle::new());
-        }
-        if key == "profile" && value == "source" {
-            source_only = true;
-        }
+    });
+    if enabled {
+        Some(ProfileHandle::new())
+    } else if url
+        .query_pairs()
+        .any(|(key, value)| key == "profile" && value == "source")
+    {
+        Some(ProfileHandle::with_source_ranges_only(true))
+    } else if url
+        .query_pairs()
+        .any(|(key, value)| key == "profile" && value == "warm")
+    {
+        Some(ProfileHandle::with_warm_caches())
+    } else {
+        None
     }
-    source_only.then(|| ProfileHandle::with_source_ranges_only(true))
 }
 
 fn allow_index_and_auth_cache(profile: Option<&ProfileHandle>) -> bool {
-    profile.is_none_or(ProfileHandle::source_ranges_only)
+    profile.is_none_or(|p| p.source_ranges_only() || p.warm_caches())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1139,18 +958,7 @@ fn now_ms() -> f64 {
 
 #[cfg(target_arch = "wasm32")]
 fn now_ms() -> f64 {
-    let global = js_sys::global();
-    if let Ok(performance) = js_sys::Reflect::get(&global, &JsValue::from_str("performance"))
-        && !performance.is_null()
-        && !performance.is_undefined()
-        && let Ok(now) = js_sys::Reflect::get(&performance, &JsValue::from_str("now"))
-        && let Some(now) = now.dyn_ref::<js_sys::Function>()
-        && let Ok(value) = now.call0(&performance)
-        && let Some(ms) = value.as_f64()
-    {
-        return ms;
-    }
-    js_sys::Date::now()
+    bzNowMs()
 }
 
 fn round_ms(value: f64) -> f64 {
@@ -1195,6 +1003,9 @@ async fn route_request(req: Request, env: worker::Env, ctx: worker::Context) -> 
     {
         return Box::pin(resolution::handle_index(req, env, ctx)).await;
     }
+    if path.starts_with("/v3/") {
+        return Box::pin(handle_v3_fast_route(req, env, ctx)).await;
+    }
     if direct_block_route(&path).is_some() {
         let json = direct_block_route(&path)
             .is_some_and(|(_, slot)| direct_transport(slot) == "http_json");
@@ -1212,7 +1023,11 @@ async fn route_request(req: Request, env: worker::Env, ctx: worker::Context) -> 
         return json_error(404, "not_found", "Not found");
     }
 
-    Box::pin(handle_info(env)).await
+    Router::new()
+        .get_async("/", handle_info)
+        .get_async("/info", handle_info)
+        .run(req, env)
+        .await
 }
 
 async fn direct_json_rpc_error(mut response: Response) -> Result<Response> {
@@ -1298,6 +1113,8 @@ pub(super) async fn handle_direct_block_rc(
     let archive_backend = archive_backend_label(env);
     let archive_layout = if optional_var(env, "BZ_SLOT_BUNDLE_PREFIX").is_some() {
         "bundle-v1"
+    } else if optional_var(env, "BZ_ARCHIVE_PREFIX").is_some_and(|p| p.contains("compact-v3")) {
+        "compact-v3"
     } else {
         "compact-v2"
     };
@@ -1326,6 +1143,400 @@ pub(super) async fn handle_direct_block_rc(
     response
         .headers_mut()
         .set("X-Blockzilla-Archive-Layout", archive_layout)?;
+    response.headers_mut().set(
+        "X-Blockzilla-Zstd-Decoder",
+        if native_zstd_available() {
+            "node:zlib"
+        } else {
+            "ruzstd"
+        },
+    )?;
+    Ok(response)
+}
+
+async fn handle_v3_fast_route(
+    req: Request,
+    env: worker::Env,
+    ctx: worker::Context,
+) -> Result<Response> {
+    let started = now_ms();
+    let profile = request_profile(&req);
+    let public = public_get_block_enabled(optional_var(&env, "BZ_GET_BLOCK_PUBLIC").as_deref());
+    if !public {
+        return api_unauthorized_response();
+    }
+    let path = req.path();
+    let (kind, raw_slot) = if let Some(s) = path.strip_prefix("/v3/frame0/") {
+        ("frame0", s)
+    } else if let Some(s) = path.strip_prefix("/v3/header/") {
+        ("header", s)
+    } else if let Some(s) = path.strip_prefix("/v3/signatures/") {
+        ("signatures", s)
+    } else {
+        return json_error(404, "not_found", "Unknown /v3 route");
+    };
+    let Ok(slot) = raw_slot.trim_end_matches(".json").parse::<u64>() else {
+        return json_error(400, "invalid_slot", "Invalid slot number");
+    };
+    let ctx = Rc::new(ctx);
+    let mut source = match WorkerSource::from_env(&env, profile.clone()) {
+        Ok(s) => s,
+        Err(err) => return json_error_profiled(500, "config_error", &err, profile.as_ref()),
+    };
+    if allow_index_and_auth_cache(profile.as_ref()) {
+        source.cache = Some(ArchiveCache::new(
+            req.url()?.origin().ascii_serialization(),
+            archive_cache_generation_for_epoch(&env, slot / SLOTS_PER_EPOCH),
+            ctx,
+        ));
+    }
+    let mut is_null_result = false;
+    let body_bytes: Vec<u8> = match kind {
+        "frame0" => {
+            let query_pubkey = req
+                .url()?
+                .query_pairs()
+                .find(|(k, _)| k == "pubkey")
+                .map(|(_, v)| v.into_owned());
+            let query_program = req
+                .url()?
+                .query_pairs()
+                .find(|(k, _)| k == "program")
+                .map(|(_, v)| v.into_owned());
+            let mut bz2_bytes = None;
+            if let Some(cfg) = source.foundation_lookup.as_ref() {
+                match cfg
+                    .lookup_frame0(
+                        &source,
+                        slot,
+                        query_pubkey.as_deref(),
+                        query_program.as_deref(),
+                        false,
+                    )
+                    .await
+                {
+                    foundation_first::Frame0Lookup::Found(bytes) => bz2_bytes = Some(bytes),
+                    foundation_first::Frame0Lookup::NotFound => {
+                        is_null_result = true;
+                        bz2_bytes = Some(br#"{"jsonrpc":"2.0","result":null,"id":1}"#.to_vec());
+                    }
+                    foundation_first::Frame0Lookup::Unavailable => {}
+                }
+            }
+            if let Some(bytes) = bz2_bytes {
+                bytes
+            } else {
+                let val = match stored::fetch_v3_frame0_info(
+                    &source,
+                    slot,
+                    query_pubkey.as_deref(),
+                    query_program.as_deref(),
+                )
+                .await
+                {
+                    Ok(Some(v)) => v,
+                    Ok(None) => {
+                        is_null_result = true;
+                        json!({ "jsonrpc": "2.0", "result": null, "id": 1 })
+                    }
+                    Err(err) if is_epoch_unavailable_error(&err) => {
+                        return json_error_profiled(
+                            404,
+                            "epoch_not_found",
+                            clean_epoch_unavailable_message(&err),
+                            profile.as_ref(),
+                        );
+                    }
+                    Err(err) => {
+                        return json_error_profiled(500, "v3_frame0_error", &err, profile.as_ref());
+                    }
+                };
+                serde_json::to_vec(&val).map_err(|e| worker::Error::RustError(e.to_string()))?
+            }
+        }
+        "header" => {
+            let mut bz2_bytes = None;
+            if let Some(cfg) = source.foundation_lookup.as_ref() {
+                match cfg.lookup_frame0(&source, slot, None, None, false).await {
+                    foundation_first::Frame0Lookup::Found(raw) => {
+                        if let Ok(parsed) = serde_json::from_slice::<Value>(&raw)
+                            && let Some(r) = parsed.get("result")
+                        {
+                            let hdr = json!({
+                                "jsonrpc": "2.0",
+                                "result": {
+                                    "blockHeight": r.get("blockHeight").cloned().unwrap_or(Value::Null),
+                                    "blockTime": r.get("blockTime").cloned().unwrap_or(Value::Null),
+                                    "blockhash": r.get("blockhash").cloned().unwrap_or(Value::Null),
+                                    "parentSlot": r.get("parentSlot").cloned().unwrap_or(Value::Null),
+                                    "previousBlockhash": r.get("previousBlockhash").cloned().unwrap_or(Value::Null),
+                                    "txCount": r.get("txCount").cloned().unwrap_or(Value::Null),
+                                },
+                                "id": 1
+                            });
+                            bz2_bytes = serde_json::to_vec(&hdr).ok();
+                        }
+                    }
+                    foundation_first::Frame0Lookup::NotFound => {
+                        is_null_result = true;
+                        bz2_bytes = Some(br#"{"jsonrpc":"2.0","result":null,"id":1}"#.to_vec());
+                    }
+                    foundation_first::Frame0Lookup::Unavailable => {}
+                }
+            }
+            if let Some(bytes) = bz2_bytes {
+                bytes
+            } else {
+                match stored::fetch_block(&source, slot, AccessFetchMode::BlockhashOnly).await {
+                    Ok(Some(fetched)) => {
+                        let access = fetched.access.as_ref().ok_or_else(|| {
+                            worker::Error::RustError("missing header access".into())
+                        })?;
+                        let mut w = JsonByteWriter::with_capacity_unindexed(320);
+                        w.raw(b"{\"jsonrpc\":\"2.0\",\"result\":{\"blockHeight\":");
+                        w.option_u64(fetched.block.header.block_height);
+                        w.raw(b",\"blockTime\":");
+                        w.option_i64(rpc_block_time(fetched.block.header.block_time));
+                        w.raw(b",\"blockhash\":");
+                        w.base58_32(access.blockhash());
+                        w.raw(b",\"parentSlot\":");
+                        w.u64(fetched.block.header.parent_slot);
+                        w.raw(b",\"previousBlockhash\":");
+                        w.base58_32(access.previous_blockhash());
+                        w.raw(b",\"txCount\":");
+                        w.u64(u64::from(fetched.block.tx_count));
+                        w.raw(b"},\"id\":1}");
+                        w.into_inner()
+                    }
+                    Ok(None) => {
+                        is_null_result = true;
+                        br#"{"jsonrpc":"2.0","result":null,"id":1}"#.to_vec()
+                    }
+                    Err(err) if is_epoch_unavailable_error(&err) => {
+                        return json_error_profiled(
+                            404,
+                            "epoch_not_found",
+                            clean_epoch_unavailable_message(&err),
+                            profile.as_ref(),
+                        );
+                    }
+                    Err(err) => {
+                        return json_error_profiled(500, "v3_header_error", &err, profile.as_ref());
+                    }
+                }
+            }
+        }
+        "signatures" => {
+            let mut bz2_bytes = None;
+            if let Some(cfg) = source.foundation_lookup.as_ref() {
+                match cfg.lookup_frame0(&source, slot, None, None, true).await {
+                    foundation_first::Frame0Lookup::Found(raw) => {
+                        if let Ok(parsed) = serde_json::from_slice::<Value>(&raw)
+                            && let Some(r) = parsed.get("result")
+                            && let (
+                                Some(first_sig_ord),
+                                Some(sig_count),
+                                Some(runs),
+                                Some(bh),
+                                Some(prev_bh),
+                                Some(parent_slot),
+                            ) = (
+                                r.get("firstSignatureOrdinal").and_then(Value::as_u64),
+                                r.get("signatureCount").and_then(Value::as_u64),
+                                r.get("signatureCountsRle").and_then(Value::as_array),
+                                r.get("blockhash").and_then(Value::as_str),
+                                r.get("previousBlockhash").and_then(Value::as_str),
+                                r.get("parentSlot").and_then(Value::as_u64),
+                            )
+                        {
+                            let epoch = slot / SLOTS_PER_EPOCH;
+                            let sigs_res = if let Some(inline_off) =
+                                r.get("inlineSignaturesOffset").and_then(Value::as_u64)
+                            {
+                                let blocks_file = r
+                                    .get("blocksFile")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(crate::v3_resolution::V3_BLOCKS_SHORT_NAME);
+                                stored::read_inline_signatures_range(
+                                    &source,
+                                    epoch,
+                                    blocks_file,
+                                    inline_off,
+                                    sig_count as u32,
+                                )
+                                .await
+                            } else {
+                                stored::read_signatures_range(
+                                    &source,
+                                    epoch,
+                                    first_sig_ord,
+                                    sig_count as u32,
+                                )
+                                .await
+                            };
+                            match sigs_res {
+                                Ok(sigs_raw) => {
+                                    let tx_count =
+                                        r.get("txCount").and_then(Value::as_u64).unwrap_or(0)
+                                            as usize;
+                                    let mut w = JsonByteWriter::with_capacity_unindexed(
+                                        tx_count * 92 + 320,
+                                    );
+                                    w.raw(b"{\"jsonrpc\":\"2.0\",\"result\":{\"blockHeight\":");
+                                    w.option_u64(r.get("blockHeight").and_then(Value::as_u64));
+                                    w.raw(b",\"blockTime\":");
+                                    w.option_i64(r.get("blockTime").and_then(Value::as_i64));
+                                    w.raw(b",\"blockhash\":\"");
+                                    w.raw(bh.as_bytes());
+                                    w.raw(b"\",\"parentSlot\":");
+                                    w.u64(parent_slot);
+                                    w.raw(b",\"previousBlockhash\":\"");
+                                    w.raw(prev_bh.as_bytes());
+                                    w.raw(b"\",\"signatures\":[");
+                                    let mut off = 0usize;
+                                    let mut first = true;
+                                    for pair in runs {
+                                        if let Some(arr) = pair.as_array()
+                                            && arr.len() == 2
+                                            && let (Some(run_len), Some(cnt)) =
+                                                (arr[0].as_u64(), arr[1].as_u64())
+                                        {
+                                            let cnt_usize = cnt as usize;
+                                            for _ in 0..run_len {
+                                                if cnt_usize > 0 && off + 64 <= sigs_raw.len() {
+                                                    if !first {
+                                                        w.raw(b",");
+                                                    }
+                                                    first = false;
+                                                    let sig: &[u8; 64] =
+                                                        sigs_raw[off..off + 64].try_into().unwrap();
+                                                    w.base58_64(sig);
+                                                }
+                                                off += cnt_usize * 64;
+                                            }
+                                        }
+                                    }
+                                    w.raw(b"]},\"id\":1}");
+                                    bz2_bytes = Some(w.into_inner());
+                                }
+                                Err(err) => {
+                                    return json_error_profiled(
+                                        500,
+                                        "v3_signatures_error",
+                                        &err,
+                                        profile.as_ref(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    foundation_first::Frame0Lookup::NotFound => {
+                        is_null_result = true;
+                        bz2_bytes = Some(br#"{"jsonrpc":"2.0","result":null,"id":1}"#.to_vec());
+                    }
+                    foundation_first::Frame0Lookup::Unavailable => {}
+                }
+            }
+            if let Some(bytes) = bz2_bytes {
+                bytes
+            } else {
+                match stored::fetch_block(&source, slot, AccessFetchMode::Signatures).await {
+                    Ok(Some(fetched)) => {
+                        let access = fetched.access.as_ref().ok_or_else(|| {
+                            worker::Error::RustError("missing signatures access".into())
+                        })?;
+                        let sigs_raw = access.signatures();
+                        let counts = access.signature_counts();
+                        let mut w =
+                            JsonByteWriter::with_capacity_unindexed(counts.len() * 92 + 320);
+                        w.raw(b"{\"jsonrpc\":\"2.0\",\"result\":{\"blockHeight\":");
+                        w.option_u64(fetched.block.header.block_height);
+                        w.raw(b",\"blockTime\":");
+                        w.option_i64(rpc_block_time(fetched.block.header.block_time));
+                        w.raw(b",\"blockhash\":");
+                        w.base58_32(access.blockhash());
+                        w.raw(b",\"parentSlot\":");
+                        w.u64(fetched.block.header.parent_slot);
+                        w.raw(b",\"previousBlockhash\":");
+                        w.base58_32(access.previous_blockhash());
+                        w.raw(b",\"signatures\":[");
+                        let mut off = 0usize;
+                        let mut first = true;
+                        for &cnt in counts {
+                            if cnt > 0 && off + 64 <= sigs_raw.len() {
+                                if !first {
+                                    w.raw(b",");
+                                }
+                                first = false;
+                                let arr: &[u8; 64] = sigs_raw[off..off + 64].try_into().unwrap();
+                                w.base58_64(arr);
+                            }
+                            off += usize::from(cnt) * 64;
+                        }
+                        w.raw(b"]},\"id\":1}");
+                        w.into_inner()
+                    }
+                    Ok(None) => {
+                        is_null_result = true;
+                        br#"{"jsonrpc":"2.0","result":null,"id":1}"#.to_vec()
+                    }
+                    Err(err) if is_epoch_unavailable_error(&err) => {
+                        return json_error_profiled(
+                            404,
+                            "epoch_not_found",
+                            clean_epoch_unavailable_message(&err),
+                            profile.as_ref(),
+                        );
+                    }
+                    Err(err) => {
+                        return json_error_profiled(
+                            500,
+                            "v3_signatures_error",
+                            &err,
+                            profile.as_ref(),
+                        );
+                    }
+                }
+            }
+        }
+        _ => unreachable!(),
+    };
+    source.record_elapsed(
+        "v3_fast_route_total",
+        started,
+        body_bytes.len() as u64,
+        kind,
+        None,
+    );
+    let mut response = json_bytes_response_profiled(
+        body_bytes,
+        if profile.is_some() {
+            ERROR_CACHE_CONTROL
+        } else if is_null_result {
+            NULL_ROUTE_CACHE_CONTROL
+        } else {
+            BLOCK_CACHE_CONTROL
+        },
+        profile.as_ref(),
+    )?;
+    let headers = response.headers_mut();
+    headers.set("Access-Control-Allow-Origin", "*")?;
+    headers.set("Access-Control-Expose-Headers", "*")?;
+    headers.set("X-Blockzilla-Archive-Backend", archive_backend_label(&env))?;
+    headers.set("X-Blockzilla-Archive-Layout", "compact-v3")?;
+    headers.set("X-Blockzilla-V3-Path", kind)?;
+    headers.set(
+        "X-Blockzilla-Zstd-Decoder",
+        if native_zstd_available() {
+            "node:zlib"
+        } else {
+            "ruzstd"
+        },
+    )?;
+    for (name, val) in source.storage_metrics.snapshot().headers() {
+        headers.set(name, &val.to_string())?;
+    }
+    source.flush_pending_cache_writes();
     Ok(response)
 }
 
@@ -1443,10 +1654,10 @@ async fn handle_authenticated_direct_block(
     }
     let access_mode = block_bin_access_mode(&req);
     let client_locator = resolution::query_locator(&req);
-    let raw_query = raw_request_query(&req);
-    let client_binary = raw_query.as_deref().is_some_and(|q| {
-        iter_query_pairs(q).any(|(key, value)| key == "access" && value == "client")
-    });
+    let client_binary = req
+        .url()?
+        .query_pairs()
+        .any(|(key, value)| key == "access" && value == "client");
     let json_hint = request.format == BlockResponseFormat::Json
         && mode == RouteBlockMode::Full
         && client_locator.is_some();
@@ -1470,14 +1681,9 @@ async fn handle_authenticated_direct_block(
             profile.as_ref(),
         );
     }
+    let epoch_gen = archive_cache_generation_for_epoch(env, request.slot / SLOTS_PER_EPOCH);
     let cache_key = if profile.is_none() {
-        let mut key = canonical_block_cache_key(
-            &req,
-            request,
-            mode,
-            access_mode,
-            &archive_cache_generation(env),
-        )?;
+        let mut key = canonical_block_cache_key(&req, request, mode, access_mode, &epoch_gen)?;
         if client_binary || json_hint {
             key.push_str("&client=");
             key.push_str(&api_key_digest(
@@ -1579,23 +1785,17 @@ async fn handle_authenticated_direct_block(
     let source = match WorkerSource::from_env(env, profile.clone()) {
         Ok(mut source) => {
             if allow_index_and_auth_cache(profile.as_ref()) {
-                source.cache = Some(ArchiveCache {
-                    origin: CANONICAL_CACHE_ORIGIN.to_owned(),
-                    generation: archive_cache_generation(env),
-                    context: ctx.clone(),
-                });
+                source.cache = Some(ArchiveCache::new(
+                    CANONICAL_CACHE_ORIGIN.to_owned(),
+                    epoch_gen.clone(),
+                    ctx.clone(),
+                ));
             }
             source
         }
         Err(err) => {
-            console_error!("worker configuration error: {err}");
             return finish_metered_response(
-                json_error_profiled(
-                    500,
-                    "config_error",
-                    "Service configuration error",
-                    profile.as_ref(),
-                )?,
+                json_error_profiled(500, "config_error", &err, profile.as_ref())?,
                 &api_key,
                 &metrics,
                 MeteredRequest::new(method, "config_error", cache_status, transport, 0, 0),
@@ -1617,34 +1817,17 @@ async fn handle_authenticated_direct_block(
             "RECENT_ONLY"
         };
         // Older slots use the archive even when the recent feed is unavailable.
-        let finalized_binary_eligible = request.format == BlockResponseFormat::Wincode
-            && mode == RouteBlockMode::Full
-            && !client_binary
-            && access_mode == BlockBinAccessMode::Include;
         if config.should_lookup_finalized(request.slot)
-            && (request.format == BlockResponseFormat::Json || finalized_binary_eligible)
+            && request.format == BlockResponseFormat::Json
             && client_locator.is_none()
         {
             match config.lookup_finalized(&source, request.slot).await {
                 Ok(result @ foundation_first::Outcome::Native { .. }) => {
-                    if request.format == BlockResponseFormat::Json {
-                        foundation_status = "NATIVE_RECENT";
-                        source.foundation_prepared.borrow_mut().replace(result);
-                    } else {
-                        drop(result);
-                        foundation_status = "NATIVE_JSON_ONLY";
-                    }
+                    foundation_status = "NATIVE_RECENT";
+                    source.foundation_prepared.borrow_mut().replace(result);
                 }
                 Ok(result @ foundation_first::Outcome::NativeArchive { .. }) => {
-                    if request.format == BlockResponseFormat::Json {
-                        foundation_status = "NATIVE_ARCHIVE";
-                        source.foundation_prepared.borrow_mut().replace(result);
-                    } else {
-                        foundation_status = "NATIVE_JSON_ONLY";
-                    }
-                }
-                Ok(result @ foundation_first::Outcome::ChunkBundle { .. }) => {
-                    foundation_status = "CHUNK_BUNDLE";
+                    foundation_status = "NATIVE_ARCHIVE";
                     source.foundation_prepared.borrow_mut().replace(result);
                 }
                 Ok(result @ foundation_first::Outcome::LedgerCompact { .. }) => {
@@ -1713,28 +1896,7 @@ async fn handle_authenticated_direct_block(
                         foundation_first::Unavailable::SourceChanged => (409, "source_changed"),
                         foundation_first::Unavailable::HashMismatch => (409, "hash_mismatch"),
                     };
-                    let mut response = if reason == foundation_first::Unavailable::Unavailable
-                        && request.format == BlockResponseFormat::Json
-                    {
-                        json_rpc_response_profiled(
-                            error_response(
-                                Value::from(1),
-                                -32004,
-                                format!("Block not available for slot {}", request.slot),
-                            ),
-                            profile.as_ref(),
-                        )?
-                        .with_status(404)
-                    } else if reason == foundation_first::Unavailable::Unavailable {
-                        json_error_profiled(
-                            404,
-                            "block_unavailable",
-                            "Block is not available for the requested slot",
-                            profile.as_ref(),
-                        )?
-                    } else {
-                        json_error_profiled(status, code, code, profile.as_ref())?
-                    };
+                    let mut response = json_error_profiled(status, code, code, profile.as_ref())?;
                     response
                         .headers_mut()
                         .set("X-Blockzilla-Foundation-Result", code)?;
@@ -1753,15 +1915,10 @@ async fn handle_authenticated_direct_block(
                         Err(error) => error,
                         _ => "Foundation finalized lookup returned an invalid result type".into(),
                     };
-                    console_error!(
-                        "foundation finalized lookup failed for slot {}: {}",
-                        request.slot,
-                        error
-                    );
                     let mut response = json_error_profiled(
                         502,
                         "foundation_lookup_error",
-                        "Upstream block lookup failed",
+                        &error,
                         profile.as_ref(),
                     )?;
                     response
@@ -1782,27 +1939,47 @@ async fn handle_authenticated_direct_block(
         if lookup_archive
             && !recent_archive_lookup
             && source.foundation_prepared.borrow().is_none()
-            && mode == RouteBlockMode::Full
+            && matches!(mode, RouteBlockMode::Full | RouteBlockMode::Lite)
             && client_locator.is_none()
             && !client_binary
             && access_mode == BlockBinAccessMode::Include
         {
             let route = foundation_archive::cached_route(&source, request.slot).await;
             let route_hit = route.is_some();
-            let lookup = if let Some(route) = route {
-                Ok(foundation_first::Outcome::NotCached {
-                    source: Some(route),
-                })
+            let (lookup, prefetched) = if let Some(route) = route {
+                (
+                    Ok(foundation_first::Outcome::NotCached {
+                        source: Some(route),
+                    }),
+                    None,
+                )
             } else {
                 source.backend_read.mark();
                 source.storage_metrics.attempt_foundation_lookup_http();
-                config.lookup(&source, request.slot).await
+                if request.format == BlockResponseFormat::Json {
+                    future::join(
+                        config.lookup_v3(&source, request.slot),
+                        stored::prefetch_slot_payloads(
+                            &source,
+                            request.slot,
+                            mode,
+                            request.include_rewards,
+                        ),
+                    )
+                    .await
+                } else if source.stored_compact {
+                    (config.lookup_v3(&source, request.slot).await, None)
+                } else {
+                    (config.lookup(&source, request.slot).await, None)
+                }
             };
+            if let Some(prefetched) = prefetched {
+                source.prefetched_r2_block.borrow_mut().replace(prefetched);
+            }
             match lookup {
                 Ok(
                     foundation_first::Outcome::Native { .. }
                     | foundation_first::Outcome::NativeArchive { .. }
-                    | foundation_first::Outcome::ChunkBundle { .. }
                     | foundation_first::Outcome::NativeUnavailable { .. }
                     | foundation_first::Outcome::LedgerCompact { .. },
                 ) => {
@@ -1827,6 +2004,10 @@ async fn handle_authenticated_direct_block(
                 }
                 Ok(result @ foundation_first::Outcome::Resolution { .. }) => {
                     foundation_status = "RESOLUTION";
+                    source.foundation_prepared.borrow_mut().replace(result);
+                }
+                Ok(result @ foundation_first::Outcome::V3Resolution { .. }) => {
+                    foundation_status = "V3_RESOLUTION";
                     source.foundation_prepared.borrow_mut().replace(result);
                 }
                 Ok(foundation_first::Outcome::NotCached {
@@ -1867,28 +2048,7 @@ async fn handle_authenticated_direct_block(
                         foundation_first::Unavailable::SourceChanged => (409, "source_changed"),
                         foundation_first::Unavailable::HashMismatch => (409, "hash_mismatch"),
                     };
-                    let mut response = if reason == foundation_first::Unavailable::Unavailable
-                        && request.format == BlockResponseFormat::Json
-                    {
-                        json_rpc_response_profiled(
-                            error_response(
-                                Value::from(1),
-                                -32004,
-                                format!("Block not available for slot {}", request.slot),
-                            ),
-                            profile.as_ref(),
-                        )?
-                        .with_status(404)
-                    } else if reason == foundation_first::Unavailable::Unavailable {
-                        json_error_profiled(
-                            404,
-                            "block_unavailable",
-                            "Block is not available for the requested slot",
-                            profile.as_ref(),
-                        )?
-                    } else {
-                        json_error_profiled(status, code, code, profile.as_ref())?
-                    };
+                    let mut response = json_error_profiled(status, code, code, profile.as_ref())?;
                     response
                         .headers_mut()
                         .set("X-Blockzilla-Foundation-Result", code)?;
@@ -1903,15 +2063,10 @@ async fn handle_authenticated_direct_block(
                     );
                 }
                 Err(error) => {
-                    console_error!(
-                        "foundation archive lookup failed for slot {}: {}",
-                        request.slot,
-                        error
-                    );
                     let mut response = json_error_profiled(
                         502,
                         "foundation_lookup_error",
-                        "Upstream block lookup failed",
+                        &error,
                         profile.as_ref(),
                     )?;
                     response
@@ -1976,10 +2131,10 @@ async fn handle_authenticated_direct_block(
     let (mut response, mut outcome) = match request.format {
         BlockResponseFormat::Json => {
             let buffered_profile = profile.is_some()
-                && raw_query.as_deref().is_some_and(|q| {
-                    iter_query_pairs(q)
-                        .any(|(key, value)| key == "profile_body" && value == "buffered")
-                });
+                && req
+                    .url()?
+                    .query_pairs()
+                    .any(|(key, value)| key == "profile_body" && value == "buffered");
             let rendered = if buffered_profile {
                 render_route_block_bytes(&source, request, mode, json_locator)
                     .await
@@ -2018,29 +2173,21 @@ async fn handle_authenticated_direct_block(
                         "not_found",
                     )
                 }
-                Err(err) if is_archive_epoch_not_found(&err) => {
-                    console_error!(
-                        "archive epoch not available for slot {}: {}",
-                        request.slot,
-                        err
-                    );
+                Err(err) if is_epoch_unavailable_error(&err) => {
                     source.record_elapsed(
                         "route_total",
                         route_started,
                         0,
-                        "json_unavailable",
+                        "json_epoch_not_found",
                         None,
                     );
                     (
-                        json_rpc_response_profiled(
-                            error_response(
-                                Value::from(1),
-                                -32004,
-                                format!("Block not available for slot {}", request.slot),
-                            ),
+                        json_error_profiled(
+                            404,
+                            "epoch_not_found",
+                            clean_epoch_unavailable_message(&err),
                             profile.as_ref(),
-                        )?
-                        .with_status(404),
+                        )?,
                         "not_found",
                     )
                 }
@@ -2052,7 +2199,7 @@ async fn handle_authenticated_direct_block(
                             error_response(
                                 Value::from(1),
                                 -32000,
-                                format!("Failed to fetch block for slot {}", request.slot),
+                                format!("failed to fetch slot {}: {err}", request.slot),
                             ),
                             profile.as_ref(),
                         )?
@@ -2076,22 +2223,15 @@ async fn handle_authenticated_direct_block(
                 .await
                 {
                     Ok(response) => (response, "ok"),
-                    Err(error) => {
-                        console_error!(
-                            "foundation binary route failed for slot {}: {}",
-                            request.slot,
-                            error
-                        );
-                        (
-                            json_error_profiled(
-                                502,
-                                "foundation_block_error",
-                                "Upstream block fetch failed",
-                                profile.as_ref(),
-                            )?,
-                            "backend_error",
-                        )
-                    }
+                    Err(error) => (
+                        json_error_profiled(
+                            502,
+                            "foundation_block_error",
+                            &error,
+                            profile.as_ref(),
+                        )?,
+                        "backend_error",
+                    ),
                 }
             } else if bundle_object::covered(&source, request.slot) {
                 if client_binary || access_mode != BlockBinAccessMode::Include {
@@ -2115,22 +2255,10 @@ async fn handle_authenticated_direct_block(
                     .await
                     {
                         Ok(response) => (response, "ok"),
-                        Err(err) => {
-                            console_error!(
-                                "bundle binary route failed for slot {}: {}",
-                                request.slot,
-                                err
-                            );
-                            (
-                                json_error_profiled(
-                                    502,
-                                    "bundle_error",
-                                    "Failed to fetch stored block bundle",
-                                    profile.as_ref(),
-                                )?,
-                                "backend_error",
-                            )
-                        }
+                        Err(err) => (
+                            json_error_profiled(502, "bundle_error", &err, profile.as_ref())?,
+                            "backend_error",
+                        ),
                     }
                 }
             } else if client_binary && !resolution::covered(&source, request.slot) {
@@ -2160,22 +2288,10 @@ async fn handle_authenticated_direct_block(
                 .await
                 {
                     Ok(response) => (response, "ok"),
-                    Err(err) => {
-                        console_error!(
-                            "resolution binary route failed for slot {}: {}",
-                            request.slot,
-                            err
-                        );
-                        (
-                            json_error_profiled(
-                                502,
-                                "resolution_error",
-                                "Upstream block resolution failed",
-                                profile.as_ref(),
-                            )?,
-                            "backend_error",
-                        )
-                    }
+                    Err(err) => (
+                        json_error_profiled(502, "resolution_error", &err, profile.as_ref())?,
+                        "backend_error",
+                    ),
                 }
             } else {
                 match fetch_block_bundle_bytes(&source, request.slot, access_mode).await {
@@ -2210,24 +2326,19 @@ async fn handle_authenticated_direct_block(
                             "not_found",
                         )
                     }
-                    Err(err) if is_archive_epoch_not_found(&err) => {
-                        console_error!(
-                            "archive epoch not available for wincode slot {}: {}",
-                            request.slot,
-                            err
-                        );
+                    Err(err) if is_epoch_unavailable_error(&err) => {
                         source.record_elapsed(
                             "route_total",
                             route_started,
                             0,
-                            "wincode_unavailable",
+                            "wincode_epoch_not_found",
                             None,
                         );
                         (
                             json_error_profiled(
                                 404,
-                                "block_unavailable",
-                                "Block is not available for the requested slot",
+                                "epoch_not_found",
+                                clean_epoch_unavailable_message(&err),
                                 profile.as_ref(),
                             )?,
                             "not_found",
@@ -2246,7 +2357,7 @@ async fn handle_authenticated_direct_block(
                             json_error_profiled(
                                 502,
                                 "blockzilla_decode_error",
-                                &format!("Failed to fetch block for slot {}", request.slot),
+                                &format!("failed to fetch slot {}: {err}", request.slot),
                                 profile.as_ref(),
                             )?,
                             "backend_error",
@@ -2344,6 +2455,7 @@ async fn handle_authenticated_direct_block(
             }
         });
     }
+    source.flush_pending_cache_writes();
     Ok(response)
 }
 
@@ -2357,6 +2469,30 @@ fn direct_client_cache_control(
         BLOCK_CACHE_CONTROL
     } else {
         "private, no-store"
+    }
+}
+
+#[cfg(test)]
+mod public_get_block_tests {
+    use super::*;
+
+    #[test]
+    fn only_successful_ordinary_public_blocks_have_public_cache_headers() {
+        assert_eq!(
+            direct_client_cache_control(true, true, false, false),
+            BLOCK_CACHE_CONTROL
+        );
+        for flags in [
+            (false, true, false, false),
+            (true, false, false, false),
+            (true, true, true, false),
+            (true, true, false, true),
+        ] {
+            assert_eq!(
+                direct_client_cache_control(flags.0, flags.1, flags.2, flags.3),
+                "private, no-store"
+            );
+        }
     }
 }
 
@@ -2397,8 +2533,9 @@ fn rpc_metrics(
 }
 
 fn full_block_route_path(path: &str) -> Option<&str> {
-    path.strip_prefix("/v1/block/")
-        .or_else(|| path.strip_prefix("/block/"))
+    path.strip_prefix("/block/")
+        .or_else(|| path.strip_prefix("/v1/block/"))
+        .or_else(|| path.strip_prefix("/archive/block/"))
 }
 
 fn direct_block_route(path: &str) -> Option<(RouteBlockMode, &str)> {
@@ -2429,6 +2566,7 @@ fn archive_cache_generation(env: &worker::Env) -> String {
     let fields = [
         "BZ_ARCHIVE_SOURCE",
         "BZ_ARCHIVE_PREFIX",
+        "BZ_SIGNATURES_PREFIX",
         "BZ_ARCHIVE_GENERATION",
         "BZ_ARCHIVE_LAYOUT",
         "BZ_SLOT_INDEX",
@@ -2473,6 +2611,40 @@ fn archive_cache_generation(env: &worker::Env) -> String {
     api_key_digest(&format!("direct-render-v4-base64\0{identity}"))
 }
 
+/// Per-epoch cache generation (`I8`): mixes optional `BZ_EPOCH_GENERATIONS` overrides
+/// (comma-separated `epoch=tag`, e.g. `500=v2,800=v3`) so repairing a single epoch invalidates
+/// ONLY that epoch's edge cache keys without evicting all other epochs.
+pub(super) fn archive_cache_generation_for_epoch(env: &worker::Env, epoch: u64) -> String {
+    let base = archive_cache_generation(env);
+    let Some(overrides) = optional_var(env, "BZ_EPOCH_GENERATIONS") else {
+        return base;
+    };
+    let needle = epoch.to_string();
+    for entry in overrides.split(',') {
+        let trimmed = entry.trim();
+        if let Some((ep, tag)) = trimmed.split_once('=')
+            && ep.trim() == needle
+            && !tag.trim().is_empty()
+        {
+            return api_key_digest(&format!("{base}\0epoch={needle}\0ver={}", tag.trim()));
+        }
+    }
+    base
+}
+
+#[inline]
+fn is_epoch_unavailable_error(err: &str) -> bool {
+    err.starts_with("epoch_not_available:")
+}
+
+#[inline]
+fn clean_epoch_unavailable_message(err: &str) -> &str {
+    err.strip_prefix("epoch_not_available:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Requested epoch is not available in this archive")
+}
+
 pub(super) fn canonical_block_bin_cache_key(generation: &str, slot: u64) -> String {
     let identity = direct_cache_identity(
         generation,
@@ -2510,13 +2682,13 @@ fn canonical_block_cache_key(
     ))
 }
 
-async fn handle_info(env: worker::Env) -> Result<Response> {
+async fn handle_info(_req: Request, ctx: RouteContext<()>) -> Result<Response> {
     let mut info = json!({
         "ok": true,
         "name": "blockzilla-get-block",
         "authentication": "Authorization: Bearer <api-key>",
         "auth_check_cache": {
-            "enabled": optional_var(&env, "BZ_AUTH_CACHE_SCOPE").is_some_and(|scope| auth_check_cache_key(&scope, "").is_some()),
+            "enabled": optional_var(&ctx.env, "BZ_AUTH_CACHE_SCOPE").is_some_and(|scope| auth_check_cache_key(&scope, "").is_some()),
             "max_added_staleness_ms": AUTH_CHECK_TTL_MS,
             "kv_consistency": "KV propagation delay is additional",
         },
@@ -2524,71 +2696,43 @@ async fn handle_info(env: worker::Env) -> Result<Response> {
             "1": "bypass response, index, source-range and auth caches",
             "source": "bypass response and source-range caches; retain index and auth caches",
         },
-        "recommended": "GET /v1/block/:slot.bin",
-        "json_compatibility": ["GET /v1/block/:slot.json", "GET /block/:slot.json", "GET /block-lite/:slot.json"],
-        "methods": ["GET", "POST", "OPTIONS"],
-        "json_rpc": {
-            "route": "GET /v1/block/:slot.json",
-            "id": 1,
-            "method": "getBlock",
-            "transaction_encoding": "base64",
-            "supported_transaction_encodings": ["base64"],
-            "post_route": "POST /",
-            "post_methods": [
-                "getBlock",
-                "getTransaction",
-                "getTransactions",
-                "getTransactionStatus",
-                "getTransactionStatuses",
-                "getTransactionsForAddress",
-                "getBlockhashStatus",
-                "getSignature",
-                "getSignatures"
-            ]
+        "recommended": "GET /block/:slot.bin",
+        "json_compatibility": ["GET /block/:slot.json", "GET /block-lite/:slot.json"],
+        "methods": ["GET"],
+        "json_rpc": { "route": "GET /block/:slot.json", "id": 1, "method": "getBlock", "transaction_encoding": "base64", "supported_transaction_encodings": ["base64"] },
+        "binary_formats": { ".bin": "Blockzilla getBlock Wincode bundle", ".proto.bin": "not implemented" },
+        "archive_source": if optional_var(&ctx.env, "BZ_ARCHIVE_PREFIX")
+            .is_some_and(|p| p.contains("compact-v3"))
+        {
+            "compact-v3"
+        } else {
+            "compact-v2"
         },
-        "v1": {
-            "spec": "sRFC #19 (txid = BLAKE3('solana-tx-message-v1' || message_bytes))",
-            "block": "GET /v1/block/:slot[.bin|.json]",
-            "transaction": "GET /v1/block/:slot/:txIndex[.bin|.json]?encoding=json|base64&maxSupportedTransactionVersion=2",
-            "transaction_alias": "GET /v1/tx/:slot/:txIndex[.bin|.json]?encoding=json|base64&maxSupportedTransactionVersion=2",
-            "transactions_batch": "POST /v1/txs",
-            "tx_status": "GET /v1/tx-status/:txid[.bin|.json]?scope=archive|recent&recentBlockhash=<bh>&includeSignature=true",
-            "tx_statuses_batch": "POST /v1/tx-statuses",
-            "recent_blockhashes": "GET /v1/recent-blockhashes[.bin|.json]",
-            "blockhash_status": "GET /v1/blockhash/:blockhash",
-            "address_txs": "GET /v1/address/:pubkey/txs[.bin|.json]",
-            "stats": "GET /v1/stats"
+        "zstd_decoder": if native_zstd_available() {
+            "node:zlib (native libzstd)"
+        } else {
+            "ruzstd (wasm)"
         },
-        "binary_formats": {
-            ".bin": "First-class Blockzilla Wincode LEB128 (BlockzillaGetBlockBundleV1 / SingleTxBundleV1 / GetTransactionStatusResponseV1 / AddressTxPageV1 / RecentBlockhashesV1)",
-            ".proto.bin": "not implemented"
-        },
-        "archive_source": "compact-v2",
+        "v3_fast_routes": ["GET /v3/frame0/:slot", "GET /v3/header/:slot", "GET /v3/signatures/:slot"],
         "archive_backends": ["r2", "s3"],
-        "zstd_decoder": if native_zstd_available() { "node:zlib (native libzstd)" } else { "ruzstd (wasm)" },
-        "ed25519_verifier": if vote_proof::native_ed25519_available() { "node:crypto (BoringSSL)" } else { "ed25519-dalek (native)" },
     });
-    if public_get_block_enabled(optional_var(&env, "BZ_GET_BLOCK_PUBLIC").as_deref()) {
+    if public_get_block_enabled(optional_var(&ctx.env, "BZ_GET_BLOCK_PUBLIC").as_deref()) {
         info["authentication"] = json!(
             "Public and free for GET /block/:slot and GET /block-lite/:slot; resolution routes require an API key"
         );
         info["public_get_block"] = json!({ "enabled": true, "free": true });
     }
-    if let Some(generation) = optional_var(&env, "BZ_RESOLUTION_GENERATION") {
+    if let Some(generation) = optional_var(&ctx.env, "BZ_RESOLUTION_GENERATION") {
         info["slot_resolution"] = json!({
             "route": "GET /block/:slot.resolution",
             "generation": generation,
-            "admitted_slots": optional_var(&env, "BZ_RESOLUTION_SLOTS").unwrap_or_default(),
+            "admitted_slots": optional_var(&ctx.env, "BZ_RESOLUTION_SLOTS").unwrap_or_default(),
             "client_binary": "GET /block/:slot.bin?access=client&locator=<X-Blockzilla-Locator>",
             "client_binary_format": "BZPART2! header, compressed hot block, original signatures",
             "required_parent_fields": ["parent_slot", "blockhash", "previous_blockhash"],
         });
     }
-    let mut resp = cached_json_response(&info, INFO_CACHE_CONTROL)?;
-    resp.headers_mut().set("Access-Control-Allow-Origin", "*")?;
-    resp.headers_mut()
-        .set("Access-Control-Expose-Headers", "*")?;
-    Ok(resp)
+    cached_json_response(&info, INFO_CACHE_CONTROL)
 }
 
 #[derive(Clone, Copy)]
@@ -2640,11 +2784,12 @@ fn parse_block_request(
 ) -> std::result::Result<BlockRequest, Response> {
     let (slot_text, format) = parse_slot_and_format(raw_slot)?;
     let slot = slot_text.parse().map_err(|_| invalid_slot_response())?;
-    let raw_query = raw_request_query(req);
     if format == BlockResponseFormat::Json
-        && raw_query.as_deref().is_some_and(|q| {
-            iter_query_pairs(q).any(|(key, value)| key == "encoding" && value != "base64")
-        })
+        && req
+            .url()
+            .map_err(|_| invalid_slot_response())?
+            .query_pairs()
+            .any(|(key, value)| key == "encoding" && value != "base64")
     {
         return Err(json_error(
             400,
@@ -2654,7 +2799,7 @@ fn parse_block_request(
         .unwrap_or_else(|_| Response::error("Unsupported encoding", 400).unwrap()));
     }
     let include_rewards = if format == BlockResponseFormat::Json {
-        parse_include_rewards(raw_query.as_deref())?
+        parse_include_rewards(req)?
     } else {
         true
     };
@@ -2703,13 +2848,15 @@ fn parse_slot_and_format(
 }
 
 fn block_bin_access_mode(req: &Request) -> BlockBinAccessMode {
-    let skip_access = raw_request_query(req).as_deref().is_some_and(|q| {
-        iter_query_pairs(q).any(|(key, value)| {
+    let skip_access = req.url().ok().is_some_and(|url| {
+        url.query_pairs().any(|(key, value)| {
             let key = key.as_ref();
             let value = value.as_ref();
-            (matches!(key, "access" | "includeAccess")
-                && matches!(value, "0" | "false" | "no" | "none" | "skip"))
-                || (matches!(key, "noAccess" | "skipAccess")
+            (matches!(
+                key,
+                "access" | "includeAccess" | "resolve" | "resolveInfo" | "includeResolve"
+            ) && matches!(value, "0" | "false" | "no" | "none" | "skip"))
+                || (matches!(key, "noAccess" | "skipAccess" | "noResolve" | "skipResolve")
                     && matches!(value, "" | "1" | "true" | "yes"))
         })
     });
@@ -2720,12 +2867,12 @@ fn block_bin_access_mode(req: &Request) -> BlockBinAccessMode {
     }
 }
 
-fn parse_include_rewards(raw_query: Option<&str>) -> std::result::Result<bool, Response> {
-    let Some(query) = raw_query else {
-        return Ok(true);
-    };
+fn parse_include_rewards(req: &Request) -> std::result::Result<bool, Response> {
+    let url = req
+        .url()
+        .map_err(|_| Response::error("Invalid request URL", 400).unwrap())?;
     let mut include_rewards = true;
-    for (key, value) in iter_query_pairs(query) {
+    for (key, value) in url.query_pairs() {
         if key == "rewards" || key == "includeRewards" || key == "include_rewards" {
             include_rewards = parse_bool_query_value(&value).ok_or_else(|| {
                 json_error(
@@ -2927,7 +3074,11 @@ fn auth_digest_is_valid(value: &str) -> bool {
 }
 
 fn auth_edge_cache_key(origin: &str, scope_digest: &str) -> Option<String> {
-    if origin.len() > 512 || !auth_digest_is_valid(scope_digest) || !is_valid_ascii_origin(origin) {
+    if origin.len() > 512 || !auth_digest_is_valid(scope_digest) {
+        return None;
+    }
+    let url = worker::Url::parse(origin).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.origin().ascii_serialization() != origin {
         return None;
     }
     Some(format!(
@@ -3161,7 +3312,7 @@ async fn authenticate_api_key_with_cache_policy(
         }
     }
     let edge = cache_key.as_ref().and_then(|scope_digest| {
-        let origin = CANONICAL_CACHE_ORIGIN.to_owned();
+        let origin = req.url().ok()?.origin().ascii_serialization();
         Some((auth_edge_cache_key(&origin, scope_digest)?, origin))
     });
     if let (Some(scope_digest), Some((cache_url, origin))) = (&cache_key, &edge) {
@@ -3251,6 +3402,248 @@ async fn authenticate_api_key_with_cache_policy(
             "kv"
         },
     })
+}
+
+#[cfg(test)]
+mod auth_check_cache_tests {
+    use super::*;
+    use crate::rpc_access::RpcApiKeyStatus;
+
+    fn enabled() -> RpcApiKeyRecord {
+        RpcApiKeyRecord {
+            key_id: "key_test".into(),
+            customer_id: "customer_test".into(),
+            label: "Private test record".into(),
+            status: RpcApiKeyStatus::Enabled,
+        }
+    }
+
+    #[test]
+    fn expires_at_five_seconds_without_sliding_on_hits() {
+        let mut cache = AuthCheckCache::new(2, 4096);
+        cache.insert_completed("digest".into(), &enabled(), 100.0, 200.0);
+        assert_eq!(cache.get("digest", 200.0), Some(enabled()));
+        assert_eq!(cache.get("digest", 5099.0), Some(enabled()));
+        assert_eq!(cache.get("digest", 5100.0), None);
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn completed_slow_reads_do_not_extend_the_check_deadline() {
+        let mut cache = AuthCheckCache::new(2, 4096);
+        cache.insert_completed("late".into(), &enabled(), 100.0, 5100.0);
+        assert!(cache.get("late", 5100.0).is_none());
+        cache.insert_completed("nearly_late".into(), &enabled(), 100.0, 5099.0);
+        assert!(cache.get("nearly_late", 5099.0).is_some());
+        assert!(cache.get("nearly_late", 5100.0).is_none());
+    }
+
+    #[test]
+    fn failures_invalid_records_and_invalid_clocks_never_enter_cache() {
+        let mut cache = AuthCheckCache::new(2, 4096);
+        let mut disabled = enabled();
+        disabled.status = RpcApiKeyStatus::Disabled;
+        cache.insert_completed("disabled".into(), &disabled, 0.0, 1.0);
+        let mut invalid = enabled();
+        invalid.customer_id.clear();
+        cache.insert_completed("invalid".into(), &invalid, 0.0, 1.0);
+        cache.insert_completed("nan".into(), &enabled(), f64::NAN, 1.0);
+        cache.insert_completed("infinite".into(), &enabled(), 0.0, f64::INFINITY);
+        cache.insert_completed("backwards".into(), &enabled(), 10.0, 9.0);
+        assert!(cache.entries.is_empty());
+        cache.insert_completed("valid".into(), &enabled(), 10.0, 10.0);
+        assert!(
+            cache.get("valid", 9.0).is_none(),
+            "clock rollback fails closed"
+        );
+    }
+
+    #[test]
+    fn bounds_entry_count_bytes_and_owned_record_clones() {
+        let mut cache = AuthCheckCache::new(2, 4096);
+        let mut record = enabled();
+        cache.insert_completed("a".into(), &record, 0.0, 0.0);
+        record.label = "Changed outside cache".into();
+        assert_eq!(cache.get("a", 1.0), Some(enabled()));
+        cache.insert_completed("b".into(), &enabled(), 0.0, 1.0);
+        cache.get("a", 2.0);
+        cache.insert_completed("c".into(), &enabled(), 0.0, 2.0);
+        assert!(
+            cache.get("b", 2.0).is_none(),
+            "least-recent entry is evicted"
+        );
+        assert_eq!(cache.entries.len(), 2);
+
+        let mut bounded = AuthCheckCache::new(2, 512);
+        for index in 0..256 {
+            bounded.insert_completed(format!("{index:064x}"), &enabled(), 0.0, 1.0);
+            assert!(bounded.allocated_bytes() <= 512);
+            assert!(bounded.entries.len() <= 2);
+        }
+        let mut full = AuthCheckCache::new(AUTH_CHECK_MAX_ENTRIES, AUTH_CHECK_MAX_BYTES);
+        for index in 0..1024 {
+            full.insert_completed(format!("{index:064x}"), &enabled(), 0.0, 1.0);
+            assert!(full.allocated_bytes() <= AUTH_CHECK_MAX_BYTES);
+            assert!(full.entries.len() <= AUTH_CHECK_MAX_ENTRIES);
+        }
+    }
+
+    #[test]
+    fn separates_namespace_scopes_without_retaining_the_api_key() {
+        let raw = "bz_live_example_private_key_abcdefghijklmnopqrstuvwxyz012345";
+        let digest = api_key_digest(raw);
+        let first = auth_check_cache_key("namespace_a", &digest).unwrap();
+        let second = auth_check_cache_key("namespace_b", &digest).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 64);
+        assert!(!first.contains(raw));
+        assert!(!first.contains("namespace_a"));
+        assert!(auth_check_cache_key("", &digest).is_none());
+        assert!(auth_check_cache_key(&"x".repeat(129), &digest).is_none());
+        assert!(auth_check_cache_key("bad\nscope", &digest).is_none());
+    }
+
+    #[test]
+    fn edge_envelope_rejects_stale_future_disabled_and_wrong_identity() {
+        let origin = "https://auth.example";
+        let digest = api_key_digest("private fixture key");
+        let scope = auth_check_cache_key("namespace_a", &digest).unwrap();
+        let (bytes, ttl) =
+            encode_auth_edge_envelope(origin, &scope, &digest, &enabled(), 10_000.0, 10_001.0)
+                .unwrap();
+        assert_eq!(ttl, 5);
+        assert!(validate_auth_edge_envelope(&bytes, origin, &scope, &digest, 14_999.0).is_some());
+        for now in [9_999.0, 15_000.0, f64::NAN, f64::INFINITY] {
+            assert!(validate_auth_edge_envelope(&bytes, origin, &scope, &digest, now).is_none());
+        }
+        assert!(
+            validate_auth_edge_envelope(&bytes, "https://other.example", &scope, &digest, 10_001.0)
+                .is_none()
+        );
+        let wrong = api_key_digest("wrong identity");
+        assert!(validate_auth_edge_envelope(&bytes, origin, &wrong, &digest, 10_001.0).is_none());
+        assert!(validate_auth_edge_envelope(&bytes, origin, &scope, &wrong, 10_001.0).is_none());
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        for (field, replacement) in [
+            ("version", json!(2)),
+            ("originDigest", json!(wrong)),
+            ("checkedAtUtcMs", json!(10_002)),
+            ("unknown", json!(true)),
+        ] {
+            let mut bad = value.clone();
+            bad[field] = replacement;
+            assert!(
+                validate_auth_edge_envelope(
+                    &serde_json::to_vec(&bad).unwrap(),
+                    origin,
+                    &scope,
+                    &digest,
+                    10_001.0
+                )
+                .is_none()
+            );
+        }
+        for (field, replacement) in [("status", json!("disabled")), ("customerId", json!(""))] {
+            let mut bad = value.clone();
+            bad["record"][field] = replacement;
+            assert!(
+                validate_auth_edge_envelope(
+                    &serde_json::to_vec(&bad).unwrap(),
+                    origin,
+                    &scope,
+                    &digest,
+                    10_001.0
+                )
+                .is_none()
+            );
+        }
+        assert!(
+            validate_auth_edge_envelope(b"not JSON", origin, &scope, &digest, 10_001.0).is_none()
+        );
+        assert!(
+            validate_auth_edge_envelope(
+                &vec![b' '; AUTH_EDGE_MAX_BODY_BYTES + 1],
+                origin,
+                &scope,
+                &digest,
+                10_001.0
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn edge_promotion_preserves_deadline_after_delay_in_a_fresh_runtime() {
+        let origin = "https://auth.example";
+        let digest = api_key_digest("private fixture key");
+        let scope = auth_check_cache_key("namespace_a", &digest).unwrap();
+        let (bytes, _) =
+            encode_auth_edge_envelope(origin, &scope, &digest, &enabled(), 10_000.0, 10_000.0)
+                .unwrap();
+        let hit = validate_auth_edge_envelope(&bytes, origin, &scope, &digest, 14_000.0).unwrap();
+        let mut cache = AuthCheckCache::new(2, 4096);
+        // Promotion happens500ms later. The new isolate's local clock is only20ms.
+        assert!(promote_auth_edge_hit(
+            &mut cache,
+            scope.clone(),
+            &hit,
+            20.0,
+            14_500.0
+        ));
+        assert!(cache.entries.front().unwrap().checked_at_ms < 0.0);
+        assert_eq!(cache.get(&scope, 20.0), Some(enabled()));
+        assert_eq!(cache.get(&scope, 519.0), Some(enabled()));
+        assert_eq!(cache.get(&scope, 520.0), None);
+        assert!(!promote_auth_edge_hit(
+            &mut cache,
+            scope.clone(),
+            &hit,
+            600.0,
+            15_000.0
+        ));
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn edge_encoding_is_bounded_positive_only_and_origin_scoped() {
+        let origin = "https://auth.example";
+        let digest = api_key_digest("private fixture key");
+        let scope = auth_check_cache_key("namespace_a", &digest).unwrap();
+        let key = auth_edge_cache_key(origin, &scope).unwrap();
+        assert_eq!(
+            key,
+            format!("{origin}/__blockzilla-auth-positive/v1/{scope}")
+        );
+        assert_ne!(
+            auth_edge_cache_key("https://other.example", &scope).unwrap(),
+            key
+        );
+        assert!(!key.contains("private fixture key"));
+        assert!(auth_edge_cache_key("https://auth.example/path", &scope).is_none());
+        let mut record = enabled();
+        record.key_id = "k".repeat(64);
+        record.customer_id = "c".repeat(64);
+        record.label = "\\".repeat(128);
+        let (bytes, _) =
+            encode_auth_edge_envelope(origin, &scope, &digest, &record, 10_000.0, 10_000.0)
+                .unwrap();
+        assert!(bytes.len() <= AUTH_EDGE_MAX_BODY_BYTES);
+        record.status = RpcApiKeyStatus::Disabled;
+        assert!(
+            encode_auth_edge_envelope(origin, &scope, &digest, &record, 10_000.0, 10_000.0)
+                .is_none()
+        );
+        for (checked, now) in [
+            (f64::NAN, 10_000.0),
+            (10_000.0, 9_999.0),
+            (10_000.0, 15_000.0),
+        ] {
+            assert!(
+                encode_auth_edge_envelope(origin, &scope, &digest, &enabled(), checked, now)
+                    .is_none()
+            );
+        }
+    }
 }
 
 struct MeteredRequest {
@@ -3516,7 +3909,8 @@ async fn render_route_block_bytes(
     locator: Option<&str>,
 ) -> std::result::Result<Option<Vec<u8>>, String> {
     let Some(block) =
-        fetch_direct_json_block(source, request.slot, locator, request.include_rewards).await?
+        fetch_direct_json_block(source, request.slot, locator, request.include_rewards, mode)
+            .await?
     else {
         return Ok(None);
     };
@@ -3557,7 +3951,8 @@ async fn render_route_block_response(
     locator: Option<&str>,
 ) -> std::result::Result<Option<Response>, String> {
     let Some(block) =
-        fetch_direct_json_block(source, request.slot, locator, request.include_rewards).await?
+        fetch_direct_json_block(source, request.slot, locator, request.include_rewards, mode)
+            .await?
     else {
         return Ok(None);
     };
@@ -3576,11 +3971,73 @@ async fn render_route_block_response(
     Ok(Some(response))
 }
 
+/// Materialize a direct-streaming V3 4-frame block into `HotBlockData` + sorted `(id, pubkey)`
+/// entries when needed by `tx_render` / `unified_rpc` batch rendering or slot-bundle caching.
+fn materialize_v3_frames_for_tx(fetched: &mut FetchedHotBlock) -> std::result::Result<(), String> {
+    let Some(v3) = fetched.v3_frames.take() else {
+        return Ok(());
+    };
+    let blob = {
+        let full_opt = fetched.access.as_ref().and_then(FetchedAccess::full);
+        let lookup = |pk: CompactPubkey| -> std::result::Result<[u8; 32], String> {
+            match pk {
+                CompactPubkey::Raw(k) => Ok(k),
+                CompactPubkey::Id(id) => full_opt
+                    .and_then(|fa| full_access_lookup_pubkey_for_frame0(fa, &v3.frame0, id))
+                    .ok_or_else(|| format!("missing V5 pubkey id {id}")),
+            }
+        };
+        let key_source = v3
+            .frame0
+            .is_v5()
+            .then_some(blockzilla_archive_v2::V3KeySource::Resolver(&lookup));
+        with_v3_scratch(|scratch| {
+            blockzilla_archive_v2::decode_v3_frames_to_hot_block_with_keys_and_scratch(
+                &v3.frame0,
+                &v3.frame1_raw,
+                v3.frame2_raw.as_deref(),
+                v3.frame3_raw.as_deref(),
+                key_source,
+                scratch,
+            )
+        })?
+    };
+    fetched.block = HotBlockData::from(blob);
+    if let Some(FetchedAccess::Full(full)) = fetched.access.as_mut() {
+        if full.signature_counts.is_empty() {
+            full.signature_counts = fetched
+                .block
+                .tx_rows
+                .iter()
+                .map(|tx| tx.signature_count)
+                .collect();
+        }
+        if full.pubkeys.is_empty() && !full.v3_packed_pubkeys.is_empty() {
+            let all_ids = v3.frame0.all_pubkey_ids_sorted();
+            if full.v3_packed_pubkeys.len() != all_ids.len() {
+                return Err(format!(
+                    "V3 packed pubkey count {} differs from Frame 0 ID count {}",
+                    full.v3_packed_pubkeys.len(),
+                    all_ids.len()
+                ));
+            }
+            full.pubkeys = all_ids
+                .iter()
+                .zip(full.v3_packed_pubkeys.iter())
+                .map(|(&id, &pubkey)| ArchiveV2BlockAccessPubkey { id, pubkey })
+                .collect();
+            full.v3_packed_pubkeys.clear();
+        }
+    }
+    Ok(())
+}
+
 async fn fetch_direct_json_block(
     source: &WorkerSource,
     slot: u64,
     locator: Option<&str>,
     include_rewards: bool,
+    mode: RouteBlockMode,
 ) -> std::result::Result<Option<FetchedHotBlock>, String> {
     let prepared = source.foundation_prepared.borrow_mut().take();
     if let Some(prepared) = prepared {
@@ -3594,27 +4051,6 @@ async fn fetch_direct_json_block(
                 let bytes =
                     foundation_first::read_complete_verified(response, length, digest).await?;
                 bundle_object::decode_ledger_bundle(source, slot, &bytes, &metadata)?
-            }
-            foundation_first::Outcome::ChunkBundle { locator } => {
-                let length = usize::try_from(locator.object.length)
-                    .map_err(|_| "chunk bundle exceeds runtime bounds")?;
-                let expected_digest = foundation_first::decode_digest(&locator.metadata.sha256)?;
-                let identity = crate::slot_resolution::SourceObjectIdentity {
-                    etag: locator.object.etag.clone(),
-                    length: locator.object.object_length,
-                };
-                let response = resolution::pinned_origin_response(
-                    source,
-                    &locator.object.key,
-                    locator.object.offset,
-                    length,
-                    &identity,
-                )
-                .await?;
-                let bytes =
-                    foundation_first::read_complete_verified(response, length, expected_digest)
-                        .await?;
-                bundle_object::decode_ledger_bundle(source, slot, &bytes, &locator.metadata)?
             }
             foundation_first::Outcome::Native {
                 response,
@@ -3653,11 +4089,25 @@ async fn fetch_direct_json_block(
                 bundle_object::decode_complete_bundle(source, slot, &bytes, &locator)?
             }
             foundation_first::Outcome::Resolution { checked, .. } => {
-                resolution::fetch_checked_block(source, slot, checked).await?
+                resolution::fetch_checked_block_mode(source, slot, checked, mode, include_rewards)
+                    .await?
+            }
+            foundation_first::Outcome::V3Resolution { resolution } => {
+                resolution::fetch_v3_checked_block_mode(
+                    source,
+                    slot,
+                    resolution,
+                    mode,
+                    include_rewards,
+                )
+                .await?
             }
             foundation_first::Outcome::NotCached {
                 source: Some(route),
-            } => resolution::fetch_foundation_block(source, slot, route).await?,
+            } => {
+                resolution::fetch_foundation_block_mode(source, slot, route, mode, include_rewards)
+                    .await?
+            }
             _ => return Err("Foundation result was not prepared for rendering".into()),
         };
         return Ok(Some(block));
@@ -3676,7 +4126,18 @@ async fn fetch_direct_json_block(
         } else {
             AccessFetchMode::FullNoRewards
         };
-        fetch_block(source, slot, access_mode).await
+        if source.stored_compact {
+            match mode {
+                RouteBlockMode::Full => {
+                    stored::fetch_block_direct_v3(source, slot, access_mode).await
+                }
+                RouteBlockMode::Lite => {
+                    stored::fetch_block_lite_direct_v3(source, slot, access_mode).await
+                }
+            }
+        } else {
+            fetch_block(source, slot, access_mode).await
+        }
     }
 }
 
@@ -3698,103 +4159,10 @@ async fn foundation_binary_response(
         foundation_first::Outcome::Resolution { checked, .. } => {
             resolution::binary_response_checked(source, slot, checked, ctx, metrics, key).await
         }
-        foundation_first::Outcome::ChunkBundle { locator } => {
-            let length = usize::try_from(locator.object.length)
-                .map_err(|_| "chunk bundle exceeds runtime bounds")?;
-            let expected_digest = foundation_first::decode_digest(&locator.metadata.sha256)?;
-            let identity = crate::slot_resolution::SourceObjectIdentity {
-                etag: locator.object.etag.clone(),
-                length: locator.object.object_length,
-            };
-            let origin = resolution::pinned_origin_response(
-                source,
-                &locator.object.key,
-                locator.object.offset,
-                length,
-                &identity,
-            )
-            .await?;
-            let (_, body) = origin.into_parts();
-            let parts = stream_parts::response_and_completion_from_parts(
-                Vec::new(),
-                body,
-                length as u64,
-                Vec::new(),
-                worker::ResponseBody::Empty,
-                0,
-                Vec::new(),
-            )
-            .map_err(|e| e.to_string())?;
-            let mut response = parts.response;
-            response
-                .headers_mut()
-                .set("Content-Type", foundation_first::BUNDLE_TYPE)
-                .map_err(|e| e.to_string())?;
-            response
-                .headers_mut()
-                .set("Cache-Control", BLOCK_CACHE_CONTROL)
-                .map_err(|e| e.to_string())?;
-            response
-                .headers_mut()
-                .set("ETag", &format!("\"{}\"", hex_lower(&expected_digest)))
-                .map_err(|e| e.to_string())?;
-            response
-                .headers_mut()
-                .set("X-Blockzilla-Body", "native-stream")
-                .map_err(|e| e.to_string())?;
-            response
-                .headers_mut()
-                .set("X-Blockzilla-Storage-Bytes-Mode", "streamed-completion")
-                .map_err(|e| e.to_string())?;
-            response
-                .headers_mut()
-                .set("X-Blockzilla-Origin-Expected-Bytes", &length.to_string())
-                .map_err(|e| e.to_string())?;
-            response
-                .headers_mut()
-                .set("X-Blockzilla-Foundation-Expected-Bytes", "0")
-                .map_err(|e| e.to_string())?;
-            add_profile_headers(response.headers(), source.profile.as_ref())
-                .map_err(|e| e.to_string())?;
-            let dataset = metrics.clone();
-            let key_id = key.key_id.clone();
-            let customer_id = key.customer_id.clone();
-            ctx.wait_until(async move {
-                let Ok(value) = wasm_bindgen_futures::JsFuture::from(parts.completion).await else {
-                    console_error!("Chunk bundle stream failed or was cancelled");
-                    return;
-                };
-                let Some(dataset) = dataset else {
-                    return;
-                };
-                let bytes = js_sys::Reflect::get(&value, &JsValue::from_str("hotBytes"))
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                let mut doubles = [0.0; 20];
-                doubles[7] = bytes;
-                doubles[13] = 1.0;
-                let _ = AnalyticsEngineDataPointBuilder::new()
-                    .indexes([key_id.as_str()])
-                    .blobs([
-                        customer_id.as_str(),
-                        "getBlock",
-                        "source_range_complete",
-                        "continuation",
-                        "http_binary",
-                    ])
-                    .doubles(doubles)
-                    .write_to(&dataset);
-            });
-            Ok(response)
+        foundation_first::Outcome::V3Resolution { resolution } => {
+            resolution::binary_response_v3_checked(source, slot, resolution).await
         }
         foundation_first::Outcome::Complete {
-            response,
-            length,
-            digest,
-            ..
-        }
-        | foundation_first::Outcome::LedgerCompact {
             response,
             length,
             digest,
@@ -4005,6 +4373,13 @@ impl From<ArchiveV2HotBlockBlob> for HotBlockData {
 
 impl HotBlockData {
     pub(crate) fn decode_bytes(bytes: bytes::Bytes) -> std::result::Result<Self, String> {
+        if is_v3_frame0(&bytes) {
+            return with_v3_scratch(|scratch| {
+                let (_f0, blob) =
+                    decode_v3_concat_uncompressed_with_scratch(&bytes, true, true, scratch)?;
+                Ok(Self::from(blob))
+            });
+        }
         let parsed = {
             blockzilla_archive_v2::deserialize_archive_v2_hot_block_blob_borrowed_current(&bytes)
                 .ok()
@@ -4047,6 +4422,36 @@ impl HotBlockData {
         deserialize_archive_v2_hot_block_blob(&bytes)
             .map(Self::from)
             .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn decode_bytes_v3(bytes: bytes::Bytes) -> std::result::Result<Self, String> {
+        if is_v3_frame0(&bytes) {
+            return with_v3_scratch(|scratch| {
+                let (_f0, blob) =
+                    decode_v3_concat_uncompressed_with_scratch(&bytes, true, true, scratch)?;
+                Ok(Self::from(blob))
+            });
+        }
+        let borrowed =
+            blockzilla_archive_v2::deserialize_archive_v3_hot_block_blob_borrowed(&bytes)
+                .map_err(|e| format!("invalid canonical V3 hot block: {e}"))?;
+        let tx_rows = bytes.slice_ref(borrowed.tx_rows_wire().as_flattened());
+        let message_bytes = bytes.slice_ref(borrowed.message_bytes);
+        let metadata_bytes = bytes.slice_ref(borrowed.metadata_bytes);
+        let header = borrowed.header;
+        let tx_count = borrowed.tx_count;
+        let consensus_block_id = borrowed.consensus_block_id;
+        let block_markers = borrowed.block_markers.to_vec();
+        Ok(Self {
+            header,
+            tx_count,
+            tx_rows: HotTxRows::Wire(tx_rows),
+            message_bytes,
+            metadata_bytes,
+            predecoded: RefCell::new(None),
+            consensus_block_id,
+            block_markers,
+        })
     }
 
     pub(crate) fn into_owned(self) -> ArchiveV2HotBlockBlob {
@@ -4148,9 +4553,25 @@ pub(crate) struct FullAccessData {
     pub(crate) previous_blockhash: [u8; 32],
     pub(crate) signature_counts: Vec<u8>,
     pub(crate) signatures: bytes::Bytes,
+    /// Ordinal of the first signature stored in `signatures` (`0` for full-block fetches;
+    /// `> 0` for `SURGICAL_TX` exact single-transaction signature slices).
+    pub(crate) signatures_base_ordinal: usize,
     pub(crate) pubkeys: Vec<ArchiveV2BlockAccessPubkey>,
+    /// Zero-copy packed `[u8; 32]` pubkeys in exact Frame-0 sorted order (populated by `BZV3RES1`).
+    pub(crate) v3_packed_pubkeys: Vec<[u8; 32]>,
     pub(crate) blockhashes: Vec<ArchiveV2BlockAccessBlockhash>,
     pub(crate) vote_hashes: Vec<blockzilla_archive_v2::ArchiveV2BlockAccessVoteHash>,
+}
+
+impl FullAccessData {
+    #[inline(always)]
+    pub(crate) fn pubkey_count(&self) -> usize {
+        if !self.v3_packed_pubkeys.is_empty() {
+            self.v3_packed_pubkeys.len()
+        } else {
+            self.pubkeys.len()
+        }
+    }
 }
 
 impl From<ArchiveV2BlockAccessBlob> for FullAccessData {
@@ -4162,11 +4583,20 @@ impl From<ArchiveV2BlockAccessBlob> for FullAccessData {
             previous_blockhash: value.previous_blockhash,
             signature_counts: value.signature_counts,
             signatures: bytes::Bytes::from(value.signatures),
+            signatures_base_ordinal: 0,
             pubkeys: value.pubkeys,
+            v3_packed_pubkeys: Vec::new(),
             blockhashes: value.blockhashes,
             vote_hashes: value.vote_hashes,
         }
     }
+}
+
+pub(super) struct V3DecodedFrames {
+    pub(super) frame0: ArchiveV3Frame0Header,
+    pub(super) frame1_raw: Vec<u8>,
+    pub(super) frame2_raw: Option<Vec<u8>>,
+    pub(super) frame3_raw: Option<Vec<u8>>,
 }
 
 struct FetchedHotBlock {
@@ -4178,9 +4608,11 @@ struct FetchedHotBlock {
     row: ArchiveV2HotBlockIndexRow,
     decoded_len: usize,
     block: HotBlockData,
+    v3_frames: Option<V3DecodedFrames>,
     access: Option<FetchedAccess>,
     message_schema: MessageSchema,
     metadata_schema: MetadataSchema,
+    tower_sync_canonical: bool,
 }
 
 struct FetchedAccessLite {
@@ -4296,6 +4728,20 @@ impl FetchedAccess {
         match self {
             Self::Full(access) => &access.signatures,
             Self::Lite(access) => &access.signatures,
+        }
+    }
+
+    fn signatures_base_ordinal(&self) -> usize {
+        match self {
+            Self::Full(access) => access.signatures_base_ordinal,
+            Self::Lite(_) => 0,
+        }
+    }
+
+    fn signature_counts(&self) -> &[u8] {
+        match self {
+            Self::Full(access) => &access.signature_counts,
+            Self::Lite(access) => &access.signature_counts,
         }
     }
 }
@@ -4427,14 +4873,7 @@ async fn read_get_block_index_row_with_access(
     let started = now_ms();
     let bytes = source
         .get_cached_range(&index_path, offset, ARCHIVE_V2_GET_BLOCK_INDEX_ROW_LEN)
-        .await
-        .map_err(|err| {
-            if is_missing_primary_object_error(&err, &index_path) {
-                archive_epoch_not_found_error(epoch, &err)
-            } else {
-                err
-            }
-        })?;
+        .await?;
     let row = ArchiveV2GetBlockIndexRow {
         block_offset: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
         block_len: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
@@ -4544,9 +4983,11 @@ async fn fetch_block_from_get_block_index(
         row,
         decoded_len,
         block,
+        v3_frames: None,
         access,
         message_schema: MessageSchema::Current,
         metadata_schema: MetadataSchema::Current,
+        tower_sync_canonical: false,
     }))
 }
 
@@ -4578,8 +5019,131 @@ async fn fetch_compressed_block(
 // pin multi-megabyte decoder buffers in the isolate.
 const MAX_RETAINED_ZSTD_BLOCK_BYTES: usize = 2 * 1024 * 1024;
 
+thread_local! {
+    static REUSABLE_ZSTD_DECODER: std::cell::RefCell<Option<ruzstd::decoding::FrameDecoder>> =
+        const { std::cell::RefCell::new(None) };
+    static REUSABLE_V3_SCRATCH: std::cell::RefCell<Option<V3DecodeScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
+const _perf = globalThis.performance;
+export function bzNowMs() {
+    return _perf && typeof _perf.now === 'function' ? _perf.now() : Date.now();
+}
+export async function bzCacheGetRange(key, expectedLen) {
+    const cache = globalThis.caches && globalThis.caches.default;
+    if (!cache) return null;
+    const resp = await cache.match(key);
+    if (!resp) return null;
+    if (resp.status !== 200) {
+        try { resp.body && resp.body.cancel(); } catch (_) {}
+        return null;
+    }
+    const cl = resp.headers.get('Content-Length');
+    if (cl === null || Number(cl) !== expectedLen) {
+        try { resp.body && resp.body.cancel(); } catch (_) {}
+        return null;
+    }
+    const ab = await resp.arrayBuffer();
+    if (ab.byteLength !== expectedLen) return null;
+    const objSizeStr = resp.headers.get('X-BZ-Object-Size');
+    const objSize = objSizeStr !== null ? Number(objSizeStr) : -1;
+    return [new Uint8Array(ab), Number.isFinite(objSize) ? objSize : -1];
+}
+export function bzMakeCachedResponse(bytesView, cacheControl, objectSize) {
+    const copy = new Uint8Array(bytesView.byteLength);
+    copy.set(bytesView);
+    const headers = {
+        'Content-Type': 'application/octet-stream',
+        'Cache-Control': cacheControl,
+        'Content-Length': String(copy.byteLength),
+    };
+    if (objectSize >= 0) {
+        headers['X-BZ-Object-Size'] = String(objectSize);
+    }
+    return new Response(copy, { status: 200, headers });
+}
+export async function bzCachePutBatch(entries) {
+    const cache = globalThis.caches && globalThis.caches.default;
+    if (!cache || !entries || entries.length === 0) return;
+    await Promise.allSettled(
+        entries.map(([key, resp]) => cache.put(key, resp))
+    );
+}
+export async function bzR2FetchRecordsBatch(
+    bucket,
+    key,
+    rangeOffsetsView,
+    rangeLensView,
+    rangeRecStartsView,
+    recLocalByteOffsetsView,
+    recordWidth,
+    concurrency
+) {
+    // Copy tiny input arrays synchronously before any await so WASM linear memory may grow safely.
+    const offsets = new Float64Array(rangeOffsetsView);
+    const lens = new Uint32Array(rangeLensView);
+    const starts = new Uint32Array(rangeRecStartsView);
+    const recOffs = new Uint32Array(recLocalByteOffsetsView);
+    const numRanges = lens.length;
+    const totalRecords = recOffs.length;
+    const out = new Uint8Array(totalRecords * recordWidth);
+    let nextIdx = 0;
+    let totalBytes = 0;
+    let succeeded = 0;
+    let objectSize = -1;
+    let firstError = null;
+
+    async function worker() {
+        while (true) {
+            if (firstError !== null) return;
+            const idx = nextIdx++;
+            if (idx >= numRanges) return;
+            const offset = offsets[idx];
+            const length = lens[idx];
+            try {
+                const obj = await bucket.get(key, { range: { offset, length } });
+                if (!obj || !obj.body) {
+                    firstError = `R2 GET ${key} bytes=${offset}-${offset + length - 1} returned missing object or body`;
+                    return;
+                }
+                if (objectSize < 0 && typeof obj.size === 'number') {
+                    objectSize = obj.size;
+                }
+                const ab = await obj.arrayBuffer();
+                const buf = new Uint8Array(ab);
+                if (buf.byteLength !== length) {
+                    firstError = `R2 GET ${key} returned ${buf.byteLength} bytes, expected ${length}`;
+                    return;
+                }
+                totalBytes += buf.byteLength;
+                succeeded += 1;
+                const rStart = starts[idx];
+                const rEnd = starts[idx + 1];
+                for (let j = rStart; j < rEnd; j++) {
+                    const localOff = recOffs[j];
+                    out.set(buf.subarray(localOff, localOff + recordWidth), j * recordWidth);
+                }
+            } catch (err) {
+                firstError = `R2 GET ${key} bytes=${offset}-${offset + length - 1}: ${err && err.message ? err.message : String(err)}`;
+                return;
+            }
+        }
+    }
+
+    const poolSize = Math.min(Math.max(1, concurrency | 0), numRanges);
+    const workers = [];
+    for (let i = 0; i < poolSize; i++) {
+        workers.push(worker());
+    }
+    await Promise.all(workers);
+    if (firstError !== null) {
+        throw new Error(firstError);
+    }
+    return [out, totalBytes, succeeded, objectSize];
+}
 let _zlibMod = null;
 let _zlibChecked = false;
 function getNodeZlib() {
@@ -4616,25 +5180,49 @@ export function bzTryNativeZstdDecompress(input, maxBytes) {
         if (!out) return null;
         return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
     } catch (_) {
-        // Transparently fall back to pure-Rust ruzstd on workerd #7923
-        // (40960*N frame size edge case) or invalid frames.
+        // Transparently fall back to pure-Rust ruzstd on workerd #7923 or invalid frames.
         return null;
     }
 }
+export function bzYieldEventLoop() {
+    return new Promise((resolve) => setTimeout(resolve, 0));
+}
 "#)]
 extern "C" {
-    fn bzTryNativeZstdDecompress(input: &JsValue, max_bytes: f64) -> JsValue;
+    fn bzNowMs() -> f64;
+    fn bzYieldEventLoop() -> js_sys::Promise;
+    fn bzCacheGetRange(key: &str, expected_len: f64) -> js_sys::Promise;
+    fn bzMakeCachedResponse(
+        bytes_view: &wasm_bindgen::JsValue,
+        cache_control: &str,
+        object_size: f64,
+    ) -> wasm_bindgen::JsValue;
+    fn bzCachePutBatch(entries: &js_sys::Array) -> js_sys::Promise;
+    fn bzR2FetchRecordsBatch(
+        bucket: &wasm_bindgen::JsValue,
+        key: &str,
+        range_offsets: &wasm_bindgen::JsValue,
+        range_lens: &wasm_bindgen::JsValue,
+        range_rec_starts: &wasm_bindgen::JsValue,
+        rec_local_byte_offsets: &wasm_bindgen::JsValue,
+        record_width: u32,
+        concurrency: u32,
+    ) -> js_sys::Promise;
+    fn bzTryNativeZstdDecompress(
+        input: &wasm_bindgen::JsValue,
+        max_bytes: f64,
+    ) -> wasm_bindgen::JsValue;
 }
 
 #[cfg(target_arch = "wasm32")]
-fn native_zstd_available() -> bool {
-    bzTryNativeZstdDecompress(&JsValue::NULL, -1.0)
+pub(super) fn native_zstd_available() -> bool {
+    bzTryNativeZstdDecompress(&wasm_bindgen::JsValue::NULL, -1.0)
         .as_bool()
         .unwrap_or(false)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn native_zstd_available() -> bool {
+pub(super) fn native_zstd_available() -> bool {
     false
 }
 
@@ -4657,19 +5245,81 @@ pub(super) fn try_compress_zstd_native(_input: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// RFC 8878 exact compressed byte length of the leading single Zstd frame.
+/// Runs in <0.2us with zero allocations so V3 Frame 0 and Frames 1..3 can each
+/// be sliced and decoded directly through native C++ `node:zlib.zstdDecompressSync`.
+pub(super) fn zstd_single_frame_compressed_len(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 6 || buf[..4] != [0x28, 0xb5, 0x2f, 0xfd] {
+        return None;
+    }
+    let fhd = buf[4];
+    if (fhd & 0x08) != 0 {
+        return None; // reserved bit must be 0
+    }
+    let fcs_flag = fhd >> 6;
+    let single_segment = (fhd & 0x20) != 0;
+    let checksum_flag = (fhd & 0x04) != 0;
+    let dict_id_flag = (fhd & 0x03) as usize;
+    let mut pos = 5usize;
+    if !single_segment {
+        pos += 1; // window descriptor
+    }
+    pos += [0usize, 1, 2, 4][dict_id_flag];
+    pos += match (fcs_flag, single_segment) {
+        (0, false) => 0,
+        (0, true) => 1,
+        (1, _) => 2,
+        (2, _) => 4,
+        (3, _) => 8,
+        _ => return None,
+    };
+    if pos > buf.len() {
+        return None;
+    }
+    loop {
+        if pos + 3 > buf.len() {
+            return None;
+        }
+        let bh =
+            u32::from(buf[pos]) | (u32::from(buf[pos + 1]) << 8) | (u32::from(buf[pos + 2]) << 16);
+        pos += 3;
+        let last_block = (bh & 1) != 0;
+        let block_type = (bh >> 1) & 3;
+        let block_size = (bh >> 3) as usize;
+        let payload_len = match block_type {
+            0 | 2 => block_size, // Raw or Compressed
+            1 => 1,              // RLE
+            _ => return None,    // Reserved
+        };
+        pos = pos.checked_add(payload_len)?;
+        if pos > buf.len() {
+            return None;
+        }
+        if last_block {
+            break;
+        }
+    }
+    if checksum_flag {
+        pos = pos.checked_add(4)?;
+        if pos > buf.len() {
+            return None;
+        }
+    }
+    Some(pos)
+}
+
 #[cfg(target_arch = "wasm32")]
 fn try_decode_zstd_native(
     compressed: &[u8],
     max_decoded_bytes: usize,
     expected_len: Option<usize>,
 ) -> Option<std::result::Result<Vec<u8>, String>> {
-    // Only invoke native zstd for standard single-frame zstd magic (0xFD2FB528).
+    use wasm_bindgen::JsCast;
     if compressed.len() < 4 || compressed[..4] != [0x28, 0xb5, 0x2f, 0xfd] {
         return None;
     }
     let limit = expected_len.map_or(max_decoded_bytes, |len| len.min(max_decoded_bytes));
-    // SAFETY: `bzTryNativeZstdDecompress` is a synchronous pure-JS/C++ call that
-    // never re-enters WASM or grows linear memory while `view` is alive.
+    // SAFETY: `bzTryNativeZstdDecompress` is synchronous and never grows WASM linear memory.
     let raw = {
         let view = unsafe { js_sys::Uint8Array::view(compressed) };
         bzTryNativeZstdDecompress(view.as_ref(), limit as f64)
@@ -4687,15 +5337,365 @@ fn try_decode_zstd_native(
     if let Some(expected) = expected_len
         && len != expected
     {
-        // Fall back to ruzstd to double-check length mismatch / trailing frame edge cases.
         return None;
     }
     Some(Ok(out_arr.to_vec()))
 }
 
-thread_local! {
-    static REUSABLE_ZSTD_DECODER: std::cell::RefCell<Option<ruzstd::decoding::FrameDecoder>> =
-        const { std::cell::RefCell::new(None) };
+#[cfg(not(target_arch = "wasm32"))]
+fn try_decode_zstd_native(
+    _compressed: &[u8],
+    _max_decoded_bytes: usize,
+    _expected_len: Option<usize>,
+) -> Option<std::result::Result<Vec<u8>, String>> {
+    None
+}
+
+pub(super) fn take_v3_scratch() -> V3DecodeScratch {
+    REUSABLE_V3_SCRATCH
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_default()
+}
+
+pub(super) fn put_v3_scratch(scratch: V3DecodeScratch) {
+    REUSABLE_V3_SCRATCH.with(|cell| {
+        *cell.borrow_mut() = Some(scratch);
+    });
+}
+
+pub(super) fn with_v3_scratch<T>(f: impl FnOnce(&mut V3DecodeScratch) -> T) -> T {
+    let mut scratch = take_v3_scratch();
+    let res = f(&mut scratch);
+    put_v3_scratch(scratch);
+    res
+}
+
+pub(super) fn decode_one_zstd_frame_with_consumed(
+    compressed: &[u8],
+    max_window_bytes: usize,
+    max_decoded_bytes: usize,
+) -> std::result::Result<(Vec<u8>, usize), String> {
+    if let Some(frame_len) = zstd_single_frame_compressed_len(compressed)
+        && let Some(res) = try_decode_zstd_native(&compressed[..frame_len], max_decoded_bytes, None)
+    {
+        return res.map(|raw| (raw, frame_len));
+    }
+    let mut frame_decoder = REUSABLE_ZSTD_DECODER
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_else(ruzstd::decoding::FrameDecoder::new);
+    frame_decoder.set_max_window_size(max_window_bytes as u64);
+
+    let (decoded, consumed) = {
+        let mut decoder = StreamingDecoder::new_with_decoder(compressed, &mut frame_decoder)
+            .map_err(|err| format!("zstd-decode init: {err}"))?;
+        let content_size = usize::try_from(decoder.decoder.content_size()).unwrap_or(0);
+        if content_size > max_decoded_bytes {
+            return Err(format!("decoded block exceeds {max_decoded_bytes} bytes"));
+        }
+        let hint = content_size.min(max_decoded_bytes);
+        let initial_cap = if hint > 0 { hint.saturating_add(64) } else { 0 };
+        let mut out = Vec::with_capacity(initial_cap);
+        decoder
+            .by_ref()
+            .take((max_decoded_bytes + 1) as u64)
+            .read_to_end(&mut out)
+            .map_err(|err| format!("zstd-decode read: {err}"))?;
+        if out.len() > max_decoded_bytes {
+            return Err(format!("decoded block exceeds {max_decoded_bytes} bytes"));
+        }
+        // `I1`: `ruzstd` parses frame checksums without verifying them automatically; enforce equality!
+        if let Some(expected) = decoder.decoder.get_checksum_from_data()
+            && decoder.decoder.get_calculated_checksum() != Some(expected)
+        {
+            return Err("zstd-decode frame checksum mismatch".into());
+        }
+        let rem_len = decoder.into_inner().len();
+        (out, compressed.len() - rem_len)
+    };
+
+    if decoded.len() <= MAX_RETAINED_ZSTD_BLOCK_BYTES {
+        REUSABLE_ZSTD_DECODER.with(|cell| {
+            *cell.borrow_mut() = Some(frame_decoder);
+        });
+    }
+    Ok((decoded, consumed))
+}
+
+pub(super) enum V3FrameSelection {
+    Frame1Only,
+    Frame1And2,
+    All,
+}
+
+/// Decompress ONLY the requested V3 Frames 1..3 via native `node:zlib` (fallback `ruzstd`)
+/// WITHOUT re-serializing into legacy V2 `ArchiveV2HotBlockBlob` bytes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_v3_frames_raw(
+    compressed: &[u8],
+    f0: &ArchiveV3Frame0Header,
+    f0_raw_len: usize,
+    f0_zlen: usize,
+    max_window_bytes: usize,
+    max_decoded_bytes: usize,
+    expected_full_uncompressed_len: Option<usize>,
+    selection: V3FrameSelection,
+) -> std::result::Result<(usize, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>), String> {
+    let o1 = f0_zlen;
+    let o2 = o1
+        .checked_add(f0.slot_stored_lens[0] as usize)
+        .ok_or_else(|| "V3 Frame 1 offset overflow".to_string())?;
+    let o3 = o2
+        .checked_add(f0.slot_stored_lens[1] as usize)
+        .ok_or_else(|| "V3 Frame 2 offset overflow".to_string())?;
+    let end = o3
+        .checked_add(f0.slot_stored_lens[2] as usize)
+        .ok_or_else(|| "V3 Frame 3 offset overflow".to_string())?;
+    match selection {
+        V3FrameSelection::All => {
+            if end != compressed.len() {
+                return Err(format!(
+                    "V3 4-frame compressed length {end} differs from index row {}",
+                    compressed.len()
+                ));
+            }
+        }
+        V3FrameSelection::Frame1And2 => {
+            if compressed.len() < o3 {
+                return Err(format!(
+                    "V3 prefix length {} is shorter than Frame 2 end {o3}",
+                    compressed.len()
+                ));
+            }
+        }
+        V3FrameSelection::Frame1Only => {
+            if compressed.len() < o2 {
+                return Err(format!(
+                    "V3 prefix length {} is shorter than Frame 1 end {o2}",
+                    compressed.len()
+                ));
+            }
+        }
+    }
+    let (f1_raw, f1_consumed) = decode_one_zstd_frame_with_consumed(
+        &compressed[o1..o2],
+        max_window_bytes,
+        max_decoded_bytes,
+    )?;
+    if f1_consumed != o2 - o1 {
+        return Err("V3 Frame 1 has trailing compressed bytes".into());
+    }
+    let f2_raw = if matches!(
+        selection,
+        V3FrameSelection::Frame1And2 | V3FrameSelection::All
+    ) {
+        let (f2, f2_consumed) = decode_one_zstd_frame_with_consumed(
+            &compressed[o2..o3],
+            max_window_bytes,
+            max_decoded_bytes,
+        )?;
+        if f2_consumed != o3 - o2 {
+            return Err("V3 Frame 2 has trailing compressed bytes".into());
+        }
+        Some(f2)
+    } else {
+        None
+    };
+    let f3_raw = if matches!(selection, V3FrameSelection::All) {
+        let (f3, f3_consumed) = decode_one_zstd_frame_with_consumed(
+            &compressed[o3..end],
+            max_window_bytes,
+            max_decoded_bytes,
+        )?;
+        if f3_consumed != end - o3 {
+            return Err("V3 Frame 3 has trailing compressed bytes".into());
+        }
+        Some(f3)
+    } else {
+        None
+    };
+    let uncomp_len = f0_raw_len
+        .checked_add(f1_raw.len())
+        .and_then(|n| n.checked_add(f2_raw.as_ref().map_or(0, Vec::len)))
+        .and_then(|n| n.checked_add(f3_raw.as_ref().map_or(0, Vec::len)))
+        .ok_or_else(|| "V3 uncompressed length overflow".to_string())?;
+    if matches!(selection, V3FrameSelection::All)
+        && let Some(expected) = expected_full_uncompressed_len
+        && uncomp_len != expected
+    {
+        return Err("decoded length differs from its index".into());
+    }
+    if uncomp_len > max_decoded_bytes {
+        return Err(format!("decoded block exceeds {max_decoded_bytes} bytes"));
+    }
+    Ok((uncomp_len, f1_raw, f2_raw, f3_raw))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_v3_frames_23_raw(
+    compressed: &[u8],
+    f0: &ArchiveV3Frame0Header,
+    f0_raw_len: usize,
+    f0_zlen: usize,
+    f1_raw_len: usize,
+    max_window_bytes: usize,
+    max_decoded_bytes: usize,
+    expected_full_uncompressed_len: Option<usize>,
+) -> std::result::Result<(usize, Vec<u8>, Vec<u8>), String> {
+    let o1 = f0_zlen;
+    let o2 = o1
+        .checked_add(f0.slot_stored_lens[0] as usize)
+        .ok_or_else(|| "V3 Frame 1 offset overflow".to_string())?;
+    let o3 = o2
+        .checked_add(f0.slot_stored_lens[1] as usize)
+        .ok_or_else(|| "V3 Frame 2 offset overflow".to_string())?;
+    let end = o3
+        .checked_add(f0.slot_stored_lens[2] as usize)
+        .ok_or_else(|| "V3 Frame 3 offset overflow".to_string())?;
+    if end != compressed.len() {
+        return Err(format!(
+            "V3 4-frame compressed length {end} differs from index row {}",
+            compressed.len()
+        ));
+    }
+    let (f2_raw, f2_consumed) = decode_one_zstd_frame_with_consumed(
+        &compressed[o2..o3],
+        max_window_bytes,
+        max_decoded_bytes,
+    )?;
+    if f2_consumed != o3 - o2 {
+        return Err("V3 Frame 2 has trailing compressed bytes".into());
+    }
+    let (f3_raw, f3_consumed) = decode_one_zstd_frame_with_consumed(
+        &compressed[o3..end],
+        max_window_bytes,
+        max_decoded_bytes,
+    )?;
+    if f3_consumed != end - o3 {
+        return Err("V3 Frame 3 has trailing compressed bytes".into());
+    }
+    let uncomp_len = f0_raw_len
+        .checked_add(f1_raw_len)
+        .and_then(|n| n.checked_add(f2_raw.len()))
+        .and_then(|n| n.checked_add(f3_raw.len()))
+        .ok_or_else(|| "V3 uncompressed length overflow".to_string())?;
+    if let Some(expected) = expected_full_uncompressed_len
+        && uncomp_len != expected
+    {
+        return Err("decoded length differs from its index".into());
+    }
+    if uncomp_len > max_decoded_bytes {
+        return Err(format!("decoded block exceeds {max_decoded_bytes} bytes"));
+    }
+    Ok((uncomp_len, f2_raw, f3_raw))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_v3_frames_123_raw(
+    compressed: &[u8],
+    f0: &ArchiveV3Frame0Header,
+    f0_raw_len: usize,
+    f0_zlen: usize,
+    max_window_bytes: usize,
+    max_decoded_bytes: usize,
+    expected_full_uncompressed_len: Option<usize>,
+    include_state_and_trace: bool,
+) -> std::result::Result<(usize, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>), String> {
+    decode_v3_frames_raw(
+        compressed,
+        f0,
+        f0_raw_len,
+        f0_zlen,
+        max_window_bytes,
+        max_decoded_bytes,
+        expected_full_uncompressed_len,
+        if include_state_and_trace {
+            V3FrameSelection::All
+        } else {
+            V3FrameSelection::Frame1Only
+        },
+    )
+}
+
+pub(super) fn decode_v3_zstd_4frames_reusable(
+    compressed: &[u8],
+    f0_raw: &[u8],
+    f0_zlen: usize,
+    max_window_bytes: usize,
+    max_decoded_bytes: usize,
+    expected_full_uncompressed_len: Option<usize>,
+    include_state_and_trace: bool,
+) -> std::result::Result<(usize, ArchiveV3Frame0Header, ArchiveV2HotBlockBlob), String> {
+    let f0 = decode_v3_frame0(f0_raw)?;
+    let o1 = f0_zlen;
+    let o2 = o1
+        .checked_add(f0.slot_stored_lens[0] as usize)
+        .ok_or_else(|| "V3 Frame 1 offset overflow".to_string())?;
+    let o3 = o2
+        .checked_add(f0.slot_stored_lens[1] as usize)
+        .ok_or_else(|| "V3 Frame 2 offset overflow".to_string())?;
+    let end = o3
+        .checked_add(f0.slot_stored_lens[2] as usize)
+        .ok_or_else(|| "V3 Frame 3 offset overflow".to_string())?;
+    if end != compressed.len() {
+        return Err(format!(
+            "V3 4-frame compressed length {end} differs from index row {}",
+            compressed.len()
+        ));
+    }
+    let (f1_raw, f1_consumed) = decode_one_zstd_frame_with_consumed(
+        &compressed[o1..o2],
+        max_window_bytes,
+        max_decoded_bytes,
+    )?;
+    if f1_consumed != o2 - o1 {
+        return Err("V3 Frame 1 has trailing compressed bytes".into());
+    }
+    let (f2_raw, f3_raw) = if include_state_and_trace {
+        let (f2, f2_consumed) = decode_one_zstd_frame_with_consumed(
+            &compressed[o2..o3],
+            max_window_bytes,
+            max_decoded_bytes,
+        )?;
+        if f2_consumed != o3 - o2 {
+            return Err("V3 Frame 2 has trailing compressed bytes".into());
+        }
+        let (f3, f3_consumed) = decode_one_zstd_frame_with_consumed(
+            &compressed[o3..end],
+            max_window_bytes,
+            max_decoded_bytes,
+        )?;
+        if f3_consumed != end - o3 {
+            return Err("V3 Frame 3 has trailing compressed bytes".into());
+        }
+        (Some(f2), Some(f3))
+    } else {
+        (None, None)
+    };
+    let uncomp_len = f0_raw
+        .len()
+        .checked_add(f1_raw.len())
+        .and_then(|n| n.checked_add(f2_raw.as_ref().map_or(0, Vec::len)))
+        .and_then(|n| n.checked_add(f3_raw.as_ref().map_or(0, Vec::len)))
+        .ok_or_else(|| "V3 uncompressed length overflow".to_string())?;
+    if include_state_and_trace
+        && let Some(expected) = expected_full_uncompressed_len
+        && uncomp_len != expected
+    {
+        return Err("decoded length differs from its index".into());
+    }
+    if uncomp_len > max_decoded_bytes {
+        return Err(format!("decoded block exceeds {max_decoded_bytes} bytes"));
+    }
+    let blob = with_v3_scratch(|scratch| {
+        decode_v3_frames_to_hot_block_with_scratch(
+            &f0,
+            &f1_raw,
+            f2_raw.as_deref(),
+            f3_raw.as_deref(),
+            scratch,
+        )
+    })?;
+    Ok((uncomp_len, f0, blob))
 }
 
 pub(super) fn decode_zstd_frame_reusable(
@@ -4705,8 +5705,11 @@ pub(super) fn decode_zstd_frame_reusable(
     expected_len: Option<usize>,
     reject_trailing: bool,
 ) -> std::result::Result<Vec<u8>, String> {
-    #[cfg(target_arch = "wasm32")]
-    if let Some(res) = try_decode_zstd_native(compressed, max_decoded_bytes, expected_len) {
+    if let Some(frame_len) = zstd_single_frame_compressed_len(compressed)
+        && (!reject_trailing || frame_len == compressed.len())
+        && let Some(res) =
+            try_decode_zstd_native(&compressed[..frame_len], max_decoded_bytes, expected_len)
+    {
         return res;
     }
     let mut frame_decoder = REUSABLE_ZSTD_DECODER
@@ -4738,6 +5741,12 @@ pub(super) fn decode_zstd_frame_reusable(
             }
         } else if out.len() > max_decoded_bytes {
             return Err(format!("decoded block exceeds {max_decoded_bytes} bytes"));
+        }
+        // `I1`: Enforce zstd frame content checksum verification whenever the frame carries one.
+        if let Some(expected) = decoder.decoder.get_checksum_from_data()
+            && decoder.decoder.get_calculated_checksum() != Some(expected)
+        {
+            return Err("zstd-decode frame checksum mismatch".into());
         }
         if reject_trailing && !decoder.into_inner().is_empty() {
             return Err("compressed range contains bytes after its zstd frame".into());
@@ -4986,7 +5995,7 @@ fn stream_route_block_success_body(
     config: GetBlockConfig,
     mode: RouteBlockMode,
 ) -> mpsc::Receiver<std::result::Result<Vec<u8>, worker::Error>> {
-    let (sender, receiver) = mpsc::channel(4);
+    let (sender, receiver) = mpsc::channel(2);
     let mut error_sender = sender.clone();
     wasm_bindgen_futures::spawn_local(async move {
         let started = now_ms();
@@ -5080,7 +6089,7 @@ fn full_json_capacity_hint(fetched: &FetchedHotBlock, full_access: &FullAccessDa
         .decoded_len
         .saturating_mul(7)
         .saturating_add(full_access.signatures.len().saturating_mul(2))
-        .saturating_add(fetched.block.tx_rows.len().saturating_mul(256))
+        .saturating_add((fetched.block.tx_count as usize).saturating_mul(256))
         .saturating_add(4096)
 }
 
@@ -5101,6 +6110,20 @@ async fn stream_get_block_lite_value_into(
         .access
         .as_ref()
         .ok_or_else(|| "streamed lite block route requires block access".to_string())?;
+    if let Some(v3) = fetched.v3_frames.as_ref() {
+        return stream_get_block_lite_v3_direct_into(
+            source,
+            fetched,
+            v3,
+            access,
+            full_access,
+            config,
+            w,
+            started,
+            start_len,
+        )
+        .await;
+    }
     let mut resolver = Resolver::new(source, Some(full_access));
 
     write_block_header_fields(w, fetched, access);
@@ -5136,7 +6159,7 @@ async fn stream_get_block_lite_value_into(
             msg_scratch
                 .decode_current(msg_slice)
                 .map_err(|err| format!("decode message tx_index {}: {err}", row.tx_index))?;
-            if msg_scratch.has_ambiguous_tower_sync {
+            if !fetched.tower_sync_canonical && msg_scratch.has_ambiguous_tower_sync {
                 stream_lite_transaction_entry(
                     w,
                     &mut resolver,
@@ -5154,7 +6177,6 @@ async fn stream_get_block_lite_value_into(
                     &mut resolver,
                     &msg_scratch,
                     true,
-                    false,
                     &mut ix_scratch,
                 )?;
                 w.raw(b"}}");
@@ -5180,6 +6202,121 @@ async fn stream_get_block_lite_value_into(
         started,
         w.len().saturating_sub(start_len) as u64,
         "lite",
+        None,
+    );
+    Ok(())
+}
+
+/// Zero-Frame-3, zero-V2-reserialization V3 direct streaming renderer for `GET /block-lite/:slot`.
+#[allow(clippy::too_many_arguments)]
+async fn stream_get_block_lite_v3_direct_into(
+    source: &WorkerSource,
+    fetched: &FetchedHotBlock,
+    v3: &V3DecodedFrames,
+    access: &FetchedAccess,
+    full_access: &FullAccessData,
+    config: GetBlockConfig,
+    w: &mut JsonByteWriter,
+    started: f64,
+    start_len: usize,
+) -> std::result::Result<(), String> {
+    struct ScratchGuard(Option<blockzilla_archive_v2::V3DecodeScratch>);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            if let Some(s) = self.0.take() {
+                put_v3_scratch(s);
+            }
+        }
+    }
+
+    let mut scratch_guard = ScratchGuard(Some(take_v3_scratch()));
+    let v3_scratch = scratch_guard.0.as_mut().expect("checked");
+    let rewards_frame2 = if config.rewards {
+        v3.frame2_raw.as_deref()
+    } else {
+        None
+    };
+    let (mut cursor, rewards_stream) =
+        blockzilla_archive_v2::V3DirectCursor::open_lite_streaming_rewards(
+            &v3.frame0,
+            &v3.frame1_raw,
+            rewards_frame2,
+            v3_scratch,
+        )?;
+
+    let mut resolver = Resolver::new_v3_for_frame0(source, full_access, &v3.frame0);
+
+    write_block_header_fields(w, fetched, access);
+    if config.rewards {
+        w.raw(b",\"rewards\":");
+        if let Some(mut rstream) = rewards_stream {
+            stream_v3_rewards_stream(w, &mut resolver, &mut rstream).await?;
+            stream_v3_rewards_partitions(w, &rstream);
+        } else {
+            w.raw(b"[]");
+            w.raw(b",\"numRewardPartitions\":null");
+        }
+    }
+    w.raw(b",\"transactions\":[");
+
+    let mut msg_scratch = crate::wire_decode::MessageScratch::default();
+    let mut meta_scratch = crate::wire_decode::MetaScratch::default();
+    let mut ix_scratch = Vec::with_capacity(128);
+    let mut signature_index = 0usize;
+    let all_sigs = access.signatures();
+
+    while let Some((tx_index, _flags, _has_meta)) =
+        cursor.next_tx_into(&mut msg_scratch, &mut meta_scratch)?
+    {
+        if tx_index != 0 {
+            w.raw(b",");
+        }
+        let sig_count = usize::from(msg_scratch.header.num_required_signatures);
+        let sig_start = signature_index
+            .checked_mul(SIGNATURE_BYTES as usize)
+            .ok_or("lite signature offset overflows")?;
+        let sig_end = sig_start
+            .checked_add(sig_count * SIGNATURE_BYTES as usize)
+            .ok_or("lite signature end overflows")?;
+        let signatures = all_sigs
+            .get(sig_start..sig_end)
+            .ok_or("signature sidecar ended before transaction signatures")?;
+
+        w.raw(b"{\"transaction\":{\"signatures\":[");
+        for (idx, sig) in signatures
+            .chunks_exact(SIGNATURE_BYTES as usize)
+            .enumerate()
+        {
+            if idx > 0 {
+                w.raw(b",");
+            }
+            w.base58_64(sig.try_into().expect("checked signature len"));
+        }
+        w.raw(b"],\"message\":");
+        stream_message_scratch_value(w, &mut resolver, &msg_scratch, true, &mut ix_scratch)?;
+        w.raw(b"}}");
+
+        signature_index = signature_index
+            .checked_add(sig_count)
+            .ok_or("lite signature ordinal overflows")?;
+        if w.pending_bytes() >= JSON_STREAM_CHUNK_BYTES {
+            w.flush_chunk_async().await?;
+        }
+    }
+    cursor.finish()?;
+    if signature_index != fetched.row.signature_count as usize {
+        return Err("V3 lite direct signature count differs from hot index".into());
+    }
+    if signature_index.checked_mul(SIGNATURE_BYTES as usize) != Some(all_sigs.len()) {
+        return Err("lite signature window has trailing bytes".into());
+    }
+
+    w.raw(b"]}");
+    source.record_elapsed(
+        "render_streamed_route_block",
+        started,
+        w.len().saturating_sub(start_len) as u64,
+        "v3_lite_direct",
         None,
     );
     Ok(())
@@ -5211,16 +6348,18 @@ fn stream_lite_transaction_entry(
     ix_scratch: &mut Vec<u8>,
 ) -> std::result::Result<(), String> {
     let mut message = decode_message(&fetched.block, row, fetched.message_schema)?;
-    vote_proof::resolve_message(
-        &mut message,
-        resolver,
-        transaction_signature_bytes(fetched, row, *signature_index)?,
-    )?;
+    if !fetched.tower_sync_canonical {
+        vote_proof::resolve_message(
+            &mut message,
+            resolver,
+            transaction_signature_bytes(fetched, row, *signature_index)?,
+        )?;
+    }
 
     w.raw(b"{\"transaction\":{\"signatures\":");
     stream_transaction_signatures(w, fetched, row, signature_index)?;
     w.raw(b",\"message\":");
-    stream_message_value(w, resolver, &message, true, false, ix_scratch)?;
+    stream_message_value(w, resolver, &message, true, ix_scratch)?;
     w.raw(b"}}");
     Ok(())
 }
@@ -5234,7 +6373,10 @@ fn transaction_signature_bytes<'a>(
         .access
         .as_ref()
         .ok_or_else(|| "transaction has no signature access data".to_string())?;
-    let start = signature_index
+    let rel_index = signature_index
+        .checked_sub(access.signatures_base_ordinal())
+        .ok_or_else(|| "signature index precedes surgical signature slice".to_string())?;
+    let start = rel_index
         .checked_mul(SIGNATURE_BYTES as usize)
         .ok_or_else(|| "signature offset overflow".to_string())?;
     let end = start
@@ -5398,7 +6540,6 @@ fn stream_message_value(
     resolver: &mut Resolver<'_>,
     message: &ArchiveV2HotMessagePayload,
     account_objects: bool,
-    top_level_stack_height_null: bool,
     ix_scratch: &mut Vec<u8>,
 ) -> std::result::Result<(), String> {
     match message {
@@ -5411,7 +6552,6 @@ fn stream_message_value(
             &message.instructions,
             None,
             account_objects,
-            top_level_stack_height_null,
             None,
             ix_scratch,
         ),
@@ -5424,7 +6564,6 @@ fn stream_message_value(
             &message.instructions,
             Some(&message.address_table_lookups),
             account_objects,
-            top_level_stack_height_null,
             None,
             ix_scratch,
         ),
@@ -5437,7 +6576,6 @@ fn stream_message_value(
             &message.instructions,
             None,
             account_objects,
-            top_level_stack_height_null,
             Some(&message.config),
             ix_scratch,
         ),
@@ -5454,7 +6592,6 @@ fn stream_message_fields_value(
     instructions: &[blockzilla_archive_v2::ArchiveV2HotInstruction],
     address_table_lookups: Option<&[OwnedCompactAddressTableLookup]>,
     account_objects: bool,
-    top_level_stack_height_null: bool,
     transaction_config: Option<&CompactTransactionConfig>,
     ix_scratch: &mut Vec<u8>,
 ) -> std::result::Result<(), String> {
@@ -5465,13 +6602,7 @@ fn stream_message_fields_value(
         stream_compact_pubkey_array_value(w, resolver, account_keys)?;
     }
     w.raw(b",\"instructions\":");
-    stream_instruction_array_value(
-        w,
-        resolver,
-        instructions,
-        top_level_stack_height_null,
-        ix_scratch,
-    )?;
+    stream_instruction_array_value(w, resolver, instructions, ix_scratch)?;
     w.raw(b",\"recentBlockhash\":");
     stream_resolved_recent_blockhash_value(w, resolver, recent_blockhash)?;
     w.raw(b",\"header\":{\"numRequiredSignatures\":");
@@ -5498,7 +6629,6 @@ fn stream_message_scratch_value(
     resolver: &mut Resolver<'_>,
     msg: &crate::wire_decode::MessageScratch<'_>,
     account_objects: bool,
-    top_level_stack_height_null: bool,
     ix_scratch: &mut Vec<u8>,
 ) -> std::result::Result<(), String> {
     w.raw(b"{\"accountKeys\":");
@@ -5532,11 +6662,7 @@ fn stream_message_scratch_value(
             resolver,
             ix_scratch,
         )?;
-        if top_level_stack_height_null {
-            w.raw(b",\"stackHeight\":null}");
-        } else {
-            w.raw(b",\"stackHeight\":1}");
-        }
+        w.raw(b",\"stackHeight\":1}");
     }
     w.raw(b"],\"recentBlockhash\":");
     stream_resolved_recent_blockhash_value(w, resolver, &msg.recent_blockhash)?;
@@ -5613,7 +6739,6 @@ fn stream_instruction_array_value(
     w: &mut JsonByteWriter,
     resolver: &Resolver<'_>,
     instructions: &[blockzilla_archive_v2::ArchiveV2HotInstruction],
-    top_level_stack_height_null: bool,
     ix_scratch: &mut Vec<u8>,
 ) -> std::result::Result<(), String> {
     w.raw(b"[");
@@ -5627,11 +6752,7 @@ fn stream_instruction_array_value(
         w.u8_array(&instruction.accounts);
         w.raw(b",\"data\":");
         stream_instruction_data_base58(w, &instruction.data, Some(resolver), ix_scratch)?;
-        if top_level_stack_height_null {
-            w.raw(b",\"stackHeight\":null}");
-        } else {
-            w.raw(b",\"stackHeight\":1}");
-        }
+        w.raw(b",\"stackHeight\":1}");
     }
     w.raw(b"]");
     Ok(())
@@ -5742,7 +6863,7 @@ fn stream_metadata_scratch_value(
                 w.raw(b",\"accounts\":");
                 w.u8_array(ix.accounts);
                 w.raw(b",\"data\":");
-                w.quoted_base58_bytes(ix.data);
+                w.quoted_base58_bytes(meta.inner_ix_data(ix));
                 w.raw(b",\"stackHeight\":");
                 w.option_u64(ix.stack_height.map(u64::from));
                 w.raw(b"}");
@@ -5886,8 +7007,7 @@ fn stream_log_messages_value(
                 Ok(pk) => pk,
                 Err(()) => {
                     w.rollback(mark);
-                    w.raw(b"[]");
-                    return Ok(());
+                    return Err("unresolved log pubkey reference".to_string());
                 }
             }
         };
@@ -5901,8 +7021,7 @@ fn stream_log_messages_value(
                     .is_err()
                 {
                     w.rollback(mark);
-                    w.raw(b"[]");
-                    return Ok(());
+                    return Err("unresolved nested log pubkey reference".to_string());
                 }
                 checked_nested_pubkeys = true;
             }
@@ -6328,6 +7447,303 @@ fn stream_log_messages_value(
     Ok(())
 }
 
+#[cfg(test)]
+fn fill_logs_scratch_with_resolver(resolver: &mut Resolver<'_>, logs: &CompactLogStream) -> bool {
+    use std::fmt::Write as _;
+
+    resolver.log_buf.clear();
+    resolver.log_spans.clear();
+    if logs
+        .try_for_each_pubkey(|key| key.resolve(&*resolver).ok_or(()).map(|_| ()))
+        .is_err()
+    {
+        return false;
+    }
+    let st = &logs.strings;
+    let dt = &logs.data;
+    let mut raw_b58 = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+
+    for event in &logs.events {
+        let start = resolver.log_buf.len();
+        match event {
+            LogEvent::Invoke { program, depth } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "Program {pk} invoke [{depth}]");
+            }
+            LogEvent::BpfInvoke { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "Call BPF program {pk}");
+            }
+            LogEvent::Consumed {
+                program,
+                used,
+                limit,
+            } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program {pk} consumed {used} of {limit} compute units"
+                );
+            }
+            LogEvent::BpfConsumed { used, limit } => {
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "BPF program consumed {used} of {limit} units"
+                );
+            }
+            LogEvent::Success { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "Program {pk} success");
+            }
+            LogEvent::BpfSuccess { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "BPF program {pk} success");
+            }
+            LogEvent::Failure { program, reason } => {
+                let reason = st.resolve(*reason);
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "Program {pk} failed: {reason}");
+            }
+            LogEvent::BpfFailure { program, reason } => {
+                let reason = st.resolve(*reason);
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "BPF program {pk} failed {reason}");
+            }
+            LogEvent::FailureCustomProgramError { program, code } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program {pk} failed: custom program error: 0x{code:x}"
+                );
+            }
+            LogEvent::BpfFailureCustomProgramError { program, code } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "BPF program {pk} failed custom program error: 0x{code:x}"
+                );
+            }
+            LogEvent::FailureInvalidAccountData { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program {pk} failed: invalid account data for instruction"
+                );
+            }
+            LogEvent::BpfFailureInvalidAccountData { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "BPF program {pk} failed invalid account data for instruction"
+                );
+            }
+            LogEvent::FailureInvalidProgramArgument { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program {pk} failed: invalid program argument"
+                );
+            }
+            LogEvent::BpfFailureInvalidProgramArgument { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "BPF program {pk} failed invalid program argument"
+                );
+            }
+            LogEvent::FailedToComplete { reason } => {
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program failed to complete: {}",
+                    st.resolve(*reason)
+                );
+            }
+            LogEvent::LogTruncated => resolver.log_buf.push_str("Log truncated"),
+            LogEvent::StakeMergingAccounts => resolver.log_buf.push_str("Merging stake accounts"),
+            LogEvent::LoaderUpgradedProgram { program } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "Upgraded program {pk}");
+            }
+            LogEvent::LoaderFinalizedAccount { account } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*account, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "Finalized account {pk}");
+            }
+            LogEvent::ProgramLog(log) => {
+                resolver.log_buf.push_str("Program log: ");
+                let payload_start = resolver.log_buf.len();
+                let mut buf = std::mem::take(&mut resolver.log_buf);
+                write_program_log_with_resolver(log, &*resolver, st, &mut buf);
+                if buf.len() == payload_start {
+                    buf.pop();
+                }
+                resolver.log_buf = buf;
+            }
+            LogEvent::ProgramLogError { msg } => {
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program log: Error: {}",
+                    st.resolve(*msg)
+                );
+            }
+            LogEvent::ProgramIdLog { program, log } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "Program {pk} log: ");
+                let payload_start = resolver.log_buf.len();
+                let mut buf = std::mem::take(&mut resolver.log_buf);
+                write_program_log_with_resolver(log, &*resolver, st, &mut buf);
+                if buf.len() == payload_start {
+                    buf.pop();
+                }
+                resolver.log_buf = buf;
+            }
+            LogEvent::ProgramPlainLog(log) => {
+                let mut buf = std::mem::take(&mut resolver.log_buf);
+                write_program_log_with_resolver(log, &*resolver, st, &mut buf);
+                resolver.log_buf = buf;
+            }
+            LogEvent::ProgramAccountNotWritable => {
+                resolver.log_buf.push_str("Program account not writeable")
+            }
+            LogEvent::ProgramNotUpgradeable => resolver.log_buf.push_str("Program not upgradeable"),
+            LogEvent::ProgramAndProgramDataAccountMismatch => resolver
+                .log_buf
+                .push_str("Program and ProgramData account mismatch"),
+            LogEvent::ProgramWasExtendedInThisBlockAlready => resolver
+                .log_buf
+                .push_str("Program was extended in this block already"),
+            LogEvent::CustomProgramError { code } => {
+                let _ = write!(&mut resolver.log_buf, "custom program error: 0x{code:x}");
+            }
+            LogEvent::Return { program, data } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "Program return: {pk} ");
+                dt.write_rendered(*data, &mut resolver.log_buf);
+            }
+            LogEvent::Data { data } => {
+                resolver.log_buf.push_str("Program data: ");
+                dt.write_rendered(*data, &mut resolver.log_buf);
+            }
+            LogEvent::Consumption { units } => {
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program consumption: {units} units remaining"
+                );
+            }
+            LogEvent::CbRequestUnits { units } => {
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Program ComputeBudget111111111111111111111111111111 request units {units}"
+                );
+            }
+            LogEvent::ProgramNotDeployed { program } => {
+                if let Some(program) = program {
+                    let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                        return false;
+                    };
+                    let _ = write!(&mut resolver.log_buf, "Program {pk} is not deployed");
+                } else {
+                    resolver.log_buf.push_str("Program is not deployed");
+                }
+            }
+            LogEvent::ProgramNotCached { program } => {
+                if let Some(program) = program {
+                    let Ok(pk) = resolver.resolve_pubkey_str(*program, &mut raw_b58) else {
+                        return false;
+                    };
+                    let _ = write!(&mut resolver.log_buf, "Program {pk} is not cached");
+                } else {
+                    resolver.log_buf.push_str("Program is not cached");
+                }
+            }
+            LogEvent::UnknownProgram { program } => {
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Unknown program {}",
+                    st.resolve(*program)
+                );
+            }
+            LogEvent::UnknownAccount { account } => {
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "Instruction references an unknown account {}",
+                    st.resolve(*account)
+                );
+            }
+            LogEvent::VerifyEd25519 => resolver.log_buf.push_str("VerifyEd25519"),
+            LogEvent::VerifySecp256k1 => resolver.log_buf.push_str("VerifySecp256k1"),
+            LogEvent::RuntimeWritablePrivilegeEscalated { account } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*account, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "{pk}'s writable privilege escalated");
+            }
+            LogEvent::RuntimeSignerPrivilegeEscalated { account } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*account, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(&mut resolver.log_buf, "{pk}'s signer privilege escalated");
+            }
+            LogEvent::RuntimeAccountOwnerBalanceVerificationFailed { account } => {
+                let Ok(pk) = resolver.resolve_pubkey_str(*account, &mut raw_b58) else {
+                    return false;
+                };
+                let _ = write!(
+                    &mut resolver.log_buf,
+                    "failed to verify account {pk} instruction spent from the balance of an account it does not own"
+                );
+            }
+            LogEvent::CloseContextState => resolver.log_buf.push_str("CloseContextState"),
+            LogEvent::Plain { text } | LogEvent::Unparsed { text } => {
+                resolver.log_buf.push_str(st.resolve(*text))
+            }
+            LogEvent::ProgramIdMismatch => resolver.log_buf.push_str("Program id mismatch"),
+            LogEvent::System(system_log) => {
+                let mut buf = std::mem::take(&mut resolver.log_buf);
+                system_log.write_to(st, &*resolver, &mut buf);
+                resolver.log_buf = buf;
+            }
+        }
+        resolver
+            .log_spans
+            .push((start as u32, resolver.log_buf.len() as u32));
+    }
+    true
+}
+
 fn write_program_log_with_resolver<R: PubkeyResolver + ?Sized>(
     log: &ProgramLog,
     resolver: &R,
@@ -6432,8 +7848,52 @@ fn stream_compact_reward_value(
     }
     w.raw(b",\"commission\":");
     w.option_u8(reward.commission);
+    if let Some(bps) = reward.commission_bps {
+        w.raw(b",\"commissionBps\":");
+        w.u64(u64::from(bps));
+    }
     w.raw(b"}");
     Ok(())
+}
+
+/// Zero-`Vec` streaming Frame 2 rewards renderer (`I8`): decodes one `CompactReward` at a time
+/// directly from Frame 2 bytes and flushes JSON chunks every 1,024 rows (~84 MB RAM saved on
+/// 1.3M-reward epoch-boundary blocks).
+async fn stream_v3_rewards_stream(
+    w: &mut JsonByteWriter,
+    resolver: &mut Resolver<'_>,
+    stream: &mut blockzilla_archive_v2::V3RewardsStream<'_>,
+) -> std::result::Result<(), String> {
+    if !stream.has_envelope() {
+        w.raw(b"[]");
+        return Ok(());
+    }
+    w.raw(b"[");
+    let mut index = 0usize;
+    while let Some(reward) = stream.next_reward()? {
+        if index > 0 {
+            w.raw(b",");
+        }
+        stream_compact_reward_value(w, resolver, &reward)?;
+        if index & 0x3ff == 0x3ff {
+            w.flush_chunk_async().await?;
+        }
+        index += 1;
+    }
+    w.raw(b"]");
+    Ok(())
+}
+
+fn stream_v3_rewards_partitions(
+    w: &mut JsonByteWriter,
+    stream: &blockzilla_archive_v2::V3RewardsStream<'_>,
+) {
+    w.raw(b",\"numRewardPartitions\":");
+    w.option_u64(if stream.has_envelope() {
+        stream.num_partitions
+    } else {
+        None
+    });
 }
 
 async fn stream_rewards_value(
@@ -6472,6 +7932,10 @@ async fn stream_rewards_value(
         }
         w.raw(b",\"commission\":");
         w.option_u8(reward.commission);
+        if let Some(bps) = reward.commission_bps {
+            w.raw(b",\"commissionBps\":");
+            w.u64(u64::from(bps));
+        }
         w.raw(b"}");
         if index & 0x3ff == 0x3ff {
             w.flush_chunk_async().await?;
@@ -6487,6 +7951,42 @@ fn stream_message_version_value(w: &mut JsonByteWriter, message: &ArchiveV2HotMe
         ArchiveV2HotMessagePayload::Legacy(_) => w.raw(br#""legacy""#),
         ArchiveV2HotMessagePayload::V0(_) => w.raw(b"0"),
         ArchiveV2HotMessagePayload::V1(_) => w.raw(b"1"),
+    }
+}
+
+#[cfg(test)]
+fn stream_account_message_version_value(w: &mut JsonByteWriter, version: &AccountMessageVersion) {
+    match version {
+        AccountMessageVersion::Legacy => w.raw(br#""legacy""#),
+        AccountMessageVersion::V0 => w.raw(b"0"),
+        AccountMessageVersion::V1 => w.raw(b"1"),
+    }
+}
+
+#[cfg(test)]
+struct AccountMessageLite {
+    header: blockzilla_compact::CompactMessageHeader,
+    account_keys: Vec<CompactPubkey>,
+    program_id_indices: Vec<u8>,
+    version: AccountMessageVersion,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum AccountMessageVersion {
+    Legacy,
+    V0,
+    V1,
+}
+
+#[cfg(test)]
+impl AccountMessageVersion {
+    fn value(&self) -> Value {
+        match self {
+            Self::Legacy => Value::String("legacy".to_string()),
+            Self::V0 => Value::from(0),
+            Self::V1 => Value::from(1),
+        }
     }
 }
 
@@ -6552,6 +8052,73 @@ fn decode_metadata_bytes(
     crate::archive_schema::decode_metadata(schema, bytes)
         .map(Some)
         .map_err(|err| format!("decode metadata tx_index {}: {err}", row.tx_index))
+}
+
+#[cfg(test)]
+fn decode_account_message_lite_bytes(
+    bytes: &[u8],
+    tx_index: u32,
+) -> std::result::Result<AccountMessageLite, String> {
+    let mut reader = bytes;
+    let variant: u32 = read_wincode_value(&mut reader).map_err(|err| {
+        format!(
+            "decode accounts message variant tx_index {}: {err}",
+            tx_index
+        )
+    })?;
+    let version = match variant {
+        0 => AccountMessageVersion::Legacy,
+        1 => AccountMessageVersion::V0,
+        2 => AccountMessageVersion::V1,
+        _ => {
+            return Err(format!(
+                "decode accounts message tx_index {}: unsupported message variant {}",
+                tx_index, variant
+            ));
+        }
+    };
+    let header = read_wincode_value(&mut reader).map_err(|err| {
+        format!(
+            "decode accounts message header tx_index {}: {err}",
+            tx_index
+        )
+    })?;
+    if matches!(version, AccountMessageVersion::V1) {
+        let _config: CompactTransactionConfig = read_wincode_value(&mut reader).map_err(|err| {
+            format!(
+                "decode accounts message config tx_index {}: {err}",
+                tx_index
+            )
+        })?;
+    }
+    let account_keys = read_wincode_value(&mut reader)
+        .map_err(|err| format!("decode accounts message keys tx_index {}: {err}", tx_index))?;
+    let _recent_blockhash: OwnedCompactRecentBlockhash =
+        read_wincode_value(&mut reader).map_err(|err| {
+            format!(
+                "decode accounts message recent blockhash tx_index {}: {err}",
+                tx_index
+            )
+        })?;
+    let instructions: Vec<blockzilla_archive_v2::ArchiveV2HotInstruction> =
+        read_wincode_value(&mut reader).map_err(|err| {
+            format!(
+                "decode accounts message instructions tx_index {}: {err}",
+                tx_index
+            )
+        })?;
+    let mut program_id_indices = instructions
+        .iter()
+        .map(|instruction| instruction.program_id_index)
+        .collect::<Vec<_>>();
+    program_id_indices.sort_unstable();
+    program_id_indices.dedup();
+    Ok(AccountMessageLite {
+        header,
+        account_keys,
+        program_id_indices,
+        version,
+    })
 }
 
 fn read_wincode_value<'de, T>(reader: &mut impl Reader<'de>) -> std::result::Result<T, String>
@@ -6876,12 +8443,7 @@ fn stream_instruction_data_base58(
     }
 }
 
-#[derive(Clone, Copy)]
-enum VoteHashKind {
-    Bank,
-    BlockId,
-    Aux,
-}
+use blockzilla_rpc_render::{RpcKeyResolver, VoteHashKind};
 
 fn vote_update_parts_into(
     variant: u32,
@@ -7074,19 +8636,87 @@ fn ui_amount_number(amount: u64, decimals: u8) -> f64 {
     (amount as f64) / scale
 }
 
+#[cfg(test)]
+fn ui_amount_string(amount: u64, decimals: u8) -> String {
+    if decimals == 0 {
+        return amount.to_string();
+    }
+    let decimals = decimals as usize;
+    let mut digits = amount.to_string();
+    if digits.len() <= decimals {
+        let zeros = decimals + 1 - digits.len();
+        let mut padded = String::with_capacity(decimals + 1);
+        padded.extend(std::iter::repeat_n('0', zeros));
+        padded.push_str(&digits);
+        digits = padded;
+    }
+    let split = digits.len() - decimals;
+    let (whole, fraction) = digits.split_at(split);
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() {
+        whole.to_string()
+    } else {
+        format!("{whole}.{fraction}")
+    }
+}
+
+#[cfg(test)]
+fn message_version_value(message: &ArchiveV2HotMessagePayload) -> Value {
+    match message {
+        ArchiveV2HotMessagePayload::Legacy(_) => Value::String("legacy".to_string()),
+        ArchiveV2HotMessagePayload::V0(_) => Value::from(0),
+        ArchiveV2HotMessagePayload::V1(_) => Value::from(1),
+    }
+}
+
 const PUBKEY_QUOTED_STRIDE: usize = five8::BASE58_ENCODED_32_MAX_LEN + 3;
 // Epoch-0 staking-reward blocks can contain 500k+ unique stake pubkeys that are
 // each rendered once. Keep the open-addressed lookup and quoted-Base58 caches
 // bounded to normal blocks so huge reward blocks stay well inside Worker RAM.
 const MAX_CACHED_RESOLVER_PUBKEYS: usize = 16_384;
 
+/// Look up an epoch pubkey ID in `FullAccessData` for `BZV3 v5` Frame 3 key expansion.
+pub(super) fn full_access_lookup_pubkey_for_frame0(
+    access: &FullAccessData,
+    f0: &ArchiveV3Frame0Header,
+    id: u32,
+) -> Option<[u8; 32]> {
+    if !access.v3_packed_pubkeys.is_empty() {
+        if f0.reward_only_pubkey_ids.is_empty() {
+            return f0
+                .block_pubkey_ids
+                .binary_search(&id)
+                .ok()
+                .and_then(|idx| access.v3_packed_pubkeys.get(idx).copied());
+        }
+        let all = f0.all_pubkey_ids_sorted();
+        return all
+            .binary_search(&id)
+            .ok()
+            .and_then(|idx| access.v3_packed_pubkeys.get(idx).copied());
+    }
+    access
+        .pubkeys
+        .binary_search_by_key(&id, |entry| entry.id)
+        .ok()
+        .map(|idx| access.pubkeys[idx].pubkey)
+}
+
 struct Resolver<'a> {
     access: Option<&'a FullAccessData>,
+    v3_local_direct: bool,
+    v3_tx_id_len: usize,
+    v3_local_raws: &'a [[u8; 32]],
+    v3_reward_raws: &'a [[u8; 32]],
+    v3_local_to_access: Vec<u32>,
+    v3_rew_id_to_access: Vec<u32>,
     pubkey_hash: Vec<(u32, u32)>,
     pubkey_hash_mask: usize,
     pubkey_quoted_b58: Vec<u8>,
     allow_quoted_cache: bool,
     log_buf: String,
+    #[cfg(test)]
+    log_spans: Vec<(u32, u32)>,
 }
 
 #[inline(always)]
@@ -7098,17 +8728,24 @@ fn mix_pubkey_id(id: u32) -> usize {
 }
 
 impl<'a> Resolver<'a> {
-    /// Zero-allocation resolver for single-transaction or small-batch rendering: skips building
-    /// the 32 KiB open-addressed hash table and 112 KiB quoted-Base58 cache, using binary search
-    /// directly on the sorted `access.pubkeys` slice (`~10 ns/lookup`, `0 B` heap).
+    /// Zero-allocation binary-search resolver for single-tx rendering (avoids building
+    /// the open-addressed hash table and 112 KiB quoted Base58 cache for 1 transaction).
     fn new_lightweight(access: Option<&'a FullAccessData>) -> Self {
         Self {
             access,
+            v3_local_direct: false,
+            v3_tx_id_len: 0,
+            v3_local_raws: &[],
+            v3_reward_raws: &[],
+            v3_local_to_access: Vec::new(),
+            v3_rew_id_to_access: Vec::new(),
             pubkey_hash: Vec::new(),
             pubkey_hash_mask: 0,
             pubkey_quoted_b58: Vec::new(),
             allow_quoted_cache: false,
             log_buf: String::new(),
+            #[cfg(test)]
+            log_spans: Vec::new(),
         }
     }
 
@@ -7135,12 +8772,139 @@ impl<'a> Resolver<'a> {
         }
         Self {
             access,
+            v3_local_direct: false,
+            v3_tx_id_len: 0,
+            v3_local_raws: &[],
+            v3_reward_raws: &[],
+            v3_local_to_access: Vec::new(),
+            v3_rew_id_to_access: Vec::new(),
             pubkey_hash,
             pubkey_hash_mask,
             pubkey_quoted_b58: Vec::new(),
             allow_quoted_cache: true,
             log_buf: String::new(),
+            #[cfg(test)]
+            log_spans: Vec::new(),
         }
+    }
+
+    /// Unified O(1) V3 local pubkey resolver supporting `BZV3 v2..v4` (zero-alloc direct indexing),
+    /// `BZV3 v5` disjoint `reward_only_pubkey_ids` / `reward_only_pubkey_raws`, AND Lite sparse subsets.
+    pub(super) fn new_v3_for_frame0(
+        source: &'a WorkerSource,
+        access: &'a FullAccessData,
+        f0: &'a ArchiveV3Frame0Header,
+    ) -> Self {
+        let tx_ids = &f0.block_pubkey_ids;
+        let rew_ids = &f0.reward_only_pubkey_ids;
+        // Fast zero-alloc path: no reward-only keys and exact 1:1 dense access table!
+        if rew_ids.is_empty()
+            && f0.reward_only_pubkey_raws.is_empty()
+            && access.pubkey_count() == tx_ids.len()
+        {
+            return Self::new_v3_local(source, access, &f0.block_pubkey_raws);
+        }
+        // Build O(1) index maps for tx IDs and (when present in `access`) reward-only IDs.
+        let mut tx_to_access = vec![u32::MAX; tx_ids.len()];
+        let mut rew_to_access = vec![u32::MAX; rew_ids.len()];
+        if !access.v3_packed_pubkeys.is_empty() {
+            // `v3_packed_pubkeys` is in exact `f0.all_pubkey_ids_sorted()` order: single O(N) merge!
+            let (mut i, mut j, mut out_idx) = (0usize, 0usize, 0usize);
+            while i < tx_ids.len() && j < rew_ids.len() {
+                if tx_ids[i] < rew_ids[j] {
+                    tx_to_access[i] = out_idx as u32;
+                    i += 1;
+                } else {
+                    rew_to_access[j] = out_idx as u32;
+                    j += 1;
+                }
+                out_idx += 1;
+            }
+            while i < tx_ids.len() {
+                tx_to_access[i] = out_idx as u32;
+                i += 1;
+                out_idx += 1;
+            }
+            while j < rew_ids.len() {
+                rew_to_access[j] = out_idx as u32;
+                j += 1;
+                out_idx += 1;
+            }
+        } else {
+            // `access.pubkeys` is sorted ascending by global epoch ID (full or Lite sparse subset).
+            let pks = &access.pubkeys;
+            let mut j = 0usize;
+            for (i, &gid) in tx_ids.iter().enumerate() {
+                while j < pks.len() && pks[j].id < gid {
+                    j += 1;
+                }
+                if j < pks.len() && pks[j].id == gid {
+                    tx_to_access[i] = j as u32;
+                    j += 1;
+                }
+            }
+            if !rew_ids.is_empty() {
+                let mut rj = 0usize;
+                for (i, &gid) in rew_ids.iter().enumerate() {
+                    while rj < pks.len() && pks[rj].id < gid {
+                        rj += 1;
+                    }
+                    if rj < pks.len() && pks[rj].id == gid {
+                        rew_to_access[i] = rj as u32;
+                        rj += 1;
+                    }
+                }
+            }
+        }
+        Self {
+            access: Some(access),
+            v3_local_direct: true,
+            v3_tx_id_len: tx_ids.len(),
+            v3_local_raws: &f0.block_pubkey_raws,
+            v3_reward_raws: &f0.reward_only_pubkey_raws,
+            v3_local_to_access: tx_to_access,
+            v3_rew_id_to_access: rew_to_access,
+            pubkey_hash: Vec::new(),
+            pubkey_hash_mask: 0,
+            pubkey_quoted_b58: Vec::new(),
+            allow_quoted_cache: true,
+            log_buf: String::new(),
+            #[cfg(test)]
+            log_spans: Vec::new(),
+        }
+    }
+
+    /// Zero-hash-table O(1) resolver for V3 direct streaming where Frames 1..3 keep
+    /// dense 1-based Frame-0 local pubkey IDs (`1..=K_id` in `access.pubkeys`,
+    /// `K_id+1..=K_id+K_raw` in `v3_local_raws`).
+    fn new_v3_local(
+        _source: &'a WorkerSource,
+        access: &'a FullAccessData,
+        v3_local_raws: &'a [[u8; 32]],
+    ) -> Self {
+        Self {
+            access: Some(access),
+            v3_local_direct: true,
+            v3_tx_id_len: access.pubkey_count(),
+            v3_local_raws,
+            v3_reward_raws: &[],
+            v3_local_to_access: Vec::new(),
+            v3_rew_id_to_access: Vec::new(),
+            pubkey_hash: Vec::new(),
+            pubkey_hash_mask: 0,
+            pubkey_quoted_b58: Vec::new(),
+            allow_quoted_cache: true,
+            log_buf: String::new(),
+            #[cfg(test)]
+            log_spans: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn total_pubkey_slots(&self) -> usize {
+        self.access.map_or(0, FullAccessData::pubkey_count)
+            + self.v3_local_raws.len()
+            + self.v3_reward_raws.len()
     }
 
     #[inline(always)]
@@ -7148,11 +8912,37 @@ impl<'a> Resolver<'a> {
         self.allow_quoted_cache
             && self
                 .access
-                .is_some_and(|access| access.pubkeys.len() <= MAX_CACHED_RESOLVER_PUBKEYS)
+                .is_some_and(|_| self.total_pubkey_slots() <= MAX_CACHED_RESOLVER_PUBKEYS)
     }
 
     #[inline(always)]
     fn find_pubkey_slot(&self, id: u32) -> Option<usize> {
+        if self.v3_local_direct {
+            let local_idx = id.checked_sub(1)? as usize;
+            if self.v3_local_to_access.is_empty() && self.v3_rew_id_to_access.is_empty() {
+                return (local_idx < self.total_pubkey_slots()).then_some(local_idx);
+            }
+            let k_id = self.v3_tx_id_len;
+            if local_idx < k_id {
+                let mapped = self.v3_local_to_access[local_idx];
+                return (mapped != u32::MAX).then_some(mapped as usize);
+            }
+            let after_tx_id = local_idx - k_id;
+            let k_raw = self.v3_local_raws.len();
+            let access_n = self.access?.pubkey_count();
+            if after_tx_id < k_raw {
+                return Some(access_n + after_tx_id);
+            }
+            let after_tx_raw = after_tx_id - k_raw;
+            let r_id = self.v3_rew_id_to_access.len();
+            if after_tx_raw < r_id {
+                let mapped = self.v3_rew_id_to_access[after_tx_raw];
+                return (mapped != u32::MAX).then_some(mapped as usize);
+            }
+            let rew_raw_idx = after_tx_raw - r_id;
+            return (rew_raw_idx < self.v3_reward_raws.len())
+                .then_some(access_n + k_raw + rew_raw_idx);
+        }
         if !self.pubkey_hash.is_empty() && id != u32::MAX {
             let mut pos = mix_pubkey_id(id) & self.pubkey_hash_mask;
             loop {
@@ -7180,6 +8970,25 @@ impl<'a> Resolver<'a> {
     }
 
     #[inline(always)]
+    fn slot_pubkey_bytes(&self, slot: usize) -> Option<&[u8; 32]> {
+        let access = self.access?;
+        let access_n = access.pubkey_count();
+        if slot < access_n {
+            return if !access.v3_packed_pubkeys.is_empty() {
+                Some(&access.v3_packed_pubkeys[slot])
+            } else {
+                Some(&access.pubkeys[slot].pubkey)
+            };
+        }
+        let raw_idx = slot - access_n;
+        if raw_idx < self.v3_local_raws.len() {
+            Some(&self.v3_local_raws[raw_idx])
+        } else {
+            self.v3_reward_raws.get(raw_idx - self.v3_local_raws.len())
+        }
+    }
+
+    #[inline(always)]
     fn ensure_quoted_slot(&mut self, slot: usize) -> &[u8] {
         let base = slot * PUBKEY_QUOTED_STRIDE;
         if base < self.pubkey_quoted_b58.len() {
@@ -7194,20 +9003,20 @@ impl<'a> Resolver<'a> {
     #[cold]
     #[inline(never)]
     fn populate_quoted_slot(&mut self, slot: usize) -> &[u8] {
-        let pubkeys = &self.access.expect("checked access").pubkeys;
+        let total = self.total_pubkey_slots();
         if self.pubkey_quoted_b58.is_empty() {
             self.pubkey_quoted_b58
-                .resize(pubkeys.len() * PUBKEY_QUOTED_STRIDE, 0);
+                .resize(total * PUBKEY_QUOTED_STRIDE, 0);
         }
         let base = slot * PUBKEY_QUOTED_STRIDE;
-        let key_bytes = &pubkeys[slot].pubkey;
+        let key_bytes = *self.slot_pubkey_bytes(slot).expect("checked slot");
         let cell = &mut self.pubkey_quoted_b58[base..base + PUBKEY_QUOTED_STRIDE];
         cell[1] = b'"';
         let out_arr: &mut [u8; five8::BASE58_ENCODED_32_MAX_LEN] = (&mut cell
             [2..2 + five8::BASE58_ENCODED_32_MAX_LEN])
             .try_into()
             .expect("fixed b58 slice");
-        let b58_len = five8::encode_32(key_bytes, out_arr) as usize;
+        let b58_len = five8::encode_32(&key_bytes, out_arr) as usize;
         cell[2 + b58_len] = b'"';
         let quoted_len = b58_len + 2;
         cell[0] = quoted_len as u8;
@@ -7288,6 +9097,37 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    #[cfg(test)]
+    #[inline]
+    fn resolve_pubkey_str<'b>(
+        &mut self,
+        key: CompactPubkey,
+        raw_buf: &'b mut [u8; five8::BASE58_ENCODED_32_MAX_LEN],
+    ) -> std::result::Result<&'b str, String> {
+        match key {
+            CompactPubkey::Id(id) => {
+                if self.uses_quoted_cache() {
+                    let quoted = self.resolve_pubkey_id_quoted(id)?;
+                    let inner = &quoted[1..quoted.len() - 1];
+                    raw_buf[..inner.len()].copy_from_slice(inner);
+                    Ok(std::str::from_utf8(&raw_buf[..inner.len()]).expect("ASCII Base58"))
+                } else {
+                    let bytes = self.access_pubkey(id).ok_or_else(|| {
+                        format!(
+                            "block access is missing pubkey id {id}; registry fallback is disabled"
+                        )
+                    })?;
+                    let len = five8::encode_32(&bytes, raw_buf) as usize;
+                    Ok(std::str::from_utf8(&raw_buf[..len]).expect("ASCII Base58"))
+                }
+            }
+            CompactPubkey::Raw(bytes) => {
+                let len = five8::encode_32(&bytes, raw_buf) as usize;
+                Ok(std::str::from_utf8(&raw_buf[..len]).expect("ASCII Base58"))
+            }
+        }
+    }
+
     #[inline]
     fn resolve_pubkey_bytes(
         &mut self,
@@ -7310,7 +9150,7 @@ impl<'a> Resolver<'a> {
     #[inline]
     fn access_pubkey(&self, id: u32) -> Option<[u8; 32]> {
         let slot = self.find_pubkey_slot(id)?;
-        Some(self.access?.pubkeys[slot].pubkey)
+        self.slot_pubkey_bytes(slot).copied()
     }
 }
 
@@ -7321,6 +9161,79 @@ impl PubkeyResolver for Resolver<'_> {
             return None;
         }
         self.access_pubkey(id)
+    }
+}
+
+impl RpcKeyResolver for Resolver<'_> {
+    #[inline]
+    fn resolve_compact_pubkey(
+        &mut self,
+        key: CompactPubkey,
+    ) -> std::result::Result<[u8; 32], String> {
+        self.resolve_pubkey_bytes(key)
+    }
+
+    #[inline]
+    fn write_quoted_pubkey(
+        &mut self,
+        w: &mut blockzilla_rpc_render::JsonByteWriter,
+        key: CompactPubkey,
+    ) -> std::result::Result<(), String> {
+        match key {
+            CompactPubkey::Id(id) => {
+                if self.uses_quoted_cache() {
+                    let quoted = self.resolve_pubkey_id_quoted(id)?;
+                    w.raw(quoted);
+                } else {
+                    let bytes = self.access_pubkey(id).ok_or_else(|| {
+                        format!(
+                            "block access is missing pubkey id {id}; registry fallback is disabled"
+                        )
+                    })?;
+                    w.base58_32(&bytes);
+                }
+                Ok(())
+            }
+            CompactPubkey::Raw(bytes) => {
+                w.base58_32(&bytes);
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    fn resolve_pubkey_quoted<'b>(
+        &'b mut self,
+        key: CompactPubkey,
+        raw_buf: &'b mut [u8; five8::BASE58_ENCODED_32_MAX_LEN + 2],
+    ) -> std::result::Result<&'b [u8], String> {
+        Resolver::resolve_pubkey_quoted(self, key, raw_buf)
+    }
+
+    #[inline]
+    fn resolve_log_pubkey_bytes<'b>(
+        &'b mut self,
+        key: CompactPubkey,
+        raw_buf: &'b mut [u8; five8::BASE58_ENCODED_32_MAX_LEN],
+    ) -> std::result::Result<&'b [u8], ()> {
+        Resolver::resolve_log_pubkey_bytes(self, key, raw_buf)
+    }
+
+    #[inline]
+    fn resolve_recent_blockhash(
+        &mut self,
+        value: &OwnedCompactRecentBlockhash,
+    ) -> std::result::Result<[u8; 32], String> {
+        self.resolve_recent_blockhash_bytes(value)
+    }
+
+    #[inline]
+    fn resolve_vote_hash_ref(
+        &self,
+        value: ArchiveV2VoteHashRef,
+        kind: VoteHashKind,
+    ) -> std::result::Result<[u8; 32], String> {
+        Resolver::resolve_vote_hash_ref(self, value, kind)
     }
 }
 
@@ -7437,9 +9350,23 @@ fn rpc_block_time(value: Option<i64>) -> Option<i64> {
     value.filter(|value| *value != 0)
 }
 
+struct PrefetchedR2Block {
+    pub(super) slot: u64,
+    pub(super) epoch: u64,
+    pub(super) row: ArchiveV2HotBlockIndexRow,
+    pub(super) blocks_etag: String,
+    pub(super) blocks_size: u64,
+    pub(super) signatures_etag: String,
+    pub(super) signatures_size: u64,
+    pub(super) compressed_hot: Vec<u8>,
+    pub(super) is_full_hot: bool,
+    pub(super) signatures: Vec<u8>,
+}
+
 #[derive(Clone)]
 struct WorkerSource {
     archive_prefix: String,
+    signatures_prefix: String,
     backend: ArchiveBackend,
     profile: Option<ProfileHandle>,
     backend_read: BackendReadTracker,
@@ -7457,6 +9384,8 @@ struct WorkerSource {
     foundation_lookup: Option<foundation_first::Config>,
     // Request-local transport state. This cell is never stored in a global cache.
     foundation_prepared: Rc<RefCell<Option<foundation_first::Outcome>>>,
+    // Request-local parallel R2 prefetch started concurrently with `GET /v1/block/{slot}`.
+    prefetched_r2_block: Rc<RefCell<Option<PrefetchedR2Block>>>,
     index_mirror: Option<IndexMirror>,
 }
 
@@ -7531,6 +9460,7 @@ impl IndexMirror {
             return None;
         }
         let is_anchor = file == blockzilla_archive_v2::ARCHIVE_V2_BLOCK_INDEX_FILE
+            || file == crate::slot_index::SLOT_INDEX_V2_FILE
             || file == crate::slot_index::SLOT_INDEX_FILE;
         let mirror_key = if self.prefix.is_empty() {
             format!("epoch-{epoch}/{file}")
@@ -7574,6 +9504,10 @@ impl WorkerSource {
             .unwrap_or_else(|| "compact-v2/blockzilla-20261004".to_string())
             .trim_matches('/')
             .to_string();
+        let signatures_prefix = optional_var(env, "BZ_SIGNATURES_PREFIX")
+            .map(|p| p.trim_matches('/').to_string())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| archive_prefix.clone());
         let generation = required_var(env, "BZ_ARCHIVE_GENERATION")?;
         if generation.is_empty() || generation.len() > 128 {
             return Err("BZ_ARCHIVE_GENERATION must contain 1 to 128 bytes".into());
@@ -7628,6 +9562,7 @@ impl WorkerSource {
         });
         Ok(Self {
             archive_prefix,
+            signatures_prefix,
             backend,
             profile,
             backend_read: BackendReadTracker::default(),
@@ -7648,6 +9583,7 @@ impl WorkerSource {
             slot_bundle: bundle_object::Config::from_env(env)?,
             foundation_lookup,
             foundation_prepared: Rc::new(RefCell::new(None)),
+            prefetched_r2_block: Rc::new(RefCell::new(None)),
             index_mirror,
         })
     }
@@ -7719,6 +9655,12 @@ impl WorkerSource {
         self.cached_bytes_for_path(None, key, expected).await
     }
 
+    fn flush_pending_cache_writes(&self) {
+        if let Some(cache) = &self.cache {
+            cache.flush_pending();
+        }
+    }
+
     async fn cached_bytes_for_path(
         &self,
         path: Option<&str>,
@@ -7732,51 +9674,96 @@ impl WorkerSource {
             }
         }
         let started = now_ms();
-        if let Ok(Some(mut response)) = Cache::default().get(key.to_string(), false).await {
-            // Cache entries are written only by this Worker under a private
-            // content namespace. Check the size before buffering a cache body.
-            let length = response
-                .headers()
-                .get("Content-Length")
-                .ok()
-                .flatten()
-                .and_then(|value| value.parse::<usize>().ok());
-            if response.status_code() == 200 && length == Some(expected) {
-                let cached_total = path.and_then(|_| {
-                    response
-                        .headers()
-                        .get("X-BZ-Object-Size")
-                        .ok()
-                        .flatten()
-                        .and_then(|value| value.parse::<u64>().ok())
-                });
-                if let Ok(bytes) = response.bytes().await {
-                    if bytes.len() == expected {
-                        if let (Some(path), Some(total)) = (path, cached_total) {
-                            self.object_sizes
-                                .borrow_mut()
-                                .entry(path.to_string())
-                                .or_insert(total);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let promise = bzCacheGetRange(key, expected as f64);
+            if let Ok(val) = wasm_bindgen_futures::JsFuture::from(promise).await
+                && !val.is_null()
+                && !val.is_undefined()
+            {
+                let pair = js_sys::Array::from(&val);
+                if let Ok(arr) = pair.get(0).dyn_into::<js_sys::Uint8Array>()
+                    && arr.length() as usize == expected
+                {
+                    let bytes = arr.to_vec();
+                    let obj_size_f = pair.get(1).as_f64().unwrap_or(-1.0);
+                    let cached_total = (obj_size_f >= 0.0).then_some(obj_size_f as u64);
+                    if let (Some(path), Some(total)) = (path, cached_total) {
+                        self.object_sizes
+                            .borrow_mut()
+                            .entry(path.to_string())
+                            .or_insert(total);
+                        if let Some(cache) = &self.cache {
+                            put_cached_object_size(&cache.generation, path, total);
                         }
-                        if expected <= 64 * 1024 {
-                            ARCHIVE_BYTES.with(|cache| {
-                                cache.borrow_mut().insert(key.to_string(), bytes.clone())
-                            });
+                    }
+                    if expected <= 64 * 1024 {
+                        ARCHIVE_BYTES.with(|cache| {
+                            cache.borrow_mut().insert(key.to_string(), bytes.clone())
+                        });
+                    }
+                    self.storage_metrics.edge_hit();
+                    self.record_elapsed(
+                        "archive_cache_hit",
+                        started,
+                        bytes.len() as u64,
+                        "range",
+                        None,
+                    );
+                    return Some(bytes);
+                }
+            }
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Ok(Some(mut response)) = Cache::default().get(key.to_string(), false).await {
+                let length = response
+                    .headers()
+                    .get("Content-Length")
+                    .ok()
+                    .flatten()
+                    .and_then(|value| value.parse::<usize>().ok());
+                if response.status_code() == 200 && length == Some(expected) {
+                    let cached_total = path.and_then(|_| {
+                        response
+                            .headers()
+                            .get("X-BZ-Object-Size")
+                            .ok()
+                            .flatten()
+                            .and_then(|value| value.parse::<u64>().ok())
+                    });
+                    if let Ok(bytes) = response.bytes().await {
+                        if bytes.len() == expected {
+                            if let (Some(path), Some(total)) = (path, cached_total) {
+                                self.object_sizes
+                                    .borrow_mut()
+                                    .entry(path.to_string())
+                                    .or_insert(total);
+                                if let Some(cache) = &self.cache {
+                                    put_cached_object_size(&cache.generation, path, total);
+                                }
+                            }
+                            if expected <= 64 * 1024 {
+                                ARCHIVE_BYTES.with(|cache| {
+                                    cache.borrow_mut().insert(key.to_string(), bytes.clone())
+                                });
+                            }
+                            self.storage_metrics.edge_hit();
+                            self.record_elapsed(
+                                "archive_cache_hit",
+                                started,
+                                bytes.len() as u64,
+                                "range",
+                                None,
+                            );
+                            return Some(bytes);
                         }
-                        self.storage_metrics.edge_hit();
-                        self.record_elapsed(
-                            "archive_cache_hit",
-                            started,
-                            bytes.len() as u64,
-                            "range",
-                            None,
-                        );
-                        return Some(bytes);
                     }
                 }
             }
+            None
         }
-        None
     }
 
     fn cache_bytes(&self, key: String, bytes: &[u8]) {
@@ -7797,31 +9784,46 @@ impl WorkerSource {
             return;
         }
         self.cache_write_bytes.set(queued);
-        let Ok(mut response) = Response::from_bytes(bytes.to_vec()) else {
-            return;
-        };
-        if response
-            .headers_mut()
-            .set("Cache-Control", BLOCK_CACHE_CONTROL)
-            .is_err()
-            || response
-                .headers_mut()
-                .set("Content-Length", &bytes.len().to_string())
-                .is_err()
+        #[cfg(target_arch = "wasm32")]
         {
-            return;
+            let size_f = object_size
+                .filter(|&v| v <= (1u64 << 53))
+                .map_or(-1.0, |v| v as f64);
+            // SAFETY: `bzMakeCachedResponse` synchronously copies `view` into a fresh JS Uint8Array
+            // without allocating or growing WASM linear memory.
+            let js_resp = {
+                let view = unsafe { js_sys::Uint8Array::view(bytes) };
+                bzMakeCachedResponse(view.as_ref(), BLOCK_CACHE_CONTROL, size_f)
+            };
+            cache.pending_puts.entries.borrow_mut().push((key, js_resp));
         }
-        if let Some(total) = object_size {
-            let _ = response
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Ok(mut response) = Response::from_bytes(bytes.to_vec()) else {
+                return;
+            };
+            if response
                 .headers_mut()
-                .set("X-BZ-Object-Size", &total.to_string());
-        }
-        // Complete cache writes after response creation, outside its latency.
-        cache.context.wait_until(async move {
-            if let Err(error) = Cache::default().put(key, response).await {
-                console_error!("{}", json!({"event":"archive_cache_error", "operation":"put", "error":error.to_string()}));
+                .set("Cache-Control", BLOCK_CACHE_CONTROL)
+                .is_err()
+                || response
+                    .headers_mut()
+                    .set("Content-Length", &bytes.len().to_string())
+                    .is_err()
+            {
+                return;
             }
-        });
+            if let Some(total) = object_size {
+                let _ = response
+                    .headers_mut()
+                    .set("X-BZ-Object-Size", &total.to_string());
+            }
+            cache.context.wait_until(async move {
+                if let Err(error) = Cache::default().put(key, response).await {
+                    console_error!("{}", json!({"event":"archive_cache_error", "operation":"put", "error":error.to_string()}));
+                }
+            });
+        }
     }
 
     async fn get_cached_range(
@@ -7853,6 +9855,15 @@ impl WorkerSource {
         if let Some(size) = self.object_sizes.borrow().get(path).copied() {
             return Ok(Some(size));
         }
+        if let Some(cache) = &self.cache
+            && let Some(size) = get_cached_object_size(&cache.generation, path)
+        {
+            self.storage_metrics.memory_hit();
+            self.object_sizes
+                .borrow_mut()
+                .insert(path.to_string(), size);
+            return Ok(Some(size));
+        }
         let key = self.cache.as_ref().map(|cache| {
             format!(
                 "{}/__blockzilla-archive/v1/{}/{}",
@@ -7864,6 +9875,9 @@ impl WorkerSource {
         if let Some(key) = &key {
             if let Some(bytes) = self.cached_bytes(key, 8).await {
                 let size = u64::from_le_bytes(bytes.try_into().expect("checked cached size"));
+                if let Some(cache) = &self.cache {
+                    put_cached_object_size(&cache.generation, path, size);
+                }
                 self.object_sizes
                     .borrow_mut()
                     .insert(path.to_string(), size);
@@ -7949,6 +9963,9 @@ impl WorkerSource {
             self.cache_bytes(key, &size.to_le_bytes());
         }
         if let Some(size) = size {
+            if let Some(cache) = &self.cache {
+                put_cached_object_size(&cache.generation, path, size);
+            }
             self.object_sizes
                 .borrow_mut()
                 .insert(path.to_string(), size);
@@ -8068,7 +10085,6 @@ impl WorkerSource {
                     let full_detail =
                         s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
                     self.record_elapsed("s3_other", started, 0, full_detail, Some(404));
-                    discard_response_body(&response);
                     return Ok(None);
                 }
                 if status == 416 {
@@ -8077,14 +10093,12 @@ impl WorkerSource {
                     let full_detail =
                         s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
                     self.record_elapsed("s3_other", started, 0, full_detail, Some(416));
-                    discard_response_body(&response);
                     return Ok(Some((0, Vec::new())));
                 }
                 if status != 206 {
                     let full_detail =
                         s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
                     self.record_elapsed("s3_other", started, 0, full_detail, Some(status));
-                    discard_response_body(&response);
                     return Err(format!(
                         "S3 GET {path} returned HTTP {status} for {range}; an exact partial response is required"
                     ));
@@ -8132,6 +10146,7 @@ impl WorkerSource {
             return;
         }
         if let Some(cache) = &self.cache {
+            put_cached_object_size(&cache.generation, path, size);
             let key = format!(
                 "{}/__blockzilla-archive/v1/{}/{}",
                 cache.origin,
@@ -8139,6 +10154,140 @@ impl WorkerSource {
                 api_key_digest(&format!("size\0{path}"))
             );
             self.cache_bytes(key, &size.to_le_bytes());
+        }
+    }
+
+    /// Execute a batch of planned fixed-width R2 range reads inside one JS worker pool,
+    /// extracting ONLY the exact `N`-byte records into a single compact `Uint8Array` so
+    /// gap padding never crosses V8->WASM linear memory and `M` ranges cost 1 `JsFuture`.
+    async fn try_fetch_r2_records_batch<const N: usize>(
+        &self,
+        path: &str,
+        ranges: &[crate::range_resolver::PlannedRange],
+        ids: &[u64],
+        concurrency: usize,
+    ) -> Option<std::result::Result<Vec<(u64, [u8; N])>, String>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (path, ranges, ids, concurrency);
+            None
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if ranges.is_empty() {
+                return Some(Ok(Vec::new()));
+            }
+            if let Some(mirror) = &self.index_mirror
+                && mirror.resolve_target(&self.archive_prefix, path).is_some()
+            {
+                return None;
+            }
+            let ArchiveBackend::R2 { bucket, binding } = &self.backend else {
+                return None;
+            };
+            let mut offsets = Vec::with_capacity(ranges.len());
+            let mut lens = Vec::with_capacity(ranges.len());
+            let mut starts = Vec::with_capacity(ranges.len() + 1);
+            let total_records: usize = ranges.iter().map(|r| r.id_range.len()).sum();
+            let mut rec_offs = Vec::with_capacity(total_records);
+            let mut ordered_ids = Vec::with_capacity(total_records);
+            starts.push(0u32);
+            for range in ranges {
+                let Some(byte_offset) = range.byte_offset::<N>() else {
+                    return Some(Err("registry range offset overflow".to_string()));
+                };
+                let Some(byte_len) = range.byte_len::<N>() else {
+                    return Some(Err("registry range length overflow".to_string()));
+                };
+                if let Err(err) = ensure_js_safe_range(byte_offset, byte_len) {
+                    return Some(Err(err));
+                }
+                let Ok(len_u32) = u32::try_from(byte_len) else {
+                    return Some(Err("registry range exceeds u32".to_string()));
+                };
+                offsets.push(byte_offset as f64);
+                lens.push(len_u32);
+                for &id in &ids[range.id_range.clone()] {
+                    let local_off = (id - range.first_record) as usize * N;
+                    rec_offs.push(local_off as u32);
+                    ordered_ids.push(id);
+                }
+                starts.push(rec_offs.len() as u32);
+            }
+
+            let started = now_ms();
+            let key = path.trim_start_matches('/');
+            self.backend_read.mark();
+            // SAFETY: `bzR2FetchRecordsBatch` copies all four small typed-array views synchronously
+            // at entry before any `await`, so WASM linear memory may grow safely while awaiting.
+            let promise = {
+                let v_offsets = unsafe { js_sys::Float64Array::view(&offsets) };
+                let v_lens = unsafe { js_sys::Uint32Array::view(&lens) };
+                let v_starts = unsafe { js_sys::Uint32Array::view(&starts) };
+                let v_recs = unsafe { js_sys::Uint32Array::view(&rec_offs) };
+                bzR2FetchRecordsBatch(
+                    bucket.as_ref(),
+                    key,
+                    v_offsets.as_ref(),
+                    v_lens.as_ref(),
+                    v_starts.as_ref(),
+                    v_recs.as_ref(),
+                    N as u32,
+                    concurrency as u32,
+                )
+            };
+            let val = match wasm_bindgen_futures::JsFuture::from(promise).await {
+                Ok(v) => v,
+                Err(err) => {
+                    self.storage_metrics
+                        .record_r2_get_batch(ranges.len() as u64, 0, 0);
+                    let msg = err
+                        .as_string()
+                        .or_else(|| {
+                            js_sys::Reflect::get(&err, &JsValue::from_str("message"))
+                                .ok()
+                                .and_then(|v| v.as_string())
+                        })
+                        .unwrap_or_else(|| format!("{err:?}"));
+                    return Some(Err(format!("R2 batch GET {path} via {binding}: {msg}")));
+                }
+            };
+            let tuple = js_sys::Array::from(&val);
+            let Ok(out_arr) = tuple.get(0).dyn_into::<js_sys::Uint8Array>() else {
+                return Some(Err("R2 batch GET returned invalid buffer".to_string()));
+            };
+            let total_bytes = tuple.get(1).as_f64().unwrap_or(0.0) as u64;
+            let succeeded = tuple.get(2).as_f64().unwrap_or(0.0) as u64;
+            let obj_size = tuple.get(3).as_f64().unwrap_or(-1.0);
+            if obj_size >= 0.0 {
+                self.remember_object_size(path, obj_size as u64);
+            }
+            self.storage_metrics
+                .record_r2_get_batch(ranges.len() as u64, succeeded, total_bytes);
+            if self.profile.is_some() {
+                let file = path.rsplit('/').next().unwrap_or(path);
+                let profile_name = range_fetch_profile_name(StorageBackendKind::R2, path);
+                self.record_elapsed(
+                    &profile_name,
+                    started,
+                    total_bytes,
+                    format!("batch {}x {file} ({total_records} recs)", ranges.len()),
+                    Some(206),
+                );
+            }
+            let raw = out_arr.to_vec();
+            if raw.len() != total_records * N {
+                return Some(Err(format!(
+                    "R2 batch GET {path} extracted {} bytes, expected {}",
+                    raw.len(),
+                    total_records * N
+                )));
+            }
+            let mut result = Vec::with_capacity(total_records);
+            for (id, chunk) in ordered_ids.into_iter().zip(raw.chunks_exact(N)) {
+                result.push((id, chunk.try_into().unwrap()));
+            }
+            Some(Ok(result))
         }
     }
 
@@ -8292,6 +10441,132 @@ impl WorkerSource {
         Ok(bytes)
     }
 
+    async fn get_range_with_meta(
+        &self,
+        path: &str,
+        offset: u64,
+        len: usize,
+    ) -> std::result::Result<(Vec<u8>, String, u64), String> {
+        match &self.backend {
+            ArchiveBackend::R2 { bucket, binding } => {
+                ensure_js_safe_range(offset, len)?;
+                let started = now_ms();
+                let key = path.trim_start_matches('/').to_string();
+                let detail = range_fetch_detail(path, offset, len);
+                let profile_name = range_fetch_profile_name(StorageBackendKind::R2, path);
+                let request = bucket.get(key).range(R2Range::OffsetWithLength {
+                    offset,
+                    length: len as u64,
+                });
+                self.backend_read.mark();
+                self.storage_metrics.attempt_get(StorageBackend::R2);
+                let object = request
+                    .execute()
+                    .await
+                    .map_err(|err| format!("R2 GET {path} via {binding} {}: {err}", detail))?;
+                let Some(object) = object else {
+                    self.record_elapsed(&profile_name, started, 0, detail, Some(404));
+                    return Err(format!(
+                        "R2 GET {path} via {binding} returned missing object"
+                    ));
+                };
+                let obj_size = object.size();
+                let obj_etag = object.http_etag();
+                self.remember_object_size(path, obj_size);
+                let Some(body) = object.body() else {
+                    self.record_elapsed(&profile_name, started, 0, detail, None);
+                    return Err(format!(
+                        "R2 GET {path} via {binding} returned metadata without a body"
+                    ));
+                };
+                let bytes = body
+                    .bytes()
+                    .await
+                    .map_err(|err| format!("read R2 GET {path} via {binding}: {err}"))?;
+                self.storage_metrics.complete_get(
+                    StorageBackend::R2,
+                    bytes.len(),
+                    bytes.len() == len,
+                );
+                self.record_elapsed(
+                    &profile_name,
+                    started,
+                    bytes.len() as u64,
+                    detail,
+                    Some(206),
+                );
+                Ok((bytes, obj_etag, obj_size))
+            }
+            ArchiveBackend::S3(source) => {
+                let started = now_ms();
+                let range = s3_range_header(offset, len)?;
+                let detail = range_fetch_detail(path, offset, len);
+                let profile_name = range_fetch_profile_name(StorageBackendKind::S3, path);
+                let (url, headers) = source.signed_get(path, Some(&range))?;
+                let request = request_with_headers(&url, headers)
+                    .map_err(|err| format!("build S3 GET {path} {range}: {err}"))?;
+                self.backend_read.mark();
+                self.storage_metrics.attempt_get(StorageBackend::S3);
+                let mut response = Fetch::Request(request)
+                    .send()
+                    .await
+                    .map_err(|err| format!("S3 GET {path} {range}: {err}"))?;
+                let ttfb_ms = (now_ms() - started).max(0.0);
+                let status = response.status_code();
+                if status != 206 {
+                    let full_detail =
+                        s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
+                    self.record_elapsed(&profile_name, started, 0, full_detail, Some(status));
+                    return Err(format!(
+                        "S3 GET {path} returned HTTP {status} for {range}; an exact partial response is required"
+                    ));
+                }
+                let content_range = response
+                    .headers()
+                    .get("Content-Range")
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| "S3 partial response is missing Content-Range".to_string())?;
+                validate_content_range(&content_range, offset, len)?;
+                let obj_size = content_range
+                    .rsplit_once('/')
+                    .and_then(|(_, total)| total.parse::<u64>().ok())
+                    .ok_or_else(|| "S3 partial response has invalid total size".to_string())?;
+                self.remember_object_size(path, obj_size);
+                let obj_etag = response
+                    .headers()
+                    .get("ETag")
+                    .map_err(|err| err.to_string())?
+                    .unwrap_or_default();
+                let content_length = response
+                    .headers()
+                    .get("Content-Length")
+                    .map_err(|err| err.to_string())?
+                    .and_then(|value| value.parse::<usize>().ok());
+                if content_length != Some(len) {
+                    return Err("S3 partial response has an invalid Content-Length".into());
+                }
+                let full_detail = s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
+                let bytes = response
+                    .bytes()
+                    .await
+                    .map_err(|err| format!("read S3 GET {path} {range}: {err}"))?;
+                self.storage_metrics.complete_get(
+                    StorageBackend::S3,
+                    bytes.len(),
+                    bytes.len() == len,
+                );
+                self.record_elapsed(
+                    &profile_name,
+                    started,
+                    bytes.len() as u64,
+                    full_detail,
+                    Some(status),
+                );
+                Ok((bytes, obj_etag, obj_size))
+            }
+        }
+    }
+
     async fn get_s3_range(
         &self,
         source: &S3Source,
@@ -8317,7 +10592,6 @@ impl WorkerSource {
         if status != 206 {
             let full_detail = s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
             self.record_elapsed(&profile_name, started, 0, full_detail, Some(status));
-            discard_response_body(&response);
             return Err(format!(
                 "S3 GET {path} returned HTTP {status} for {range}; an exact partial response is required"
             ));
@@ -8555,15 +10829,6 @@ fn optional_var(env: &worker::Env, name: &str) -> Option<String> {
 
 fn r2_binding_name(env: &worker::Env) -> String {
     optional_var(env, "BZ_R2_BUCKET_BINDING").unwrap_or_else(|| "BZ_ARCHIVE_BUCKET".to_string())
-}
-
-fn discard_response_body(response: &Response) {
-    #[cfg(target_arch = "wasm32")]
-    if let worker::ResponseBody::Stream(stream) = response.body() {
-        let _ = stream.cancel();
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = response;
 }
 
 fn s3_range_header(offset: u64, len: usize) -> std::result::Result<String, String> {
@@ -8823,24 +11088,6 @@ fn block_bundle_response_profiled(
     Ok(Response::from_bytes(bytes)?.with_headers(headers))
 }
 
-const ARCHIVE_EPOCH_NOT_FOUND_PREFIX: &str = "archive_epoch_not_found:";
-
-fn archive_epoch_not_found_error(epoch: u64, detail: &str) -> String {
-    format!("{ARCHIVE_EPOCH_NOT_FOUND_PREFIX}{epoch}: {detail}")
-}
-
-fn is_archive_epoch_not_found(err: &str) -> bool {
-    err.starts_with(ARCHIVE_EPOCH_NOT_FOUND_PREFIX)
-}
-
-fn is_missing_primary_object_error(err: &str, path: &str) -> bool {
-    let trimmed = path.trim_start_matches('/');
-    let matches_path = err.contains(path) || (!trimmed.is_empty() && err.contains(trimmed));
-    matches_path
-        && ((err.starts_with("R2 GET ") && err.ends_with(" returned missing object"))
-            || (err.starts_with("S3 GET ") && err.contains(" returned HTTP 404 for ")))
-}
-
 fn json_error(status: u16, code: &str, message: &str) -> Result<Response> {
     json_error_profiled(status, code, message, None)
 }
@@ -8879,6 +11126,8 @@ fn add_profile_headers(headers: &Headers, profile: Option<&ProfileHandle>) -> Re
         "X-Blockzilla-Profile-Mode",
         if profile.source_ranges_only() {
             "source"
+        } else if profile.warm_caches() {
+            "warm"
         } else {
             "full"
         },
@@ -8972,9 +11221,11 @@ pub mod bench_support {
             row,
             decoded_len,
             block,
+            v3_frames: None,
             access: Some(FetchedAccess::Full(full_access)),
             message_schema: MessageSchema::Current,
             metadata_schema: MetadataSchema::Current,
+            tower_sync_canonical: false,
         };
         let access_ref = fetched
             .access
@@ -9001,6 +11252,210 @@ pub mod bench_support {
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&Sha256::digest(&out));
         Ok((out.len(), peak_cap, digest))
+    }
+
+    pub fn render_v3_direct_json_buffered(
+        compressed_v3: &[u8],
+        row: ArchiveV2HotBlockIndexRow,
+        access: ArchiveV2BlockAccessBlob,
+    ) -> std::result::Result<(usize, f64, f64, [u8; 32]), String> {
+        let source = client::offline_source();
+        let t0 = std::time::Instant::now();
+        let (f0_raw, f0_zlen) =
+            decode_one_zstd_frame_with_consumed(compressed_v3, 64 * 1024 * 1024, 64 * 1024 * 1024)?;
+        let f0 = decode_v3_frame0(&f0_raw)?;
+        let (decoded_len, f1_raw, f2_raw, f3_raw) = decode_v3_frames_123_raw(
+            compressed_v3,
+            &f0,
+            f0_raw.len(),
+            f0_zlen,
+            64 * 1024 * 1024,
+            64 * 1024 * 1024,
+            Some(row.uncompressed_len as usize),
+            true,
+        )?;
+        let decode_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = std::time::Instant::now();
+        let full_access = FullAccessData::from(access);
+        let stub_block = HotBlockData::from(ArchiveV2HotBlockBlob {
+            header: blockzilla_archive_v2::ArchiveV2HotBlockHeader {
+                slot: f0.slot,
+                parent_slot: f0.parent_slot,
+                blockhash_id: f0.blockhash_id,
+                previous_blockhash_id: f0.previous_blockhash_id,
+                block_time: f0.block_time,
+                block_height: f0.block_height,
+                rewards: None,
+            },
+            tx_count: f0.tx_count,
+            tx_rows: Vec::new(),
+            message_bytes: Vec::new(),
+            metadata_bytes: Vec::new(),
+            consensus_block_id: None,
+            block_markers: Vec::new(),
+        });
+        let fetched = FetchedHotBlock {
+            epoch: row.slot / SLOTS_PER_EPOCH,
+            index_row: ArchiveV2GetBlockIndexRow {
+                block_offset: row.compressed_offset,
+                block_len: row.compressed_len,
+                access_offset: 0,
+                access_len: 0,
+            },
+            row,
+            decoded_len,
+            block: stub_block,
+            v3_frames: Some(V3DecodedFrames {
+                frame0: f0,
+                frame1_raw: f1_raw,
+                frame2_raw: f2_raw,
+                frame3_raw: f3_raw,
+            }),
+            access: Some(FetchedAccess::Full(full_access)),
+            message_schema: MessageSchema::Current,
+            metadata_schema: MetadataSchema::Current,
+            tower_sync_canonical: true,
+        };
+        let access_ref = fetched
+            .access
+            .as_ref()
+            .and_then(FetchedAccess::full)
+            .unwrap();
+        let mut writer =
+            JsonByteWriter::with_capacity(full_json_capacity_hint(&fetched, access_ref));
+        stream_json_rpc_success_prefix(&mut writer);
+        block_base64::stream_full_value_into(
+            &source,
+            &fetched,
+            GetBlockConfig {
+                transaction_details: TransactionDetails::Full,
+                rewards: true,
+            },
+            &mut writer,
+        )
+        .now_or_never()
+        .ok_or("v3 direct render yielded unexpectedly")??;
+        stream_json_rpc_success_suffix(&mut writer, &Value::from(1))?;
+        let render_ms = t1.elapsed().as_secs_f64() * 1e3;
+        let out = writer.into_inner();
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&Sha256::digest(&out));
+        Ok((out.len(), decode_ms, render_ms, digest))
+    }
+
+    pub fn render_v3_lite_direct_json_buffered(
+        v3_compressed: &[u8],
+        row: ArchiveV2HotBlockIndexRow,
+        mut access: ArchiveV2BlockAccessBlob,
+    ) -> std::result::Result<(usize, usize, f64, f64, [u8; 32]), String> {
+        use futures_util::FutureExt;
+
+        let source = client::offline_source();
+        let t0 = std::time::Instant::now();
+        let (f0_raw, f0_zlen) = decode_one_zstd_frame_with_consumed(
+            v3_compressed,
+            MAX_DECODED_BLOCK_BYTES,
+            MAX_DECODED_BLOCK_BYTES,
+        )?;
+        let f0 = decode_v3_frame0(&f0_raw)?;
+        let need_f2 = f0.has_rewards_envelope;
+        let (decoded_len, f1_raw, f2_raw, _) = decode_v3_frames_raw(
+            v3_compressed,
+            &f0,
+            f0_raw.len(),
+            f0_zlen,
+            MAX_DECODED_BLOCK_BYTES,
+            MAX_DECODED_BLOCK_BYTES,
+            None,
+            if need_f2 {
+                V3FrameSelection::Frame1And2
+            } else {
+                V3FrameSelection::Frame1Only
+            },
+        )?;
+        let rw = match f2_raw.as_deref() {
+            Some(f2) => blockzilla_archive_v2::decode_v3_frame2_rewards_only(&f0, f2)?,
+            None => None,
+        };
+        let lite_ids =
+            blockzilla_archive_v2::extract_v3_frame1_lite_pubkey_ids(&f0, &f1_raw, rw.as_ref())?;
+        let lite_pk_count = lite_ids.len();
+        let decode_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        // Filter `access.pubkeys` down to ONLY `lite_ids` to exercise the sparse O(1) resolver!
+        let mut filtered_pks = Vec::with_capacity(lite_ids.len());
+        let mut j = 0usize;
+        for entry in access.pubkeys.drain(..) {
+            while j < lite_ids.len() && lite_ids[j] < entry.id {
+                j += 1;
+            }
+            if j < lite_ids.len() && lite_ids[j] == entry.id {
+                filtered_pks.push(entry);
+                j += 1;
+            }
+        }
+        access.pubkeys = filtered_pks;
+
+        let stub_block = HotBlockData::from(ArchiveV2HotBlockBlob {
+            header: blockzilla_archive_v2::ArchiveV2HotBlockHeader {
+                slot: f0.slot,
+                parent_slot: f0.parent_slot,
+                blockhash_id: f0.blockhash_id,
+                previous_blockhash_id: f0.previous_blockhash_id,
+                block_time: f0.block_time,
+                block_height: f0.block_height,
+                rewards: None,
+            },
+            tx_count: f0.tx_count,
+            tx_rows: Vec::new(),
+            message_bytes: Vec::new(),
+            metadata_bytes: Vec::new(),
+            consensus_block_id: None,
+            block_markers: Vec::new(),
+        });
+        let full_access = FullAccessData::from(access);
+        let fetched = FetchedHotBlock {
+            epoch: row.slot / SLOTS_PER_EPOCH,
+            index_row: ArchiveV2GetBlockIndexRow {
+                block_offset: row.compressed_offset,
+                block_len: row.compressed_len,
+                access_offset: 0,
+                access_len: 0,
+            },
+            row,
+            decoded_len,
+            block: stub_block,
+            v3_frames: Some(V3DecodedFrames {
+                frame0: f0,
+                frame1_raw: f1_raw,
+                frame2_raw: f2_raw,
+                frame3_raw: None,
+            }),
+            access: Some(FetchedAccess::Full(full_access)),
+            message_schema: MessageSchema::Current,
+            metadata_schema: MetadataSchema::Current,
+            tower_sync_canonical: true,
+        };
+        let t1 = std::time::Instant::now();
+        let mut writer = JsonByteWriter::with_capacity(decoded_len * 6 + 4096);
+        stream_json_rpc_success_prefix(&mut writer);
+        stream_get_block_lite_value_into(
+            &source,
+            &fetched,
+            GetBlockConfig {
+                transaction_details: TransactionDetails::Full,
+                rewards: true,
+            },
+            &mut writer,
+        )
+        .now_or_never()
+        .ok_or("v3 lite direct render yielded unexpectedly")??;
+        stream_json_rpc_success_suffix(&mut writer, &Value::from(1))?;
+        let render_ms = t1.elapsed().as_secs_f64() * 1e3;
+        let out = writer.into_inner();
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&Sha256::digest(&out));
+        Ok((out.len(), lite_pk_count, decode_ms, render_ms, digest))
     }
 
     pub fn render_base64_json_streamed(
@@ -9044,9 +11499,11 @@ pub mod bench_support {
             row,
             decoded_len,
             block,
+            v3_frames: None,
             access: Some(FetchedAccess::Full(full_access)),
             message_schema: MessageSchema::Current,
             metadata_schema: MetadataSchema::Current,
+            tower_sync_canonical: false,
         };
         let (sender, mut receiver) = mpsc::channel(1);
         let produce = async {
@@ -9120,9 +11577,11 @@ pub mod bench_support {
             row,
             decoded_len,
             block,
+            v3_frames: None,
             access: Some(FetchedAccess::Full(full_access)),
             message_schema: MessageSchema::Current,
             metadata_schema: MetadataSchema::Current,
+            tower_sync_canonical: false,
         };
         let (sender, mut receiver) = mpsc::channel(1);
         let produce = async {
@@ -9197,98 +11656,597 @@ pub mod bench_support {
         std::hint::black_box(&raw);
         Ok(len)
     }
+}
 
-    pub struct BenchFetchedBlock {
-        source: WorkerSource,
-        fetched: FetchedHotBlock,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_exact_partial_response_bounds() {
+        assert!(validate_content_range("bytes 10-19/20", 10, 10).is_ok());
+        for value in [
+            "bytes 0-19/20",
+            "bytes 10-20/30",
+            "bytes 10-19/19",
+            "bytes 10-19/*",
+            "10-19/20",
+        ] {
+            assert!(validate_content_range(value, 10, 10).is_err());
+        }
+        assert!(validate_content_range("bytes 0-0/1", u64::MAX, 2).is_err());
     }
 
-    pub fn prepare_fetched_block(
-        hot_bytes: bytes::Bytes,
-        row: ArchiveV2HotBlockIndexRow,
-        access: ArchiveV2BlockAccessBlob,
-    ) -> std::result::Result<BenchFetchedBlock, String> {
-        let source = client::offline_source();
-        let decoded_len = hot_bytes.len();
-        let block = HotBlockData::decode_bytes(hot_bytes)?;
-        let full_access = FullAccessData::from(access);
-        let fetched = FetchedHotBlock {
-            epoch: row.slot / SLOTS_PER_EPOCH,
-            index_row: ArchiveV2GetBlockIndexRow {
-                block_offset: row.compressed_offset,
-                block_len: row.compressed_len,
-                access_offset: 0,
-                access_len: 0,
-            },
-            row,
-            decoded_len,
-            block,
-            access: Some(FetchedAccess::Full(full_access)),
-            message_schema: MessageSchema::Current,
-            metadata_schema: MetadataSchema::Current,
+    #[test]
+    fn renders_optional_v1_transaction_config() {
+        let value = transaction_config_value(&CompactTransactionConfig {
+            priority_fee: Some(42),
+            compute_unit_limit: None,
+            loaded_accounts_data_size_limit: Some(65_536),
+            heap_size: None,
+        });
+        assert_eq!(
+            value,
+            json!({"priorityFee":42, "computeUnitLimit":null,
+            "loadedAccountsDataSizeLimit":65536, "heapSize":null})
+        );
+    }
+
+    #[test]
+    fn decodes_v1_account_message_after_transaction_config() {
+        let message =
+            ArchiveV2HotMessagePayload::V1(blockzilla_archive_v2::ArchiveV2HotV1Message {
+                header: blockzilla_compact::CompactMessageHeader {
+                    num_required_signatures: 1,
+                    num_readonly_signed_accounts: 0,
+                    num_readonly_unsigned_accounts: 0,
+                },
+                config: CompactTransactionConfig {
+                    priority_fee: Some(42),
+                    compute_unit_limit: Some(1_400_000),
+                    loaded_accounts_data_size_limit: Some(65_536),
+                    heap_size: Some(262_144),
+                },
+                account_keys: vec![CompactPubkey::Raw([7; 32])],
+                recent_blockhash: OwnedCompactRecentBlockhash::Id(3),
+                instructions: vec![blockzilla_archive_v2::ArchiveV2HotInstruction {
+                    program_id_index: 1,
+                    accounts: vec![0],
+                    data: ArchiveV2HotInstructionData::Raw(vec![9]),
+                }],
+            });
+        let bytes = wincode::config::serialize(&message, wincode_leb128_config())
+            .expect("serialize v1 message");
+
+        let decoded = decode_account_message_lite_bytes(&bytes, 9).expect("decode v1 accounts");
+
+        assert!(matches!(decoded.version, AccountMessageVersion::V1));
+        assert_eq!(decoded.header.num_required_signatures, 1);
+        assert_eq!(decoded.account_keys, vec![CompactPubkey::Raw([7; 32])]);
+        assert_eq!(decoded.program_id_indices, vec![1]);
+    }
+
+    #[test]
+    fn renders_all_message_versions_for_buffered_and_streaming_paths() {
+        let header = blockzilla_compact::CompactMessageHeader {
+            num_required_signatures: 0,
+            num_readonly_signed_accounts: 0,
+            num_readonly_unsigned_accounts: 0,
         };
-        Ok(BenchFetchedBlock { source, fetched })
-    }
-
-    pub fn render_single_tx_wincode(
-        block: &BenchFetchedBlock,
-        tx_index: u32,
-    ) -> std::result::Result<Vec<u8>, String> {
-        tx_render::render_single_tx_wincode_bytes(&block.source, &block.fetched, tx_index, Some(2))
-            .map_err(|e| e.message())?
-            .ok_or_else(|| "tx_index out of bounds".to_owned())
-    }
-
-    pub fn render_single_tx_json(
-        block: &BenchFetchedBlock,
-        tx_index: u32,
-        base64: bool,
-    ) -> std::result::Result<Vec<u8>, String> {
-        let opts = tx_render::TxRenderOptions {
-            encoding: if base64 {
-                tx_render::TxEncoding::Base64
-            } else {
-                tx_render::TxEncoding::Json
+        let legacy =
+            ArchiveV2HotMessagePayload::Legacy(blockzilla_archive_v2::ArchiveV2HotLegacyMessage {
+                header,
+                account_keys: Vec::new(),
+                recent_blockhash: OwnedCompactRecentBlockhash::Id(0),
+                instructions: Vec::new(),
+            });
+        let v0 = ArchiveV2HotMessagePayload::V0(blockzilla_archive_v2::ArchiveV2HotV0Message {
+            header,
+            account_keys: Vec::new(),
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(0),
+            instructions: Vec::new(),
+            address_table_lookups: Vec::new(),
+        });
+        let v1 = ArchiveV2HotMessagePayload::V1(blockzilla_archive_v2::ArchiveV2HotV1Message {
+            header,
+            config: CompactTransactionConfig {
+                priority_fee: None,
+                compute_unit_limit: None,
+                loaded_accounts_data_size_limit: None,
+                heap_size: None,
             },
-            max_supported_transaction_version: Some(2),
+            account_keys: Vec::new(),
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(0),
+            instructions: Vec::new(),
+        });
+
+        for (message, expected_value, expected_json) in [
+            (&legacy, Value::String("legacy".to_string()), "\"legacy\""),
+            (&v0, Value::from(0), "0"),
+            (&v1, Value::from(1), "1"),
+        ] {
+            assert_eq!(message_version_value(message), expected_value);
+            let mut writer = JsonByteWriter::with_capacity(8);
+            stream_message_version_value(&mut writer, message);
+            assert_eq!(
+                String::from_utf8(writer.into_inner()).unwrap(),
+                expected_json
+            );
+        }
+
+        for (version, expected_value, expected_json) in [
+            (
+                AccountMessageVersion::Legacy,
+                Value::String("legacy".to_string()),
+                "\"legacy\"",
+            ),
+            (AccountMessageVersion::V0, Value::from(0), "0"),
+            (AccountMessageVersion::V1, Value::from(1), "1"),
+        ] {
+            assert_eq!(version.value(), expected_value);
+            let mut writer = JsonByteWriter::with_capacity(8);
+            stream_account_message_version_value(&mut writer, &version);
+            assert_eq!(
+                String::from_utf8(writer.into_inner()).unwrap(),
+                expected_json
+            );
+        }
+    }
+
+    #[test]
+    fn transaction_error_render_instruction_custom() {
+        let decoded = StoredTransactionError::InstructionError(0, InstructionError::Custom(0));
+        let mut err = JsonByteWriter::with_capacity(64);
+        stream_optional_transaction_error(&mut err, Some(&decoded)).expect("write err");
+        assert_eq!(
+            String::from_utf8(err.into_inner()).expect("utf8 err"),
+            r#"{"InstructionError":[0,{"Custom":0}]}"#
+        );
+
+        let mut status = JsonByteWriter::with_capacity(80);
+        stream_transaction_status(&mut status, Some(&decoded)).expect("write status");
+        assert_eq!(
+            String::from_utf8(status.into_inner()).expect("utf8 status"),
+            r#"{"Err":{"InstructionError":[0,{"Custom":0}]}}"#
+        );
+    }
+
+    #[test]
+    fn transaction_error_render_borsh_io_error_as_string() {
+        let decoded = StoredTransactionError::InstructionError(
+            238,
+            InstructionError::BorshIoError("Unknown".to_string()),
+        );
+        let mut err = JsonByteWriter::with_capacity(64);
+        stream_optional_transaction_error(&mut err, Some(&decoded)).expect("write err");
+        assert_eq!(
+            String::from_utf8(err.into_inner()).expect("utf8 err"),
+            r#"{"InstructionError":[238,"BorshIoError"]}"#
+        );
+    }
+
+    #[test]
+    fn parses_all_direct_block_route_variants() {
+        assert_eq!(
+            direct_block_route("/block/123.bin").map(|(mode, slot)| (mode.metric_method(), slot)),
+            Some(("getBlock", "123.bin"))
+        );
+        assert_eq!(
+            direct_block_route("/block-lite/123.json")
+                .map(|(mode, slot)| (mode.metric_method(), slot)),
+            Some(("getBlockLite", "123.json"))
+        );
+        assert!(direct_block_route("/block/nested/123.bin").is_none());
+        for path in ["/archive/block/123.json", "/archive/block/123.bin"] {
+            assert_eq!(
+                direct_block_route(path).map(|(mode, slot)| (mode.metric_method(), slot)),
+                Some(("getBlock", path.rsplit('/').next().unwrap()))
+            );
+        }
+        assert_eq!(
+            full_block_route_path("/archive/block/123.resolution"),
+            Some("123.resolution")
+        );
+        for path in [
+            "/123.json",
+            "/archive/123.json",
+            "/archive/block/",
+            "/archive/block/nested/123.json",
+        ] {
+            assert!(direct_block_route(path).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn renders_authoritative_cache_receipts() {
+        assert_eq!(cache_receipt_value("hit"), "HIT");
+        assert_eq!(cache_receipt_value("miss"), "MISS");
+        assert_eq!(cache_receipt_value("uncached"), "UNCACHED");
+        assert_eq!(cache_receipt_value("anything-else"), "BYPASS");
+    }
+
+    #[test]
+    fn renders_archived_logs_after_log_truncated_and_system_logs_with_pubkeys() {
+        use blockzilla_primitives::{CompactPubkey, StringTable};
+        use blockzilla_program_logs::program_logs::{
+            system_program::{NonceAction, PubkeyOrString, SystemAddress, SystemProgramLog},
+            token_2022::Token2022Log,
         };
-        tx_render::render_single_tx_json_bytes(&block.source, &block.fetched, tx_index, opts)
-            .map_err(|e| e.message())?
-            .ok_or_else(|| "tx_index out of bounds".to_owned())
-    }
 
-    pub fn render_slot_txs_batch(
-        block: &BenchFetchedBlock,
-        tx_indices: &[u32],
-        base64: bool,
-    ) -> std::result::Result<usize, String> {
-        let opts = tx_render::TxRenderOptions {
-            encoding: if base64 {
-                tx_render::TxEncoding::Base64
-            } else {
-                tx_render::TxEncoding::Json
-            },
-            max_supported_transaction_version: Some(2),
+        let program_bytes = [7u8; 32];
+        let account_bytes = [9u8; 32];
+        let program_b58 = base58_32(&program_bytes);
+        let account_b58 = base58_32(&account_bytes);
+
+        let access = FullAccessData {
+            version: WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
+            flags: 0,
+            blockhash: [0u8; 32],
+            previous_blockhash: [0u8; 32],
+            signature_counts: Vec::new(),
+            signatures: bytes::Bytes::new(),
+            signatures_base_ordinal: 0,
+            pubkeys: vec![
+                ArchiveV2BlockAccessPubkey {
+                    id: 1,
+                    pubkey: program_bytes,
+                },
+                ArchiveV2BlockAccessPubkey {
+                    id: 2,
+                    pubkey: account_bytes,
+                },
+            ],
+            v3_packed_pubkeys: Vec::new(),
+            blockhashes: Vec::new(),
+            vote_hashes: Vec::new(),
         };
-        let res =
-            tx_render::render_slot_txs_json_bytes(&block.source, &block.fetched, tx_indices, opts)
-                .map_err(|e| e.message())?;
-        Ok(res.iter().flatten().map(Vec::len).sum())
+        let mut resolver = Resolver {
+            access: Some(&access),
+            pubkey_hash: Vec::new(),
+            pubkey_hash_mask: 0,
+            v3_local_direct: false,
+            v3_tx_id_len: 0,
+            v3_local_raws: &[],
+            v3_reward_raws: &[],
+            v3_local_to_access: Vec::new(),
+            v3_rew_id_to_access: Vec::new(),
+            pubkey_quoted_b58: Vec::new(),
+            allow_quoted_cache: true,
+            log_buf: String::new(),
+            #[cfg(test)]
+            log_spans: Vec::new(),
+        };
+
+        // Regression test for issue #4: a line following `Log truncated` near
+        // 10,000 bytes must not be replaced by a second `Log truncated`.
+        let mut strings = StringTable::default();
+        let padding = "x".repeat(9_955);
+        let pad_id = strings.push(&padding);
+        let tail_id = strings.push("process_monitor_step end");
+        let truncated_stream = CompactLogStream {
+            events: vec![
+                LogEvent::Plain { text: pad_id },
+                LogEvent::LogTruncated,
+                LogEvent::ProgramLog(ProgramLog::Unknown(tail_id)),
+            ],
+            strings,
+            data: Default::default(),
+        };
+        assert!(fill_logs_scratch_with_resolver(
+            &mut resolver,
+            &truncated_stream
+        ));
+        let rendered_truncated = resolver
+            .log_spans
+            .iter()
+            .map(|&(s, e)| resolver.log_buf[s as usize..e as usize].to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rendered_truncated,
+            vec![
+                padding,
+                "Log truncated".to_string(),
+                "Program log: process_monitor_step end".to_string(),
+            ]
+        );
+
+        // Regression test for issue #5: pubkey-bearing SystemProgramLog and
+        // Token2022Log events must render using Resolver instead of returning [].
+        let mut system_strings = StringTable::default();
+        let harvest_err = system_strings.push("InvalidInstruction");
+        let system_stream = CompactLogStream {
+            events: vec![
+                LogEvent::Invoke {
+                    program: CompactPubkey::Id(1),
+                    depth: 1,
+                },
+                LogEvent::System(SystemProgramLog::CreateAccountAlreadyInUse {
+                    addr: SystemAddress::Debug {
+                        address: PubkeyOrString::Pubkey(CompactPubkey::Id(2)),
+                        base: None,
+                    },
+                }),
+                LogEvent::System(SystemProgramLog::TransferFromMustSign {
+                    from: CompactPubkey::Id(2),
+                }),
+                LogEvent::System(SystemProgramLog::NonceAccountMustBeWriteable {
+                    action: NonceAction::Advance,
+                    account: PubkeyOrString::Pubkey(CompactPubkey::Id(2)),
+                }),
+                LogEvent::ProgramLog(ProgramLog::Token2022(Token2022Log::ErrorHarvestingFrom {
+                    account_key: CompactPubkey::Id(2),
+                    error: harvest_err,
+                })),
+                LogEvent::FailureCustomProgramError {
+                    program: CompactPubkey::Id(1),
+                    code: 0,
+                },
+            ],
+            strings: system_strings,
+            data: Default::default(),
+        };
+        assert!(fill_logs_scratch_with_resolver(
+            &mut resolver,
+            &system_stream
+        ));
+        let rendered_system = resolver
+            .log_spans
+            .iter()
+            .map(|&(s, e)| resolver.log_buf[s as usize..e as usize].to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rendered_system,
+            vec![
+                format!("Program {program_b58} invoke [1]"),
+                format!(
+                    "Create Account: account Address {{ address: {account_b58}, base: None }} already in use"
+                ),
+                format!("Transfer: `from` account {account_b58} must sign"),
+                format!("Advance nonce account: Account {account_b58} must be writeable"),
+                format!("Program log: Error harvesting from {account_b58}: InvalidInstruction"),
+                format!("Program {program_b58} failed: custom program error: 0x0"),
+            ]
+        );
+
+        // Verify zero-copy direct streaming matches fill_logs_scratch_with_resolver
+        // on both streams and rolls back cleanly to [] on any missing pubkey.
+        let mut w1 = JsonByteWriter::with_capacity(256);
+        stream_log_messages_value(&mut w1, &mut resolver, Some(&truncated_stream)).unwrap();
+        assert_eq!(
+            w1.into_inner(),
+            serde_json::to_vec(&rendered_truncated).unwrap()
+        );
+        let mut w2 = JsonByteWriter::with_capacity(256);
+        stream_log_messages_value(&mut w2, &mut resolver, Some(&system_stream)).unwrap();
+        assert_eq!(
+            w2.into_inner(),
+            serde_json::to_vec(&rendered_system).unwrap()
+        );
+
+        let missing_stream = CompactLogStream {
+            events: vec![
+                LogEvent::Invoke {
+                    program: CompactPubkey::Id(1),
+                    depth: 1,
+                },
+                LogEvent::Success {
+                    program: CompactPubkey::Id(999),
+                },
+            ],
+            strings: Default::default(),
+            data: Default::default(),
+        };
+        let mut w3 = JsonByteWriter::with_capacity(64);
+        w3.raw(b"{\"logs\":");
+        // `I8`: An unresolved log pubkey must fail closed instead of silently returning `logMessages: []`.
+        let err = stream_log_messages_value(&mut w3, &mut resolver, Some(&missing_stream))
+            .expect_err("unresolved log pubkey must return Err");
+        assert!(
+            err.contains("unresolved log pubkey"),
+            "unexpected err: {err}"
+        );
+        assert_eq!(w3.into_inner(), br#"{"logs":"#);
     }
 
-    pub fn encode_tx_slot_bundle(
-        block: &BenchFetchedBlock,
-    ) -> std::result::Result<Vec<u8>, String> {
-        unified_rpc::encode_fetched_to_tx_slot_bundle(&block.fetched)
+    #[test]
+    fn json_escaped_inner_matches_serde_json_for_all_ascii_and_utf8() {
+        let mut s = String::new();
+        for b in 0u8..=127 {
+            s.push(b as char);
+        }
+        s.push_str("héllo 🚀 \"quoted\" \\backslash\\ \x00\x08\x0c\n\r\t\x1f\x7f");
+        let mut writer = JsonByteWriter::with_capacity(256);
+        writer.fast_json_str(&s);
+        assert_eq!(writer.into_inner(), serde_json::to_vec(&s).unwrap());
     }
 
-    pub fn decode_tx_slot_bundle(
-        slot: u64,
-        bundle: bytes::Bytes,
-    ) -> std::result::Result<usize, String> {
-        let fetched = unified_rpc::decode_cached_block_bundle(slot, bundle)?;
-        let n = fetched.block.tx_rows.len();
-        std::hint::black_box(&fetched);
-        Ok(n)
+    #[test]
+    fn quoted_base58_bytes_matches_reference_across_all_lengths() {
+        for len in 0..=96usize {
+            for pattern in [0u8, 1, 2, 3] {
+                let mut input = vec![0u8; len];
+                match pattern {
+                    0 => {} // all zeros
+                    1 => {
+                        for (i, b) in input.iter_mut().enumerate() {
+                            *b = ((i as u8).wrapping_mul(37)).wrapping_add(13);
+                        }
+                    }
+                    2 => {
+                        for (i, b) in input.iter_mut().enumerate() {
+                            *b = if i < len / 3 { 0 } else { 0xff };
+                        }
+                    }
+                    _ => {
+                        if let Some(last) = input.last_mut() {
+                            *last = 1;
+                        }
+                    }
+                }
+                let mut w = JsonByteWriter::with_capacity_unindexed(160);
+                w.quoted_base58_bytes(&input);
+                let expected = format!(
+                    "\"{}\"",
+                    blockzilla_rpc_render::base58::encode_to_string(&input)
+                );
+                assert_eq!(
+                    w.into_inner(),
+                    expected.as_bytes(),
+                    "len={len} pattern={pattern}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sigv4_streaming_signer_matches_reference_and_reuses_daily_key() {
+        let s3 = S3Source::new(
+            "https://s3.us-west-004.backblazeb2.com".to_string(),
+            "s3.us-west-004.backblazeb2.com",
+            "archive bucket",
+            "us-west-004".to_string(),
+            "AKIAIOSFODNN7EXAMPLE".to_string(),
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+        );
+        let date = b"20261130";
+        let amz_date = "20261130T161500Z";
+        let path = "/compact-v2/epoch-1015/registry+test.bin";
+        let (url, auth) = s3.signed_request_parts("GET", path, date, amz_date);
+        assert_eq!(
+            url,
+            "https://s3.us-west-004.backblazeb2.com/archive%20bucket/compact-v2/epoch-1015/registry%2Btest.bin"
+        );
+        assert!(s3.cached_signing_key.borrow().is_some());
+
+        let expected_canonical = concat!(
+            "GET\n",
+            "/archive%20bucket/compact-v2/epoch-1015/registry%2Btest.bin\n\n",
+            "host:s3.us-west-004.backblazeb2.com\n",
+            "x-amz-content-sha256:UNSIGNED-PAYLOAD\n",
+            "x-amz-date:20261130T161500Z\n\n",
+            "host;x-amz-content-sha256;x-amz-date\n",
+            "UNSIGNED-PAYLOAD",
+        );
+        let expected_sts = format!(
+            "AWS4-HMAC-SHA256\n20261130T161500Z\n20261130/us-west-004/s3/aws4_request\n{}",
+            hex_lower(&Sha256::digest(expected_canonical.as_bytes()))
+        );
+        let expected_sig = hex_lower(&hmac_sha256(
+            &signing_key(
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                "20261130",
+                "us-west-004",
+            ),
+            expected_sts.as_bytes(),
+        ));
+        assert_eq!(
+            auth,
+            format!(
+                "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261130/us-west-004/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={expected_sig}"
+            )
+        );
+        // Second call on the same UTC date hits the cached signing key.
+        let (_, auth_repeat) = s3.signed_request_parts("GET", path, date, amz_date);
+        assert_eq!(auth_repeat, auth);
+        // Next UTC date rotates the cached signing key cleanly.
+        let (_, auth_next_day) =
+            s3.signed_request_parts("GET", path, b"20261201", "20261201T000001Z");
+        assert_ne!(auth_next_day, auth);
+        assert_eq!(s3.cached_signing_key.borrow().unwrap().0, *b"20261201");
+    }
+
+    #[test]
+    fn validates_prefix_content_range_for_optional_markers() {
+        assert_eq!(
+            parse_prefix_content_range("bytes 0-51/52", 52).unwrap(),
+            (52, 52)
+        );
+        assert_eq!(
+            parse_prefix_content_range("bytes 0-51/100", 52).unwrap(),
+            (52, 100)
+        );
+        assert_eq!(
+            parse_prefix_content_range("bytes 0-9/10", 52).unwrap(),
+            (10, 10)
+        );
+        assert!(parse_prefix_content_range("bytes 0-9/52", 52).is_err());
+        assert!(parse_prefix_content_range("bytes 1-51/52", 52).is_err());
+        assert!(parse_prefix_content_range("bytes 0-52/53", 52).is_err());
+    }
+
+    #[test]
+    fn zstd_single_frame_scanner_matches_raw_rle_and_concatenated_frames() {
+        // Frame 1: single-segment raw block ("hello"), checksum=0
+        let mut f1 = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, 5];
+        let hdr1: u32 = (5 << 3) | 1; // last=1, type=0 (raw), size=5
+        f1.extend_from_slice(&hdr1.to_le_bytes()[..3]);
+        f1.extend_from_slice(b"hello");
+        // Frame 2: RLE block (64 bytes of 0x41) with content checksum (4 trailing bytes)
+        let mut f2 = vec![0x28, 0xb5, 0x2f, 0xfd, 0x24, 64];
+        let hdr2: u32 = (64 << 3) | (1 << 1) | 1; // last=1, type=1 (RLE), size=64
+        f2.extend_from_slice(&hdr2.to_le_bytes()[..3]);
+        f2.push(0x41);
+        f2.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+
+        let mut concat = Vec::new();
+        concat.extend_from_slice(&f1);
+        concat.extend_from_slice(&f2);
+
+        assert_eq!(zstd_single_frame_compressed_len(&concat), Some(f1.len()));
+        assert_eq!(
+            zstd_single_frame_compressed_len(&concat[f1.len()..]),
+            Some(f2.len())
+        );
+        // Truncated frame must return None
+        assert_eq!(zstd_single_frame_compressed_len(&f1[..f1.len() - 1]), None);
+        assert_eq!(zstd_single_frame_compressed_len(&f2[..f2.len() - 1]), None);
+
+        #[cfg(feature = "cli")]
+        {
+            let p1 = b"BZV3 frame 0 header repeated data repeated data repeated data 1234567890";
+            let p2 = vec![0x5au8; 200_000];
+            let p3: Vec<u8> = (0..50_000u32).flat_map(|i| i.to_le_bytes()).collect();
+            let c1 = zstd::bulk::compress(p1, 6).unwrap();
+            let c2 = zstd::bulk::compress(&p2, 6).unwrap();
+            let c3 = zstd::bulk::compress(&p3, 6).unwrap();
+            let mut all = Vec::new();
+            all.extend_from_slice(&c1);
+            all.extend_from_slice(&c2);
+            all.extend_from_slice(&c3);
+            let mut off = 0;
+            for (expected_z, expected_raw) in [(&c1, &p1[..]), (&c2, &p2[..]), (&c3, &p3[..])] {
+                let len = zstd_single_frame_compressed_len(&all[off..]).unwrap();
+                assert_eq!(len, expected_z.len());
+                let (dec, consumed) =
+                    decode_one_zstd_frame_with_consumed(&all[off..], 1024 * 1024, 1024 * 1024)
+                        .unwrap();
+                assert_eq!(consumed, expected_z.len());
+                assert_eq!(dec, expected_raw);
+                off += len;
+            }
+            assert_eq!(off, all.len());
+
+            // `I1`: Verify `ruzstd` rejects a corrupted checksum on frames that carry one.
+            let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+            enc.set_pledged_src_size(Some(p1.len() as u64)).unwrap();
+            enc.include_checksum(true).unwrap();
+            std::io::Write::write_all(&mut enc, p1).unwrap();
+            let valid_csum = enc.finish().unwrap();
+            assert_eq!(
+                decode_one_zstd_frame_with_consumed(&valid_csum, 4 * 1024 * 1024, 1024 * 1024)
+                    .unwrap()
+                    .0,
+                p1
+            );
+            let mut bad_csum = valid_csum.clone();
+            *bad_csum.last_mut().unwrap() ^= 0x01;
+            let err1 = decode_one_zstd_frame_with_consumed(&bad_csum, 4 * 1024 * 1024, 1024 * 1024)
+                .expect_err("corrupted zstd checksum must be rejected by ruzstd");
+            assert!(err1.contains("checksum"), "unexpected err: {err1}");
+            let err2 =
+                decode_zstd_frame_reusable(&bad_csum, 4 * 1024 * 1024, 1024 * 1024, None, true)
+                    .expect_err("corrupted zstd checksum must be rejected by ruzstd reusable");
+            assert!(err2.contains("checksum"), "unexpected err: {err2}");
+        }
     }
 }

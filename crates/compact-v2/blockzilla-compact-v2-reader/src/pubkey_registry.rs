@@ -62,10 +62,69 @@ enum RegistryBacking {
 /// Read-only `registry.bin` accessor backed by an OS `mmap` (zero heap allocation, evictable).
 pub struct MmapPubkeyRegistry {
     backing: RegistryBacking,
+    /// Cached direct data pointer & byte length so hot `resolve_id` avoids matching the
+    /// 4-variant `RegistryBacking` enum on every single lookup.
+    base_ptr: *const u8,
+    byte_len: usize,
     entries: u32,
 }
 
+// SAFETY: `base_ptr` points into immutable read-only memory owned by `backing` (`Mmap` or `Vec`),
+// whose heap/kernel-mapping address never moves when `MmapPubkeyRegistry` is moved or shared.
+unsafe impl Send for MmapPubkeyRegistry {}
+unsafe impl Sync for MmapPubkeyRegistry {}
+
+impl std::fmt::Debug for MmapPubkeyRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MmapPubkeyRegistry")
+            .field("entries", &self.entries)
+            .field("byte_len", &self.byte_len)
+            .finish()
+    }
+}
+
 impl MmapPubkeyRegistry {
+    /// Zero-copy flat byte view (`entries * 32` bytes) of `registry.bin`.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        if self.byte_len == 0 {
+            return &[];
+        }
+        // SAFETY: `base_ptr` points to immutable read-only memory of `byte_len` bytes.
+        unsafe { std::slice::from_raw_parts(self.base_ptr, self.byte_len) }
+    }
+
+    /// Zero-copy slice view of all `entries` 32-byte pubkeys in `registry.bin` order.
+    #[inline]
+    pub fn as_keys_slice(&self) -> &[[u8; 32]] {
+        if self.entries == 0 {
+            return &[];
+        }
+        // SAFETY: `base_ptr` points to immutable read-only memory of `entries * 32` bytes
+        // (`byte_len == entries * 32`), and `[u8; 32]` has alignment 1.
+        unsafe {
+            std::slice::from_raw_parts(self.base_ptr.cast::<[u8; 32]>(), self.entries as usize)
+        }
+    }
+    fn from_backing(backing: RegistryBacking, entries: u32) -> Self {
+        let (base_ptr, byte_len): (*const u8, usize) = match &backing {
+            RegistryBacking::Empty => {
+                (std::ptr::NonNull::<u8>::dangling().as_ptr() as *const u8, 0)
+            }
+            RegistryBacking::Mmap { mmap, .. } => (mmap.as_ptr(), mmap.len()),
+            RegistryBacking::StagedMmap(s) => s.mmap.as_ref().map_or(
+                (std::ptr::NonNull::<u8>::dangling().as_ptr() as *const u8, 0),
+                |m| (m.as_ptr(), m.len()),
+            ),
+            RegistryBacking::Owned(v) => (v.as_ptr(), v.len()),
+        };
+        Self {
+            backing,
+            base_ptr,
+            byte_len,
+            entries,
+        }
+    }
     /// Open `registry.bin`, verify its exact length matches `expected_entries * 32`, and map read-only.
     pub fn open(path: impl AsRef<Path>, expected_entries: u32) -> Result<Self> {
         let (registry, _) = Self::open_with_prewarm(path, expected_entries, false)?;
@@ -117,10 +176,7 @@ impl MmapPubkeyRegistry {
         }
         if file_len == 0 {
             return Ok((
-                Self {
-                    backing: RegistryBacking::Empty,
-                    entries: 0,
-                },
+                Self::from_backing(RegistryBacking::Empty, 0),
                 Duration::ZERO,
             ));
         }
@@ -179,15 +235,15 @@ impl MmapPubkeyRegistry {
             advise_mmap_split(&mmap, warm_len);
             guard.0 = None;
             return Ok((
-                Self {
-                    backing: RegistryBacking::StagedMmap(StagedMmapBacking {
+                Self::from_backing(
+                    RegistryBacking::StagedMmap(StagedMmapBacking {
                         mmap: Some(mmap),
                         file: staged_file,
                         path: staged_path,
                         len: file_len,
                     }),
-                    entries: expected_entries,
-                },
+                    expected_entries,
+                ),
                 warm_duration,
             ));
         }
@@ -216,14 +272,14 @@ impl MmapPubkeyRegistry {
             .map_err(|source| Error::InvalidRegistry(format!("mmap registry.bin: {source}")))?;
         advise_mmap_split(&mmap, warm_len);
         Ok((
-            Self {
-                backing: RegistryBacking::Mmap {
+            Self::from_backing(
+                RegistryBacking::Mmap {
                     mmap,
                     file,
                     len: file_len,
                 },
-                entries: expected_entries,
-            },
+                expected_entries,
+            ),
             warm_duration,
         ))
     }
@@ -252,7 +308,7 @@ impl MmapPubkeyRegistry {
         } else {
             RegistryBacking::Owned(bytes)
         };
-        Ok(Self { backing, entries })
+        Ok(Self::from_backing(backing, entries))
     }
 
     #[inline(always)]
@@ -262,23 +318,118 @@ impl MmapPubkeyRegistry {
 
     #[inline(always)]
     pub fn as_slice(&self) -> &[u8] {
-        match &self.backing {
-            RegistryBacking::Empty => &[],
-            RegistryBacking::Mmap { mmap, .. } => mmap.as_ref(),
-            RegistryBacking::StagedMmap(s) => s.mmap.as_ref().map_or(&[], Mmap::as_ref),
-            RegistryBacking::Owned(v) => v.as_slice(),
-        }
+        // SAFETY: `base_ptr..base_ptr+byte_len` is valid read-only memory owned by `self.backing`.
+        unsafe { std::slice::from_raw_parts(self.base_ptr, self.byte_len) }
     }
 
     /// Resolve a 1-based registry ID to its exact 32-byte public key reference with zero copying.
     #[inline(always)]
     pub fn resolve_id(&self, id: u32) -> Option<&[u8; 32]> {
-        if id == 0 || id > self.entries {
+        let zero_based = id.checked_sub(1)?;
+        if zero_based >= self.entries {
             return None;
         }
-        let start = (id as usize - 1) * 32;
-        let slice = self.as_slice().get(start..start + 32)?;
-        Some(slice.try_into().expect("checked 32-byte pubkey slice"))
+        let start = (zero_based as usize) * 32;
+        if start + 32 > self.byte_len {
+            return None;
+        }
+        // SAFETY: `start + 32 <= self.byte_len` and `[u8; 32]` has alignment 1.
+        Some(unsafe { &*(self.base_ptr.add(start) as *const [u8; 32]) })
+    }
+
+    /// Resolve a batch of 1-based registry IDs into `out` using lookahead
+    /// software prefetching (`PREFETCH_DIST = 16`) and 256-bit AVX2 copies on
+    /// x86_64 so random gathers across multi-GiB mmap registries hide L3/DRAM
+    /// latency.
+    pub fn resolve_ids_batch_into(&self, ids: &[u32], out: &mut Vec<[u8; 32]>) -> Result<()> {
+        out.clear();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let entries = self.entries;
+        let base = self.as_slice();
+        if base.len() < (entries as usize).saturating_mul(32) {
+            return Err(Error::InvalidRegistry(format!(
+                "registry backing length {} is smaller than {} entries",
+                base.len(),
+                entries
+            )));
+        }
+        for &id in ids {
+            if id == 0 || id > entries {
+                return Err(Error::InvalidRegistry(format!(
+                    "pubkey registry id {id} is outside 1..={entries}"
+                )));
+            }
+        }
+        out.reserve(ids.len());
+
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: every ID was validated in `1..=entries` and `base.len() >= entries * 32`;
+            // `out` has spare capacity for `ids.len()` items; AVX2 is verified above.
+            unsafe {
+                resolve_ids_batch_avx2(base.as_ptr(), ids, out);
+            }
+            return Ok(());
+        }
+
+        const PREFETCH_DIST: usize = 16;
+        let base_ptr = base.as_ptr();
+        for (i, &id) in ids.iter().enumerate() {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(&pf_id) = ids.get(i + PREFETCH_DIST) {
+                unsafe {
+                    let pf_ptr = base_ptr.add((pf_id as usize - 1) * 32) as *const i8;
+                    std::arch::x86_64::_mm_prefetch(pf_ptr, std::arch::x86_64::_MM_HINT_T0);
+                }
+            }
+            let _ = (i, PREFETCH_DIST);
+            let mut key = [0u8; 32];
+            // SAFETY: `id` was checked in `1..=entries` and `base.len() >= entries * 32`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    base_ptr.add((id as usize - 1) * 32),
+                    key.as_mut_ptr(),
+                    32,
+                );
+            }
+            out.push(key);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn resolve_ids_batch_avx2(base_ptr: *const u8, ids: &[u32], out: &mut Vec<[u8; 32]>) {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch, _mm256_loadu_si256, _mm256_storeu_si256};
+
+    const PREFETCH_DIST: usize = 24;
+    let len = ids.len();
+    let dst_base = out.as_mut_ptr() as *mut u8;
+    let main_end = len.saturating_sub(PREFETCH_DIST);
+    // SAFETY: Caller verified every ID in `1..=entries`, `base_ptr` covers `entries * 32`
+    // bytes, `out` has capacity for `len` items, and AVX2 is enabled.
+    unsafe {
+        for i in 0..main_end {
+            let pf_id = *ids.get_unchecked(i + PREFETCH_DIST);
+            let pf_ptr = base_ptr.add((pf_id as usize - 1) * 32) as *const i8;
+            _mm_prefetch(pf_ptr, _MM_HINT_T0);
+            let id = *ids.get_unchecked(i);
+            let src = base_ptr.add((id as usize - 1) * 32) as *const std::arch::x86_64::__m256i;
+            let dst = dst_base.add(i * 32) as *mut std::arch::x86_64::__m256i;
+            let v = _mm256_loadu_si256(src);
+            _mm256_storeu_si256(dst, v);
+        }
+        for i in main_end..len {
+            let id = *ids.get_unchecked(i);
+            let src = base_ptr.add((id as usize - 1) * 32) as *const std::arch::x86_64::__m256i;
+            let dst = dst_base.add(i * 32) as *mut std::arch::x86_64::__m256i;
+            let v = _mm256_loadu_si256(src);
+            _mm256_storeu_si256(dst, v);
+        }
+        out.set_len(len);
     }
 }
 
@@ -351,14 +502,27 @@ fn advise_mmap_split(mmap: &Mmap, warm_len: usize) {
     if len == 0 {
         return;
     }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // Request Transparent Huge Pages (2 MiB) so multi-GiB `registry.bin` random gathers
+        // reduce dTLB misses by ~512x compared to 4 KiB pages.
+        let _ = libc::madvise(mmap.as_ptr() as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
+    }
     let warm_end = warm_len.min(len);
     if warm_end > 0 {
-        unsafe {
-            let _ = libc::madvise(
-                mmap.as_ptr() as *mut libc::c_void,
-                warm_end,
-                libc::MADV_WILLNEED,
-            );
+        // Linux caps a single MADV_WILLNEED request to `bdi->io_pages` (typically 256 KiB),
+        // so issuing one giant madvise on a multi-GiB mmap silently warms only the first
+        // 256 KiB. Loop in 2 MiB windows so the kernel schedules async readahead across
+        // the full warm prefix.
+        const WILLNEED_WINDOW: usize = 2 * 1024 * 1024;
+        let mut off = 0usize;
+        while off < warm_end {
+            let chunk = (warm_end - off).min(WILLNEED_WINDOW);
+            unsafe {
+                let ptr = mmap.as_ptr().add(off) as *mut libc::c_void;
+                let _ = libc::madvise(ptr, chunk, libc::MADV_WILLNEED);
+            }
+            off += chunk;
         }
     }
     if warm_end < len {
@@ -443,6 +607,12 @@ mod tests {
         assert_eq!(reg.resolve_id(2), Some(&[0x22; 32]));
         assert_eq!(reg.resolve_id(3), None);
         assert_eq!(reg.resolve_pubkey_ref(2), Some(&[0x22; 32]));
+
+        let mut batch = Vec::new();
+        reg.resolve_ids_batch_into(&[2, 1, 2], &mut batch).unwrap();
+        assert_eq!(batch, vec![[0x22; 32], [0x11; 32], [0x22; 32]]);
+        assert!(reg.resolve_ids_batch_into(&[0], &mut batch).is_err());
+        assert!(reg.resolve_ids_batch_into(&[3], &mut batch).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

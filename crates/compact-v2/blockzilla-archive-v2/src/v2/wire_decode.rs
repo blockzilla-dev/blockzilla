@@ -152,6 +152,12 @@ fn read_i64<'de>(r: &mut &'de [u8]) -> Result<i64, String> {
 fn read_seq_len<'de, T>(r: &mut &'de [u8]) -> Result<usize, String> {
     let len_u64 = read_u64(r)?;
     let len = usize::try_from(len_u64).map_err(|_| "sequence length overflow".to_string())?;
+    if len > r.len() {
+        return Err(format!(
+            "sequence length {len} exceeds remaining input {} bytes",
+            r.len()
+        ));
+    }
     let elem_size = core::mem::size_of::<T>();
     if elem_size != 0 && len > MAX_RECORD_BYTES / elem_size {
         return Err(format!("sequence length {len} exceeds preallocation limit"));
@@ -178,6 +184,7 @@ fn read_option_tag<'de>(r: &mut &'de [u8]) -> Result<bool, String> {
     }
 }
 
+#[allow(dead_code)]
 #[inline(always)]
 fn read_option_u8<'de>(r: &mut &'de [u8]) -> Result<Option<u8>, String> {
     if read_option_tag(r)? {
@@ -287,7 +294,7 @@ fn read_compute_budget<'de>(
 }
 
 #[inline(always)]
-fn read_token_balance<'de>(r: &mut &'de [u8]) -> Result<CompactTokenBalance, String> {
+pub(crate) fn read_token_balance<'de>(r: &mut &'de [u8]) -> Result<CompactTokenBalance, String> {
     let account_index = read_u32(r)?;
     let mint = read_option_compact_pubkey(r)?;
     let owner = read_option_compact_pubkey(r)?;
@@ -305,24 +312,42 @@ fn read_token_balance<'de>(r: &mut &'de [u8]) -> Result<CompactTokenBalance, Str
 }
 
 #[inline(always)]
-fn read_reward<'de>(r: &mut &'de [u8]) -> Result<CompactReward, String> {
+pub(crate) fn read_reward<'de>(r: &mut &'de [u8]) -> Result<CompactReward, String> {
     let pubkey = read_compact_pubkey(r)?;
     let lamports = read_i64(r)?;
     let post_balance = read_u64(r)?;
     let reward_type = read_i32(r)?;
-    let commission = read_option_u8(r)?;
+    let (commission, commission_bps) = match read_u8(r)? {
+        0 => (None, None),
+        1 => (Some(read_u8(r)?), None),
+        2 => {
+            let v = read_u32(r)?;
+            let bps =
+                u16::try_from(v).map_err(|_| format!("reward commission_bps overflow {v}"))?;
+            (None, Some(bps))
+        }
+        3 => {
+            let c = read_u8(r)?;
+            let v = read_u32(r)?;
+            let bps =
+                u16::try_from(v).map_err(|_| format!("reward commission_bps overflow {v}"))?;
+            (Some(c), Some(bps))
+        }
+        t => return Err(format!("invalid reward commission tag {t}")),
+    };
     Ok(CompactReward {
         pubkey,
         lamports,
         post_balance,
         reward_type,
         commission,
+        commission_bps,
     })
 }
 
-#[inline(never)]
-fn read_log_event_slow<'de>(r: &mut &'de [u8]) -> Result<LogEvent, String> {
-    read_val::<LogEvent>(r)
+#[inline(always)]
+pub(crate) fn read_tx_error<'de>(r: &mut &'de [u8]) -> Result<CompactTransactionError, String> {
+    read_val::<CompactTransactionError>(r)
 }
 
 #[inline(always)]
@@ -355,11 +380,15 @@ fn read_log_event<'de>(r: &mut &'de [u8]) -> Result<LogEvent, String> {
             data: read_u32(r)?,
         }),
         31 => Ok(LogEvent::Data { data: read_u32(r)? }),
-        42 => Ok(LogEvent::Plain { text: read_u32(r)? }),
-        43 => Ok(LogEvent::Unparsed { text: read_u32(r)? }),
+        42 => Ok(LogEvent::RuntimeAccountOwnerBalanceVerificationFailed {
+            account: read_compact_pubkey(r)?,
+        }),
+        43 => Ok(LogEvent::CloseContextState),
+        44 => Ok(LogEvent::Plain { text: read_u32(r)? }),
+        45 => Ok(LogEvent::Unparsed { text: read_u32(r)? }),
         _ => {
             *r = before;
-            read_log_event_slow(r)
+            read_val::<LogEvent>(r)
         }
     }
 }
@@ -635,12 +664,19 @@ pub fn scan_metadata_refs_current(
                     push_pubkey(read_compact_pubkey(&mut r)?)?;
                     let _data = read_u32(&mut r)?;
                 }
-                31 | 42 | 43 => {
+                31 | 44 | 45 => {
                     let _id = read_u32(&mut r)?;
                 }
+                42 => {
+                    push_pubkey(read_compact_pubkey(&mut r)?)?;
+                }
+                43 => {}
                 _ => {
                     r = before;
-                    scratch.log_stream.events.push(read_log_event_slow(&mut r)?);
+                    scratch
+                        .log_stream
+                        .events
+                        .push(read_val::<LogEvent>(&mut r)?);
                 }
             }
         }
@@ -700,7 +736,26 @@ pub fn scan_metadata_refs_current(
         let _lamports = read_i64(&mut r)?;
         let _post = read_u64(&mut r)?;
         let _rtype = read_i32(&mut r)?;
-        let _comm = read_option_u8(&mut r)?;
+        match read_u8(&mut r)? {
+            0 => {}
+            1 => {
+                let _ = read_u8(&mut r)?;
+            }
+            2 => {
+                let bps = read_u32(&mut r)?;
+                if bps > u32::from(u16::MAX) {
+                    return Err(format!("invalid CompactReward commission_bps {bps}"));
+                }
+            }
+            3 => {
+                let _ = read_u8(&mut r)?;
+                let bps = read_u32(&mut r)?;
+                if bps > u32::from(u16::MAX) {
+                    return Err(format!("invalid CompactReward commission_bps {bps}"));
+                }
+            }
+            tag => return Err(format!("invalid CompactReward commission tag {tag}")),
+        }
     }
     // 9. loaded_writable_addresses & loaded_readonly_addresses
     let lw_len = read_seq_len::<CompactPubkey>(&mut r)?;
@@ -820,6 +875,12 @@ impl Default for MessageScratch<'_> {
 impl<'de> MessageScratch<'de> {
     pub fn decode_current(&mut self, bytes: &'de [u8]) -> Result<(), String> {
         check_size(bytes)?;
+        let mut r = bytes;
+        self.decode_current_prefix(&mut r)?;
+        check_eof(r)
+    }
+
+    pub fn decode_current_prefix(&mut self, r: &mut &'de [u8]) -> Result<(), String> {
         self.account_keys.clear();
         self.instructions.clear();
         self.lockouts.clear();
@@ -827,8 +888,7 @@ impl<'de> MessageScratch<'de> {
         self.config = None;
         self.has_ambiguous_tower_sync = false;
 
-        let mut r = bytes;
-        let variant = read_u32(&mut r)?;
+        let variant = read_u32(r)?;
         self.kind = match variant {
             0 => MessageKind::Legacy,
             1 => MessageKind::V0,
@@ -839,38 +899,44 @@ impl<'de> MessageScratch<'de> {
                 ));
             }
         };
-        self.header = read_message_header(&mut r)?;
+        self.header = read_message_header(r)?;
         if self.kind == MessageKind::V1 {
-            self.config = Some(read_val::<CompactTransactionConfig>(&mut r)?);
+            self.config = Some(read_val::<CompactTransactionConfig>(r)?);
         }
 
-        let key_count = read_seq_len::<CompactPubkey>(&mut r)?;
-        self.account_keys.reserve(key_count);
+        let key_count = read_seq_len::<CompactPubkey>(r)?;
+        self.account_keys.reserve(key_count.min(4096));
         for _ in 0..key_count {
-            self.account_keys.push(read_compact_pubkey(&mut r)?);
+            self.account_keys.push(read_compact_pubkey(r)?);
         }
 
-        self.recent_blockhash = read_recent_blockhash(&mut r)?;
+        self.recent_blockhash = read_recent_blockhash(r)?;
 
-        let ix_count = read_seq_len::<u8>(&mut r)?;
-        self.instructions.reserve(ix_count);
+        let ix_count = read_seq_len::<ScratchInstruction<'_>>(r)?;
+        if ix_count.saturating_mul(3) > r.len() {
+            return Err(format!(
+                "decode Current Compact V2 message: ix_count {ix_count} exceeds remaining {} bytes",
+                r.len()
+            ));
+        }
+        self.instructions.reserve(ix_count.min(1024));
         for _ in 0..ix_count {
-            let program_id_index = read_u8(&mut r)?;
-            let accounts = read_byte_slice(&mut r)?;
-            let data_tag = read_u32(&mut r)?;
+            let program_id_index = read_u8(r)?;
+            let accounts = read_byte_slice(r)?;
+            let data_tag = read_u32(r)?;
             let data = match data_tag {
-                0 => ScratchIxData::Raw(read_byte_slice(&mut r)?),
-                1 => ScratchIxData::UnknownSystem(read_byte_slice(&mut r)?),
-                2 => ScratchIxData::UnknownVote(read_byte_slice(&mut r)?),
-                3 => ScratchIxData::ComputeBudget(read_compute_budget(&mut r)?),
-                4 => ScratchIxData::System(read_val::<ArchiveV2SystemInstructionData>(&mut r)?),
+                0 => ScratchIxData::Raw(read_byte_slice(r)?),
+                1 => ScratchIxData::UnknownSystem(read_byte_slice(r)?),
+                2 => ScratchIxData::UnknownVote(read_byte_slice(r)?),
+                3 => ScratchIxData::ComputeBudget(read_compute_budget(r)?),
+                4 => ScratchIxData::System(read_val::<ArchiveV2SystemInstructionData>(r)?),
                 5 => ScratchIxData::VoteCompactUpdateVoteState(read_vote_update_into(
-                    &mut r,
+                    r,
                     &mut self.lockouts,
                 )?),
                 6 => {
-                    let update = read_vote_update_into(&mut r, &mut self.lockouts)?;
-                    let switch_proof_hash = read_vote_hash_ref(&mut r)?;
+                    let update = read_vote_update_into(r, &mut self.lockouts)?;
+                    let switch_proof_hash = read_vote_hash_ref(r)?;
                     ScratchIxData::VoteCompactUpdateVoteStateSwitch {
                         update,
                         switch_proof_hash,
@@ -878,8 +944,8 @@ impl<'de> MessageScratch<'de> {
                 }
                 7 => {
                     self.has_ambiguous_tower_sync = true;
-                    let update = read_vote_update_into(&mut r, &mut self.lockouts)?;
-                    let block_id_hash = read_vote_hash_ref(&mut r)?;
+                    let update = read_vote_update_into(r, &mut self.lockouts)?;
+                    let block_id_hash = read_vote_hash_ref(r)?;
                     ScratchIxData::VoteTowerSync {
                         update,
                         block_id_hash,
@@ -887,9 +953,9 @@ impl<'de> MessageScratch<'de> {
                 }
                 8 => {
                     self.has_ambiguous_tower_sync = true;
-                    let update = read_vote_update_into(&mut r, &mut self.lockouts)?;
-                    let block_id_hash = read_vote_hash_ref(&mut r)?;
-                    let switch_proof_hash = read_vote_hash_ref(&mut r)?;
+                    let update = read_vote_update_into(r, &mut self.lockouts)?;
+                    let block_id_hash = read_vote_hash_ref(r)?;
+                    let switch_proof_hash = read_vote_hash_ref(r)?;
                     ScratchIxData::VoteTowerSyncSwitch {
                         update,
                         block_id_hash,
@@ -910,12 +976,12 @@ impl<'de> MessageScratch<'de> {
         }
 
         if self.kind == MessageKind::V0 {
-            let lookup_count = read_seq_len::<CompactPubkey>(&mut r)?;
-            self.lookups.reserve(lookup_count);
+            let lookup_count = read_seq_len::<ScratchLookup<'_>>(r)?;
+            self.lookups.reserve(lookup_count.min(256));
             for _ in 0..lookup_count {
-                let account_key = read_compact_pubkey(&mut r)?;
-                let writable_indexes = read_byte_slice(&mut r)?;
-                let readonly_indexes = read_byte_slice(&mut r)?;
+                let account_key = read_compact_pubkey(r)?;
+                let writable_indexes = read_byte_slice(r)?;
+                let readonly_indexes = read_byte_slice(r)?;
                 self.lookups.push(ScratchLookup {
                     account_key,
                     writable_indexes,
@@ -924,7 +990,7 @@ impl<'de> MessageScratch<'de> {
             }
         }
 
-        check_eof(r)
+        Ok(())
     }
 }
 
@@ -968,6 +1034,9 @@ pub struct ScratchInnerIx<'de> {
     pub program_id_index: u32,
     pub accounts: &'de [u8],
     pub data: &'de [u8],
+    /// When `Some((start, len))`, instruction data was expanded from V5 key-patched storage into
+    /// [`MetaScratch::expanded_inner_data`] at `start..start+len` instead of borrowing `data`.
+    pub expanded_span: Option<(u32, u32)>,
     pub stack_height: Option<u32>,
 }
 
@@ -980,6 +1049,7 @@ pub struct MetaScratch<'de> {
     pub has_inner_instructions: bool,
     pub inner_groups: Vec<ScratchInnerGroup>,
     pub inner_ixs: Vec<ScratchInnerIx<'de>>,
+    pub expanded_inner_data: Vec<u8>,
     pub has_logs: bool,
     pub logs: CompactLogStream,
     pub pre_token_balances: Vec<CompactTokenBalance>,
@@ -1002,6 +1072,7 @@ impl Default for MetaScratch<'_> {
             has_inner_instructions: false,
             inner_groups: Vec::with_capacity(8),
             inner_ixs: Vec::with_capacity(32),
+            expanded_inner_data: Vec::new(),
             has_logs: false,
             logs: CompactLogStream {
                 events: Vec::with_capacity(32),
@@ -1021,12 +1092,26 @@ impl Default for MetaScratch<'_> {
 }
 
 impl<'de> MetaScratch<'de> {
-    pub fn decode_current(&mut self, bytes: &'de [u8]) -> Result<(), String> {
-        check_size(bytes)?;
+    #[inline(always)]
+    pub fn inner_ix_data<'b>(&'b self, ix: &'b ScratchInnerIx<'de>) -> &'b [u8] {
+        match ix.expanded_span {
+            Some((start, len)) => {
+                &self.expanded_inner_data[start as usize..(start as usize + len as usize)]
+            }
+            None => ix.data,
+        }
+    }
+
+    pub fn clear_all(&mut self) {
+        self.err = None;
+        self.fee = 0;
         self.pre_balances.clear();
         self.post_balances.clear();
+        self.has_inner_instructions = false;
         self.inner_groups.clear();
         self.inner_ixs.clear();
+        self.expanded_inner_data.clear();
+        self.has_logs = false;
         self.logs.events.clear();
         self.logs.strings.lengths.clear();
         self.logs.strings.bytes.clear();
@@ -1038,6 +1123,94 @@ impl<'de> MetaScratch<'de> {
         self.rewards.clear();
         self.loaded_writable_addresses.clear();
         self.loaded_readonly_addresses.clear();
+        self.return_data = None;
+        self.compute_units_consumed = None;
+        self.cost_units = None;
+    }
+
+    pub fn decode_trace_prefix(&mut self, r: &mut &'de [u8]) -> Result<(), String> {
+        self.inner_groups.clear();
+        self.inner_ixs.clear();
+        self.expanded_inner_data.clear();
+        self.logs.events.clear();
+        self.logs.strings.lengths.clear();
+        self.logs.strings.bytes.clear();
+        self.logs.data.arrays.clear();
+        self.logs.data.chunk_lengths.clear();
+        self.logs.data.bytes.clear();
+
+        self.has_inner_instructions = read_option_tag(r)?;
+        if self.has_inner_instructions {
+            let group_count = read_seq_len::<ScratchInnerGroup>(r)?;
+            self.inner_groups.reserve(group_count.min(256));
+            for _ in 0..group_count {
+                let index = read_u32(r)?;
+                let ix_count = read_seq_len::<ScratchInnerIx<'_>>(r)?;
+                let ix_start = self.inner_ixs.len() as u32;
+                self.inner_ixs.reserve(ix_count.min(1024));
+                for _ in 0..ix_count {
+                    let program_id_index = read_u32(r)?;
+                    let accounts = read_byte_slice(r)?;
+                    let data = read_byte_slice(r)?;
+                    let stack_height = read_option_u32(r)?;
+                    self.inner_ixs.push(ScratchInnerIx {
+                        program_id_index,
+                        accounts,
+                        data,
+                        expanded_span: None,
+                        stack_height,
+                    });
+                }
+                self.inner_groups.push(ScratchInnerGroup {
+                    index,
+                    ix_start,
+                    ix_len: ix_count as u32,
+                });
+            }
+        }
+
+        self.has_logs = read_option_tag(r)?;
+        if self.has_logs {
+            let ev_count = read_seq_len::<LogEvent>(r)?;
+            self.logs.events.reserve(ev_count.min(4096));
+            for _ in 0..ev_count {
+                self.logs.events.push(read_log_event(r)?);
+            }
+            let str_lens = read_seq_len::<u32>(r)?;
+            self.logs.strings.lengths.reserve(str_lens.min(4096));
+            for _ in 0..str_lens {
+                self.logs.strings.lengths.push(read_u32(r)?);
+            }
+            let str_bytes = read_byte_slice(r)?;
+            if !str_bytes.is_empty() {
+                self.logs.strings.bytes.extend_from_slice(str_bytes);
+            }
+            let arr_len = read_seq_len::<DataArray>(r)?;
+            self.logs.data.arrays.reserve(arr_len.min(4096));
+            for _ in 0..arr_len {
+                self.logs.data.arrays.push(DataArray {
+                    chunk_count: read_u32(r)?,
+                });
+            }
+            let chunk_len = read_seq_len::<u32>(r)?;
+            self.logs.data.chunk_lengths.reserve(chunk_len.min(4096));
+            for _ in 0..chunk_len {
+                self.logs.data.chunk_lengths.push(read_u32(r)?);
+            }
+            let data_bytes = read_byte_slice(r)?;
+            if !data_bytes.is_empty() {
+                self.logs.data.bytes.extend_from_slice(data_bytes);
+            }
+            self.logs
+                .validate_tables()
+                .map_err(|e| format!("invalid CompactLogStream: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn decode_current(&mut self, bytes: &'de [u8]) -> Result<(), String> {
+        check_size(bytes)?;
+        self.clear_all();
 
         let mut r = bytes;
         self.err = if read_option_tag(&mut r)? {
@@ -1059,68 +1232,7 @@ impl<'de> MetaScratch<'de> {
             self.post_balances.push(read_u64(&mut r)?);
         }
 
-        self.has_inner_instructions = read_option_tag(&mut r)?;
-        if self.has_inner_instructions {
-            let group_count = read_seq_len::<u32>(&mut r)?;
-            self.inner_groups.reserve(group_count);
-            for _ in 0..group_count {
-                let index = read_u32(&mut r)?;
-                let ix_count = read_seq_len::<u32>(&mut r)?;
-                let ix_start = self.inner_ixs.len() as u32;
-                self.inner_ixs.reserve(ix_count);
-                for _ in 0..ix_count {
-                    let program_id_index = read_u32(&mut r)?;
-                    let accounts = read_byte_slice(&mut r)?;
-                    let data = read_byte_slice(&mut r)?;
-                    let stack_height = read_option_u32(&mut r)?;
-                    self.inner_ixs.push(ScratchInnerIx {
-                        program_id_index,
-                        accounts,
-                        data,
-                        stack_height,
-                    });
-                }
-                self.inner_groups.push(ScratchInnerGroup {
-                    index,
-                    ix_start,
-                    ix_len: ix_count as u32,
-                });
-            }
-        }
-
-        self.has_logs = read_option_tag(&mut r)?;
-        if self.has_logs {
-            let ev_count = read_seq_len::<LogEvent>(&mut r)?;
-            self.logs.events.reserve(ev_count);
-            for _ in 0..ev_count {
-                self.logs.events.push(read_log_event(&mut r)?);
-            }
-            let str_lens = read_seq_len::<u32>(&mut r)?;
-            self.logs.strings.lengths.reserve(str_lens);
-            for _ in 0..str_lens {
-                self.logs.strings.lengths.push(read_u32(&mut r)?);
-            }
-            let str_bytes = read_byte_slice(&mut r)?;
-            if !str_bytes.is_empty() {
-                self.logs.strings.bytes.extend_from_slice(str_bytes);
-            }
-            let arr_len = read_seq_len::<DataArray>(&mut r)?;
-            self.logs.data.arrays.reserve(arr_len);
-            for _ in 0..arr_len {
-                self.logs.data.arrays.push(DataArray {
-                    chunk_count: read_u32(&mut r)?,
-                });
-            }
-            let chunk_len = read_seq_len::<u32>(&mut r)?;
-            self.logs.data.chunk_lengths.reserve(chunk_len);
-            for _ in 0..chunk_len {
-                self.logs.data.chunk_lengths.push(read_u32(&mut r)?);
-            }
-            let data_bytes = read_byte_slice(&mut r)?;
-            if !data_bytes.is_empty() {
-                self.logs.data.bytes.extend_from_slice(data_bytes);
-            }
-        }
+        self.decode_trace_prefix(&mut r)?;
 
         let pre_tb = read_seq_len::<CompactTokenBalance>(&mut r)?;
         self.pre_token_balances.reserve(pre_tb);
@@ -1356,6 +1468,7 @@ mod tests {
                 post_balance: 20,
                 reward_type: 1,
                 commission: Some(5),
+                commission_bps: None,
             }],
             loaded_writable_addresses: vec![CompactPubkey::Id(105)],
             loaded_readonly_addresses: vec![CompactPubkey::Id(106)],
@@ -1391,5 +1504,211 @@ mod tests {
         );
         assert_eq!(meta_scratch.compute_units_consumed, Some(4200));
         assert_eq!(meta_scratch.cost_units, Some(5000));
+    }
+
+    #[test]
+    fn i7_all_46_log_event_variants_decode_and_scan_identically_to_wincode() {
+        use blockzilla_program_logs::program_logs::{
+            ProgramLog,
+            system_program::{PubkeyOrString, SystemAddress, SystemProgramLog},
+        };
+        let mut strings = blockzilla_primitives::StringTable::default();
+        let s0 = strings.push("sample text");
+        let mut data = blockzilla_compact::DataTable::default();
+        let mut scratch = Vec::new();
+        let d0 = data.push_base64_chunks("AQID", &mut scratch).unwrap();
+        let pk = CompactPubkey::Id(77);
+
+        let all_events: Vec<LogEvent> = vec![
+            LogEvent::System(SystemProgramLog::CreateAccountAlreadyInUse {
+                addr: SystemAddress::Pubkey(PubkeyOrString::Pubkey(pk)),
+            }),
+            LogEvent::LogTruncated,
+            LogEvent::StakeMergingAccounts,
+            LogEvent::LoaderUpgradedProgram { program: pk },
+            LogEvent::LoaderFinalizedAccount { account: pk },
+            LogEvent::ProgramLog(ProgramLog::Empty),
+            LogEvent::ProgramLogError { msg: s0 },
+            LogEvent::ProgramIdLog {
+                program: pk,
+                log: ProgramLog::Empty,
+            },
+            LogEvent::ProgramPlainLog(ProgramLog::Empty),
+            LogEvent::ProgramAccountNotWritable,
+            LogEvent::ProgramIdMismatch,
+            LogEvent::ProgramNotUpgradeable,
+            LogEvent::ProgramAndProgramDataAccountMismatch,
+            LogEvent::ProgramWasExtendedInThisBlockAlready,
+            LogEvent::Invoke {
+                program: pk,
+                depth: 1,
+            },
+            LogEvent::BpfInvoke { program: pk },
+            LogEvent::Consumed {
+                program: pk,
+                used: 100,
+                limit: 200_000,
+            },
+            LogEvent::BpfConsumed {
+                used: 50,
+                limit: 100_000,
+            },
+            LogEvent::Success { program: pk },
+            LogEvent::BpfSuccess { program: pk },
+            LogEvent::Failure {
+                program: pk,
+                reason: s0,
+            },
+            LogEvent::BpfFailure {
+                program: pk,
+                reason: s0,
+            },
+            LogEvent::FailureCustomProgramError {
+                program: pk,
+                code: 0x1771,
+            },
+            LogEvent::BpfFailureCustomProgramError {
+                program: pk,
+                code: 0x1772,
+            },
+            LogEvent::FailureInvalidAccountData { program: pk },
+            LogEvent::BpfFailureInvalidAccountData { program: pk },
+            LogEvent::FailureInvalidProgramArgument { program: pk },
+            LogEvent::BpfFailureInvalidProgramArgument { program: pk },
+            LogEvent::FailedToComplete { reason: s0 },
+            LogEvent::CustomProgramError { code: 42 },
+            LogEvent::Return {
+                program: pk,
+                data: d0,
+            },
+            LogEvent::Data { data: d0 },
+            LogEvent::Consumption { units: 500 },
+            LogEvent::CbRequestUnits { units: 100_000 },
+            LogEvent::ProgramNotDeployed { program: Some(pk) },
+            LogEvent::ProgramNotCached { program: Some(pk) },
+            LogEvent::UnknownProgram { program: s0 },
+            LogEvent::UnknownAccount { account: s0 },
+            LogEvent::VerifyEd25519,
+            LogEvent::VerifySecp256k1,
+            LogEvent::RuntimeWritablePrivilegeEscalated { account: pk },
+            LogEvent::RuntimeSignerPrivilegeEscalated { account: pk },
+            LogEvent::RuntimeAccountOwnerBalanceVerificationFailed { account: pk },
+            LogEvent::CloseContextState,
+            LogEvent::Plain { text: s0 },
+            LogEvent::Unparsed { text: s0 },
+        ];
+        assert_eq!(all_events.len(), 46);
+
+        let meta = CompactMetaV1 {
+            err: None,
+            fee: 5000,
+            pre_balances: vec![100],
+            post_balances: vec![95],
+            inner_instructions: None,
+            logs: Some(CompactLogStream {
+                events: all_events,
+                strings,
+                data,
+            }),
+            pre_token_balances: vec![],
+            post_token_balances: vec![],
+            rewards: vec![CompactReward {
+                pubkey: CompactPubkey::Id(88),
+                lamports: 10,
+                post_balance: 20,
+                reward_type: 2,
+                commission: None,
+                commission_bps: Some(500),
+            }],
+            loaded_writable_addresses: vec![],
+            loaded_readonly_addresses: vec![],
+            return_data: None,
+            compute_units_consumed: None,
+            cost_units: None,
+        };
+        let wire = wincode::config::serialize(&meta, wincode_leb128_config()).unwrap();
+
+        let mut meta_scratch = MetaScratch::default();
+        meta_scratch.decode_current(&wire).unwrap();
+        assert_eq!(meta_scratch.logs.events.len(), 46);
+        assert!(matches!(
+            meta_scratch.logs.events[42],
+            LogEvent::RuntimeAccountOwnerBalanceVerificationFailed {
+                account: CompactPubkey::Id(77)
+            }
+        ));
+        assert!(matches!(
+            meta_scratch.logs.events[43],
+            LogEvent::CloseContextState
+        ));
+        assert!(matches!(
+            meta_scratch.logs.events[44],
+            LogEvent::Plain { text: 0 }
+        ));
+        assert!(matches!(
+            meta_scratch.logs.events[45],
+            LogEvent::Unparsed { text: 0 }
+        ));
+        assert_eq!(meta_scratch.rewards[0].commission_bps, Some(500));
+
+        // Ensure scan_metadata_refs_current finds tag-42 pubkey and handles tag-43/44/45 + commission_bps
+        let mut ref_scratch = RefScanScratch::default();
+        let mut count_77 = 0usize;
+        let mut saw_88 = false;
+        scan_metadata_refs_current(&wire, &mut ref_scratch, |k| {
+            if k == CompactPubkey::Id(77) {
+                count_77 += 1;
+            }
+            if k == CompactPubkey::Id(88) {
+                saw_88 = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(saw_88);
+        assert!(
+            count_77 >= 20,
+            "expected tag 42 and all pubkey log events to be scanned"
+        );
+    }
+
+    #[test]
+    fn i11_corrupt_ix_count_and_str_id_fail_closed_without_panic() {
+        // Corrupt message with huge ix_count (32M) on tiny buffer must return Err, never OOM panic.
+        let mut bad_msg = vec![
+            0, // Legacy variant
+            1, 0, 0, // header
+            0, // 0 account_keys
+            0, 0, // RecentBlockhash::Id(0)
+        ];
+        // LEB128 for 10_000_000 instructions
+        bad_msg.extend_from_slice(&[0x80, 0xad, 0xe2, 0x04]);
+        let mut ms = MessageScratch::default();
+        assert!(ms.decode_current(&bad_msg).is_err());
+
+        // Corrupt CompactLogStream with out-of-bounds StrId must fail closed inside decode_current.
+        let bad_meta = CompactMetaV1 {
+            err: None,
+            fee: 5000,
+            pre_balances: vec![],
+            post_balances: vec![],
+            inner_instructions: None,
+            logs: Some(CompactLogStream {
+                events: vec![LogEvent::Plain { text: 99 }],
+                strings: Default::default(),
+                data: Default::default(),
+            }),
+            pre_token_balances: vec![],
+            post_token_balances: vec![],
+            rewards: vec![],
+            loaded_writable_addresses: vec![],
+            loaded_readonly_addresses: vec![],
+            return_data: None,
+            compute_units_consumed: None,
+            cost_units: None,
+        };
+        let wire = wincode::config::serialize(&bad_meta, wincode_leb128_config()).unwrap();
+        let mut meta_scratch = MetaScratch::default();
+        assert!(meta_scratch.decode_current(&wire).is_err());
     }
 }

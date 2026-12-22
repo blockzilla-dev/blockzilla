@@ -6,9 +6,28 @@ use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::{
+    ARCHIVE_V3_BLOCKS_FILE, ARCHIVE_V3_DEFINITIVE_SERVING_NON_BLOCK_REQUIRED_FILES,
+    ReplayOverlayProvenance, canonical_v3_required_files, is_canonical_v3_allowed_file,
+    is_definitive_v3_allowed_file, is_valid_archive_v3_zstd_level,
+    parse_archive_v3_blocks_shard_file_name,
+};
+
 pub const ARCHIVE_V2_GENERATION_MANIFEST_FILE: &str = "archive-v2-generation.json";
+pub const ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE: &str = "generation.json";
 pub const ARCHIVE_V2_GENERATION_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const ARCHIVE_V2_GENERATION_DIGEST_DOMAIN: &[u8] = b"blockzilla/archive-v2-generation\0";
+
+pub const ARCHIVE_V3_GENERATION_MANIFEST_SCHEMA_VERSION: u32 = 2;
+pub const ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION: u32 = 3;
+pub const ARCHIVE_V3_GENERATION_FORMAT_VERSION: u32 = 3;
+pub const ARCHIVE_V3_GENERATION_DIGEST_DOMAIN: &[u8] = b"blockzilla/archive-v3-generation\0";
+pub const ARCHIVE_V3_REGISTRY_ORDER_USAGE_SORTED: &str = "usage-sorted";
+pub const ARCHIVE_V3_REGISTRY_ORDER_FIRST_SEEN: &str = "first-seen";
+
+pub fn is_valid_archive_v3_registry_order(order: &str) -> bool {
+    order == ARCHIVE_V3_REGISTRY_ORDER_USAGE_SORTED || order == ARCHIVE_V3_REGISTRY_ORDER_FIRST_SEEN
+}
 
 pub const ARCHIVE_V2_PRE_UNKNOWN_FALLBACKS_MARKER_FILE: &str =
     "archive-v2-message-schema-may24-pre-unknown-fallbacks-v1.marker";
@@ -114,7 +133,11 @@ impl ArchiveV2GenerationManifest {
                 file.name != ARCHIVE_V2_GENERATION_MANIFEST_FILE,
                 "generation manifest cannot list itself"
             );
-            ensure!(names.insert(file.name.as_str()), "duplicate generation file {}", file.name);
+            ensure!(
+                names.insert(file.name.as_str()),
+                "duplicate generation file {}",
+                file.name
+            );
             decode_archive_v2_sha256(&file.sha256)?;
         }
         decode_archive_v2_sha256(&self.generation_digest)?;
@@ -132,8 +155,9 @@ impl ArchiveV2GenerationManifest {
     }
 
     pub fn required_file(&self, name: &str) -> Result<&ArchiveV2GenerationFile> {
-        self.file(name)
-            .ok_or_else(|| anyhow::anyhow!("generation manifest does not bind required file {name}"))
+        self.file(name).ok_or_else(|| {
+            anyhow::anyhow!("generation manifest does not bind required file {name}")
+        })
     }
 
     pub fn message_wire_profile(&self) -> Result<ArchiveV2MessageWireProfile> {
@@ -225,6 +249,335 @@ pub fn decode_archive_v2_sha256(value: &str) -> Result<[u8; 32]> {
     Ok(output)
 }
 
+/// `I5.6` Deterministic previous-epoch hot-prefix seed provenance stored in V3 `generation.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveV3SeedProvenance {
+    pub prev_epoch: Option<u64>,
+    pub top_n: u32,
+    pub key_count: u32,
+    pub sha256: String,
+}
+
+impl ArchiveV3SeedProvenance {
+    pub fn validate(&self) -> Result<()> {
+        decode_archive_v2_sha256(&self.sha256)?;
+        ensure!(
+            self.key_count <= self.top_n,
+            "seed key_count {} exceeds top_n {}",
+            self.key_count,
+            self.top_n
+        );
+        Ok(())
+    }
+}
+
+pub const ARCHIVE_V3_PROVENANCE_DIGEST_DOMAIN: &[u8] = b"blockzilla/archive-v3-provenance-v1\0";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveV3GenerationManifest {
+    pub schema_version: u32,
+    pub format_version: u32,
+    pub cluster_id: String,
+    pub epoch: u64,
+    pub generation_id: String,
+    pub generation_digest: String,
+    pub slots_per_epoch: u64,
+    pub complete: bool,
+    pub zstd_level: i32,
+    pub registry_order: String,
+    pub tower_sync_canonical: bool,
+    pub replay_metadata_provenance: Option<ReplayOverlayProvenance>,
+    /// `I5.6` SHA-256 digest of the V2 source epoch inputs (from source manifest or computed over V2 files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_v2_digest: Option<String>,
+    /// `I5.6` Deterministic previous-epoch hot-prefix seed provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<ArchiveV3SeedProvenance>,
+    /// `I5.6` Converter binary version & git revision (e.g. `0.3.0+abc123def456`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converter_version: Option<String>,
+    /// `I5.6` Inline per-block verification stride (`1` = every block checked, `0` = unchecked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_stride: Option<u64>,
+    pub files: Vec<ArchiveV2GenerationFile>,
+}
+
+impl ArchiveV3GenerationManifest {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let manifest: Self = serde_json::from_slice(bytes)?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    pub fn is_definitive_v3(&self) -> bool {
+        self.schema_version == ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema_version == ARCHIVE_V3_GENERATION_MANIFEST_SCHEMA_VERSION
+                || self.schema_version == ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION,
+            "unsupported Canonical V3 generation manifest schema_version {}",
+            self.schema_version
+        );
+        let is_definitive = self.is_definitive_v3();
+        ensure!(
+            self.format_version == ARCHIVE_V3_GENERATION_FORMAT_VERSION,
+            "unsupported Canonical V3 format_version {}",
+            self.format_version
+        );
+        ensure!(self.complete, "Canonical V3 generation must be complete");
+        ensure!(
+            is_valid_archive_v3_zstd_level(self.zstd_level),
+            "Canonical V3 zstd_level must be 3, 6, or -1, got {}",
+            self.zstd_level
+        );
+        ensure!(
+            is_valid_archive_v3_registry_order(&self.registry_order),
+            "Canonical V3 registry_order must be {:?} or {:?}, got {:?}",
+            ARCHIVE_V3_REGISTRY_ORDER_USAGE_SORTED,
+            ARCHIVE_V3_REGISTRY_ORDER_FIRST_SEEN,
+            self.registry_order
+        );
+        ensure!(
+            self.tower_sync_canonical,
+            "Canonical V3 generation must set tower_sync_canonical=true"
+        );
+        if let Some(prov) = &self.replay_metadata_provenance {
+            prov.validate()?;
+            ensure!(
+                prov.epoch == self.epoch,
+                "replay provenance epoch {} != manifest epoch {}",
+                prov.epoch,
+                self.epoch
+            );
+        }
+        if let Some(src_digest) = &self.source_v2_digest {
+            decode_archive_v2_sha256(src_digest)?;
+        }
+        if let Some(seed) = &self.seed {
+            seed.validate()?;
+            if let Some(pe) = seed.prev_epoch {
+                ensure!(
+                    self.epoch > 0 && pe == self.epoch - 1,
+                    "seed prev_epoch {pe} inconsistent with manifest epoch {}",
+                    self.epoch
+                );
+            }
+        }
+        if let Some(ver) = &self.converter_version {
+            validate_identity("converter_version", ver)?;
+        }
+        validate_identity("cluster_id", &self.cluster_id)?;
+        validate_identity("generation_id", &self.generation_id)?;
+        ensure!(self.slots_per_epoch > 0, "slots_per_epoch must be positive");
+        self.epoch
+            .checked_mul(self.slots_per_epoch)
+            .and_then(|start| start.checked_add(self.slots_per_epoch - 1))
+            .ok_or_else(|| anyhow::anyhow!("epoch slot range overflows u64"))?;
+
+        let mut names = HashSet::with_capacity(self.files.len());
+        for file in &self.files {
+            validate_object_name(&file.name)?;
+            ensure!(
+                file.name != ARCHIVE_V2_GENERATION_MANIFEST_FILE
+                    && file.name != ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE,
+                "generation manifest cannot list itself"
+            );
+            let allowed = if is_definitive {
+                is_definitive_v3_allowed_file(self.epoch, &file.name)
+            } else {
+                is_canonical_v3_allowed_file(self.epoch, &file.name)
+            };
+            ensure!(
+                allowed,
+                "Canonical V3 manifest contains disallowed or marker file {}",
+                file.name
+            );
+            ensure!(
+                names.insert(file.name.as_str()),
+                "duplicate generation file {}",
+                file.name
+            );
+            decode_archive_v2_sha256(&file.sha256)?;
+        }
+        if is_definitive {
+            for req in ARCHIVE_V3_DEFINITIVE_SERVING_NON_BLOCK_REQUIRED_FILES {
+                ensure!(
+                    names.contains(req),
+                    "Definitive V3 manifest missing required serving file {req}"
+                );
+            }
+            let has_monolithic = names.contains(ARCHIVE_V3_BLOCKS_FILE);
+            let mut shard_ids: Vec<u16> = self
+                .files
+                .iter()
+                .filter_map(|f| parse_archive_v3_blocks_shard_file_name(&f.name))
+                .collect();
+            shard_ids.sort_unstable();
+            if has_monolithic {
+                ensure!(
+                    shard_ids.is_empty(),
+                    "Definitive V3 manifest cannot mix monolithic blocks.zstd with sharded blocks-NNN.zstd"
+                );
+            } else {
+                ensure!(
+                    !shard_ids.is_empty(),
+                    "Definitive V3 manifest missing blocks.zstd or blocks-000.zstd.. shards"
+                );
+                for (expected, &actual) in shard_ids.iter().enumerate() {
+                    ensure!(
+                        usize::from(actual) == expected,
+                        "Definitive V3 manifest shard sequence gap: expected blocks-{expected:03}.zstd, found blocks-{actual:03}.zstd"
+                    );
+                }
+            }
+        } else {
+            for req in canonical_v3_required_files(self.epoch) {
+                ensure!(
+                    names.contains(req),
+                    "Canonical V3 manifest missing required file {req}"
+                );
+            }
+        }
+        decode_archive_v2_sha256(&self.generation_digest)?;
+        let expected = compute_archive_v3_generation_digest(self)?;
+        ensure!(
+            self.generation_digest == expected,
+            "Canonical V3 generation digest is {}, expected {expected}",
+            self.generation_digest
+        );
+        Ok(())
+    }
+
+    pub fn file(&self, name: &str) -> Option<&ArchiveV2GenerationFile> {
+        self.files.iter().find(|file| file.name == name)
+    }
+
+    /// Number of `4 GiB` sharded block files listed in a Definitive V3 manifest (`0` = monolithic `blocks.zstd`).
+    pub fn definitive_v3_shard_count(&self) -> u16 {
+        self.files
+            .iter()
+            .filter(|f| parse_archive_v3_blocks_shard_file_name(&f.name).is_some())
+            .count() as u16
+    }
+}
+
+pub fn compute_archive_v3_generation_digest(
+    manifest: &ArchiveV3GenerationManifest,
+) -> Result<String> {
+    validate_identity("cluster_id", &manifest.cluster_id)?;
+    validate_identity("generation_id", &manifest.generation_id)?;
+    let file_count = u32::try_from(manifest.files.len())
+        .map_err(|_| anyhow::anyhow!("generation has too many files"))?;
+    let mut files = manifest.files.iter().collect::<Vec<_>>();
+    files.sort_unstable_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+
+    let mut hasher = Sha256::new();
+    hasher.update(ARCHIVE_V3_GENERATION_DIGEST_DOMAIN);
+    hasher.update(manifest.schema_version.to_le_bytes());
+    hasher.update(manifest.format_version.to_le_bytes());
+    hash_string(&mut hasher, &manifest.cluster_id)?;
+    hasher.update(manifest.epoch.to_le_bytes());
+    hash_string(&mut hasher, &manifest.generation_id)?;
+    hasher.update(manifest.slots_per_epoch.to_le_bytes());
+    hasher.update([u8::from(manifest.complete)]);
+    hasher.update(manifest.zstd_level.to_le_bytes());
+    hash_string(&mut hasher, &manifest.registry_order)?;
+    hasher.update([u8::from(manifest.tower_sync_canonical)]);
+    match &manifest.replay_metadata_provenance {
+        None => hasher.update([0u8]),
+        Some(prov) => {
+            hasher.update([1u8]);
+            hash_string(&mut hasher, &prov.replay_git_rev)?;
+            hash_string(&mut hasher, &prov.opening_snapshot_blake3)?;
+            hash_string(&mut hasher, &prov.closing_snapshot_blake3)?;
+            hasher.update(prov.epoch.to_le_bytes());
+        }
+    }
+    hasher.update(file_count.to_le_bytes());
+    for file in files {
+        validate_object_name(&file.name)?;
+        hash_string(&mut hasher, &file.name)?;
+        hasher.update(file.size.to_le_bytes());
+        hasher.update(decode_archive_v2_sha256(&file.sha256)?);
+    }
+    if manifest.source_v2_digest.is_some()
+        || manifest.seed.is_some()
+        || manifest.converter_version.is_some()
+        || manifest.verify_stride.is_some()
+    {
+        hasher.update(ARCHIVE_V3_PROVENANCE_DIGEST_DOMAIN);
+        match &manifest.source_v2_digest {
+            None => hasher.update([0u8]),
+            Some(d) => {
+                hasher.update([1u8]);
+                hasher.update(decode_archive_v2_sha256(d)?);
+            }
+        }
+        match &manifest.seed {
+            None => hasher.update([0u8]),
+            Some(seed) => {
+                hasher.update([1u8]);
+                match seed.prev_epoch {
+                    None => hasher.update([0u8]),
+                    Some(pe) => {
+                        hasher.update([1u8]);
+                        hasher.update(pe.to_le_bytes());
+                    }
+                }
+                hasher.update(seed.top_n.to_le_bytes());
+                hasher.update(seed.key_count.to_le_bytes());
+                hasher.update(decode_archive_v2_sha256(&seed.sha256)?);
+            }
+        }
+        match &manifest.converter_version {
+            None => hasher.update([0u8]),
+            Some(ver) => {
+                validate_identity("converter_version", ver)?;
+                hasher.update([1u8]);
+                hash_string(&mut hasher, ver)?;
+            }
+        }
+        match manifest.verify_stride {
+            None => hasher.update([0u8]),
+            Some(stride) => {
+                hasher.update([1u8]);
+                hasher.update(stride.to_le_bytes());
+            }
+        }
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveGenerationManifest {
+    V2(ArchiveV2GenerationManifest),
+    V3(ArchiveV3GenerationManifest),
+}
+
+impl ArchiveGenerationManifest {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct SchemaProbe {
+            schema_version: u32,
+        }
+        let probe: SchemaProbe = serde_json::from_slice(bytes)?;
+        match probe.schema_version {
+            ARCHIVE_V2_GENERATION_MANIFEST_SCHEMA_VERSION => {
+                Ok(Self::V2(ArchiveV2GenerationManifest::parse(bytes)?))
+            }
+            ARCHIVE_V3_GENERATION_MANIFEST_SCHEMA_VERSION
+            | ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION => {
+                Ok(Self::V3(ArchiveV3GenerationManifest::parse(bytes)?))
+            }
+            other => bail!("unsupported generation manifest schema_version {other}"),
+        }
+    }
+}
+
 fn validate_marker_binding(
     file: &ArchiveV2GenerationFile,
     profile: ArchiveV2MessageWireProfile,
@@ -294,6 +647,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ARCHIVE_V3_ZSTD_LEVEL;
 
     fn marker_file(profile: ArchiveV2MessageWireProfile) -> ArchiveV2GenerationFile {
         let marker = archive_v2_message_wire_profile_marker(profile);
@@ -328,7 +682,10 @@ mod tests {
             let manifest = manifest(profile);
             assert_eq!(manifest.message_wire_profile().unwrap(), profile);
             let bytes = serde_json::to_vec(&manifest).unwrap();
-            assert_eq!(ArchiveV2GenerationManifest::parse(&bytes).unwrap(), manifest);
+            assert_eq!(
+                ArchiveV2GenerationManifest::parse(&bytes).unwrap(),
+                manifest
+            );
         }
     }
 
@@ -350,16 +707,71 @@ mod tests {
         missing.generation_digest = compute_archive_v2_generation_digest(&missing).unwrap();
         assert!(missing.message_wire_profile().is_err());
 
-        let mut conflicting = manifest(ArchiveV2MessageWireProfile::PostUnknownInstructionFallbacksV1);
+        let mut conflicting =
+            manifest(ArchiveV2MessageWireProfile::PostUnknownInstructionFallbacksV1);
         conflicting.files.push(marker_file(
             ArchiveV2MessageWireProfile::PreUnknownInstructionFallbacksV1,
         ));
         conflicting.generation_digest = compute_archive_v2_generation_digest(&conflicting).unwrap();
         assert!(conflicting.message_wire_profile().is_err());
 
-        let mut malformed = manifest(ArchiveV2MessageWireProfile::PostUnknownInstructionFallbacksV1);
+        let mut malformed =
+            manifest(ArchiveV2MessageWireProfile::PostUnknownInstructionFallbacksV1);
         malformed.files[0].size += 1;
         malformed.generation_digest = compute_archive_v2_generation_digest(&malformed).unwrap();
         assert!(malformed.message_wire_profile().is_err());
+    }
+
+    #[test]
+    fn v3_manifest_roundtrip_and_strict_file_rules() {
+        let files: Vec<ArchiveV2GenerationFile> = canonical_v3_required_files(5)
+            .into_iter()
+            .map(|name| ArchiveV2GenerationFile {
+                name: name.to_owned(),
+                size: 123,
+                sha256: "ab".repeat(32),
+            })
+            .collect();
+        let mut v3 = ArchiveV3GenerationManifest {
+            schema_version: ARCHIVE_V3_GENERATION_MANIFEST_SCHEMA_VERSION,
+            format_version: ARCHIVE_V3_GENERATION_FORMAT_VERSION,
+            cluster_id: "mainnet-beta".into(),
+            epoch: 5,
+            generation_id: "e5-v3".into(),
+            generation_digest: "00".repeat(32),
+            slots_per_epoch: 432_000,
+            complete: true,
+            zstd_level: ARCHIVE_V3_ZSTD_LEVEL,
+            registry_order: ARCHIVE_V3_REGISTRY_ORDER_USAGE_SORTED.into(),
+            tower_sync_canonical: true,
+            replay_metadata_provenance: None,
+            source_v2_digest: None,
+            seed: None,
+            converter_version: None,
+            verify_stride: None,
+            files,
+        };
+        v3.generation_digest = compute_archive_v3_generation_digest(&v3).unwrap();
+        let encoded = serde_json::to_vec(&v3).unwrap();
+        assert_eq!(
+            ArchiveGenerationManifest::parse(&encoded).unwrap(),
+            ArchiveGenerationManifest::V3(v3.clone())
+        );
+
+        // Reject missing file
+        let mut missing = v3.clone();
+        missing.files.pop();
+        missing.generation_digest = compute_archive_v3_generation_digest(&missing).unwrap();
+        assert!(missing.validate().is_err());
+
+        // Reject marker file
+        let mut with_marker = v3;
+        with_marker.files.push(ArchiveV2GenerationFile {
+            name: ARCHIVE_V2_POST_UNKNOWN_FALLBACKS_MARKER_FILE.into(),
+            size: 10,
+            sha256: "cd".repeat(32),
+        });
+        with_marker.generation_digest = compute_archive_v3_generation_digest(&with_marker).unwrap();
+        assert!(with_marker.validate().is_err());
     }
 }

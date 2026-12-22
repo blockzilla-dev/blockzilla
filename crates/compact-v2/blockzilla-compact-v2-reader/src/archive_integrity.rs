@@ -20,7 +20,12 @@ use crate::retained_poh::{
 };
 use blockzilla_archive_v2::{
     ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE, ARCHIVE_V2_POH_FILE, ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE,
-    ARCHIVE_V2_SIGNATURES_FILE, ArchiveV2HotBlockIndexRow, WincodeArchiveV2PohRecord,
+    ARCHIVE_V2_SIGNATURES_FILE, ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN, ARCHIVE_V3_BLOCKS_FILE,
+    ARCHIVE_V3_POH_HEADER_LEN, ARCHIVE_V3_POH_MAGIC, ARCHIVE_V3_PREV_BLOCKHASH_TAIL_HEADER_LEN,
+    ArchiveV2HotBlockIndexRow, ArchiveV3PohHeader, WincodeArchiveV2PohRecord,
+    archive_v3_blocks_shard_file_name, decode_merged_blockhash_registry_header_v3,
+    decode_poh_v3_header, decode_prev_blockhash_tail_v3, is_merged_blockhash_registry_v3,
+    is_prev_blockhash_tail_v3,
 };
 use blockzilla_compact::CompactPohEntry;
 use rayon::prelude::*;
@@ -338,7 +343,7 @@ pub enum ArchiveIntegrityError {
     Invalid(String),
     #[error("I/O error for {object}: {source}")]
     Io {
-        object: &'static str,
+        object: std::borrow::Cow<'static, str>,
         #[source]
         source: std::io::Error,
     },
@@ -475,6 +480,72 @@ struct StrictFramedReader<R> {
     frame: Vec<u8>,
 }
 
+fn open_poh_framed_reader(
+    poh_file: File,
+    epoch: u64,
+    total_blocks: usize,
+    require_v3: bool,
+) -> IntegrityResult<(
+    StrictFramedReader<BufReader<PositionedFileReader>>,
+    Option<(ArchiveV3PohHeader, [u8; ARCHIVE_V3_POH_HEADER_LEN])>,
+)> {
+    let mut magic = [0u8; 8];
+    let read_magic =
+        poh_file
+            .read_at(&mut magic, 0)
+            .map_err(|source| ArchiveIntegrityError::Io {
+                object: std::borrow::Cow::Borrowed(ARCHIVE_V2_POH_FILE),
+                source,
+            })?;
+    if read_magic == 8 && magic == ARCHIVE_V3_POH_MAGIC {
+        let mut hdr_bytes = [0u8; ARCHIVE_V3_POH_HEADER_LEN];
+        let mut filled = 0usize;
+        while filled < ARCHIVE_V3_POH_HEADER_LEN {
+            let n = poh_file
+                .read_at(&mut hdr_bytes[filled..], filled as u64)
+                .map_err(|source| ArchiveIntegrityError::Io {
+                    object: std::borrow::Cow::Borrowed(ARCHIVE_V2_POH_FILE),
+                    source,
+                })?;
+            if n == 0 {
+                return Err(ArchiveIntegrityError::Invalid(
+                    "poh.wincode BZPOH001 header is truncated".to_owned(),
+                ));
+            }
+            filled += n;
+        }
+        let header = decode_poh_v3_header(&hdr_bytes)
+            .map_err(|e| ArchiveIntegrityError::Invalid(format!("invalid BZPOH001 header: {e}")))?;
+        if header.epoch != epoch || header.block_count != total_blocks as u64 {
+            return Err(ArchiveIntegrityError::Invalid(format!(
+                "BZPOH001 header epoch/blocks ({}, {}) differ from archive ({epoch}, {total_blocks})",
+                header.epoch, header.block_count
+            )));
+        }
+        let mut positioned = PositionedFileReader::new(poh_file);
+        positioned.position = ARCHIVE_V3_POH_HEADER_LEN as u64;
+        return Ok((
+            StrictFramedReader::new(BufReader::with_capacity(
+                POH_READER_BUFFER_BYTES,
+                positioned,
+            )),
+            Some((header, hdr_bytes)),
+        ));
+    }
+    if require_v3 {
+        return Err(ArchiveIntegrityError::Invalid(
+            "Canonical V3 requires self-describing BZPOH001 poh.wincode".to_owned(),
+        ));
+    }
+    Ok((
+        StrictFramedReader::new(BufReader::with_capacity(
+            POH_READER_BUFFER_BYTES,
+            PositionedFileReader::new(poh_file),
+        )),
+        None,
+    ))
+}
+
 struct PositionedFileReader {
     file: File,
     position: u64,
@@ -523,7 +594,7 @@ impl<R: Read> StrictFramedReader<R> {
                 .reader
                 .read(&mut byte)
                 .map_err(|source| ArchiveIntegrityError::Io {
-                    object: ARCHIVE_V2_POH_FILE,
+                    object: std::borrow::Cow::Borrowed(ARCHIVE_V2_POH_FILE),
                     source,
                 })?;
             if read == 0 {
@@ -559,7 +630,7 @@ impl<R: Read> StrictFramedReader<R> {
                 self.reader
                     .read_exact(&mut self.frame[prefix_length..])
                     .map_err(|source| ArchiveIntegrityError::Io {
-                        object: ARCHIVE_V2_POH_FILE,
+                        object: std::borrow::Cow::Borrowed(ARCHIVE_V2_POH_FILE),
                         source,
                     })?;
                 return Ok(Some(StrictPohFrame {
@@ -621,11 +692,18 @@ pub fn preflight_archive_v2_poh(
         )?;
     }
     let poh_file = required_pinned_file(reader.source(), ARCHIVE_V2_POH_FILE)?;
-    let mut poh_reader = StrictFramedReader::new(BufReader::with_capacity(
-        POH_READER_BUFFER_BYTES,
-        PositionedFileReader::new(poh_file),
-    ));
+    let (mut poh_reader, poh_v3_header) = open_poh_framed_reader(
+        poh_file,
+        config.epoch,
+        total_blocks,
+        reader.is_canonical_v3(),
+    )?;
     let mut state = OrderedPohPreflightState::default();
+    if let Some((_, hdr_bytes)) = poh_v3_header {
+        state.poh_file_bytes = hdr_bytes.len() as u64;
+        state.poh_hasher.update(hdr_bytes);
+        state.legacy.possible = false;
+    }
 
     let reader_stats = reader.process_borrowed_blocks_parallel_ordered(
         Range {
@@ -667,39 +745,61 @@ pub fn preflight_archive_v2_poh(
                 expected_final_hash,
                 PohSidecarSchema::Current,
             );
-            let legacy = inspect_poh_preflight_payload(
-                sequence,
-                &block,
-                source_frame.payload,
-                expected_final_hash,
-                PohSidecarSchema::LegacyNoSignatureCount,
-            );
-            let current_ok = current.is_ok();
-            let legacy_ok = legacy.is_ok();
-            match (current_ok, legacy_ok) {
-                (true, false) => {
-                    state.current_only_frames = checked_increment(
-                        state.current_only_frames,
-                        "current-only PoH frame count",
-                    )?;
+            if poh_v3_header.is_some() {
+                match &current {
+                    Ok(_) => {
+                        state.current_only_frames = checked_increment(
+                            state.current_only_frames,
+                            "current-only PoH frame count",
+                        )?;
+                    }
+                    Err(_) => {
+                        state.neither_profile_frames = checked_increment(
+                            state.neither_profile_frames,
+                            "invalid PoH frame count",
+                        )?;
+                    }
                 }
-                (false, true) => {
-                    state.legacy_only_frames =
-                        checked_increment(state.legacy_only_frames, "legacy-only PoH frame count")?;
+                state.current.observe(sequence, block.row, current)?;
+            } else {
+                let legacy = inspect_poh_preflight_payload(
+                    sequence,
+                    &block,
+                    source_frame.payload,
+                    expected_final_hash,
+                    PohSidecarSchema::LegacyNoSignatureCount,
+                );
+                let current_ok = current.is_ok();
+                let legacy_ok = legacy.is_ok();
+                match (current_ok, legacy_ok) {
+                    (true, false) => {
+                        state.current_only_frames = checked_increment(
+                            state.current_only_frames,
+                            "current-only PoH frame count",
+                        )?;
+                    }
+                    (false, true) => {
+                        state.legacy_only_frames = checked_increment(
+                            state.legacy_only_frames,
+                            "legacy-only PoH frame count",
+                        )?;
+                    }
+                    (true, true) => {
+                        state.dual_profile_frames = checked_increment(
+                            state.dual_profile_frames,
+                            "dual-profile PoH frame count",
+                        )?;
+                    }
+                    (false, false) => {
+                        state.neither_profile_frames = checked_increment(
+                            state.neither_profile_frames,
+                            "invalid PoH frame count",
+                        )?;
+                    }
                 }
-                (true, true) => {
-                    state.dual_profile_frames = checked_increment(
-                        state.dual_profile_frames,
-                        "dual-profile PoH frame count",
-                    )?;
-                }
-                (false, false) => {
-                    state.neither_profile_frames =
-                        checked_increment(state.neither_profile_frames, "invalid PoH frame count")?;
-                }
+                state.current.observe(sequence, block.row, current)?;
+                state.legacy.observe(sequence, block.row, legacy)?;
             }
-            state.current.observe(sequence, block.row, current)?;
-            state.legacy.observe(sequence, block.row, legacy)?;
             state.previous_slot_and_id = Some((block.row.slot, block.blockhash_id));
             state.position += 1;
             Ok(())
@@ -724,7 +824,29 @@ pub fn preflight_archive_v2_poh(
         )));
     }
 
-    let (wire_profile, poh_schema, selected) = select_poh_preflight_candidate(&state)?;
+    let (wire_profile, poh_schema, selected) = if let Some((hdr, _)) = poh_v3_header {
+        if !state.current.possible || !state.current.current_exact_possible {
+            let failure = state
+                .current
+                .first_failure
+                .as_deref()
+                .unwrap_or("BZPOH001 frames do not have exact current signature counts");
+            return Err(ArchiveIntegrityError::Invalid(failure.to_owned()));
+        }
+        if state.current.entries != hdr.entry_count {
+            return Err(ArchiveIntegrityError::Invalid(format!(
+                "BZPOH001 header declares {} entries, decoded {}",
+                hdr.entry_count, state.current.entries
+            )));
+        }
+        (
+            ArchiveV2PohWireProfile::CurrentWincode055,
+            PohSidecarSchema::Current,
+            &state.current,
+        )
+    } else {
+        select_poh_preflight_candidate(&state)?
+    };
     if selected.frames != total_blocks as u64 {
         return Err(ArchiveIntegrityError::Invalid(format!(
             "selected PoH profile bound {} frames, expected {total_blocks}",
@@ -812,15 +934,21 @@ pub fn stream_preflighted_archive_v2_poh<O: ArchiveV2PohStructuralObserver>(
     }
 
     let poh_file = required_pinned_file(reader.source(), ARCHIVE_V2_POH_FILE)?;
-    let mut poh_reader = StrictFramedReader::new(BufReader::with_capacity(
-        POH_READER_BUFFER_BYTES,
-        PositionedFileReader::new(poh_file),
-    ));
+    let (mut poh_reader, poh_v3_header) = open_poh_framed_reader(
+        poh_file,
+        preflight.epoch,
+        total_blocks,
+        reader.is_canonical_v3(),
+    )?;
     let mut position = 0usize;
     let mut previous_slot_and_id = None;
     let mut totals = PohPreflightCandidate::default();
     let mut poh_file_bytes = 0u64;
     let mut poh_hasher = Sha256::new();
+    if let Some((_, hdr_bytes)) = poh_v3_header {
+        poh_file_bytes = hdr_bytes.len() as u64;
+        poh_hasher.update(hdr_bytes);
+    }
     let wire_profile = poh_wire_profile_for_schema(preflight.poh_schema);
 
     let reader_stats = reader.process_borrowed_blocks_parallel_ordered(
@@ -1486,29 +1614,56 @@ pub fn verify_archive_v2_integrity_with_observer<O: ArchiveV2PohObserver>(
             registry_offset,
         )?;
 
-    let signature_size = reader
-        .source()
-        .size(ARCHIVE_V2_SIGNATURES_FILE)?
-        .ok_or_else(|| {
-            ArchiveIntegrityError::Invalid("signatures.bin is required for PoH".to_owned())
-        })?;
-    let expected_signature_size = reader
-        .total_signatures()
-        .checked_mul(SIGNATURE_BYTES as u64)
-        .ok_or_else(|| {
-            ArchiveIntegrityError::Invalid("signature sidecar size overflow".to_owned())
-        })?;
-    if signature_size != expected_signature_size {
-        return Err(ArchiveIntegrityError::Invalid(format!(
-            "signatures.bin has {signature_size} bytes, expected {expected_signature_size}"
-        )));
-    }
-    let signature_file = required_pinned_file(reader.source(), ARCHIVE_V2_SIGNATURES_FILE)?;
+    let signature_files: Vec<(String, File)> = if let Some(slot_index) = reader.slot_offsets_v3() {
+        if slot_index.header.sharded_blocks() {
+            let mut shards = Vec::with_capacity(usize::from(slot_index.header.shard_count));
+            for sid in 0..slot_index.header.shard_count {
+                let name = archive_v3_blocks_shard_file_name(sid);
+                let file = required_pinned_file(reader.source(), &name)?;
+                shards.push((name, file));
+            }
+            shards
+        } else {
+            vec![(
+                ARCHIVE_V3_BLOCKS_FILE.to_owned(),
+                required_pinned_file(reader.source(), ARCHIVE_V3_BLOCKS_FILE)?,
+            )]
+        }
+    } else {
+        let signature_size = reader
+            .source()
+            .size(ARCHIVE_V2_SIGNATURES_FILE)?
+            .ok_or_else(|| {
+                ArchiveIntegrityError::Invalid("signatures.bin is required for PoH".to_owned())
+            })?;
+        let expected_signature_size = reader
+            .total_signatures()
+            .checked_mul(SIGNATURE_BYTES as u64)
+            .ok_or_else(|| {
+                ArchiveIntegrityError::Invalid("signature sidecar size overflow".to_owned())
+            })?;
+        if signature_size != expected_signature_size {
+            return Err(ArchiveIntegrityError::Invalid(format!(
+                "signatures.bin has {signature_size} bytes, expected {expected_signature_size}"
+            )));
+        }
+        vec![(
+            ARCHIVE_V2_SIGNATURES_FILE.to_owned(),
+            required_pinned_file(reader.source(), ARCHIVE_V2_SIGNATURES_FILE)?,
+        )]
+    };
     let poh_file = required_pinned_file(reader.source(), ARCHIVE_V2_POH_FILE)?;
-    let mut poh_reader = StrictFramedReader::new(BufReader::with_capacity(
-        POH_READER_BUFFER_BYTES,
-        PositionedFileReader::new(poh_file),
-    ));
+    let (mut poh_reader, poh_v3_header) = open_poh_framed_reader(
+        poh_file,
+        config.epoch,
+        total_blocks,
+        reader.is_canonical_v3(),
+    )?;
+    if poh_v3_header.is_some() && config.poh_schema != PohSidecarSchema::Current {
+        return Err(ArchiveIntegrityError::Invalid(
+            "BZPOH001 PoH sidecar requires PohSidecarSchema::Current".to_owned(),
+        ));
+    }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(config.workers)
         .thread_name(|index| format!("archive-integrity-poh-{index}"))
@@ -1529,10 +1684,15 @@ pub fn verify_archive_v2_integrity_with_observer<O: ArchiveV2PohObserver>(
         |_| Ok(IntegrityWorker::default()),
         |worker, _sequence, block| project_integrity_block(worker, block),
         |sequence, block| {
+            let (_, block_sig_offset, _) = reader.block_signature_location(sequence)?;
+            let sig_idx = usize::from(reader.block_shard_id(sequence).unwrap_or(0));
+            let (sig_name, sig_file) = &signature_files[sig_idx];
             consume_integrity_block(
                 sequence,
                 block,
-                &signature_file,
+                sig_name.as_str(),
+                sig_file,
+                block_sig_offset,
                 &mut poh_reader,
                 &blockhashes,
                 registry_offset,
@@ -1762,7 +1922,9 @@ fn decode_poh_payload_exact(
 fn consume_integrity_block(
     sequence: usize,
     block: ProjectedIntegrityBlock,
+    signature_file_name: &str,
     signature_file: &File,
+    signature_start: u64,
     poh_reader: &mut StrictFramedReader<BufReader<PositionedFileReader>>,
     blockhashes: &[u8],
     registry_offset: u64,
@@ -1813,13 +1975,6 @@ fn consume_integrity_block(
         )));
     }
 
-    let signature_start = block
-        .row
-        .first_signature_ordinal
-        .checked_mul(SIGNATURE_BYTES as u64)
-        .ok_or_else(|| {
-            ArchiveIntegrityError::Invalid(format!("block {sequence} signature offset overflow"))
-        })?;
     let signature_len = usize::try_from(block.row.signature_count)
         .ok()
         .and_then(|count| count.checked_mul(SIGNATURE_BYTES))
@@ -1843,7 +1998,7 @@ fn consume_integrity_block(
     }
     read_exact_at_reusing(
         signature_file,
-        ARCHIVE_V2_SIGNATURES_FILE,
+        signature_file_name,
         signature_start,
         signature_len,
         &mut state.signature_bytes,
@@ -2208,8 +2363,44 @@ fn read_blockhash_registry<S: RangeSource>(
             "blockhash registry size {size} is not a multiple of {HASH_BYTES}"
         )));
     }
-    let records = size / HASH_BYTES as u64;
     let rows = reader.index().rows.len() as u64;
+    let length = usize::try_from(size).map_err(|_| {
+        ArchiveIntegrityError::Invalid("blockhash registry exceeds address space".to_owned())
+    })?;
+    let bytes = reader
+        .source()
+        .read_all_bounded(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE, length)?;
+    if is_merged_blockhash_registry_v3(&bytes) {
+        let hdr = decode_merged_blockhash_registry_header_v3(
+            &bytes,
+            Some(epoch),
+            reader.slots_per_epoch(),
+        )
+        .map_err(|e| {
+            ArchiveIntegrityError::Invalid(format!(
+                "epoch {epoch} invalid BZBHR001 blockhash registry: {e}"
+            ))
+        })?;
+        if hdr.expected_file_bytes(rows) != Some(size) {
+            return Err(ArchiveIntegrityError::Invalid(format!(
+                "epoch {epoch} BZBHR001 blockhash registry size {size} mismatches {rows} blocks (tail_count={})",
+                hdr.tail_count
+            )));
+        }
+        let offset = u64::from(hdr.has_boundary_id_zero());
+        let start_record = usize::from(hdr.tail_count)
+            .checked_sub(offset as usize)
+            .ok_or_else(|| {
+                ArchiveIntegrityError::Invalid(
+                    "BZBHR001 boundary-shifted header requires tail_count >= 1".to_owned(),
+                )
+            })?;
+        let slice_start = ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN + start_record * HASH_BYTES;
+        let logical = bytes[slice_start..].to_vec();
+        let records = rows + offset;
+        return Ok((logical, records, offset));
+    }
+    let records = size / HASH_BYTES as u64;
     let offset = records.checked_sub(rows).ok_or_else(|| {
         ArchiveIntegrityError::Invalid(format!(
             "blockhash registry has {records} records for {rows} blocks"
@@ -2220,13 +2411,71 @@ fn read_blockhash_registry<S: RangeSource>(
             "epoch {epoch} blockhash registry has {records} records for {rows} blocks (offset {offset})"
         )));
     }
-    let length = usize::try_from(size).map_err(|_| {
-        ArchiveIntegrityError::Invalid("blockhash registry exceeds address space".to_owned())
-    })?;
-    let bytes = reader
-        .source()
-        .read_all_bounded(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE, length)?;
     Ok((bytes, records, offset))
+}
+
+fn read_predecessor_registry_size_and_offset<S: RangeSource>(
+    predecessor: &ArchiveReader<S>,
+    expected_predecessor_epoch: u64,
+    slots_per_epoch: u64,
+) -> IntegrityResult<(u64, u64)> {
+    let predecessor_size = predecessor
+        .source()
+        .size(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE)?
+        .ok_or_else(|| {
+            ArchiveIntegrityError::Invalid("predecessor blockhash registry is missing".to_owned())
+        })?;
+    if predecessor_size == 0 || predecessor_size % HASH_BYTES as u64 != 0 {
+        return Err(ArchiveIntegrityError::Invalid(format!(
+            "predecessor blockhash registry size {predecessor_size} is not a nonzero multiple of {HASH_BYTES}"
+        )));
+    }
+    let predecessor_rows = predecessor.index().rows.len() as u64;
+    if predecessor_size >= ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN as u64 {
+        let head = predecessor.source().read_range(
+            ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE,
+            0,
+            ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN,
+        )?;
+        if is_merged_blockhash_registry_v3(&head) {
+            let hdr = decode_merged_blockhash_registry_header_v3(
+                &head,
+                Some(expected_predecessor_epoch),
+                slots_per_epoch,
+            )
+            .map_err(|e| {
+                ArchiveIntegrityError::Invalid(format!(
+                    "predecessor invalid BZBHR001 blockhash registry: {e}"
+                ))
+            })?;
+            if hdr.expected_file_bytes(predecessor_rows) != Some(predecessor_size) {
+                return Err(ArchiveIntegrityError::Invalid(format!(
+                    "predecessor BZBHR001 registry size {predecessor_size} mismatches {predecessor_rows} rows"
+                )));
+            }
+            let predecessor_offset = u64::from(hdr.has_boundary_id_zero());
+            if expected_predecessor_epoch == 0 && predecessor_offset != 1 {
+                return Err(ArchiveIntegrityError::Invalid(
+                    "epoch-0 predecessor BZBHR001 must be boundary-shifted".to_owned(),
+                ));
+            }
+            return Ok((predecessor_size, predecessor_offset));
+        }
+    }
+    let predecessor_records = predecessor_size / HASH_BYTES as u64;
+    let predecessor_offset = predecessor_records
+        .checked_sub(predecessor_rows)
+        .ok_or_else(|| {
+            ArchiveIntegrityError::Invalid(format!(
+                "predecessor registry has {predecessor_records} records for {predecessor_rows} rows"
+            ))
+        })?;
+    if predecessor_offset > 1 || (expected_predecessor_epoch == 0 && predecessor_offset != 1) {
+        return Err(ArchiveIntegrityError::Invalid(format!(
+            "predecessor registry has {predecessor_records} records for {predecessor_rows} rows (offset {predecessor_offset})"
+        )));
+    }
+    Ok((predecessor_size, predecessor_offset))
 }
 
 fn validate_predecessor_boundary<S: RangeSource>(
@@ -2244,17 +2493,21 @@ fn validate_predecessor_boundary<S: RangeSource>(
                     .to_owned(),
             ));
         }
-        let genesis = reader.genesis().ok_or_else(|| {
-            ArchiveIntegrityError::Invalid(
-                "epoch 0 integrity requires embedded genesis metadata".to_owned(),
-            )
-        })?;
+        let expected_genesis_hash = if let Some(genesis) = reader.genesis() {
+            genesis.genesis_hash
+        } else if let Some(genesis_bin) = reader.genesis_bin() {
+            Sha256::digest(genesis_bin).into()
+        } else {
+            return Err(ArchiveIntegrityError::Invalid(
+                "epoch 0 integrity requires embedded genesis metadata or genesis.bin".to_owned(),
+            ));
+        };
         let genesis_hash = blockhash_at(current_registry, 0, 0)?;
-        if genesis_hash != genesis.genesis_hash {
+        if genesis_hash != expected_genesis_hash {
             return Err(ArchiveIntegrityError::Invalid(format!(
-                "epoch 0 registry genesis hash {} differs from embedded genesis {}",
+                "epoch 0 registry genesis hash {} differs from genesis {}",
                 hex32(&genesis_hash),
-                hex32(&genesis.genesis_hash)
+                hex32(&expected_genesis_hash)
             )));
         }
         return Ok((genesis_hash, None, 0));
@@ -2286,34 +2539,11 @@ fn validate_predecessor_boundary<S: RangeSource>(
                 "predecessor index has no produced block for the boundary hash".to_owned(),
             )
         })?;
-        let predecessor_size = predecessor
-            .source()
-            .size(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE)?
-            .ok_or_else(|| {
-                ArchiveIntegrityError::Invalid(
-                    "predecessor blockhash registry is missing".to_owned(),
-                )
-            })?;
-        if predecessor_size == 0 || predecessor_size % HASH_BYTES as u64 != 0 {
-            return Err(ArchiveIntegrityError::Invalid(format!(
-                "predecessor blockhash registry size {predecessor_size} is not a nonzero multiple of {HASH_BYTES}"
-            )));
-        }
-        let predecessor_records = predecessor_size / HASH_BYTES as u64;
-        let predecessor_offset = predecessor_records
-            .checked_sub(predecessor_rows.len() as u64)
-            .ok_or_else(|| {
-                ArchiveIntegrityError::Invalid(format!(
-                    "predecessor registry has {predecessor_records} records for {} rows",
-                    predecessor_rows.len()
-                ))
-            })?;
-        if predecessor_offset > 1 || (expected_predecessor_epoch == 0 && predecessor_offset != 1) {
-            return Err(ArchiveIntegrityError::Invalid(format!(
-                "predecessor registry has {predecessor_records} records for {} rows (offset {predecessor_offset})",
-                predecessor_rows.len()
-            )));
-        }
+        let (predecessor_size, predecessor_offset) = read_predecessor_registry_size_and_offset(
+            predecessor,
+            expected_predecessor_epoch,
+            slots_per_epoch,
+        )?;
         let predecessor_hash: [u8; HASH_BYTES] = predecessor
             .source()
             .read_range(
@@ -2345,7 +2575,8 @@ fn validate_predecessor_boundary<S: RangeSource>(
         if block.uses_owned_fallback()
             || block.index_row.block_id != expected_row.block_id
             || block.index_row.slot != expected_row.slot
-            || block.index_row.tx_count != expected_row.tx_count
+            || (!predecessor.is_definitive_v3()
+                && block.index_row.tx_count != expected_row.tx_count)
             || block.header().slot != expected_row.slot
         {
             return Err(ArchiveIntegrityError::Invalid(
@@ -2406,37 +2637,34 @@ fn validate_predecessor_boundary<S: RangeSource>(
             predecessor.index().rows.len()
         )));
     }
-    let tail = reader.source().read_all_bounded(
+    let tail_raw = reader.source().read_all_bounded(
         ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE,
-        TAIL_RECORDS * TAIL_RECORD_BYTES,
+        ARCHIVE_V3_PREV_BLOCKHASH_TAIL_HEADER_LEN + TAIL_RECORDS * TAIL_RECORD_BYTES,
     )?;
-    if tail.len() != TAIL_RECORDS * TAIL_RECORD_BYTES {
+    let tail = if is_prev_blockhash_tail_v3(&tail_raw) {
+        let entries = decode_prev_blockhash_tail_v3(&tail_raw, epoch, slots_per_epoch)
+            .map_err(|e| ArchiveIntegrityError::Invalid(format!("invalid BZPHT001 tail: {e}")))?;
+        if entries.len() != TAIL_RECORDS {
+            return Err(ArchiveIntegrityError::Invalid(format!(
+                "predecessor BZPHT001 tail has {} rows, expected {TAIL_RECORDS}",
+                entries.len()
+            )));
+        }
+        &tail_raw[ARCHIVE_V3_PREV_BLOCKHASH_TAIL_HEADER_LEN..]
+    } else if tail_raw.len() != TAIL_RECORDS * TAIL_RECORD_BYTES {
         return Err(ArchiveIntegrityError::Invalid(format!(
             "predecessor tail has {} bytes, expected {}",
-            tail.len(),
+            tail_raw.len(),
             TAIL_RECORDS * TAIL_RECORD_BYTES
         )));
-    }
-    let predecessor_size = predecessor
-        .source()
-        .size(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE)?
-        .ok_or_else(|| {
-            ArchiveIntegrityError::Invalid("predecessor blockhash registry is missing".to_owned())
-        })?;
-    let predecessor_records = predecessor_size / HASH_BYTES as u64;
-    let predecessor_rows = predecessor.index().rows.len() as u64;
-    let predecessor_offset = predecessor_records
-        .checked_sub(predecessor_rows)
-        .ok_or_else(|| {
-            ArchiveIntegrityError::Invalid(format!(
-                "predecessor registry has {predecessor_records} records for {predecessor_rows} rows"
-            ))
-        })?;
-    if predecessor_offset > 1 || (expected_predecessor_epoch == 0 && predecessor_offset != 1) {
-        return Err(ArchiveIntegrityError::Invalid(format!(
-            "predecessor registry has {predecessor_records} records for {predecessor_rows} rows (offset {predecessor_offset})"
-        )));
-    }
+    } else {
+        tail_raw.as_slice()
+    };
+    let (predecessor_size, predecessor_offset) = read_predecessor_registry_size_and_offset(
+        predecessor,
+        expected_predecessor_epoch,
+        slots_per_epoch,
+    )?;
     let hash_span = (TAIL_RECORDS * HASH_BYTES) as u64;
     if predecessor_size < hash_span || predecessor_size % HASH_BYTES as u64 != 0 {
         return Err(ArchiveIntegrityError::Invalid(format!(
@@ -2499,7 +2727,8 @@ fn validate_predecessor_boundary<S: RangeSource>(
         }
         if block.index_row.block_id != expected_row.block_id
             || block.index_row.slot != expected_row.slot
-            || block.index_row.tx_count != expected_row.tx_count
+            || (!predecessor.is_definitive_v3()
+                && block.index_row.tx_count != expected_row.tx_count)
             || block.header().slot != expected_slot
         {
             return Err(ArchiveIntegrityError::Invalid(format!(
@@ -2588,10 +2817,7 @@ fn blockhash_at(
         .map_err(|_| ArchiveIntegrityError::Invalid("blockhash row is not 32 bytes".to_owned()))
 }
 
-fn required_pinned_file(
-    source: &PinnedLocalRangeSource,
-    object: &'static str,
-) -> IntegrityResult<File> {
+fn required_pinned_file(source: &PinnedLocalRangeSource, object: &str) -> IntegrityResult<File> {
     source.pinned_file_clone(object)?.ok_or_else(|| {
         ArchiveIntegrityError::Invalid(format!("required integrity object {object} is missing"))
     })
@@ -2599,7 +2825,7 @@ fn required_pinned_file(
 
 fn read_exact_at_reusing(
     file: &File,
-    object: &'static str,
+    object: &str,
     offset: u64,
     length: usize,
     bytes: &mut Vec<u8>,
@@ -2613,7 +2839,10 @@ fn read_exact_at_reusing(
     while read < length {
         let count = file
             .read_at(&mut bytes[read..], offset + read as u64)
-            .map_err(|source| ArchiveIntegrityError::Io { object, source })?;
+            .map_err(|source| ArchiveIntegrityError::Io {
+                object: std::borrow::Cow::Owned(object.to_owned()),
+                source,
+            })?;
         if count == 0 {
             return Err(ArchiveIntegrityError::Invalid(format!(
                 "short read for {object}: got {read} bytes, expected {length}"

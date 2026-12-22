@@ -146,6 +146,8 @@ fn map_reward_type(rt: Option<u8>) -> confirmed_block::RewardType {
         Some(2) => confirmed_block::RewardType::Rent,
         Some(3) => confirmed_block::RewardType::Staking,
         Some(4) => confirmed_block::RewardType::Voting,
+        Some(5) => confirmed_block::RewardType::DeactivatedStake,
+        Some(6) => confirmed_block::RewardType::VatDebit,
         _ => confirmed_block::RewardType::Unspecified,
     }
 }
@@ -159,6 +161,7 @@ pub(crate) fn stored_reward_into_proto(r: stored::StoredExtendedReward) -> confi
         post_balance: r.post_balance,
         reward_type: map_reward_type(r.reward_type) as i32,
         commission: r.commission.map(|c| c.to_string()).unwrap_or_default(),
+        commission_bps: String::new(),
     }
 }
 
@@ -172,6 +175,7 @@ pub(crate) fn stored_confirmed_block_reward_into_proto(
         post_balance: 0,
         reward_type: confirmed_block::RewardType::Unspecified as i32,
         commission: String::new(),
+        commission_bps: String::new(),
     }
 }
 

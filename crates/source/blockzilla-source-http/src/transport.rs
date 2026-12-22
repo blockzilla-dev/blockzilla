@@ -21,7 +21,7 @@ use rustls_pki_types::ServerName;
 use rustls_platform_verifier::BuilderVerifierExt;
 use url::Url;
 
-const CONN_BUF_BYTES: usize = 8 * 1024;
+const CONN_BUF_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_HEADERS: usize = 128;
 const MAX_IDLE_CONNS: usize = 384;
@@ -36,7 +36,7 @@ static SHARED_TLS_CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = 
 
 fn shared_tls_config() -> SourceResult<Arc<rustls::ClientConfig>> {
     let cached = SHARED_TLS_CONFIG.get_or_init(|| {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|error| format!("configure TLS protocol versions: {error}"))?
@@ -598,7 +598,7 @@ impl HttpResponse {
         };
         let mut read = 0usize;
         let mut iterations = 0u32;
-        let mut last_progress = Instant::now();
+        let mut stalled_since: Option<Instant> = None;
         while read < expected {
             if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 self.conn = None;
@@ -618,7 +618,7 @@ impl HttpResponse {
                 conn.consume(take);
                 read += take;
                 *body_bytes = read;
-                last_progress = Instant::now();
+                stalled_since = None;
                 continue;
             }
             iterations = iterations.wrapping_add(1);
@@ -641,7 +641,7 @@ impl HttpResponse {
                 Ok(n) => {
                     read += n;
                     *body_bytes = read;
-                    last_progress = Instant::now();
+                    stalled_since = None;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error)
@@ -660,8 +660,10 @@ impl HttpResponse {
                             ),
                         });
                     }
-                    if Instant::now() >= self.deadline
-                        || last_progress.elapsed() >= READ_STALL_TIMEOUT
+                    let now = Instant::now();
+                    let started_stall = *stalled_since.get_or_insert(now);
+                    if now >= self.deadline
+                        || now.saturating_duration_since(started_stall) >= READ_STALL_TIMEOUT
                     {
                         self.conn = None;
                         return Err(SourceError::Io {
@@ -726,7 +728,7 @@ impl HttpResponse {
                 };
                 let mut read = 0usize;
                 let mut iterations = 0u32;
-                let mut last_progress = Instant::now();
+                let mut stalled_since: Option<Instant> = None;
                 while read < expected {
                     if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                         self.conn = None;
@@ -746,7 +748,7 @@ impl HttpResponse {
                         conn.consume(take);
                         read += take;
                         *body_bytes = read;
-                        last_progress = Instant::now();
+                        stalled_since = None;
                         continue;
                     }
                     iterations = iterations.wrapping_add(1);
@@ -772,7 +774,7 @@ impl HttpResponse {
                         Ok(n) => {
                             read += n;
                             *body_bytes = read;
-                            last_progress = Instant::now();
+                            stalled_since = None;
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                         Err(error)
@@ -791,8 +793,11 @@ impl HttpResponse {
                                     ),
                                 });
                             }
-                            if Instant::now() >= self.deadline
-                                || last_progress.elapsed() >= READ_STALL_TIMEOUT
+                            let now = Instant::now();
+                            let started_stall = *stalled_since.get_or_insert(now);
+                            if now >= self.deadline
+                                || now.saturating_duration_since(started_stall)
+                                    >= READ_STALL_TIMEOUT
                             {
                                 self.conn = None;
                                 return Err(SourceError::Io {

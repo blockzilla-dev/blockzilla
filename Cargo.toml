@@ -20,12 +20,14 @@ members = [
     "crates/compact-v2/blockzilla-compact-v2-reader",
     "crates/reader/blockzilla-read-sdk",
     "crates/tx-locator-wire",
+    "crates/blockzilla-rpc-render",
     "crates/tx-index",
     "crates/tx-id-map",
     "crates/tx-resolver",
     "blockzilla/cli",
     "blockzilla/archive-gateway",
     "blockzilla/get-block",
+    "blockzilla/canonical-v3",
     "blockzilla/tx-server"
 ]
 exclude = [
@@ -33,6 +35,7 @@ exclude = [
     "blockzilla/finalized-ledger",
     "blockzilla/ledger-archive",
     "blockzilla/get-block/resolver",
+    "blockzilla/get-block/client/wasm",
     "crates/blockzilla-account-bridge-protocol",
     "crates/blockzilla-account-client",
     "crates/blockzilla-bank-client",

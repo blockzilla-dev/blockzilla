@@ -4,123 +4,27 @@
 //! forms. Use the same whole-message serializer and proof as the native reader
 //! before exposing either form as Solana JSON instruction data.
 #[allow(dead_code)]
-#[path = "../../../../crates/compact-v2/blockzilla-compact-v2-reader/src/signed_message.rs"]
-pub(super) mod signed_message;
+#[path = "../../../../crates/compact-v2/blockzilla-compact-v2-reader/src/signed_message_wire.rs"]
+pub(super) mod signed_message_wire;
+pub(super) use signed_message_wire as signed_message;
+#[cfg(feature = "ed25519")]
+#[allow(dead_code)]
+#[path = "../../../../crates/compact-v2/blockzilla-compact-v2-reader/src/signed_message_ed25519.rs"]
+mod signed_message_ed25519;
 
 use super::*;
 use blockzilla_archive_v2::ArchiveV2HotInstruction;
-#[cfg(target_arch = "wasm32")]
-use signed_message::select_signed_message_candidate;
-#[cfg(not(target_arch = "wasm32"))]
-use signed_message::select_signed_message_candidate_ed25519;
+#[cfg(feature = "ed25519")]
 use signed_message::{
     MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS, ResolvedAddressTableLookup, SelectedSignedMessage,
     SignedInstructionCandidates, SignedMessageCandidates, SignedMessageError, SignedMessageVersion,
     SignedTransactionConfig, VoteHashResolver, reconstruct_instruction_data_candidates,
 };
-
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
-let _nodeCrypto = null;
-let _nodeCryptoChecked = false;
-const ED25519_SPKI_PREFIX = new Uint8Array([
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-]);
-function getNodeCrypto() {
-    if (!_nodeCryptoChecked) {
-        _nodeCryptoChecked = true;
-        try {
-            const p = globalThis.process;
-            const c = p && typeof p.getBuiltinModule === 'function'
-                ? p.getBuiltinModule('node:crypto')
-                : null;
-            if (c && typeof c.createPublicKey === 'function' && typeof c.verify === 'function') {
-                _nodeCrypto = c;
-            }
-        } catch (_) {
-            _nodeCrypto = null;
-        }
-    }
-    return _nodeCrypto;
-}
-export function bzNativeEd25519Verify(pubkey32, sig64, message) {
-    const c = getNodeCrypto();
-    if (!pubkey32) return c !== null;
-    if (!c) return false;
-    try {
-        const der = new Uint8Array(44);
-        der.set(ED25519_SPKI_PREFIX, 0);
-        der.set(pubkey32, 12);
-        const keyObj = c.createPublicKey({ key: der, format: 'der', type: 'spki' });
-        return c.verify(null, message, keyObj, sig64) === true;
-    } catch (_) {
-        return false;
-    }
-}
-"#)]
-extern "C" {
-    fn bzNativeEd25519Verify(pubkey32: &JsValue, sig64: &JsValue, message: &JsValue) -> bool;
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(super) fn native_ed25519_available() -> bool {
-    bzNativeEd25519Verify(&JsValue::NULL, &JsValue::NULL, &JsValue::NULL)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn native_ed25519_available() -> bool {
-    false
-}
-
-#[cfg(target_arch = "wasm32")]
-fn verify_ed25519_native(signer: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool {
-    // SAFETY: `bzNativeEd25519Verify` is a synchronous JS/BoringSSL call that
-    // never re-enters WASM or grows linear memory while views are alive.
-    unsafe {
-        let pk_view = js_sys::Uint8Array::view(signer);
-        let sig_view = js_sys::Uint8Array::view(signature);
-        let msg_view = js_sys::Uint8Array::view(message);
-        bzNativeEd25519Verify(pk_view.as_ref(), sig_view.as_ref(), msg_view.as_ref())
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn select_signed_message_candidate_ed25519(
-    message: &SignedMessageCandidates<'_>,
-    max_combinations: usize,
-    signatures: &[[u8; 64]],
-) -> std::result::Result<SelectedSignedMessage, SignedMessageError> {
-    let required = usize::from(message.header.num_required_signatures);
-    if signatures.len() != required {
-        return Err(SignedMessageError::RequiredSignatureCountMismatch {
-            required,
-            signatures: signatures.len(),
-        });
-    }
-    let first_signature = signatures.first().ok_or(SignedMessageError::NoSignatures)?;
-    let signer_pubkeys = message.static_account_keys.get(..required).ok_or(
-        SignedMessageError::RequiredSignaturesExceedStaticKeys {
-            required: message.header.num_required_signatures,
-            static_keys: message.static_account_keys.len(),
-        },
-    )?;
-    let first_signer = signer_pubkeys
-        .first()
-        .ok_or(SignedMessageError::NoSignatures)?;
-    let selected = select_signed_message_candidate(message, max_combinations, |signed_message| {
-        verify_ed25519_native(first_signer, first_signature, signed_message)
-    })?;
-    for (signer_index, (signer, signature)) in
-        signer_pubkeys.iter().zip(signatures).enumerate().skip(1)
-    {
-        if !verify_ed25519_native(signer, signature, &selected.signed_message) {
-            return Err(SignedMessageError::SignatureVerificationFailed { signer_index });
-        }
-    }
-    Ok(selected)
-}
+#[cfg(feature = "ed25519")]
+use signed_message_ed25519::select_signed_message_candidate_ed25519;
 
 /// Resolve a TowerSync message only when its erased wire form needs proof.
+#[cfg(feature = "ed25519")]
 pub(super) fn resolve_message(
     message: &mut ArchiveV2HotMessagePayload,
     resolver: &mut Resolver<'_>,
@@ -183,6 +87,7 @@ pub(super) fn resolve_message(
 /// Resolve an ambiguous `VoteTowerSync` message and return its already-verified
 /// serialized wire bytes directly so `block_base64` skips a second pass of key
 /// resolution and message serialization.
+#[cfg(feature = "ed25519")]
 pub(super) fn resolve_message_wire(
     message: &ArchiveV2HotMessagePayload,
     resolver: &mut Resolver<'_>,
@@ -251,6 +156,34 @@ pub(super) fn resolve_message_wire(
     Ok(Some(header.num_required_signatures))
 }
 
+#[cfg(not(feature = "ed25519"))]
+pub(super) fn resolve_message(
+    message: &mut ArchiveV2HotMessagePayload,
+    _resolver: &mut Resolver<'_>,
+    _signatures: &[u8],
+) -> std::result::Result<(), String> {
+    if !instructions(message).iter().any(|ix| ambiguous(&ix.data)) {
+        return Ok(());
+    }
+    Err("ambiguous legacy TowerSync proof requires the ed25519 feature".into())
+}
+
+#[cfg(not(feature = "ed25519"))]
+pub(super) fn resolve_message_wire(
+    message: &ArchiveV2HotMessagePayload,
+    _resolver: &mut Resolver<'_>,
+    _signatures: &[u8],
+    _resolved_keys: &mut Vec<[u8; 32]>,
+    _lookup_keys: &mut Vec<[u8; 32]>,
+    _wire_message: &mut Vec<u8>,
+) -> std::result::Result<Option<u8>, String> {
+    if !instructions(message).iter().any(|ix| ambiguous(&ix.data)) {
+        return Ok(None);
+    }
+    Err("ambiguous legacy TowerSync proof requires the ed25519 feature".into())
+}
+
+#[cfg(feature = "ed25519")]
 fn checked_signatures(required: u8, bytes: &[u8]) -> std::result::Result<Vec<[u8; 64]>, String> {
     let expected = usize::from(required)
         .checked_mul(64)
@@ -271,8 +204,10 @@ fn checked_signatures(required: u8, bytes: &[u8]) -> std::result::Result<Vec<[u8
         .collect()
 }
 
+#[cfg(feature = "ed25519")]
 struct VoteResolver<'r, 's>(&'r Resolver<'s>);
 
+#[cfg(feature = "ed25519")]
 impl VoteHashResolver for VoteResolver<'_, '_> {
     fn resolve_vote_hash(
         &self,
@@ -289,6 +224,7 @@ impl VoteHashResolver for VoteResolver<'_, '_> {
     }
 }
 
+#[cfg(feature = "ed25519")]
 fn select_message(
     message: &ArchiveV2HotMessagePayload,
     static_keys: &[[u8; 32]],
@@ -353,6 +289,7 @@ fn select_message(
     .map_err(|error| format!("prove TowerSync instruction bytes: {error}"))
 }
 
+#[cfg(feature = "ed25519")]
 fn apply_selection(
     message: &mut ArchiveV2HotMessagePayload,
     selected: SelectedSignedMessage,
@@ -387,4 +324,129 @@ fn ambiguous(data: &ArchiveV2HotInstructionData) -> bool {
         ArchiveV2HotInstructionData::VoteTowerSync(_)
             | ArchiveV2HotInstructionData::VoteTowerSyncSwitch { .. }
     )
+}
+
+#[cfg(all(test, feature = "ed25519"))]
+mod tests {
+    use super::*;
+    use blockzilla_archive_v2::{ArchiveV2HotLegacyMessage, ArchiveV2VoteLockoutOffset};
+    use blockzilla_compact::CompactMessageHeader;
+    use ed25519_dalek::{Signer, SigningKey};
+    use signed_message::{
+        InstructionDataEncoding, SignedInstruction, SignedMessage, serialize_signed_message,
+    };
+
+    struct Hashes;
+    impl VoteHashResolver for Hashes {
+        fn resolve_vote_hash(
+            &self,
+            block_id: u32,
+            kind: signed_message::VoteHashKind,
+        ) -> std::result::Result<[u8; 32], SignedMessageError> {
+            match (block_id, kind) {
+                (7, signed_message::VoteHashKind::Bank) => Ok([31; 32]),
+                (8, signed_message::VoteHashKind::BlockId) => Ok([32; 32]),
+                _ => Err(SignedMessageError::MissingVoteHash { block_id, kind }),
+            }
+        }
+    }
+
+    fn message(signer: [u8; 32], switch: bool) -> ArchiveV2HotMessagePayload {
+        let tower = ArchiveV2VoteTowerSync {
+            update: ArchiveV2VoteStateUpdate {
+                root: Some(100),
+                lockout_offsets: vec![ArchiveV2VoteLockoutOffset {
+                    offset: 2,
+                    confirmation_count: 1,
+                }],
+                hash: ArchiveV2VoteHashRef::Block(7),
+                timestamp: Some(1_700_000_000),
+            },
+            block_id_hash: ArchiveV2VoteHashRef::Block(8),
+        };
+        let data = if switch {
+            ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
+                tower,
+                switch_proof_hash: ArchiveV2VoteHashRef::Raw([33; 32]),
+            }
+        } else {
+            ArchiveV2HotInstructionData::VoteTowerSync(tower)
+        };
+        ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![CompactPubkey::Raw(signer), CompactPubkey::Raw([9; 32])],
+            recent_blockhash: OwnedCompactRecentBlockhash::Nonce([10; 32]),
+            instructions: vec![ArchiveV2HotInstruction {
+                program_id_index: 1,
+                accounts: vec![0],
+                data,
+            }],
+        })
+    }
+
+    #[test]
+    fn proves_and_renders_both_real_tower_wire_forms() {
+        let signer = SigningKey::from_bytes(&[1; 32]);
+        let keys = [signer.verifying_key().to_bytes(), [9; 32]];
+        for switch in [false, true] {
+            for encoding in [
+                InstructionDataEncoding::VoteTowerCanonical,
+                InstructionDataEncoding::VoteTowerHistorical,
+            ] {
+                let mut message = message(keys[0], switch);
+                let instruction = &instructions(&message)[0];
+                let choices =
+                    reconstruct_instruction_data_candidates(&instruction.data, Some(&Hashes))
+                        .unwrap();
+                let choice = choices
+                    .iter()
+                    .find(|choice| choice.encoding == encoding)
+                    .unwrap();
+                let header = match &message {
+                    ArchiveV2HotMessagePayload::Legacy(message) => message.header,
+                    _ => unreachable!(),
+                };
+                let signed_instructions = [SignedInstruction {
+                    program_id_index: instruction.program_id_index,
+                    accounts: &instruction.accounts,
+                    data: &choice.bytes,
+                }];
+                let bytes = serialize_signed_message(&SignedMessage {
+                    version: SignedMessageVersion::Legacy,
+                    header,
+                    static_account_keys: &keys,
+                    recent_blockhash: [10; 32],
+                    instructions: &signed_instructions,
+                })
+                .unwrap();
+                let signature = signer.sign(&bytes).to_bytes();
+                let selected =
+                    select_message(&message, &keys, [10; 32], &[], &Hashes, &[signature]).unwrap();
+                assert_eq!(selected.signed_message, bytes);
+                assert_eq!(selected.instruction_data, vec![choice.bytes.to_vec()]);
+                let expected = choice.bytes.to_vec();
+                apply_selection(&mut message, selected).unwrap();
+                match &instructions(&message)[0].data {
+                    ArchiveV2HotInstructionData::Raw(actual) => assert_eq!(actual, &expected),
+                    _ => panic!("TowerSync must render the signature-proved raw bytes"),
+                }
+                assert!(
+                    select_message(&message, &keys, [10; 32], &[], &Hashes, &[[0; 64]]).is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_partial_extra_and_missing_signature_bytes() {
+        assert!(checked_signatures(1, &[0; 63]).is_err());
+        assert!(checked_signatures(1, &[0; 65]).is_err());
+        assert!(checked_signatures(1, &[]).is_err());
+        assert!(checked_signatures(1, &[0; 128]).is_err());
+        assert_eq!(checked_signatures(1, &[7; 64]).unwrap(), vec![[7; 64]]);
+    }
 }

@@ -22,10 +22,10 @@ portable-registry = ["registry", "log-parser", "blockzilla-registry/portable-reg
 blockzilla-primitives = { path = "../../blockzilla-primitives", version = "0.3.0" }
 blockzilla-registry = { path = "../blockzilla-registry", version = "0.3.0", default-features = false, optional = true }
 blockzilla-program-logs = { path = "../../parser/blockzilla-program-logs", default-features = false, version = "0.3.0" }
-anyhow = "1.0.105"
+anyhow = "1.0.104"
 base64 = "0.23.1"
 heapless = { version = "0.9.3", features = ["serde"] }
-prost = { version = "0.14.6", optional = true }
+prost = { version = "0.14.4", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 wincode = { version = "=0.6.3", features = ["derive"] }
 blockzilla-solana-wire = { path = "../../blockzilla-solana-wire", version = "0.3.0", default-features = false }

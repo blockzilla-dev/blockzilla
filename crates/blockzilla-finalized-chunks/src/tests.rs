@@ -5,9 +5,9 @@ use blockzilla_account_bridge_protocol::{
     ArchiveBlockPayloadV1, ArchiveEntry, ArchiveShredGroup, ArchiveTransaction, SlotChainRelation,
 };
 use blockzilla_archive_v2::{
-    ArchiveV2HotMessagePayload, ArchiveV2HotTxRow, BlockzillaGetBlockBundleV1,
     ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE, ARCHIVE_V2_POH_FILE, ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE,
-    ARCHIVE_V2_SHREDDING_FILE, WincodeArchiveV2PohRecord, WincodeArchiveV2ShreddingRecord,
+    ARCHIVE_V2_SHREDDING_FILE, ArchiveV2HotMessagePayload, ArchiveV2HotTxRow,
+    BlockzillaGetBlockBundleV1, WincodeArchiveV2PohRecord, WincodeArchiveV2ShreddingRecord,
 };
 use blockzilla_compact::OwnedCompactRecentBlockhash;
 use blockzilla_compact_v2_reader::{
@@ -229,6 +229,7 @@ fn rewards_proto(pubkey: [u8; 32], lamports: i64) -> Vec<u8> {
             post_balance: 500_000,
             reward_type: 1, // Fee
             commission: String::new(),
+            commission_bps: String::new(),
         }],
         num_partitions: None,
     }
@@ -350,7 +351,14 @@ fn encode_archive_payload_handles_legacy_v0_v1_failed_tx_and_metadata() {
         &[0],
         &[1, 2, 3],
     );
-    let tx1 = build_v0_tx_wire([0xa1; 64], &[fee_payer, prog_a], prev_bh, alt_key, &[0], &[]);
+    let tx1 = build_v0_tx_wire(
+        [0xa1; 64],
+        &[fee_payer, prog_a],
+        prev_bh,
+        alt_key,
+        &[0],
+        &[],
+    );
     let tx2 = build_v1_tx_wire([0xa2; 64], &[fee_payer, prog_a], prev_bh, 77_000, 150_000);
 
     let payload = ArchiveBlockPayloadV1 {
@@ -390,7 +398,10 @@ fn encode_archive_payload_handles_legacy_v0_v1_failed_tx_and_metadata() {
                     owner,
                     token_prog,
                     vec![],
-                    vec![format!("Program {} invoke [1]", bs58::encode(prog_a).into_string())],
+                    vec![format!(
+                        "Program {} invoke [1]",
+                        bs58::encode(prog_a).into_string()
+                    )],
                 ),
             },
             ArchiveTransaction {
@@ -475,7 +486,14 @@ fn chunk_catalog_round_trip_r2_and_local_and_security_invariants() {
                 shred_end_idx: 1,
             }],
             transactions: vec![ArchiveTransaction {
-                wire_bytes: build_legacy_tx_wire([0xb0; 64], &[key_a, key_b], bh_prev, 1, &[0], &[1]),
+                wire_bytes: build_legacy_tx_wire(
+                    [0xb0; 64],
+                    &[key_a, key_b],
+                    bh_prev,
+                    1,
+                    &[0],
+                    &[1],
+                ),
                 status_proto: failed_status_proto(5_000),
             }],
         },
@@ -510,7 +528,8 @@ fn chunk_catalog_round_trip_r2_and_local_and_security_invariants() {
     )
     .unwrap();
 
-    let mut builder = ChunkBuilder::create_default(&chunks_root, SLOTS_PER_EPOCH, SLOTS_PER_EPOCH + 3).unwrap();
+    let mut builder =
+        ChunkBuilder::create_default(&chunks_root, SLOTS_PER_EPOCH, SLOTS_PER_EPOCH + 3).unwrap();
     builder.add_block(&b0).unwrap();
     builder.add_skip(SLOTS_PER_EPOCH + 1).unwrap();
     builder.add_block(&b2).unwrap();
@@ -537,7 +556,10 @@ fn chunk_catalog_round_trip_r2_and_local_and_security_invariants() {
             None,
         )
         .unwrap();
-    assert_eq!(writer.highest_sealed_slot().unwrap(), Some(SLOTS_PER_EPOCH + 3));
+    assert_eq!(
+        writer.highest_sealed_slot().unwrap(),
+        Some(SLOTS_PER_EPOCH + 3)
+    );
 
     let canonical_catalog = catalog_path.canonicalize().unwrap();
 
@@ -563,7 +585,10 @@ fn chunk_catalog_round_trip_r2_and_local_and_security_invariants() {
             let mut slice = vec![0u8; entry.bundle_len as usize];
             file.read_exact(&mut slice).unwrap();
             assert_eq!(slice, b0.bundle_bytes);
-            assert_eq!(<[u8; 32]>::from(Sha256::digest(&slice)), entry.bundle_sha256);
+            assert_eq!(
+                <[u8; 32]>::from(Sha256::digest(&slice)),
+                entry.bundle_sha256
+            );
         }
         other => panic!("expected ProducedBlock, got {other:?}"),
     }
@@ -802,7 +827,13 @@ fn end_to_end_multi_chunk_streaming_compaction_matches_compact_v2_reader() {
                 shred_end_idx: 2,
             }],
             transactions: vec![ArchiveTransaction {
-                wire_bytes: build_v1_tx_wire([0xc2; 64], &[hot_key, cold_key], bh_0, 50_000, 100_000),
+                wire_bytes: build_v1_tx_wire(
+                    [0xc2; 64],
+                    &[hot_key, cold_key],
+                    bh_0,
+                    50_000,
+                    100_000,
+                ),
                 status_proto: failed_status_proto(5_000),
             }],
         },
@@ -969,7 +1000,10 @@ fn end_to_end_multi_chunk_streaming_compaction_matches_compact_v2_reader() {
         .unwrap()
         .registry_id_for(&cold_key)
         .expect("cold_key in registry");
-    assert!(hot_id < cold_id, "hot_key ({hot_id}) must sort ahead of cold_key ({cold_id})");
+    assert!(
+        hot_id < cold_id,
+        "hot_key ({hot_id}) must sort ahead of cold_key ({cold_id})"
+    );
 
     // Verify BlockhashResolver resolves all 4 epoch blockhashes + both previous-tail blockhashes!
     let bh_reg_bytes = reader
@@ -1143,8 +1177,9 @@ fn end_to_end_multi_chunk_streaming_compaction_matches_compact_v2_reader() {
     }
 
     // Verify PoH and shredding sidecars match all 4 blocks.
-    let mut poh_reader =
-        WincodeLeb128FramedReader::new(fs::File::open(archive_out.join(ARCHIVE_V2_POH_FILE)).unwrap());
+    let mut poh_reader = WincodeLeb128FramedReader::new(
+        fs::File::open(archive_out.join(ARCHIVE_V2_POH_FILE)).unwrap(),
+    );
     let mut poh_slots = Vec::new();
     while let Some((_, rec)) = poh_reader.read::<WincodeArchiveV2PohRecord>().unwrap() {
         poh_slots.push((rec.block_id, rec.slot, rec.entries.len()));
@@ -1174,7 +1209,12 @@ fn end_to_end_multi_chunk_streaming_compaction_matches_compact_v2_reader() {
 fn alpenglow_check_rules_cover_skips_and_abandoned_forks() {
     // No carrier footer -> falls back to parent-chain check.
     assert!(check::hole_uses_parent_chain(100, None).unwrap());
-    check::classify_hole(100, None, Some(SlotChainRelation::JumpsOver { next_root: 101 })).unwrap();
+    check::classify_hole(
+        100,
+        None,
+        Some(SlotChainRelation::JumpsOver { next_root: 101 }),
+    )
+    .unwrap();
     assert!(
         check::classify_hole(
             100,
@@ -1194,12 +1234,8 @@ fn alpenglow_check_rules_cover_skips_and_abandoned_forks() {
     assert!(check::classify_hole(100, None, None).is_err());
 
     // Abandoned fork checks.
-    check::classify_abandoned_fork(
-        100,
-        SlotChainRelation::JumpsOver { next_root: 101 },
-        None,
-    )
-    .unwrap();
+    check::classify_abandoned_fork(100, SlotChainRelation::JumpsOver { next_root: 101 }, None)
+        .unwrap();
     assert!(
         check::classify_abandoned_fork(
             100,
@@ -1347,7 +1383,8 @@ fn catalog_persists_wal_after_clean_writer_close_for_readonly_readers() {
         prefix: "finalized-chunks/test".into(),
     };
     {
-        let mut writer = ChunkCatalogWriter::open_or_create(&catalog_path, binding.clone()).unwrap();
+        let mut writer =
+            ChunkCatalogWriter::open_or_create(&catalog_path, binding.clone()).unwrap();
         let r2_key = format!(
             "{}/epoch-1/{}/{}",
             binding.prefix,
@@ -1372,8 +1409,14 @@ fn catalog_persists_wal_after_clean_writer_close_for_readonly_readers() {
     // With SQLITE_FCNTL_PERSIST_WAL enabled, `-wal` and `-shm` stay on disk after clean close.
     let wal_path = dir.path().join("chunk_catalog.sqlite-wal");
     let shm_path = dir.path().join("chunk_catalog.sqlite-shm");
-    assert!(wal_path.exists(), "-wal must persist across clean writer close");
-    assert!(shm_path.exists(), "-shm must persist across clean writer close");
+    assert!(
+        wal_path.exists(),
+        "-wal must persist across clean writer close"
+    );
+    assert!(
+        shm_path.exists(),
+        "-shm must persist across clean writer close"
+    );
 
     let canonical = catalog_path.canonicalize().unwrap();
     let lookup = ChunkCatalogReader::lookup(&canonical, &binding.generation, &binding.prefix, s0)
@@ -1420,7 +1463,8 @@ fn extract_epoch_successor_reads_first_produced_block_of_next_epoch() {
     .unwrap();
 
     // First slot of epoch 2 is skipped; second slot is the first produced block.
-    let mut builder = ChunkBuilder::create_default(&chunks_root, next_start, next_start + 2).unwrap();
+    let mut builder =
+        ChunkBuilder::create_default(&chunks_root, next_start, next_start + 2).unwrap();
     builder.add_skip(next_start).unwrap();
     builder.add_block(&succ_block).unwrap();
     builder.add_skip(next_start + 2).unwrap();

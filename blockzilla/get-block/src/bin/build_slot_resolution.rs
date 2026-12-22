@@ -5,8 +5,9 @@ use blockzilla_archive_v2::{
     ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK, ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK,
     ArchiveV2BlockAccessBlob, ArchiveV2HotBlockBlob, ArchiveV2HotInstructionData,
     ArchiveV2HotMessagePayload, ArchiveV2VoteHashRef, BlockzillaGetBlockBlobEncoding,
-    BlockzillaGetBlockBundleV1, WINCODE_BLOCKZILLA_GET_BLOCK_BUNDLE_VERSION,
-    deserialize_archive_v2_hot_block_blob,
+    BlockzillaGetBlockBundleV1, V3DecodeScratch, WINCODE_BLOCKZILLA_GET_BLOCK_BUNDLE_VERSION,
+    decode_v3_concat_uncompressed_with_scratch, deserialize_archive_v2_hot_block_blob,
+    is_v3_frame0,
 };
 use blockzilla_get_block::slot_resolution::{
     LocatorV1, MESSAGE_CURRENT, MESSAGE_MAY24, METADATA_CURRENT, METADATA_LEGACY,
@@ -113,7 +114,14 @@ fn build(descriptor: Descriptor, bundle: BlockzillaGetBlockBundleV1) -> Result<R
         decoded.len() == descriptor.hot_row.uncompressed_len as usize,
         "decoded hot frame length differs from its source row"
     );
-    let block = deserialize_archive_v2_hot_block_blob(&decoded)?;
+    let block = if is_v3_frame0(&decoded) {
+        let mut scratch = V3DecodeScratch::default();
+        decode_v3_concat_uncompressed_with_scratch(&decoded, true, true, &mut scratch)
+            .map_err(anyhow::Error::msg)?
+            .1
+    } else {
+        deserialize_archive_v2_hot_block_blob(&decoded)?
+    };
     ensure!(
         block.header.slot == bundle.slot
             && block.tx_count == descriptor.hot_row.tx_count

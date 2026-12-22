@@ -3,7 +3,7 @@ use std::{
     io::Read,
     ops::Range,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
@@ -23,24 +23,49 @@ use blockzilla_archive_v2::{
     ARCHIVE_V2_TX_FLAG_HAS_INNER_IX, ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES,
     ARCHIVE_V2_TX_FLAG_HAS_METADATA, ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES,
     ARCHIVE_V2_TX_FLAG_MESSAGE_V0, ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK,
-    ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK, ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE, ArchiveV2HotBlockBlob,
+    ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK, ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE,
+    ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN,
+    ARCHIVE_V3_DEFINITIVE_SERVING_NON_BLOCK_REQUIRED_FILES, ARCHIVE_V3_FRAME0_VERSION_V5,
+    ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD, ARCHIVE_V3_HOT_INDEX_KNOWN_FLAGS,
+    ARCHIVE_V3_HOT_INDEX_VERSION, ARCHIVE_V3_KNOWN_TX_FLAGS,
+    ARCHIVE_V3_PREV_BLOCKHASH_TAIL_HEADER_LEN, ARCHIVE_V3_REGISTRY_ORDER_FIRST_SEEN,
+    ARCHIVE_V3_REPLAY_PROVENANCE_TX_FLAGS, ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN,
+    ARCHIVE_V3_SLOT_OFFSETS_MAX_SLOT_COUNT, ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN, ArchiveV2HotBlockBlob,
     ArchiveV2HotBlockHeader, ArchiveV2HotBlockIndex, ArchiveV2HotBlockIndexRow,
     ArchiveV2HotMessagePayload, ArchiveV2HotMetaRecord, ArchiveV2HotTxRow, ArchiveV2HotTxRowIter,
-    BorrowedArchiveV2HotBlockBlob, BorrowedArchiveV2HotBlockBlobWithoutRewards,
+    ArchiveV3Frame0Header, ArchiveV3SlotOffsetsEntry, ArchiveV3SlotOffsetsHeader,
+    BorrowedArchiveV2HotBlockBlob, BorrowedArchiveV2HotBlockBlobWithoutRewards, CAR_SLOT_META_FILE,
+    FRAME0_SIDECAR_DATA, FRAME0_SIDECAR_V3_HEADER_LEN, V3DecodeScratch, V3Frame0BlockFilter,
+    V3KeySource, V3TxAccountScanMode, V3TxAccountScanScratch, V3TxAccountsRef,
     WINCODE_ARCHIVE_V2_FLAG_ALL_PUBKEY_REF_COUNTS, WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY,
     WINCODE_ARCHIVE_V2_FLAG_LEB128, WINCODE_ARCHIVE_V2_FLAG_NO_REGISTRY,
-    WINCODE_ARCHIVE_V2_HOT_BLOCK_VERSION, WincodeArchiveV2Footer, WincodeArchiveV2Genesis,
-    deserialize_archive_v2_hot_block_blob, deserialize_archive_v2_hot_block_blob_borrowed_current,
+    WINCODE_ARCHIVE_V2_HOT_BLOCK_VERSION, WINCODE_ARCHIVE_V3_FLAG_COMPACT_HOT_PAYLOAD,
+    WINCODE_ARCHIVE_V3_FLAG_HAS_REPLAY_BACKFILLED_METADATA, WINCODE_ARCHIVE_V3_HOT_BLOCK_VERSION,
+    WINCODE_ARCHIVE_V3_KNOWN_META_FLAGS, WincodeArchiveV2Footer, WincodeArchiveV2Genesis,
+    archive_v3_blocks_file_name, archive_v3_blocks_shard_file_name, decode_frame0_v3_header,
+    decode_merged_blockhash_registry_header_v3, decode_slot_offsets_v3_header,
+    decode_v3_concat_uncompressed_with_context_and_scratch,
+    decode_v3_concat_uncompressed_with_keys_and_scratch,
+    decode_v3_concat_uncompressed_with_scratch, decode_v3_frame0,
+    decode_v3_frame0_into_with_context, decode_v3_frame0_prefix_with_context,
+    decode_v3_frame0_with_context, decode_v3_frames_to_hot_block_with_keys_and_scratch,
+    decode_v3_frames_to_hot_block_with_scratch, deserialize_archive_v2_hot_block_blob,
+    deserialize_archive_v2_hot_block_blob_borrowed_current,
     deserialize_archive_v2_hot_block_blob_borrowed_current_without_rewards,
+    deserialize_archive_v3_hot_block_blob, deserialize_archive_v3_hot_block_blob_borrowed,
+    deserialize_archive_v3_hot_block_blob_borrowed_without_rewards, frame0_v3_data_offset,
+    frame0_v3_expected_file_len, is_frame0_v3, is_merged_blockhash_registry_v3,
+    is_prev_blockhash_tail_v3, is_v3_frame0_v5, is_valid_archive_v3_zstd_level,
+    parse_slot_offsets_v3_file, slot_offsets_v3_shard_lengths,
+    v3_frame0_matches_filter_raw_with_scratch, visit_v3_block_tx_accounts_with_scratch,
 };
 use blockzilla_compact::CompactMetaV1;
 use blockzilla_primitives::{CompactPubkey, wincode_leb128_config};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    BlockhashResolver, Error, MAX_BLOCKHASH_REGISTRY_BYTES, MmapPubkeyRegistry,
-    PREVIOUS_BLOCKHASH_CURRENT_RECORD_LEN, PREVIOUS_BLOCKHASH_TAIL_CAPACITY,
-    PinnedLocalRangeSource, PreviousBlockhashTail, PreviousBlockhashTailSchema, Result,
+    BlockhashResolver, Error, MAX_BLOCKHASH_REGISTRY_BYTES, PREVIOUS_BLOCKHASH_CURRENT_RECORD_LEN,
+    PREVIOUS_BLOCKHASH_TAIL_CAPACITY, PreviousBlockhashTail, PreviousBlockhashTailSchema, Result,
     VoteHashRegistry,
     descriptor::{
         ArchiveDescriptor, ArchiveIdentity, ArchiveSourceBinding, COMPACT_V2_OPTIONAL_OBJECTS,
@@ -48,9 +73,10 @@ use crate::{
     },
     detect_previous_blockhash_tail,
     manifest::{
-        BLOCK_INDEX_FILE, BLOCKS_FILE, GENERATION_MANIFEST_FILE, GENESIS_BIN_FILE,
-        GenerationManifest, META_FILE, OperatorTrustedLocalDescriptor, REGISTRY_FILE,
-        REQUIRED_GENERATION_FILES, SIGNATURES_FILE, decode_sha256, hex_lower,
+        BLOCK_INDEX_FILE, BLOCKS_FILE, DEFINITIVE_V3_GENERATION_MANIFEST_FILE,
+        GENERATION_MANIFEST_FILE, GENESIS_BIN_FILE, GenerationManifest, META_FILE,
+        OperatorTrustedLocalDescriptor, REGISTRY_FILE, REQUIRED_GENERATION_FILES, SIGNATURES_FILE,
+        V3_BLOCKS_FILE, V3_SLOT_OFFSETS_FILE, decode_sha256, hex_lower,
     },
     message_schema::{
         CompactV2MessageSchema, CompactV2MessageSchemaError, decode_compact_v2_message,
@@ -60,7 +86,8 @@ use crate::{
         CompactV2MetadataSchema, CompactV2MetadataSchemaError, decode_compact_v2_metadata,
         select_compact_v2_metadata_schema,
     },
-    source::{RangeSource, RangeSourceReader},
+    pubkey_registry::MmapPubkeyRegistry,
+    source::{PinnedLocalRangeSource, RangeSource, RangeSourceReader},
 };
 
 const DEFAULT_IO_CHUNK_SIZE: usize = 8 * 1024 * 1024;
@@ -86,6 +113,7 @@ pub struct RecycledBlockScratch {
     compressed: Vec<u8>,
     decompressor: Option<zstd::bulk::Decompressor<'static>>,
     decompressed: Vec<u8>,
+    v3_scratch: V3DecodeScratch,
     stats: RecycledBlockStats,
 }
 
@@ -399,6 +427,154 @@ impl RegistryIdSet {
     }
 }
 
+/// Selective V3 frame-decoding mode for [`ArchiveReader::read_block_frames`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V3FrameMode {
+    /// Frames 0 + 1 only (Header + Ledger messages/tx_flags); skips State (F2) & Trace (F3) (~60% smaller).
+    LedgerOnly,
+    /// Frames 0 + 1 + 2 (Ledger + State/balances/rewards); skips Execution Trace (F3, ~40% smaller).
+    StateWithoutTrace,
+    /// All 4 Zstd frames (F0..F3), omitting trailing uncompressed `raw_sigs`.
+    Full,
+}
+
+struct TlsDecodeState {
+    decompressor: Option<zstd::bulk::Decompressor<'static>>,
+    compressed_buf: Vec<u8>,
+    buf: Vec<u8>,
+    f0_buf: Vec<u8>,
+    f1_buf: Vec<u8>,
+    f2_buf: Vec<u8>,
+    f3_buf: Vec<u8>,
+    f0_header: ArchiveV3Frame0Header,
+    f0_pubkey_scratch: Vec<u32>,
+    v3_scratch: V3DecodeScratch,
+    v3_tx_acct_scratch: V3TxAccountScanScratch,
+}
+
+impl TlsDecodeState {
+    fn new() -> Self {
+        Self {
+            decompressor: None,
+            compressed_buf: Vec::new(),
+            buf: Vec::new(),
+            f0_buf: Vec::new(),
+            f1_buf: Vec::new(),
+            f2_buf: Vec::new(),
+            f3_buf: Vec::new(),
+            f0_header: ArchiveV3Frame0Header::default(),
+            f0_pubkey_scratch: Vec::new(),
+            v3_scratch: V3DecodeScratch::default(),
+            v3_tx_acct_scratch: V3TxAccountScanScratch::default(),
+        }
+    }
+
+    fn decompress_into_vec(
+        decompressor: &mut Option<zstd::bulk::Decompressor<'static>>,
+        target: &mut Vec<u8>,
+        slot: u64,
+        src: &[u8],
+        expected_len: usize,
+    ) -> Result<()> {
+        if decompressor.is_none() {
+            *decompressor =
+                Some(
+                    zstd::bulk::Decompressor::new().map_err(|error| Error::DecodeBlock {
+                        slot,
+                        message: format!("create zstd decompressor: {error}"),
+                    })?,
+                );
+        }
+        target.clear();
+        if target.capacity() < expected_len {
+            target.reserve_exact(expected_len);
+        }
+        let written = decompressor
+            .as_mut()
+            .expect("initialized above")
+            .decompress_to_buffer(src, target)
+            .map_err(|error| Error::DecodeBlock {
+                slot,
+                message: format!("zstd frame: {error}"),
+            })?;
+        if written != target.len() {
+            return Err(Error::DecodeBlock {
+                slot,
+                message: format!("zstd reported {written} output bytes, got {}", target.len()),
+            });
+        }
+        Ok(())
+    }
+
+    fn decompress_into(&mut self, slot: u64, src: &[u8], expected_len: usize) -> Result<&[u8]> {
+        Self::decompress_into_vec(
+            &mut self.decompressor,
+            &mut self.buf,
+            slot,
+            src,
+            expected_len,
+        )?;
+        Ok(&self.buf)
+    }
+}
+
+thread_local! {
+    static TLS_DECODE_STATE: std::cell::RefCell<Option<TlsDecodeState>> =
+        std::cell::RefCell::new(Some(TlsDecodeState::new()));
+}
+
+/// Borrow the thread-local [`TlsDecodeState`] without holding a `RefCell` borrow across user
+/// callbacks (`I11`). Fast path moves the state out of the TLS slot with zero allocation and puts
+/// it back on drop; re-entrant calls inside a callback receive a fresh scratch state instead of
+/// panicking with `BorrowMutError`.
+#[inline]
+fn with_tls_decode_state<R>(f: impl FnOnce(&mut TlsDecodeState) -> R) -> R {
+    struct Guard(Option<TlsDecodeState>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(state) = self.0.take() {
+                let _ = TLS_DECODE_STATE.try_with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut()
+                        && slot.is_none()
+                    {
+                        *slot = Some(state);
+                    }
+                });
+            }
+        }
+    }
+    let state = TLS_DECODE_STATE
+        .try_with(|cell| cell.borrow_mut().take())
+        .ok()
+        .flatten()
+        .unwrap_or_else(TlsDecodeState::new);
+    let mut guard = Guard(Some(state));
+    f(guard.0.as_mut().expect("tls decode state present"))
+}
+
+/// Verify Frame 0's embedded `signature_counts` sum against the index row's `signature_count`
+/// on partial-read paths (`I11`).
+#[inline]
+fn validate_v3_frame0_sig_count(
+    slot: u64,
+    f0: &ArchiveV3Frame0Header,
+    expected_sig_count: u32,
+) -> Result<()> {
+    if let Some(f0_sigs) = f0
+        .checked_total_signatures()
+        .map_err(|message| Error::DecodeBlock { slot, message })?
+        && f0_sigs != expected_sig_count
+    {
+        return Err(Error::InvalidBlock {
+            slot,
+            message: format!(
+                "V3 Frame 0 signature count mismatch: header sig_count={f0_sigs}, index sig_count={expected_sig_count}"
+            ),
+        });
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledPubkeyFilter {
     reader_id: u64,
@@ -428,6 +604,42 @@ impl CompiledPubkeyFilter {
     /// Return the generation-local registry ID for one requested pubkey.
     pub fn registry_id_for(&self, pubkey: &[u8; 32]) -> Option<u32> {
         self.resolved_ids.get(pubkey).copied()
+    }
+
+    /// Build a zero-false-negative V3 Frame 0 block-level prefilter from this compiled pubkey set.
+    pub fn to_v3_frame0_filter(&self, is_definitive_v3: bool) -> V3Frame0BlockFilter {
+        if is_definitive_v3 && self.registry_ids.len() == 0 && !self.raw_pubkeys.is_empty() {
+            return V3Frame0BlockFilter {
+                impossible: true,
+                ..V3Frame0BlockFilter::default()
+            };
+        }
+        V3Frame0BlockFilter::for_pubkeys(
+            self.registry_ids.sorted.iter().copied(),
+            if is_definitive_v3 {
+                Vec::new()
+            } else {
+                self.raw_pubkeys.iter().copied().collect()
+            },
+        )
+    }
+
+    /// Build a zero-false-negative V3 Frame 0 program prefilter from this compiled pubkey set.
+    pub fn to_v3_frame0_program_filter(&self, is_definitive_v3: bool) -> V3Frame0BlockFilter {
+        if is_definitive_v3 && self.registry_ids.len() == 0 && !self.raw_pubkeys.is_empty() {
+            return V3Frame0BlockFilter {
+                impossible: true,
+                ..V3Frame0BlockFilter::default()
+            };
+        }
+        V3Frame0BlockFilter::for_programs(
+            self.registry_ids.sorted.iter().copied(),
+            if is_definitive_v3 {
+                Vec::new()
+            } else {
+                self.raw_pubkeys.iter().copied().collect()
+            },
+        )
     }
 
     /// Match one compact reference against one exact requested pubkey.
@@ -573,6 +785,9 @@ pub struct DecodedBlock {
 pub struct BorrowedDecodedBlock<'a> {
     pub index_row: ArchiveV2HotBlockIndexRow,
     block: BorrowedDecodedBlockPayload<'a>,
+    /// Zero-copy raw inline signatures slice (`signature_count * 64 B`) when decoded from
+    /// Definitive V3 `blocks[-NNN].zstd`, eliminating redundant signature range reads (`I9`).
+    inline_signatures: Option<&'a [u8]>,
 }
 
 /// One transaction's compact row and byte lanes, borrowed from a decoded block.
@@ -589,7 +804,16 @@ pub struct BorrowedTransaction<'a> {
 enum BorrowedDecodedBlockPayload<'a> {
     Current(BorrowedArchiveV2HotBlockBlob<'a>),
     CurrentWithoutRewards(BorrowedArchiveV2HotBlockBlobWithoutRewards<'a>),
+    CompactV3(ArchiveV2HotBlockBlob),
     OwnedFallback(ArchiveV2HotBlockBlob),
+}
+
+impl<'a> BorrowedDecodedBlock<'a> {
+    /// Raw inline signature bytes (`signature_count * 64 B`) already present in RAM for Definitive V3.
+    #[inline]
+    pub fn inline_signatures(&self) -> Option<&'a [u8]> {
+        self.inline_signatures
+    }
 }
 
 impl BorrowedDecodedBlock<'_> {
@@ -598,7 +822,8 @@ impl BorrowedDecodedBlock<'_> {
         match &self.block {
             BorrowedDecodedBlockPayload::Current(block) => &block.header,
             BorrowedDecodedBlockPayload::CurrentWithoutRewards(block) => &block.header,
-            BorrowedDecodedBlockPayload::OwnedFallback(block) => &block.header,
+            BorrowedDecodedBlockPayload::CompactV3(block)
+            | BorrowedDecodedBlockPayload::OwnedFallback(block) => &block.header,
         }
     }
 
@@ -607,7 +832,8 @@ impl BorrowedDecodedBlock<'_> {
         match &self.block {
             BorrowedDecodedBlockPayload::Current(block) => block.tx_count,
             BorrowedDecodedBlockPayload::CurrentWithoutRewards(block) => block.tx_count,
-            BorrowedDecodedBlockPayload::OwnedFallback(block) => block.tx_count,
+            BorrowedDecodedBlockPayload::CompactV3(block)
+            | BorrowedDecodedBlockPayload::OwnedFallback(block) => block.tx_count,
         }
     }
 
@@ -616,7 +842,8 @@ impl BorrowedDecodedBlock<'_> {
         match &self.block {
             BorrowedDecodedBlockPayload::Current(block) => block.tx_rows_len(),
             BorrowedDecodedBlockPayload::CurrentWithoutRewards(block) => block.tx_rows_len(),
-            BorrowedDecodedBlockPayload::OwnedFallback(block) => block.tx_rows.len(),
+            BorrowedDecodedBlockPayload::CompactV3(block)
+            | BorrowedDecodedBlockPayload::OwnedFallback(block) => block.tx_rows.len(),
         }
     }
 
@@ -629,7 +856,8 @@ impl BorrowedDecodedBlock<'_> {
             BorrowedDecodedBlockPayload::CurrentWithoutRewards(block) => {
                 BorrowedDecodedTxRowIter::Current(block.tx_rows())
             }
-            BorrowedDecodedBlockPayload::OwnedFallback(block) => {
+            BorrowedDecodedBlockPayload::CompactV3(block)
+            | BorrowedDecodedBlockPayload::OwnedFallback(block) => {
                 BorrowedDecodedTxRowIter::OwnedFallback(block.tx_rows.iter().copied())
             }
         }
@@ -640,7 +868,8 @@ impl BorrowedDecodedBlock<'_> {
         match &self.block {
             BorrowedDecodedBlockPayload::Current(block) => block.message_bytes,
             BorrowedDecodedBlockPayload::CurrentWithoutRewards(block) => block.message_bytes,
-            BorrowedDecodedBlockPayload::OwnedFallback(block) => &block.message_bytes,
+            BorrowedDecodedBlockPayload::CompactV3(block)
+            | BorrowedDecodedBlockPayload::OwnedFallback(block) => &block.message_bytes,
         }
     }
 
@@ -649,7 +878,8 @@ impl BorrowedDecodedBlock<'_> {
         match &self.block {
             BorrowedDecodedBlockPayload::Current(block) => block.metadata_bytes,
             BorrowedDecodedBlockPayload::CurrentWithoutRewards(block) => block.metadata_bytes,
-            BorrowedDecodedBlockPayload::OwnedFallback(block) => &block.metadata_bytes,
+            BorrowedDecodedBlockPayload::CompactV3(block)
+            | BorrowedDecodedBlockPayload::OwnedFallback(block) => &block.metadata_bytes,
         }
     }
 
@@ -708,6 +938,11 @@ impl BorrowedDecodedBlock<'_> {
                 slot: self.index_row.slot,
                 message: "exact reward field bytes are unavailable after decoding rewards".into(),
             }),
+            BorrowedDecodedBlockPayload::CompactV3(_) => Err(Error::InvalidBlock {
+                slot: self.index_row.slot,
+                message: "exact reward field bytes are unavailable for a 4-frame Compact V3 block"
+                    .into(),
+            }),
             BorrowedDecodedBlockPayload::OwnedFallback(_) => Err(Error::InvalidBlock {
                 slot: self.index_row.slot,
                 message: "exact reward field bytes are unavailable for an owned fallback".into(),
@@ -752,7 +987,8 @@ impl BorrowedDecodedBlock<'_> {
                         .into(),
                 });
             }
-            BorrowedDecodedBlockPayload::OwnedFallback(block) => block,
+            BorrowedDecodedBlockPayload::CompactV3(block)
+            | BorrowedDecodedBlockPayload::OwnedFallback(block) => block,
         };
         Ok(DecodedBlock { index_row, block })
     }
@@ -804,9 +1040,28 @@ impl std::iter::FusedIterator for BorrowedDecodedTxRowIter<'_> {}
 /// The helper validates the candidate manifest, required object sizes/hashes,
 /// registry layout, hot index, optional signature length, and the metadata
 /// footer. It does not require the manifest JSON itself to have been published.
+/// Wire format generation of an opened Blockzilla archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveFormatVersion {
+    V2,
+    CanonicalV3,
+}
+
+/// Parsed Definitive V3 (`BZSLOF3!`) slot offsets table held by [`ArchiveReader`].
+#[derive(Debug, Clone)]
+pub struct DefinitiveV3SlotIndex {
+    pub header: ArchiveV3SlotOffsetsHeader,
+    pub entries: Vec<ArchiveV3SlotOffsetsEntry>,
+    /// Exact per-shard byte lengths for sharded `BZSLOF3!` epochs (`empty` when monolithic).
+    pub shard_lengths: Vec<u64>,
+}
+
 #[derive(Debug)]
 pub struct ValidatedGeneration {
+    pub format_version: ArchiveFormatVersion,
+    pub meta_flags: u32,
     pub index: ArchiveV2HotBlockIndex,
+    pub slot_offsets_v3: Option<DefinitiveV3SlotIndex>,
     pub genesis: Option<WincodeArchiveV2Genesis>,
     pub genesis_bin: Option<Vec<u8>>,
     pub metadata_footer: WincodeArchiveV2Footer,
@@ -816,12 +1071,136 @@ pub struct ValidatedGeneration {
     pub signatures_available: bool,
 }
 
-/// Read the first Compact V2 block slot without opening the full archive.
+fn validate_open_format_invariants(
+    validated: &ValidatedGeneration,
+    manifest: Option<&GenerationManifest>,
+    epoch: u64,
+    message_schema: CompactV2MessageSchema,
+    metadata_schema: CompactV2MetadataSchema,
+) -> Result<()> {
+    if let Some(manifest) = manifest {
+        let manifest_v3 = manifest.is_canonical_v3();
+        let data_v3 = validated.format_version == ArchiveFormatVersion::CanonicalV3;
+        if manifest_v3 != data_v3 {
+            return Err(Error::InvalidManifest(format!(
+                "generation manifest format ({}) disagrees with binary archive format ({:?})",
+                manifest.schema_version, validated.format_version
+            )));
+        }
+        if manifest.is_definitive_v3() != validated.slot_offsets_v3.is_some() {
+            return Err(Error::InvalidManifest(format!(
+                "generation manifest schema_version ({}) disagrees with Definitive V3 slot_offsets.bin presence ({})",
+                manifest.schema_version,
+                validated.slot_offsets_v3.is_some()
+            )));
+        }
+        if manifest_v3 {
+            let manifest_replay = manifest.has_replay_metadata_provenance();
+            let meta_replay = (validated.meta_flags
+                & WINCODE_ARCHIVE_V3_FLAG_HAS_REPLAY_BACKFILLED_METADATA)
+                != 0;
+            if manifest_replay != meta_replay {
+                return Err(Error::InvalidManifest(format!(
+                    "Canonical V3 manifest replay_metadata_provenance ({manifest_replay}) disagrees with meta.wincode replay flag ({meta_replay})"
+                )));
+            }
+            if manifest.zstd_level != Some(validated.index.level) {
+                return Err(Error::InvalidManifest(format!(
+                    "Canonical V3 manifest zstd_level ({:?}) disagrees with index level ({})",
+                    manifest.zstd_level, validated.index.level
+                )));
+            }
+            let manifest_first_seen =
+                manifest.registry_order.as_deref() == Some(ARCHIVE_V3_REGISTRY_ORDER_FIRST_SEEN);
+            let meta_first_seen =
+                (validated.meta_flags & WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY) != 0;
+            if manifest_first_seen != meta_first_seen {
+                return Err(Error::InvalidManifest(format!(
+                    "Canonical V3 manifest registry_order ({:?}) disagrees with meta.wincode first-seen flag ({meta_first_seen})",
+                    manifest.registry_order
+                )));
+            }
+        }
+    }
+    if validated.format_version == ArchiveFormatVersion::CanonicalV3 {
+        let index_compact =
+            (validated.index.flags & ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD) != 0;
+        let meta_compact =
+            (validated.meta_flags & WINCODE_ARCHIVE_V3_FLAG_COMPACT_HOT_PAYLOAD) != 0;
+        if index_compact != meta_compact {
+            return Err(Error::InvalidMetadata(format!(
+                "Canonical V3 index COMPACT_HOT_PAYLOAD ({index_compact}) disagrees with meta.wincode flag ({meta_compact})"
+            )));
+        }
+        if message_schema != CompactV2MessageSchema::Current
+            || metadata_schema != CompactV2MetadataSchema::CurrentTypedError
+        {
+            return Err(Error::InvalidManifest(
+                "Canonical V3 archive forbids legacy message or metadata schemas".into(),
+            ));
+        }
+        if !validated.signatures_available {
+            return Err(Error::InvalidManifest(
+                "Canonical V3 archive requires signatures.bin".into(),
+            ));
+        }
+        if epoch == 0 && validated.genesis_bin.is_none() {
+            return Err(Error::InvalidMetadata(
+                "Canonical V3 epoch 0 requires genesis.bin".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Read the first Compact V2/V3 block slot without opening the full archive.
 ///
 /// This small structural probe is useful when an application selects a known
 /// epoch schedule from the first indexed slot. The full reader still validates
 /// the complete index before it exposes blocks.
 pub fn compact_v2_first_slot<S: RangeSource>(source: &S) -> Result<Option<u64>> {
+    if let Some(slot_offsets_size) = source.size(V3_SLOT_OFFSETS_FILE)? {
+        let max_size = (ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN as u64)
+            + ARCHIVE_V3_SLOT_OFFSETS_MAX_SLOT_COUNT * (ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN as u64);
+        if slot_offsets_size < ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN as u64
+            || slot_offsets_size > max_size
+        {
+            return Err(Error::InvalidIndex(format!(
+                "slot_offsets.bin size {slot_offsets_size} is out of bounds"
+            )));
+        }
+        let header_bytes =
+            source.read_range(V3_SLOT_OFFSETS_FILE, 0, ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN)?;
+        let header = decode_slot_offsets_v3_header(&header_bytes).map_err(Error::InvalidIndex)?;
+        let expected_size = header.file_len().map_err(Error::InvalidIndex)?;
+        if slot_offsets_size != expected_size {
+            return Err(Error::InvalidIndex(format!(
+                "slot_offsets.bin is {slot_offsets_size} bytes, expected {expected_size}"
+            )));
+        }
+        let chunk_rows = 4096usize;
+        let mut slot_rel = 0u64;
+        while slot_rel < u64::from(header.slot_count) {
+            let take = ((u64::from(header.slot_count) - slot_rel) as usize).min(chunk_rows);
+            let off = ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN as u64
+                + slot_rel * ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN as u64;
+            let bytes = source.read_range(
+                V3_SLOT_OFFSETS_FILE,
+                off,
+                take * ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN,
+            )?;
+            for (idx, chunk) in bytes
+                .chunks_exact(ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN)
+                .enumerate()
+            {
+                if chunk.iter().any(|&b| b != 0) {
+                    return Ok(Some(header.first_slot + slot_rel + idx as u64));
+                }
+            }
+            slot_rel += take as u64;
+        }
+        return Ok(None);
+    }
     let index_size = source
         .size(BLOCK_INDEX_FILE)?
         .ok_or_else(|| Error::MissingLocalFile(BLOCK_INDEX_FILE.to_owned()))?;
@@ -832,9 +1211,8 @@ pub fn compact_v2_first_slot<S: RangeSource>(source: &S) -> Result<Option<u64>> 
     if &header[..8] != ARCHIVE_V2_HOT_INDEX_MAGIC {
         return Err(Error::InvalidIndex("bad index magic".into()));
     }
-    if u16::from_le_bytes(header[8..10].try_into().expect("two bytes"))
-        != ARCHIVE_V2_HOT_INDEX_VERSION
-    {
+    let version = u16::from_le_bytes(header[8..10].try_into().expect("two bytes"));
+    if version != ARCHIVE_V2_HOT_INDEX_VERSION && version != ARCHIVE_V3_HOT_INDEX_VERSION {
         return Err(Error::InvalidIndex("unsupported index version".into()));
     }
     let row_count = u64::from_le_bytes(header[12..20].try_into().expect("eight bytes"));
@@ -862,7 +1240,10 @@ pub struct ArchiveReader<S> {
     source: S,
     generation: ArchiveGenerationDescriptor,
     reader_id: u64,
+    format_version: ArchiveFormatVersion,
+    meta_flags: u32,
     index: ArchiveV2HotBlockIndex,
+    slot_offsets_v3: Option<DefinitiveV3SlotIndex>,
     genesis: Option<WincodeArchiveV2Genesis>,
     genesis_bin: Option<Vec<u8>>,
     metadata_footer: WincodeArchiveV2Footer,
@@ -874,6 +1255,11 @@ pub struct ArchiveReader<S> {
     metadata_schema: CompactV2MetadataSchema,
     source_kind: ArchiveReaderSourceKind,
     options: OpenOptions,
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+    cached_mphf_index: OnceLock<Option<blockzilla_registry::CompactMphfIndex>>,
+    cached_registry_prefix: OnceLock<Vec<u8>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    cached_registry_mmap: OnceLock<Option<MmapPubkeyRegistry>>,
 }
 
 impl<S: RangeSource> ArchiveReader<S> {
@@ -906,15 +1292,20 @@ impl<S: RangeSource> ArchiveReader<S> {
         metadata_schema: CompactV2MetadataSchema,
     ) -> Result<Self> {
         options.hash_verification = HashVerification::SizesOnly;
+        let epoch = identity.epoch;
         let descriptor =
             discover_archive_descriptor(&source, identity, ArchiveSourceBinding::PinnedLocal)?;
         let validated = validate_archive_descriptor_structure(&source, &descriptor, &options)?;
+        validate_open_format_invariants(&validated, None, epoch, message_schema, metadata_schema)?;
         let reader_id = NEXT_READER_ID.fetch_add(1, Ordering::SeqCst);
         Ok(Self {
             source,
             reader_id,
+            format_version: validated.format_version,
+            meta_flags: validated.meta_flags,
             generation: ArchiveGenerationDescriptor::ObjectSet(descriptor),
             index: validated.index,
+            slot_offsets_v3: validated.slot_offsets_v3,
             genesis: validated.genesis,
             genesis_bin: validated.genesis_bin,
             metadata_footer: validated.metadata_footer,
@@ -926,6 +1317,11 @@ impl<S: RangeSource> ArchiveReader<S> {
             metadata_schema,
             source_kind: ArchiveReaderSourceKind::OperatorTrusted,
             options,
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+            cached_mphf_index: OnceLock::new(),
+            cached_registry_prefix: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            cached_registry_mmap: OnceLock::new(),
         })
     }
 
@@ -934,19 +1330,43 @@ impl<S: RangeSource> ArchiveReader<S> {
     }
 
     pub fn open_with_options(source: S, options: OpenOptions) -> Result<Self> {
-        let manifest_bytes =
-            source.read_all_bounded(GENERATION_MANIFEST_FILE, MAX_MANIFEST_BYTES)?;
+        let (manifest_file, expect_definitive_v3) = if source
+            .size(DEFINITIVE_V3_GENERATION_MANIFEST_FILE)?
+            .is_some()
+        {
+            (DEFINITIVE_V3_GENERATION_MANIFEST_FILE, true)
+        } else {
+            (GENERATION_MANIFEST_FILE, false)
+        };
+        let manifest_bytes = source.read_all_bounded(manifest_file, MAX_MANIFEST_BYTES)?;
         let manifest = GenerationManifest::parse(&manifest_bytes)?;
+        if manifest.is_definitive_v3() != expect_definitive_v3 {
+            return Err(Error::InvalidManifest(format!(
+                "{manifest_file} declares schema_version {} (definitive_v3={})",
+                manifest.schema_version,
+                manifest.is_definitive_v3()
+            )));
+        }
         let message_schema = select_compact_v2_message_schema(&source, &manifest)?;
         let metadata_schema = select_compact_v2_metadata_schema(&source, &manifest)?;
         let validated = validate_generation_structure(&source, &manifest, &options)?;
+        validate_open_format_invariants(
+            &validated,
+            Some(&manifest),
+            manifest.epoch,
+            message_schema,
+            metadata_schema,
+        )?;
 
         let reader_id = NEXT_READER_ID.fetch_add(1, Ordering::SeqCst);
         Ok(Self {
             source,
             reader_id,
+            format_version: validated.format_version,
+            meta_flags: validated.meta_flags,
             generation: ArchiveGenerationDescriptor::PublishedManifest(manifest),
             index: validated.index,
+            slot_offsets_v3: validated.slot_offsets_v3,
             genesis: validated.genesis,
             genesis_bin: validated.genesis_bin,
             metadata_footer: validated.metadata_footer,
@@ -958,6 +1378,11 @@ impl<S: RangeSource> ArchiveReader<S> {
             metadata_schema,
             source_kind: ArchiveReaderSourceKind::PublishedManifest,
             options,
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+            cached_mphf_index: OnceLock::new(),
+            cached_registry_prefix: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            cached_registry_mmap: OnceLock::new(),
         })
     }
 
@@ -1004,34 +1429,79 @@ impl<S: RangeSource> ArchiveReader<S> {
             ));
         }
 
-        let mut files = Vec::with_capacity(REQUIRED_GENERATION_FILES.len() + 5);
-        for name in REQUIRED_GENERATION_FILES {
-            let size = source
-                .size(name)?
-                .ok_or_else(|| Error::MissingLocalFile(name.to_owned()))?;
-            files.push((name.to_owned(), size));
-        }
-        for name in [
-            SIGNATURES_FILE,
-            ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE,
-            ARCHIVE_V2_BLOCKHASH_INDEX_V3_FILE,
-            ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE,
-            ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE,
-            ARCHIVE_V2_POH_FILE,
-            ARCHIVE_V2_SHREDDING_FILE,
-            ARCHIVE_V2_PUBKEY_REGISTRY_COUNTS_FILE,
-            ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE,
-            ARCHIVE_V2_FIRST_SEEN_REGISTRY_MANIFEST_FILE,
-            ARCHIVE_V2_PUBKEY_HOT_SEED_FILE,
-            ARCHIVE_V2_BLOCK_ACCESS_FILE,
-            ARCHIVE_V2_BLOCK_ACCESS_INDEX_FILE,
-            ARCHIVE_V2_GET_BLOCK_INDEX_FILE,
-        ] {
-            if files.iter().any(|(present, _)| present == name) {
-                continue;
-            }
-            if let Some(size) = source.size(name)? {
+        let mut files = Vec::with_capacity(REQUIRED_GENERATION_FILES.len() + 8);
+        if let Some(slot_offsets_size) = source.size(V3_SLOT_OFFSETS_FILE)? {
+            for name in ARCHIVE_V3_DEFINITIVE_SERVING_NON_BLOCK_REQUIRED_FILES {
+                let size = source
+                    .size(name)?
+                    .ok_or_else(|| Error::MissingLocalFile(name.to_owned()))?;
                 files.push((name.to_owned(), size));
+            }
+            if slot_offsets_size < ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN as u64 {
+                return Err(Error::InvalidIndex(format!(
+                    "slot_offsets.bin is truncated ({slot_offsets_size} bytes)"
+                )));
+            }
+            let header_bytes =
+                source.read_range(V3_SLOT_OFFSETS_FILE, 0, ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN)?;
+            let header =
+                decode_slot_offsets_v3_header(&header_bytes).map_err(Error::InvalidIndex)?;
+            if header.sharded_blocks() {
+                for sid in 0..header.shard_count {
+                    let name = archive_v3_blocks_shard_file_name(sid);
+                    let size = source
+                        .size(&name)?
+                        .ok_or_else(|| Error::MissingLocalFile(name.clone()))?;
+                    files.push((name, size));
+                }
+            } else {
+                let size = source
+                    .size(V3_BLOCKS_FILE)?
+                    .ok_or_else(|| Error::MissingLocalFile(V3_BLOCKS_FILE.to_owned()))?;
+                files.push((V3_BLOCKS_FILE.to_owned(), size));
+            }
+            for name in [
+                ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE,
+                ARCHIVE_V2_POH_FILE,
+                ARCHIVE_V2_SHREDDING_FILE,
+                ARCHIVE_V2_PUBKEY_REGISTRY_COUNTS_FILE,
+                ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE,
+                FRAME0_SIDECAR_DATA,
+                CAR_SLOT_META_FILE,
+            ] {
+                if let Some(size) = source.size(name)? {
+                    files.push((name.to_owned(), size));
+                }
+            }
+        } else {
+            for name in REQUIRED_GENERATION_FILES {
+                let size = source
+                    .size(name)?
+                    .ok_or_else(|| Error::MissingLocalFile(name.to_owned()))?;
+                files.push((name.to_owned(), size));
+            }
+            for name in [
+                SIGNATURES_FILE,
+                ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE,
+                ARCHIVE_V2_BLOCKHASH_INDEX_V3_FILE,
+                ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE,
+                ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE,
+                ARCHIVE_V2_POH_FILE,
+                ARCHIVE_V2_SHREDDING_FILE,
+                ARCHIVE_V2_PUBKEY_REGISTRY_COUNTS_FILE,
+                ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE,
+                ARCHIVE_V2_FIRST_SEEN_REGISTRY_MANIFEST_FILE,
+                ARCHIVE_V2_PUBKEY_HOT_SEED_FILE,
+                ARCHIVE_V2_BLOCK_ACCESS_FILE,
+                ARCHIVE_V2_BLOCK_ACCESS_INDEX_FILE,
+                ARCHIVE_V2_GET_BLOCK_INDEX_FILE,
+            ] {
+                if files.iter().any(|(present, _)| present == name) {
+                    continue;
+                }
+                if let Some(size) = source.size(name)? {
+                    files.push((name.to_owned(), size));
+                }
             }
         }
         if identity.epoch == 0
@@ -1040,15 +1510,20 @@ impl<S: RangeSource> ArchiveReader<S> {
             files.push((GENESIS_BIN_FILE.to_owned(), size));
         }
 
+        let epoch = identity.epoch;
         let descriptor = OperatorTrustedLocalDescriptor::new(identity, files)?;
         let validated = validate_operator_trusted_local_structure(&source, &descriptor, &options)?;
+        validate_open_format_invariants(&validated, None, epoch, message_schema, metadata_schema)?;
 
         let reader_id = NEXT_READER_ID.fetch_add(1, Ordering::SeqCst);
         Ok(Self {
             source,
             reader_id,
+            format_version: validated.format_version,
+            meta_flags: validated.meta_flags,
             generation: ArchiveGenerationDescriptor::OperatorTrustedLocal(descriptor),
             index: validated.index,
+            slot_offsets_v3: validated.slot_offsets_v3,
             genesis: validated.genesis,
             genesis_bin: validated.genesis_bin,
             metadata_footer: validated.metadata_footer,
@@ -1060,6 +1535,11 @@ impl<S: RangeSource> ArchiveReader<S> {
             metadata_schema,
             source_kind: ArchiveReaderSourceKind::OperatorTrusted,
             options,
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+            cached_mphf_index: OnceLock::new(),
+            cached_registry_prefix: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            cached_registry_mmap: OnceLock::new(),
         })
     }
 
@@ -1098,6 +1578,7 @@ impl<S: RangeSource> ArchiveReader<S> {
                 "object-set readers require size-only structural admission".into(),
             ));
         }
+        let epoch = identity.epoch;
         let descriptor = discover_archive_descriptor(
             &source,
             identity,
@@ -1106,13 +1587,17 @@ impl<S: RangeSource> ArchiveReader<S> {
             },
         )?;
         let validated = validate_archive_descriptor_structure(&source, &descriptor, &options)?;
+        validate_open_format_invariants(&validated, None, epoch, message_schema, metadata_schema)?;
 
         let reader_id = NEXT_READER_ID.fetch_add(1, Ordering::SeqCst);
         Ok(Self {
             source,
             reader_id,
+            format_version: validated.format_version,
+            meta_flags: validated.meta_flags,
             generation: ArchiveGenerationDescriptor::ObjectSet(descriptor),
             index: validated.index,
+            slot_offsets_v3: validated.slot_offsets_v3,
             genesis: validated.genesis,
             genesis_bin: validated.genesis_bin,
             metadata_footer: validated.metadata_footer,
@@ -1124,6 +1609,11 @@ impl<S: RangeSource> ArchiveReader<S> {
             metadata_schema,
             source_kind: ArchiveReaderSourceKind::ObjectSetBound,
             options,
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+            cached_mphf_index: OnceLock::new(),
+            cached_registry_prefix: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            cached_registry_mmap: OnceLock::new(),
         })
     }
 
@@ -1177,6 +1667,275 @@ impl<S: RangeSource> ArchiveReader<S> {
     /// Return the opaque runtime identifier for this reader instance.
     pub const fn reader_id(&self) -> u64 {
         self.reader_id
+    }
+
+    pub const fn format_version(&self) -> ArchiveFormatVersion {
+        self.format_version
+    }
+
+    pub const fn is_canonical_v3(&self) -> bool {
+        matches!(self.format_version, ArchiveFormatVersion::CanonicalV3)
+    }
+
+    pub const fn is_definitive_v3(&self) -> bool {
+        self.slot_offsets_v3.is_some()
+    }
+
+    pub fn slot_offsets_v3(&self) -> Option<&DefinitiveV3SlotIndex> {
+        self.slot_offsets_v3.as_ref()
+    }
+
+    pub const fn blocks_file_name(&self) -> &'static str {
+        if self.slot_offsets_v3.is_some() {
+            V3_BLOCKS_FILE
+        } else {
+            BLOCKS_FILE
+        }
+    }
+
+    pub fn is_sharded_v3(&self) -> bool {
+        self.slot_offsets_v3
+            .as_ref()
+            .is_some_and(|idx| idx.header.sharded_blocks())
+    }
+
+    #[inline]
+    pub fn block_shard_id(&self, row_number: usize) -> Option<u16> {
+        let slot_index = self.slot_offsets_v3.as_ref()?;
+        slot_index
+            .entries
+            .get(row_number)
+            .and_then(|e| e.row.shard_id(&slot_index.header))
+    }
+
+    #[inline]
+    pub fn blocks_file_name_for_row(&self, row_number: usize) -> std::borrow::Cow<'static, str> {
+        if let Some(slot_index) = &self.slot_offsets_v3 {
+            let sid = slot_index
+                .entries
+                .get(row_number)
+                .and_then(|e| e.row.shard_id(&slot_index.header));
+            archive_v3_blocks_file_name(sid)
+        } else {
+            std::borrow::Cow::Borrowed(BLOCKS_FILE)
+        }
+    }
+
+    /// Return `(object_name, byte_offset, byte_len)` for all raw 64-byte signatures belonging to
+    /// `block_id` (inside `blocks.zstd` / `blocks-NNN.zstd` for Definitive V3, or `signatures.bin` for V2/Early V3).
+    pub fn block_signature_location(
+        &self,
+        block_id: usize,
+    ) -> Result<(std::borrow::Cow<'static, str>, u64, usize)> {
+        if !self.signatures_available {
+            return Err(Error::SignaturesUnavailable);
+        }
+        if let Some(slot_index) = &self.slot_offsets_v3 {
+            let entry = slot_index.entries.get(block_id).ok_or_else(|| {
+                Error::InvalidIndex(format!("block row {block_id} is out of bounds"))
+            })?;
+            let frames_len = entry.row.frames_len().map_err(Error::InvalidIndex)?;
+            let sig_offset = entry
+                .row
+                .byte_offset(&slot_index.header)
+                .checked_add(u64::from(frames_len))
+                .ok_or(Error::Overflow("inline signature offset"))?;
+            let sig_bytes = usize::try_from(entry.row.signature_bytes())
+                .map_err(|_| Error::Overflow("inline signature byte length"))?;
+            let obj = archive_v3_blocks_file_name(entry.row.shard_id(&slot_index.header));
+            return Ok((obj, sig_offset, sig_bytes));
+        }
+        let row =
+            self.index.rows.get(block_id).ok_or_else(|| {
+                Error::InvalidIndex(format!("block row {block_id} is out of bounds"))
+            })?;
+        let offset = row
+            .first_signature_ordinal
+            .checked_mul(64)
+            .ok_or(Error::Overflow("signature byte offset"))?;
+        let byte_len = usize::try_from(row.signature_count)
+            .ok()
+            .and_then(|count| count.checked_mul(64))
+            .ok_or(Error::Overflow("signature byte length"))?;
+        Ok((
+            std::borrow::Cow::Borrowed(SIGNATURES_FILE),
+            offset,
+            byte_len,
+        ))
+    }
+
+    /// Read all raw 64-byte signatures for `block_id` into `destination`, reusing its allocation.
+    pub fn read_block_signatures_into(
+        &self,
+        block_id: usize,
+        destination: &mut Vec<u8>,
+    ) -> Result<()> {
+        let (object, offset, byte_len) = self.block_signature_location(block_id)?;
+        if byte_len == 0 {
+            destination.clear();
+            return Ok(());
+        }
+        self.source
+            .read_range_into(&object, offset, byte_len, destination)?;
+        if destination.len() != byte_len {
+            return Err(Error::InvalidIndex(format!(
+                "short block signature read: expected {byte_len} bytes, got {}",
+                destination.len()
+            )));
+        }
+        Ok(())
+    }
+
+    pub const fn is_compact_hot_payload(&self) -> bool {
+        (self.index.flags & ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD) != 0
+    }
+
+    pub const fn is_first_seen_registry(&self) -> bool {
+        (self.meta_flags & WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY) != 0
+    }
+
+    /// Read and decode ONLY Frame 0 of a 4-frame Canonical V3 (`COMPACT_HOT_PAYLOAD`) block
+    /// without decompressing Frames 1, 2, or 3 (~3 KB, ~0.04 ms).
+    /// Returns `Ok(None)` for V2 or legacy single-frame V3 archives.
+    pub fn read_v3_frame0(&self, row_number: usize) -> Result<Option<ArchiveV3Frame0Header>> {
+        if !self.is_compact_hot_payload() {
+            return Ok(None);
+        }
+        if let Some(slot_index) = &self.slot_offsets_v3 {
+            let entry = slot_index.entries.get(row_number).ok_or_else(|| {
+                Error::InvalidIndex(format!("block row {row_number} is out of bounds"))
+            })?;
+            let f0_len = entry.row.f0_len as usize;
+            let obj = archive_v3_blocks_file_name(entry.row.shard_id(&slot_index.header));
+            let ctx = entry
+                .row
+                .to_frame0_context(&slot_index.header, entry.slot, entry.parent_slot)
+                .map_err(Error::InvalidIndex)?;
+            let f0 = with_tls_decode_state(|state| {
+                let TlsDecodeState {
+                    decompressor,
+                    compressed_buf,
+                    f0_buf,
+                    ..
+                } = state;
+                self.source.read_range_into(
+                    &obj,
+                    entry.row.byte_offset(&slot_index.header),
+                    f0_len,
+                    compressed_buf,
+                )?;
+                let f0_uncompressed = zstd_frame_exact_content_size(
+                    entry.slot,
+                    0,
+                    compressed_buf,
+                    self.options.max_block_bytes,
+                )?;
+                TlsDecodeState::decompress_into_vec(
+                    decompressor,
+                    f0_buf,
+                    entry.slot,
+                    compressed_buf,
+                    f0_uncompressed,
+                )?;
+                decode_v3_frame0_with_context(f0_buf, Some(ctx)).map_err(|message| {
+                    Error::DecodeBlock {
+                        slot: entry.slot,
+                        message,
+                    }
+                })
+            })?;
+            if f0.slot != entry.slot {
+                return Err(Error::InvalidBlock {
+                    slot: entry.slot,
+                    message: format!(
+                        "V3 Frame 0 slot mismatch: header slot={}, index slot={}",
+                        f0.slot, entry.slot
+                    ),
+                });
+            }
+            validate_v3_frame0_sig_count(entry.slot, &f0, entry.row.signature_count)?;
+            return Ok(Some(f0));
+        }
+        let row = *self.index.rows.get(row_number).ok_or_else(|| {
+            Error::InvalidIndex(format!("block row {row_number} is out of bounds"))
+        })?;
+        let total_len = row.compressed_len as usize;
+        let probe_len = total_len.min(16 * 1024);
+        let mut buf = self
+            .source
+            .read_range(BLOCKS_FILE, row.compressed_offset, probe_len)?;
+        let f0_zlen = match zstd::zstd_safe::find_frame_compressed_size(&buf) {
+            Ok(len) if len <= buf.len() => len,
+            _ if probe_len < total_len => {
+                buf = self
+                    .source
+                    .read_range(BLOCKS_FILE, row.compressed_offset, total_len)?;
+                zstd::zstd_safe::find_frame_compressed_size(&buf).map_err(|code| {
+                    Error::DecodeBlock {
+                        slot: row.slot,
+                        message: format!(
+                            "invalid V3 Frame 0 zstd frame: {}",
+                            zstd::zstd_safe::get_error_name(code)
+                        ),
+                    }
+                })?
+            }
+            Err(code) => {
+                return Err(Error::DecodeBlock {
+                    slot: row.slot,
+                    message: format!(
+                        "invalid V3 Frame 0 zstd frame: {}",
+                        zstd::zstd_safe::get_error_name(code)
+                    ),
+                });
+            }
+            Ok(_) => {
+                return Err(Error::InvalidBlock {
+                    slot: row.slot,
+                    message: "V3 Frame 0 exceeds row compressed length".into(),
+                });
+            }
+        };
+        let f0 = with_tls_decode_state(|state| {
+            let f0_raw =
+                state.decompress_into(row.slot, &buf[..f0_zlen], row.uncompressed_len as usize)?;
+            decode_v3_frame0(f0_raw).map_err(|message| Error::DecodeBlock {
+                slot: row.slot,
+                message,
+            })
+        })?;
+        if f0.slot != row.slot || f0.tx_count != row.tx_count {
+            return Err(Error::InvalidBlock {
+                slot: row.slot,
+                message: format!(
+                    "V3 Frame 0 identity mismatch: header slot={} tx_count={}, index slot={} tx_count={}",
+                    f0.slot, f0.tx_count, row.slot, row.tx_count
+                ),
+            });
+        }
+        validate_v3_frame0_sig_count(row.slot, &f0, row.signature_count)?;
+        let expected_total = (f0_zlen as u64)
+            + u64::from(f0.slot_stored_lens[0])
+            + u64::from(f0.slot_stored_lens[1])
+            + u64::from(f0.slot_stored_lens[2]);
+        if expected_total != u64::from(row.compressed_len) {
+            return Err(Error::InvalidBlock {
+                slot: row.slot,
+                message: format!(
+                    "V3 Frame 0 slot_stored_lens sum ({expected_total}) != row.compressed_len ({})",
+                    row.compressed_len
+                ),
+            });
+        }
+        Ok(Some(f0))
+    }
+
+    pub const fn tower_sync_canonical(&self) -> bool {
+        self.is_canonical_v3()
+    }
+
+    pub const fn has_replay_backfilled_metadata(&self) -> bool {
+        (self.meta_flags & WINCODE_ARCHIVE_V3_FLAG_HAS_REPLAY_BACKFILLED_METADATA) != 0
     }
 
     /// Return the published manifest.
@@ -1338,10 +2097,6 @@ impl<S: RangeSource> ArchiveReader<S> {
         self.source_kind
     }
 
-    pub const fn tower_sync_canonical(&self) -> bool {
-        false
-    }
-
     /// Decode one complete transaction message with this generation's grammar.
     pub fn decode_message(
         &self,
@@ -1365,6 +2120,36 @@ impl<S: RangeSource> ArchiveReader<S> {
             ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE,
             MAX_BLOCKHASH_REGISTRY_BYTES,
         )?;
+        if is_merged_blockhash_registry_v3(&current) {
+            let hdr = decode_merged_blockhash_registry_header_v3(
+                &current,
+                Some(self.epoch()),
+                self.slots_per_epoch(),
+            )
+            .map_err(|err| {
+                Error::InvalidManifest(format!("invalid BZBHR001 blockhash_registry.bin: {err}"))
+            })?;
+            let expected = hdr
+                .expected_file_bytes(self.index().rows.len() as u64)
+                .ok_or_else(|| Error::Overflow("BZBHR001 expected file bytes"))?;
+            if current.len() as u64 != expected {
+                return Err(Error::InvalidManifest(format!(
+                    "BZBHR001 blockhash_registry.bin length {} != expected {expected}",
+                    current.len()
+                )));
+            }
+            let empty_previous = PreviousBlockhashTail {
+                schema: PreviousBlockhashTailSchema::CurrentHashAndSlot,
+                entries: Vec::new(),
+            };
+            return BlockhashResolver::from_bytes_for_epoch(
+                &current,
+                empty_previous,
+                Some(self.epoch()),
+                self.slots_per_epoch(),
+            )
+            .map_err(|err| Error::InvalidManifest(format!("invalid blockhash registry: {err}")));
+        }
         let has_tail = self
             .source
             .size(ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE)?
@@ -1375,15 +2160,27 @@ impl<S: RangeSource> ArchiveReader<S> {
                 entries: Vec::new(),
             }
         } else {
-            let max_tail = PREVIOUS_BLOCKHASH_TAIL_CAPACITY * PREVIOUS_BLOCKHASH_CURRENT_RECORD_LEN;
+            let max_tail = ARCHIVE_V3_PREV_BLOCKHASH_TAIL_HEADER_LEN
+                + PREVIOUS_BLOCKHASH_TAIL_CAPACITY * PREVIOUS_BLOCKHASH_CURRENT_RECORD_LEN;
             let bytes = self
                 .source
                 .read_all_bounded(ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE, max_tail)?;
+            if self.is_canonical_v3() && !is_prev_blockhash_tail_v3(&bytes) {
+                return Err(Error::InvalidManifest(
+                    "Canonical V3 epoch requires merged BZBHR001 blockhash_registry.bin (or legacy BZPHT001 prev_blockhash_tail.bin)"
+                        .into(),
+                ));
+            }
             detect_previous_blockhash_tail(&bytes, self.epoch(), self.slots_per_epoch())
                 .map_err(|err| Error::InvalidManifest(format!("invalid blockhash tail: {err}")))?
         };
-        BlockhashResolver::from_bytes(&current, previous)
-            .map_err(|err| Error::InvalidManifest(format!("invalid blockhash registry: {err}")))
+        BlockhashResolver::from_bytes_for_epoch(
+            &current,
+            previous,
+            Some(self.epoch()),
+            self.slots_per_epoch(),
+        )
+        .map_err(|err| Error::InvalidManifest(format!("invalid blockhash registry: {err}")))
     }
 
     /// Load and validate optional `vote_hash_registry.bin` for typed vote reconstruction.
@@ -1404,9 +2201,14 @@ impl<S: RangeSource> ArchiveReader<S> {
         Ok(Some(registry))
     }
 
-    /// Compile an include-any pubkey filter by scanning `registry.bin` once.
-    /// Memory is O(number of requested pubkeys), not O(registry size). Queried
-    /// bytes are retained as well as resolved IDs so inline raw pubkeys match.
+    /// Compile an include-any pubkey filter.
+    ///
+    /// When `registry.mphf` is present in `self.source` and the queried set is bounded
+    /// (`<= 4,096` keys), resolves every key in **O(1)** via the cached `CompactMphfIndex`
+    /// (`~7.5 MiB` MPHF tail loaded once) and verifies each positive ID directly against
+    /// `registry.bin` (fail-closed) — turning `~550 ms` (`751 MiB` linear scan) into `~10 µs`!
+    /// Falls back cleanly to a single streaming scan of `registry.bin` when `registry.mphf`
+    /// is absent or the query batch is very large.
     pub fn compile_pubkey_filter(
         &self,
         pubkeys: impl IntoIterator<Item = [u8; 32]>,
@@ -1415,7 +2217,88 @@ impl<S: RangeSource> ArchiveReader<S> {
         if raw_pubkeys.is_empty() || self.registry_entries == 0 {
             return Ok(self.bind_pubkey_filter(raw_pubkeys, HashMap::new()));
         }
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+        if raw_pubkeys.len() <= 4096
+            && let Some(resolved_ids) = self.try_resolve_pubkeys_via_mphf(&raw_pubkeys)?
+        {
+            return Ok(self.bind_pubkey_filter(raw_pubkeys, resolved_ids));
+        }
         self.scan_pubkey_filter(raw_pubkeys, usize::MAX, |_| {})
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+    fn try_resolve_pubkeys_via_mphf(
+        &self,
+        raw_pubkeys: &HashSet<[u8; 32]>,
+    ) -> Result<Option<HashMap<[u8; 32], u32>>> {
+        struct MphfSourceAdapter<'a, S> {
+            source: &'a S,
+            len: u64,
+        }
+        impl<S: RangeSource> blockzilla_registry::KeyIndexRangeSource for MphfSourceAdapter<'_, S> {
+            fn object_len(&self) -> anyhow::Result<u64> {
+                Ok(self.len)
+            }
+            fn read_exact_range(&self, offset: u64, length: usize) -> anyhow::Result<Vec<u8>> {
+                self.source
+                    .read_range(ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE, offset, length)
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            }
+            fn read_exact_range_into(&self, offset: u64, dst: &mut [u8]) -> anyhow::Result<()> {
+                self.source
+                    .read_range_into_slice(ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE, offset, dst)
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            }
+        }
+
+        let Some(mphf_len) = self
+            .source
+            .size(ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE)
+            .ok()
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let adapter = MphfSourceAdapter {
+            source: &self.source,
+            len: mphf_len,
+        };
+        let cached = self.cached_mphf_index.get_or_init(|| {
+            let idx = blockzilla_registry::CompactMphfIndex::open(&adapter).ok()?;
+            if idx.len() != self.registry_entries as usize {
+                return None;
+            }
+            Some(idx)
+        });
+        let Some(mphf) = cached.as_ref() else {
+            return Ok(None);
+        };
+
+        let mut resolved_ids = HashMap::with_capacity(raw_pubkeys.len());
+        let mut verify_key = [0u8; 32];
+        for &key in raw_pubkeys {
+            let Ok(maybe_id) = mphf.lookup(&adapter, &key) else {
+                return Ok(None);
+            };
+            if let Some(id) = maybe_id {
+                let offset = u64::from(id - 1)
+                    .checked_mul(32)
+                    .ok_or(Error::Overflow("registry pubkey offset"))?;
+                self.source
+                    .read_range_into_slice(REGISTRY_FILE, offset, &mut verify_key)?;
+                if verify_key != key {
+                    if mphf.is_compact_v3() {
+                        // Compact V3 uses 1-byte tags (~1/256 false positive on absent keys):
+                        // full 32-byte key mismatch simply proves this key is absent.
+                        continue;
+                    }
+                    // Fail closed on 8-byte tag disagreement: fall back to exact linear scan.
+                    return Ok(None);
+                }
+                resolved_ids.insert(key, id);
+            }
+        }
+        Ok(Some(resolved_ids))
     }
 
     pub(crate) fn scan_pubkey_filter(
@@ -1428,6 +2311,8 @@ impl<S: RangeSource> ArchiveReader<S> {
         let mut offset = 0u64;
         let registry_size = self.required_file_size(REGISTRY_FILE)?;
         let chunk_size = (self.options.io_chunk_size.min(max_chunk_size) / 32).max(1) * 32;
+        let single_target: Option<[u8; 32]> =
+            (raw_pubkeys.len() == 1).then(|| *raw_pubkeys.iter().next().expect("checked len == 1"));
         let mut bytes = Vec::new();
         while offset < registry_size {
             let length = usize::try_from((registry_size - offset).min(chunk_size as u64))
@@ -1440,15 +2325,30 @@ impl<S: RangeSource> ArchiveReader<S> {
                 ));
             }
             observe(&bytes);
-            for (position, key) in bytes.as_chunks::<32>().0.iter().enumerate() {
-                if raw_pubkeys.contains(key) {
-                    let zero_based = offset / 32 + position as u64;
-                    let id = u32::try_from(zero_based + 1)
-                        .map_err(|_| Error::InvalidRegistry("registry id overflow".into()))?;
-                    if resolved_ids.insert(*key, id).is_some() {
-                        return Err(Error::InvalidRegistry(
-                            "a requested pubkey occurs more than once in registry.bin".into(),
-                        ));
+            if let Some(target) = single_target {
+                for (position, key) in bytes.as_chunks::<32>().0.iter().enumerate() {
+                    if *key == target {
+                        let zero_based = offset / 32 + position as u64;
+                        let id = u32::try_from(zero_based + 1)
+                            .map_err(|_| Error::InvalidRegistry("registry id overflow".into()))?;
+                        if resolved_ids.insert(*key, id).is_some() {
+                            return Err(Error::InvalidRegistry(
+                                "a requested pubkey occurs more than once in registry.bin".into(),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                for (position, key) in bytes.as_chunks::<32>().0.iter().enumerate() {
+                    if raw_pubkeys.contains(key) {
+                        let zero_based = offset / 32 + position as u64;
+                        let id = u32::try_from(zero_based + 1)
+                            .map_err(|_| Error::InvalidRegistry("registry id overflow".into()))?;
+                        if resolved_ids.insert(*key, id).is_some() {
+                            return Err(Error::InvalidRegistry(
+                                "a requested pubkey occurs more than once in registry.bin".into(),
+                            ));
+                        }
                     }
                 }
             }
@@ -1544,6 +2444,7 @@ impl<S: RangeSource> ArchiveReader<S> {
             batch: Vec::new(),
             decompressor: None,
             decompressed: Vec::new(),
+            v3_scratch: V3DecodeScratch::default(),
         }
     }
 
@@ -1570,6 +2471,7 @@ impl<S: RangeSource> ArchiveReader<S> {
             batch: Vec::new(),
             decompressor: None,
             decompressed: Vec::new(),
+            v3_scratch: V3DecodeScratch::default(),
         })
     }
 
@@ -1590,6 +2492,7 @@ impl<S: RangeSource> ArchiveReader<S> {
             batch: Vec::new(),
             decompressor: None,
             decompressed: Vec::new(),
+            v3_scratch: V3DecodeScratch::default(),
             io_stats: BorrowedBlockStreamIoStats::default(),
         }
     }
@@ -1614,6 +2517,7 @@ impl<S: RangeSource> ArchiveReader<S> {
             batch: Vec::new(),
             decompressor: None,
             decompressed: Vec::new(),
+            v3_scratch: V3DecodeScratch::default(),
             io_stats: BorrowedBlockStreamIoStats::default(),
         })
     }
@@ -1651,6 +2555,7 @@ impl<S: RangeSource> ArchiveReader<S> {
             batch: Vec::new(),
             decompressor: None,
             decompressed: Vec::new(),
+            v3_scratch: V3DecodeScratch::default(),
             io_stats: BorrowedBlockStreamIoStats::default(),
         })
     }
@@ -1680,13 +2585,15 @@ impl<S: RangeSource> ArchiveReader<S> {
             compressed,
             decompressor,
             decompressed,
+            v3_scratch,
             stats,
         } = scratch;
 
         let old_compressed_capacity = compressed.capacity();
         let read_started = Instant::now();
+        let block_file = self.blocks_file_name_for_row(row_number);
         self.source.read_range_into(
-            BLOCKS_FILE,
+            &block_file,
             row.compressed_offset,
             row.compressed_len as usize,
             compressed,
@@ -1729,6 +2636,7 @@ impl<S: RangeSource> ArchiveReader<S> {
                 .as_mut()
                 .expect("decompressor was initialized above"),
             decompressed,
+            v3_scratch,
             discard_rewards,
         )?;
         stats.decompress_decode_wall_time = stats
@@ -1744,7 +2652,7 @@ impl<S: RangeSource> ArchiveReader<S> {
             .ok_or(Error::Overflow("recycled compressed byte count"))?;
         stats.uncompressed_bytes = stats
             .uncompressed_bytes
-            .checked_add(u64::from(row.uncompressed_len))
+            .checked_add(u64::from(block.index_row.uncompressed_len))
             .ok_or(Error::Overflow("recycled uncompressed byte count"))?;
         Ok(block)
     }
@@ -1817,6 +2725,11 @@ impl<S: RangeSource> ArchiveReader<S> {
 
     /// Like [`Self::process_borrowed_blocks_parallel_ordered`], but recycles a bounded pool of
     /// `Output` buffers between the ordered coordinator and workers.
+    ///
+    /// `make_output` initializes one output buffer per slot in the rolling window (at most `2 *
+    /// min(max_blocks_per_batch, 4 * decode_workers)`). Workers populate `&mut Output` in `project`,
+    /// and after `consume_ordered` drains the slot, the same `Output` returns to the freelist with
+    /// its heap capacities intact.
     pub fn process_borrowed_blocks_parallel_ordered_reusing<
         WorkerState,
         Output,
@@ -1863,8 +2776,8 @@ impl<S: RangeSource> ArchiveReader<S> {
     }
 
     /// Process a contiguous range of blocks across bounded worker threads while allowing each
-    /// worker to project up to `group_blocks` consecutive blocks and run `flush_group` before
-    /// publishing all grouped outputs in ascending order.
+    /// worker to project up to `group_blocks` consecutive blocks and run `flush_group` (e.g. for
+    /// cross-block batch verification) before publishing all grouped outputs in ascending order.
     #[allow(clippy::too_many_arguments)]
     pub fn process_borrowed_blocks_parallel_ordered_grouped_reusing<
         WorkerState,
@@ -1919,6 +2832,7 @@ impl<S: RangeSource> ArchiveReader<S> {
         let remote = config.network_input.filter(|_| source_concurrency > 1);
         let mut plans = ordered_parallel_batch_plans(
             &self.index.rows,
+            self.slot_offsets_v3.as_ref(),
             range.clone(),
             config
                 .compressed_batch_target_bytes
@@ -1952,6 +2866,7 @@ impl<S: RangeSource> ArchiveReader<S> {
                 make_worker_state(worker).map(|caller| OrderedParallelWorker {
                     decompressor: None,
                     decompressed: Vec::new(),
+                    v3_scratch: V3DecodeScratch::default(),
                     caller,
                     used: false,
                     max_retained_decompressed_buffer_bytes: 0,
@@ -2027,9 +2942,7 @@ impl<S: RangeSource> ArchiveReader<S> {
                                                 .checked_sub(job.batch.plan.compressed_offset)
                                                 .and_then(|offset| usize::try_from(offset).ok())
                                                 .ok_or_else(|| {
-                                                    E::from(Error::Overflow(
-                                                        "parallel frame offset",
-                                                    ))
+                                                    E::from(Error::Overflow("parallel frame offset"))
                                                 })?;
                                             let end = start
                                                 .checked_add(job.row.compressed_len as usize)
@@ -2037,14 +2950,12 @@ impl<S: RangeSource> ArchiveReader<S> {
                                                     E::from(Error::Overflow("parallel frame end"))
                                                 })?;
                                             let compressed =
-                                                job.batch.bytes.get(start..end).ok_or_else(
-                                                    || {
-                                                        E::from(Error::InvalidIndex(format!(
-                                                            "ordered block row {} is outside its compressed batch",
-                                                            job.row_number,
-                                                        )))
-                                                    },
-                                                )?;
+                                                job.batch.bytes.get(start..end).ok_or_else(|| {
+                                                    E::from(Error::InvalidIndex(format!(
+                                                        "ordered block row {} is outside its compressed batch",
+                                                        job.row_number,
+                                                    )))
+                                                })?;
                                             worker.decode_and_project(
                                                 self,
                                                 job.row,
@@ -2069,8 +2980,7 @@ impl<S: RangeSource> ArchiveReader<S> {
                                     Some(err) => Err(err),
                                     None => {
                                         let flush_started = Instant::now();
-                                        let res =
-                                            flush_group(&mut worker.caller, &mut group_outputs);
+                                        let res = flush_group(&mut worker.caller, &mut group_outputs);
                                         worker.projection_sum_time = worker
                                             .projection_sum_time
                                             .saturating_add(flush_started.elapsed());
@@ -2272,15 +3182,1382 @@ impl<S: RangeSource> ArchiveReader<S> {
     }
 
     pub fn read_block(&self, row_number: usize) -> Result<DecodedBlock> {
-        let row = *self.index.rows.get(row_number).ok_or_else(|| {
+        let mut row = *self.index.rows.get(row_number).ok_or_else(|| {
             Error::InvalidIndex(format!("block row {row_number} is out of bounds"))
         })?;
+        // Fast Definitive V3 path: reuse `TLS_DECODE_STATE.compressed_buf`, decompress the 4
+        // exact frame slices directly into `f0_buf..f3_buf` (eliminating 4 redundant
+        // `find_frame_compressed_size` bitstream walks and per-block Frame 0 heap allocations!).
+        if let Some(slot_index) = &self.slot_offsets_v3 {
+            let entry = slot_index.entries.get(row_number).ok_or_else(|| {
+                Error::InvalidIndex(format!("Definitive V3 row {row_number} is out of bounds"))
+            })?;
+            let f0_len = entry.row.f0_len as usize;
+            let f1_len = entry.row.f1_len as usize;
+            let f2_len = entry.row.f2_len as usize;
+            let f3_len = entry.row.f3_len as usize;
+            let frames_len = entry.row.frames_len().map_err(Error::InvalidIndex)? as usize;
+            let block_file = archive_v3_blocks_file_name(entry.row.shard_id(&slot_index.header));
+            let ctx = entry
+                .row
+                .to_frame0_context(&slot_index.header, entry.slot, entry.parent_slot)
+                .map_err(Error::InvalidIndex)?;
+            let (block, total_uncompressed) = with_tls_decode_state(
+                |state| -> Result<(ArchiveV2HotBlockBlob, usize)> {
+                    let TlsDecodeState {
+                        decompressor,
+                        compressed_buf,
+                        f0_buf,
+                        f1_buf,
+                        f2_buf,
+                        f3_buf,
+                        f0_header,
+                        v3_scratch,
+                        ..
+                    } = &mut *state;
+                    self.source.read_range_into(
+                        &block_file,
+                        row.compressed_offset,
+                        frames_len,
+                        compressed_buf,
+                    )?;
+                    let o1 = f0_len;
+                    let o2 = o1 + f1_len;
+                    let o3 = o2 + f2_len;
+                    if o3 + f3_len != frames_len {
+                        return Err(Error::InvalidBlock {
+                            slot: row.slot,
+                            message: format!(
+                                "Definitive V3 4 frames total {} != frames_len {frames_len}",
+                                o3 + f3_len
+                            ),
+                        });
+                    }
+                    let f0_z = &compressed_buf[..o1];
+                    let f1_z = &compressed_buf[o1..o2];
+                    let f2_z = &compressed_buf[o2..o3];
+                    let f3_z = &compressed_buf[o3..frames_len];
+                    let f0_unc = zstd_frame_exact_content_size(
+                        entry.slot,
+                        0,
+                        f0_z,
+                        self.options.max_block_bytes,
+                    )?;
+                    let f1_unc = zstd_frame_exact_content_size(
+                        entry.slot,
+                        1,
+                        f1_z,
+                        self.options.max_block_bytes,
+                    )?;
+                    let f2_unc = zstd_frame_exact_content_size(
+                        entry.slot,
+                        2,
+                        f2_z,
+                        self.options.max_block_bytes,
+                    )?;
+                    let f3_unc = zstd_frame_exact_content_size(
+                        entry.slot,
+                        3,
+                        f3_z,
+                        self.options.max_block_bytes,
+                    )?;
+                    let total_unc = f0_unc
+                        .checked_add(f1_unc)
+                        .and_then(|s| s.checked_add(f2_unc))
+                        .and_then(|s| s.checked_add(f3_unc))
+                        .filter(|&sum| sum <= self.options.max_block_bytes)
+                        .ok_or_else(|| Error::InvalidBlock {
+                            slot: row.slot,
+                            message: format!(
+                                "Definitive V3 block uncompressed size exceeds max_block_bytes ({})",
+                                self.options.max_block_bytes
+                            ),
+                        })?;
+                    TlsDecodeState::decompress_into_vec(
+                        decompressor,
+                        f0_buf,
+                        entry.slot,
+                        f0_z,
+                        f0_unc,
+                    )?;
+                    decode_v3_frame0_into_with_context(f0_buf, Some(ctx), f0_header).map_err(
+                        |message| Error::DecodeBlock {
+                            slot: entry.slot,
+                            message,
+                        },
+                    )?;
+                    TlsDecodeState::decompress_into_vec(
+                        decompressor,
+                        f1_buf,
+                        entry.slot,
+                        f1_z,
+                        f1_unc,
+                    )?;
+                    TlsDecodeState::decompress_into_vec(
+                        decompressor,
+                        f2_buf,
+                        entry.slot,
+                        f2_z,
+                        f2_unc,
+                    )?;
+                    TlsDecodeState::decompress_into_vec(
+                        decompressor,
+                        f3_buf,
+                        entry.slot,
+                        f3_z,
+                        f3_unc,
+                    )?;
+                    let block = self.decode_v3_frames_for_reader(
+                        entry.slot,
+                        f0_header,
+                        f1_buf,
+                        Some(f2_buf.as_slice()),
+                        Some(f3_buf.as_slice()),
+                        v3_scratch,
+                    )?;
+                    Ok((block, total_unc))
+                },
+            )?;
+            row.tx_count = block.tx_count;
+            row.uncompressed_len = u32::try_from(total_uncompressed)
+                .map_err(|_| Error::Overflow("Definitive V3 uncompressed_len"))?;
+            validate_decoded_block(&row, &block, self.format_version, self.meta_flags)?;
+            return Ok(DecodedBlock {
+                index_row: row,
+                block,
+            });
+        }
+        let block_file = self.blocks_file_name_for_row(row_number);
         let compressed = self.source.read_range(
-            BLOCKS_FILE,
+            &block_file,
             row.compressed_offset,
             row.compressed_len as usize,
         )?;
         self.decode_compressed_block(row, &compressed)
+    }
+
+    /// Read one block and its raw Ed25519 signatures in **1 single range read** on Definitive V3
+    /// (splitting trailing inline signatures at `frames_len`), falling back to `read_block` +
+    /// `read_block_signatures_into` on legacy V2/early V3 archives.
+    pub fn read_block_with_signatures(
+        &self,
+        row_number: usize,
+    ) -> Result<(DecodedBlock, Vec<[u8; 64]>)> {
+        if !self.signatures_available {
+            return Err(Error::SignaturesUnavailable);
+        }
+        let row = *self.index.rows.get(row_number).ok_or_else(|| {
+            Error::InvalidIndex(format!("block row {row_number} is out of bounds"))
+        })?;
+        if let Some(slot_index) = &self.slot_offsets_v3 {
+            let entry = slot_index.entries.get(row_number).ok_or_else(|| {
+                Error::InvalidIndex(format!("Definitive V3 row {row_number} is out of bounds"))
+            })?;
+            let frames_len = entry.row.frames_len().map_err(Error::InvalidIndex)? as usize;
+            let block_file = self.blocks_file_name_for_row(row_number);
+            let compressed = self.source.read_range(
+                &block_file,
+                row.compressed_offset,
+                row.compressed_len as usize,
+            )?;
+            let sig_bytes = compressed
+                .get(frames_len..)
+                .ok_or_else(|| Error::InvalidBlock {
+                    slot: row.slot,
+                    message: "Definitive V3 block ended before trailing inline signatures".into(),
+                })?;
+            let expected_sigs = entry.row.signature_count as usize;
+            if sig_bytes.len() != expected_sigs * 64 {
+                return Err(Error::InvalidBlock {
+                    slot: row.slot,
+                    message: format!(
+                        "Definitive V3 inline signatures length {} != {}",
+                        sig_bytes.len(),
+                        expected_sigs * 64
+                    ),
+                });
+            }
+            let decoded = self.decode_compressed_block(row, &compressed[..frames_len])?;
+            let mut sigs = Vec::with_capacity(expected_sigs);
+            for chunk in sig_bytes.chunks_exact(64) {
+                let mut sig = [0u8; 64];
+                sig.copy_from_slice(chunk);
+                sigs.push(sig);
+            }
+            return Ok((decoded, sigs));
+        }
+        let decoded = self.read_block(row_number)?;
+        let sigs = self.read_block_signatures(row_number)?;
+        Ok((decoded, sigs))
+    }
+
+    /// Read all 64-byte signatures for `row_number` in transaction order.
+    pub fn read_block_signatures(&self, row_number: usize) -> Result<Vec<[u8; 64]>> {
+        let mut raw = Vec::new();
+        self.read_block_signatures_into(row_number, &mut raw)?;
+        let mut sigs = Vec::with_capacity(raw.len() / 64);
+        for chunk in raw.chunks_exact(64) {
+            let mut sig = [0u8; 64];
+            sig.copy_from_slice(chunk);
+            sigs.push(sig);
+        }
+        Ok(sigs)
+    }
+
+    /// Surgical O(1) single-transaction signature read using Frame 0 v3/v4 RLE `signature_counts`:
+    /// fetches ONLY `sig_count * 64 B` without decoding Frames 1–3.
+    pub fn read_transaction_signatures_by_row(
+        &self,
+        row_number: usize,
+        tx_index: usize,
+    ) -> Result<Vec<[u8; 64]>> {
+        if !self.signatures_available {
+            return Err(Error::SignaturesUnavailable);
+        }
+        if let Some(f0) = self.read_v3_frame0(row_number)?
+            && let Some((local_start, sig_count)) = f0.tx_signature_slice_range(tx_index)
+        {
+            if sig_count == 0 {
+                return Ok(Vec::new());
+            }
+            let (object, offset) = if let Some(slot_index) = &self.slot_offsets_v3 {
+                let entry = &slot_index.entries[row_number];
+                let frames_len = entry.row.frames_len().map_err(Error::InvalidIndex)?;
+                let off = entry
+                    .row
+                    .byte_offset(&slot_index.header)
+                    .checked_add(u64::from(frames_len))
+                    .and_then(|base| base.checked_add(local_start.checked_mul(64)?))
+                    .ok_or(Error::Overflow("surgical inline signature offset"))?;
+                (
+                    archive_v3_blocks_file_name(entry.row.shard_id(&slot_index.header)),
+                    off,
+                )
+            } else {
+                let row = &self.index.rows[row_number];
+                let off = row
+                    .first_signature_ordinal
+                    .checked_add(local_start)
+                    .and_then(|ord| ord.checked_mul(64))
+                    .ok_or(Error::Overflow("surgical signature byte offset"))?;
+                (std::borrow::Cow::Borrowed(SIGNATURES_FILE), off)
+            };
+            let bytes = self
+                .source
+                .read_range(&object, offset, (sig_count as usize) * 64)?;
+            let mut out = Vec::with_capacity(sig_count as usize);
+            for chunk in bytes.chunks_exact(64) {
+                let mut sig = [0u8; 64];
+                sig.copy_from_slice(chunk);
+                out.push(sig);
+            }
+            return Ok(out);
+        }
+        let decoded = self.read_block(row_number)?;
+        let tx_row = decoded.block.tx_rows.get(tx_index).ok_or_else(|| {
+            Error::InvalidIndex(format!(
+                "tx_index {tx_index} out of bounds for row {row_number}"
+            ))
+        })?;
+        let mut local_start = 0u64;
+        for prior in &decoded.block.tx_rows[..tx_index] {
+            local_start += u64::from(prior.signature_count);
+        }
+        let reference = SignatureReference {
+            reader_id: self.reader_id,
+            first_ordinal: decoded.index_row.first_signature_ordinal + local_start,
+            count: tx_row.signature_count,
+        };
+        self.read_transaction_signatures(reference)
+    }
+
+    /// Surgical O(1) read of a single 64-byte signature at `local_sig_offset` within `row_number`,
+    /// avoiding Frame 0 re-reads when the caller already tracked the transaction's signature offset.
+    pub fn read_single_signature_by_row(
+        &self,
+        row_number: usize,
+        local_sig_offset: u64,
+    ) -> Result<[u8; 64]> {
+        if !self.signatures_available {
+            return Err(Error::SignaturesUnavailable);
+        }
+        let (object, offset) = if let Some(slot_index) = &self.slot_offsets_v3 {
+            let entry = slot_index.entries.get(row_number).ok_or_else(|| {
+                Error::InvalidIndex(format!("Definitive V3 row {row_number} is out of bounds"))
+            })?;
+            if local_sig_offset >= u64::from(entry.row.signature_count) {
+                return Err(Error::InvalidIndex(format!(
+                    "signature offset {local_sig_offset} out of bounds for slot {} ({} sigs)",
+                    entry.slot, entry.row.signature_count
+                )));
+            }
+            let frames_len = entry.row.frames_len().map_err(Error::InvalidIndex)?;
+            let off = entry
+                .row
+                .byte_offset(&slot_index.header)
+                .checked_add(u64::from(frames_len))
+                .and_then(|base| base.checked_add(local_sig_offset.checked_mul(64)?))
+                .ok_or(Error::Overflow("surgical inline signature offset"))?;
+            (
+                archive_v3_blocks_file_name(entry.row.shard_id(&slot_index.header)),
+                off,
+            )
+        } else {
+            let row = self.index.rows.get(row_number).ok_or_else(|| {
+                Error::InvalidIndex(format!("block row {row_number} is out of bounds"))
+            })?;
+            let ord = row
+                .first_signature_ordinal
+                .checked_add(local_sig_offset)
+                .ok_or(Error::Overflow("surgical signature ordinal"))?;
+            if ord >= self.total_signatures {
+                return Err(Error::InvalidIndex(format!(
+                    "signature ordinal {ord} exceeds total_signatures {}",
+                    self.total_signatures
+                )));
+            }
+            let off = ord
+                .checked_mul(64)
+                .ok_or(Error::Overflow("surgical signature byte offset"))?;
+            (std::borrow::Cow::Borrowed(SIGNATURES_FILE), off)
+        };
+        let mut sig = [0u8; 64];
+        self.source
+            .read_range_into_slice(&object, offset, &mut sig)?;
+        Ok(sig)
+    }
+
+    /// Selectively download and decode only the requested V3 frames (`LedgerOnly` = F0+F1,
+    /// `StateWithoutTrace` = F0+F1+F2, `Full` = F0..F3) on Definitive V3 (`BZSLOF3!`).
+    pub fn read_block_frames(&self, row_number: usize, mode: V3FrameMode) -> Result<DecodedBlock> {
+        if mode == V3FrameMode::Full || self.slot_offsets_v3.is_none() {
+            return self.read_block(row_number);
+        }
+        let slot_index = self.slot_offsets_v3.as_ref().expect("checked");
+        let mut row = *self.index.rows.get(row_number).ok_or_else(|| {
+            Error::InvalidIndex(format!("block row {row_number} is out of bounds"))
+        })?;
+        let entry = slot_index.entries.get(row_number).ok_or_else(|| {
+            Error::InvalidIndex(format!("Definitive V3 row {row_number} is out of bounds"))
+        })?;
+        let f0_len = entry.row.f0_len as usize;
+        let f1_len = entry.row.f1_len as usize;
+        let f2_len = entry.row.f2_len as usize;
+        let include_f2 = mode == V3FrameMode::StateWithoutTrace;
+        let fetch_len = f0_len + f1_len + if include_f2 { f2_len } else { 0 };
+        let obj = archive_v3_blocks_file_name(entry.row.shard_id(&slot_index.header));
+        let ctx = entry
+            .row
+            .to_frame0_context(&slot_index.header, entry.slot, entry.parent_slot)
+            .map_err(Error::InvalidIndex)?;
+        let (block, total_unc) =
+            with_tls_decode_state(|state| -> Result<(ArchiveV2HotBlockBlob, usize)> {
+                let TlsDecodeState {
+                    decompressor,
+                    compressed_buf,
+                    f0_buf,
+                    f1_buf,
+                    f2_buf,
+                    f0_header,
+                    v3_scratch,
+                    ..
+                } = &mut *state;
+                self.source.read_range_into(
+                    &obj,
+                    entry.row.byte_offset(&slot_index.header),
+                    fetch_len,
+                    compressed_buf,
+                )?;
+                let f0_z = &compressed_buf[..f0_len];
+                let f1_z = &compressed_buf[f0_len..f0_len + f1_len];
+                let f2_z = include_f2.then(|| &compressed_buf[f0_len + f1_len..fetch_len]);
+                let f0_unc = zstd_frame_exact_content_size(
+                    entry.slot,
+                    0,
+                    f0_z,
+                    self.options.max_block_bytes,
+                )?;
+                let f1_unc = zstd_frame_exact_content_size(
+                    entry.slot,
+                    1,
+                    f1_z,
+                    self.options.max_block_bytes,
+                )?;
+                let f2_unc = match f2_z {
+                    Some(s) => zstd_frame_exact_content_size(
+                        entry.slot,
+                        2,
+                        s,
+                        self.options.max_block_bytes,
+                    )?,
+                    None => 0,
+                };
+                TlsDecodeState::decompress_into_vec(
+                    decompressor,
+                    f0_buf,
+                    entry.slot,
+                    f0_z,
+                    f0_unc,
+                )?;
+                decode_v3_frame0_into_with_context(f0_buf, Some(ctx), f0_header).map_err(
+                    |message| Error::DecodeBlock {
+                        slot: entry.slot,
+                        message,
+                    },
+                )?;
+                validate_v3_frame0_sig_count(entry.slot, f0_header, entry.row.signature_count)?;
+                TlsDecodeState::decompress_into_vec(
+                    decompressor,
+                    f1_buf,
+                    entry.slot,
+                    f1_z,
+                    f1_unc,
+                )?;
+                let f2_slice = match f2_z {
+                    Some(s) => {
+                        TlsDecodeState::decompress_into_vec(
+                            decompressor,
+                            f2_buf,
+                            entry.slot,
+                            s,
+                            f2_unc,
+                        )?;
+                        Some(f2_buf.as_slice())
+                    }
+                    None => None,
+                };
+                let block = decode_v3_frames_to_hot_block_with_scratch(
+                    f0_header, f1_buf, f2_slice, None, v3_scratch,
+                )
+                .map_err(|message| Error::DecodeBlock {
+                    slot: entry.slot,
+                    message,
+                })?;
+                Ok((block, f0_unc + f1_unc + f2_unc))
+            })?;
+        row.tx_count = block.tx_count;
+        row.uncompressed_len = u32::try_from(total_unc)
+            .map_err(|_| Error::Overflow("Definitive V3 selective uncompressed_len"))?;
+        Ok(DecodedBlock {
+            index_row: row,
+            block,
+        })
+    }
+
+    /// Zero-allocation streaming V3 account→transaction scanner over Frames 0 + 1 (+ optional 2)
+    /// that borrows the reusable thread-local `ArchiveV3Frame0Header` (zero per-block Frame 0
+    /// or compressed-buffer heap allocations).
+    pub fn visit_v3_block_tx_accounts_borrowed<F, G, R>(
+        &self,
+        row_number: usize,
+        mode: V3TxAccountScanMode,
+        fetch_frame2: bool,
+        mut on_tx: F,
+        on_done: G,
+    ) -> Result<R>
+    where
+        F: FnMut(&ArchiveV3Frame0Header, V3TxAccountsRef<'_>) -> Result<()>,
+        G: FnOnce(&ArchiveV3Frame0Header) -> R,
+    {
+        enum VisitErr {
+            Decode(String),
+            Reader(Error),
+        }
+        impl From<String> for VisitErr {
+            fn from(value: String) -> Self {
+                Self::Decode(value)
+            }
+        }
+
+        if !self.is_compact_hot_payload() {
+            let slot = self.index.rows.get(row_number).map_or(0, |r| r.slot);
+            return Err(Error::InvalidBlock {
+                slot,
+                message:
+                    "visit_v3_block_tx_accounts requires a 4-frame Canonical/Definitive V3 archive"
+                        .into(),
+            });
+        }
+
+        if let Some(slot_index) = &self.slot_offsets_v3 {
+            let entry = slot_index.entries.get(row_number).ok_or_else(|| {
+                Error::InvalidIndex(format!("Definitive V3 row {row_number} is out of bounds"))
+            })?;
+            let f0_len = entry.row.f0_len as usize;
+            let f1_len = entry.row.f1_len as usize;
+            let f2_len = entry.row.f2_len as usize;
+            let fetch_len = f0_len + f1_len + if fetch_frame2 { f2_len } else { 0 };
+            let obj = archive_v3_blocks_file_name(entry.row.shard_id(&slot_index.header));
+            let ctx = entry
+                .row
+                .to_frame0_context(&slot_index.header, entry.slot, entry.parent_slot)
+                .map_err(Error::InvalidIndex)?;
+            return with_tls_decode_state(|state| -> Result<R> {
+                let TlsDecodeState {
+                    decompressor,
+                    compressed_buf,
+                    f0_buf,
+                    f1_buf,
+                    f2_buf,
+                    f0_header,
+                    v3_tx_acct_scratch,
+                    ..
+                } = state;
+                self.source.read_range_into(
+                    &obj,
+                    entry.row.byte_offset(&slot_index.header),
+                    fetch_len,
+                    compressed_buf,
+                )?;
+                let f0_z = &compressed_buf[..f0_len];
+                let f1_z = &compressed_buf[f0_len..f0_len + f1_len];
+                let f2_z = fetch_frame2.then(|| &compressed_buf[f0_len + f1_len..fetch_len]);
+                let f0_unc = zstd_frame_exact_content_size(
+                    entry.slot,
+                    0,
+                    f0_z,
+                    self.options.max_block_bytes,
+                )?;
+                let f1_unc = zstd_frame_exact_content_size(
+                    entry.slot,
+                    1,
+                    f1_z,
+                    self.options.max_block_bytes,
+                )?;
+                let f2_unc = match f2_z {
+                    Some(s) => zstd_frame_exact_content_size(
+                        entry.slot,
+                        2,
+                        s,
+                        self.options.max_block_bytes,
+                    )?,
+                    None => 0,
+                };
+                TlsDecodeState::decompress_into_vec(
+                    decompressor,
+                    f0_buf,
+                    entry.slot,
+                    f0_z,
+                    f0_unc,
+                )?;
+                decode_v3_frame0_into_with_context(f0_buf, Some(ctx), f0_header).map_err(
+                    |message| Error::DecodeBlock {
+                        slot: entry.slot,
+                        message,
+                    },
+                )?;
+                validate_v3_frame0_sig_count(entry.slot, f0_header, entry.row.signature_count)?;
+                TlsDecodeState::decompress_into_vec(
+                    decompressor,
+                    f1_buf,
+                    entry.slot,
+                    f1_z,
+                    f1_unc,
+                )?;
+                let f2_slice = match f2_z {
+                    Some(s) => {
+                        TlsDecodeState::decompress_into_vec(
+                            decompressor,
+                            f2_buf,
+                            entry.slot,
+                            s,
+                            f2_unc,
+                        )?;
+                        Some(f2_buf.as_slice())
+                    }
+                    None => None,
+                };
+                visit_v3_block_tx_accounts_with_scratch(
+                    f0_header,
+                    f1_buf,
+                    f2_slice,
+                    mode,
+                    v3_tx_acct_scratch,
+                    |tx| on_tx(f0_header, tx).map_err(VisitErr::Reader),
+                )
+                .map_err(|err| match err {
+                    VisitErr::Decode(message) => Error::DecodeBlock {
+                        slot: entry.slot,
+                        message,
+                    },
+                    VisitErr::Reader(e) => e,
+                })?;
+                Ok(on_done(f0_header))
+            });
+        }
+
+        let f0 = self.visit_v3_block_tx_accounts(row_number, mode, fetch_frame2, on_tx)?;
+        Ok(on_done(&f0))
+    }
+
+    /// Zero-materialization streaming V3 account→transaction scanner over Frames 0 + 1 (+ optional 2).
+    ///
+    /// - Never reads or decompresses Frame 3 (`41.4%` CPI + logs) or trailing inline `raw_sigs`.
+    /// - Never materializes `ArchiveV2HotBlockBlob`, `CompactMetaV1`, SOL balance vectors, or rewards.
+    /// - Works on both Definitive V3 (`BZSLOF3!`, single range read) and Legacy 4-frame V3.
+    /// - Returns the decoded Frame 0 header after visiting every transaction in ascending `tx_index` order.
+    pub fn visit_v3_block_tx_accounts<F>(
+        &self,
+        row_number: usize,
+        mode: V3TxAccountScanMode,
+        fetch_frame2: bool,
+        mut on_tx: F,
+    ) -> Result<ArchiveV3Frame0Header>
+    where
+        F: FnMut(&ArchiveV3Frame0Header, V3TxAccountsRef<'_>) -> Result<()>,
+    {
+        if self.slot_offsets_v3.is_some() {
+            return self.visit_v3_block_tx_accounts_borrowed(
+                row_number,
+                mode,
+                fetch_frame2,
+                on_tx,
+                |f0| f0.clone(),
+            );
+        }
+        enum VisitErr {
+            Decode(String),
+            Reader(Error),
+        }
+        impl From<String> for VisitErr {
+            fn from(value: String) -> Self {
+                Self::Decode(value)
+            }
+        }
+
+        if !self.is_compact_hot_payload() {
+            let slot = self.index.rows.get(row_number).map_or(0, |r| r.slot);
+            return Err(Error::InvalidBlock {
+                slot,
+                message:
+                    "visit_v3_block_tx_accounts requires a 4-frame Canonical/Definitive V3 archive"
+                        .into(),
+            });
+        }
+
+        // Legacy 4-frame Canonical V3 (`archive-v2-blocks.zstd`): probe Frame 0 to discover
+        // `slot_stored_lens[0..=1]` and fetch ONLY Frame 1 (+ Frame 2), skipping Frame 3!
+        let row = *self.index.rows.get(row_number).ok_or_else(|| {
+            Error::InvalidIndex(format!("block row {row_number} is out of bounds"))
+        })?;
+        let total_len = row.compressed_len as usize;
+        let probe_len = total_len.min(16 * 1024);
+        let mut buf = self
+            .source
+            .read_range(BLOCKS_FILE, row.compressed_offset, probe_len)?;
+        let f0_zlen = match zstd::zstd_safe::find_frame_compressed_size(&buf) {
+            Ok(len) if len <= buf.len() => len,
+            _ if probe_len < total_len => {
+                buf = self
+                    .source
+                    .read_range(BLOCKS_FILE, row.compressed_offset, total_len)?;
+                zstd::zstd_safe::find_frame_compressed_size(&buf).map_err(|code| {
+                    Error::DecodeBlock {
+                        slot: row.slot,
+                        message: format!(
+                            "invalid V3 Frame 0 zstd frame: {}",
+                            zstd::zstd_safe::get_error_name(code)
+                        ),
+                    }
+                })?
+            }
+            Err(code) => {
+                return Err(Error::DecodeBlock {
+                    slot: row.slot,
+                    message: format!(
+                        "invalid V3 Frame 0 zstd frame: {}",
+                        zstd::zstd_safe::get_error_name(code)
+                    ),
+                });
+            }
+            Ok(_) => {
+                return Err(Error::InvalidBlock {
+                    slot: row.slot,
+                    message: "V3 Frame 0 exceeds row compressed length".into(),
+                });
+            }
+        };
+        let f0_unc = zstd_frame_exact_content_size(
+            row.slot,
+            0,
+            &buf[..f0_zlen],
+            self.options.max_block_bytes,
+        )?;
+        let f0 = with_tls_decode_state(|state| -> Result<ArchiveV3Frame0Header> {
+            let TlsDecodeState {
+                decompressor,
+                f0_buf,
+                ..
+            } = state;
+            TlsDecodeState::decompress_into_vec(
+                decompressor,
+                f0_buf,
+                row.slot,
+                &buf[..f0_zlen],
+                f0_unc,
+            )?;
+            decode_v3_frame0(f0_buf).map_err(|message| Error::DecodeBlock {
+                slot: row.slot,
+                message,
+            })
+        })?;
+        validate_v3_frame0_sig_count(row.slot, &f0, row.signature_count)?;
+        let f1_len = f0.slot_stored_lens[0] as usize;
+        let f2_len = f0.slot_stored_lens[1] as usize;
+        let tail_len = f1_len + if fetch_frame2 { f2_len } else { 0 };
+        let needed_end = f0_zlen
+            .checked_add(tail_len)
+            .ok_or(Error::Overflow("v3 frame tail"))?;
+        if needed_end > total_len {
+            return Err(Error::InvalidBlock {
+                slot: row.slot,
+                message: format!(
+                    "V3 Frame 0+1+2 length {needed_end} exceeds compressed_len {total_len}"
+                ),
+            });
+        }
+        let tail_owned;
+        let tail = if buf.len() >= needed_end {
+            &buf[f0_zlen..needed_end]
+        } else {
+            tail_owned = self.source.read_range(
+                BLOCKS_FILE,
+                row.compressed_offset + f0_zlen as u64,
+                tail_len,
+            )?;
+            tail_owned.as_slice()
+        };
+        let f1_z = &tail[..f1_len];
+        let f2_z = fetch_frame2.then(|| &tail[f1_len..f1_len + f2_len]);
+        let f1_unc =
+            zstd_frame_exact_content_size(row.slot, 1, f1_z, self.options.max_block_bytes)?;
+        let f2_unc = match f2_z {
+            Some(s) => zstd_frame_exact_content_size(row.slot, 2, s, self.options.max_block_bytes)?,
+            None => 0,
+        };
+        with_tls_decode_state(|state| -> Result<ArchiveV3Frame0Header> {
+            let TlsDecodeState {
+                decompressor,
+                f1_buf,
+                f2_buf,
+                v3_tx_acct_scratch,
+                ..
+            } = state;
+            TlsDecodeState::decompress_into_vec(decompressor, f1_buf, row.slot, f1_z, f1_unc)?;
+            let f2_slice = match f2_z {
+                Some(s) => {
+                    TlsDecodeState::decompress_into_vec(decompressor, f2_buf, row.slot, s, f2_unc)?;
+                    Some(f2_buf.as_slice())
+                }
+                None => None,
+            };
+            visit_v3_block_tx_accounts_with_scratch(
+                &f0,
+                f1_buf,
+                f2_slice,
+                mode,
+                v3_tx_acct_scratch,
+                |tx| on_tx(&f0, tx).map_err(VisitErr::Reader),
+            )
+            .map_err(|err| match err {
+                VisitErr::Decode(message) => Error::DecodeBlock {
+                    slot: row.slot,
+                    message,
+                },
+                VisitErr::Reader(e) => e,
+            })?;
+            Ok(f0)
+        })
+    }
+
+    /// Filter block row numbers in `range` using V3 Frame 0's 0%-false-negative block-level
+    /// account/program/mint index without decompressing Frames 1, 2, or 3.
+    /// Automatically uses sequential `BZF003` `frame0.zstd` when present in `self.source`.
+    /// Load validated `BZF003` `frame0.zstd` offset table for `range` once so single-thread and
+    /// multi-thread Frame 0 filtering share the parsed offset slice with zero redundant reads.
+    fn try_load_bzf003_offsets(&self, range: Range<usize>) -> Result<Option<Vec<u64>>> {
+        let Some(slot_index) = &self.slot_offsets_v3 else {
+            return Ok(None);
+        };
+        let Some(f0_file_len) = self.source.size(FRAME0_SIDECAR_DATA)? else {
+            return Ok(None);
+        };
+        if f0_file_len < FRAME0_SIDECAR_V3_HEADER_LEN as u64 {
+            return Err(Error::InvalidIndex(format!(
+                "frame0.zstd is truncated ({f0_file_len} bytes < {FRAME0_SIDECAR_V3_HEADER_LEN})"
+            )));
+        }
+        let mut hdr_raw = [0u8; FRAME0_SIDECAR_V3_HEADER_LEN];
+        self.source
+            .read_range_into_slice(FRAME0_SIDECAR_DATA, 0, &mut hdr_raw)?;
+        if !is_frame0_v3(&hdr_raw) {
+            return Err(Error::InvalidIndex(
+                "frame0.zstd does not have BZF003 magic".into(),
+            ));
+        }
+        let hdr = decode_frame0_v3_header(&hdr_raw)
+            .map_err(|m| Error::InvalidIndex(format!("frame0.zstd: {m}")))?;
+        // `I9` + `I4`: verify epoch, row count, build_id, total length, and every per-block frame length!
+        if u64::from(hdr.epoch) != self.epoch() {
+            return Err(Error::InvalidIndex(format!(
+                "frame0.zstd epoch {} != archive epoch {}",
+                hdr.epoch,
+                self.epoch()
+            )));
+        }
+        let row_count = self.index.rows.len();
+        if hdr.row_count as usize != row_count {
+            return Err(Error::InvalidIndex(format!(
+                "frame0.zstd row_count {} != slot_offsets.bin block_count {row_count}",
+                hdr.row_count
+            )));
+        }
+        if slot_index.header.has_build_id()
+            && hdr.build_id != [0u8; 16]
+            && hdr.build_id != slot_index.header.build_id
+        {
+            return Err(Error::InvalidIndex(
+                "frame0.zstd build_id disagrees with slot_offsets.bin (I4)".into(),
+            ));
+        }
+        let expected_len = frame0_v3_expected_file_len(hdr.row_count, hdr.data_bytes)
+            .map_err(Error::InvalidIndex)?;
+        if expected_len != f0_file_len {
+            return Err(Error::InvalidIndex(format!(
+                "frame0.zstd size {f0_file_len} != expected {expected_len}"
+            )));
+        }
+        let offsets_start = (FRAME0_SIDECAR_V3_HEADER_LEN as u64) + (range.start as u64) * 8;
+        let count = range.end - range.start;
+        let off_raw =
+            self.source
+                .read_range(FRAME0_SIDECAR_DATA, offsets_start, (count + 1) * 8)?;
+        let data_start = frame0_v3_data_offset(hdr.row_count).map_err(Error::InvalidIndex)?;
+        let mut offsets = Vec::with_capacity(count + 1);
+        for c in off_raw.chunks_exact(8) {
+            let off = u64::from_le_bytes(c.try_into().unwrap());
+            if off < data_start || off > f0_file_len {
+                return Err(Error::InvalidIndex("BZF003 offset out of range".into()));
+            }
+            offsets.push(off);
+        }
+        if range.start == 0 && offsets[0] != data_start {
+            return Err(Error::InvalidIndex(format!(
+                "BZF003 f0_offsets[0] {} != data_start {data_start}",
+                offsets[0]
+            )));
+        }
+        for i in 0..count {
+            let span = offsets[i + 1]
+                .checked_sub(offsets[i])
+                .ok_or_else(|| Error::InvalidIndex("BZF003 offsets not monotonic".into()))?;
+            let expected_f0_len = u64::from(slot_index.entries[range.start + i].row.f0_len);
+            if span != expected_f0_len {
+                return Err(Error::InvalidIndex(format!(
+                    "BZF003 frame {} len {span} != slot_offsets.bin f0_len {expected_f0_len}",
+                    range.start + i
+                )));
+            }
+        }
+        Ok(Some(offsets))
+    }
+
+    fn filter_bzf003_slice(
+        &self,
+        slot_index: &DefinitiveV3SlotIndex,
+        base_row: usize,
+        offsets: &[u64],
+        filter: &V3Frame0BlockFilter,
+    ) -> Result<Vec<usize>> {
+        const BATCH_TARGET: usize = 4 * 1024 * 1024;
+        let count = offsets.len().saturating_sub(1);
+        let mut matched = Vec::new();
+        let mut batch_buf = Vec::new();
+        let mut idx = 0usize;
+        with_tls_decode_state(|state| -> Result<()> {
+            let TlsDecodeState {
+                decompressor,
+                f0_buf,
+                f0_header,
+                f0_pubkey_scratch,
+                ..
+            } = &mut *state;
+            while idx < count {
+                let batch_start_off = offsets[idx];
+                let mut end_idx = idx + 1;
+                while end_idx < count
+                    && (offsets[end_idx + 1] - batch_start_off) as usize <= BATCH_TARGET
+                {
+                    end_idx += 1;
+                }
+                let batch_len = (offsets[end_idx] - batch_start_off) as usize;
+                self.source.read_range_into(
+                    FRAME0_SIDECAR_DATA,
+                    batch_start_off,
+                    batch_len,
+                    &mut batch_buf,
+                )?;
+                for local in idx..end_idx {
+                    let row_number = base_row + local;
+                    let entry = &slot_index.entries[row_number];
+                    if entry.row.has_incomplete_metadata() {
+                        matched.push(row_number);
+                        continue;
+                    }
+                    let rel_start = (offsets[local] - batch_start_off) as usize;
+                    let rel_end = (offsets[local + 1] - batch_start_off) as usize;
+                    let f0_z = &batch_buf[rel_start..rel_end];
+                    let f0_unc = zstd_frame_exact_content_size(
+                        entry.slot,
+                        0,
+                        f0_z,
+                        self.options.max_block_bytes,
+                    )?;
+                    TlsDecodeState::decompress_into_vec(
+                        decompressor,
+                        f0_buf,
+                        entry.slot,
+                        f0_z,
+                        f0_unc,
+                    )?;
+                    let hit = v3_frame0_matches_filter_raw_with_scratch(
+                        f0_buf,
+                        filter,
+                        f0_pubkey_scratch,
+                        f0_header,
+                    )
+                    .map_err(|message| Error::DecodeBlock {
+                        slot: entry.slot,
+                        message,
+                    })?;
+                    if hit {
+                        matched.push(row_number);
+                    }
+                }
+                idx = end_idx;
+            }
+            Ok(())
+        })?;
+        Ok(matched)
+    }
+
+    fn filter_inline_v3_range(
+        &self,
+        range: Range<usize>,
+        filter: &V3Frame0BlockFilter,
+    ) -> Result<Vec<usize>> {
+        let mut matched = Vec::new();
+        if let Some(slot_index) = &self.slot_offsets_v3 {
+            with_tls_decode_state(|state| -> Result<()> {
+                let TlsDecodeState {
+                    decompressor,
+                    compressed_buf,
+                    f0_buf,
+                    f0_header,
+                    f0_pubkey_scratch,
+                    ..
+                } = &mut *state;
+                for row_number in range {
+                    let entry = &slot_index.entries[row_number];
+                    if entry.row.has_incomplete_metadata() {
+                        matched.push(row_number);
+                        continue;
+                    }
+                    let f0_len = entry.row.f0_len as usize;
+                    let obj = archive_v3_blocks_file_name(entry.row.shard_id(&slot_index.header));
+                    self.source.read_range_into(
+                        &obj,
+                        entry.row.byte_offset(&slot_index.header),
+                        f0_len,
+                        compressed_buf,
+                    )?;
+                    let f0_unc = zstd_frame_exact_content_size(
+                        entry.slot,
+                        0,
+                        compressed_buf,
+                        self.options.max_block_bytes,
+                    )?;
+                    TlsDecodeState::decompress_into_vec(
+                        decompressor,
+                        f0_buf,
+                        entry.slot,
+                        compressed_buf,
+                        f0_unc,
+                    )?;
+                    let hit = v3_frame0_matches_filter_raw_with_scratch(
+                        f0_buf,
+                        filter,
+                        f0_pubkey_scratch,
+                        f0_header,
+                    )
+                    .map_err(|message| Error::DecodeBlock {
+                        slot: entry.slot,
+                        message,
+                    })?;
+                    if hit {
+                        matched.push(row_number);
+                    }
+                }
+                Ok(())
+            })?;
+            return Ok(matched);
+        }
+        for row_number in range {
+            if let Some(f0) = self.read_v3_frame0(row_number)? {
+                if filter.matches(&f0) {
+                    matched.push(row_number);
+                }
+            } else {
+                matched.push(row_number);
+            }
+        }
+        Ok(matched)
+    }
+
+    pub fn filter_matching_v3_rows(
+        &self,
+        range: Range<usize>,
+        filter: &V3Frame0BlockFilter,
+    ) -> Result<Vec<usize>> {
+        let row_count = self.index.rows.len();
+        if range.start > range.end || range.end > row_count {
+            return Err(Error::InvalidIndex(format!(
+                "block row range {}..{} is outside 0..{row_count}",
+                range.start, range.end
+            )));
+        }
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        if filter.impossible {
+            if let Some(slot_index) = &self.slot_offsets_v3 {
+                let incomplete: Vec<usize> = range
+                    .filter(|&row| slot_index.entries[row].row.has_incomplete_metadata())
+                    .collect();
+                return Ok(incomplete);
+            }
+            return Ok(Vec::new());
+        }
+        if !filter.is_active() || !self.is_compact_hot_payload() {
+            return Ok(range.collect());
+        }
+        if let Some(slot_index) = &self.slot_offsets_v3
+            && let Some(offsets) = self.try_load_bzf003_offsets(range.clone())?
+        {
+            return self.filter_bzf003_slice(slot_index, range.start, &offsets, filter);
+        }
+        self.filter_inline_v3_range(range, filter)
+    }
+
+    /// Parallel version of [`Self::filter_matching_v3_rows`]: parses `BZF003` `frame0.zstd`
+    /// offsets ONCE on the caller thread, fans out sequential 4 MiB chunk reads across `workers`
+    /// threads using zero-allocation raw Frame 0 filtering, and returns matching row indices in
+    /// strict ascending order.
+    pub fn filter_matching_v3_rows_parallel(
+        &self,
+        range: Range<usize>,
+        filter: &V3Frame0BlockFilter,
+        workers: usize,
+    ) -> Result<Vec<usize>> {
+        let row_count = self.index.rows.len();
+        if range.start > range.end || range.end > row_count {
+            return Err(Error::InvalidIndex(format!(
+                "block row range {}..{} is outside 0..{row_count}",
+                range.start, range.end
+            )));
+        }
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        if filter.impossible {
+            if let Some(slot_index) = &self.slot_offsets_v3 {
+                let incomplete: Vec<usize> = range
+                    .filter(|&row| slot_index.entries[row].row.has_incomplete_metadata())
+                    .collect();
+                return Ok(incomplete);
+            }
+            return Ok(Vec::new());
+        }
+        if !filter.is_active() || !self.is_compact_hot_payload() {
+            return Ok(range.collect());
+        }
+        let workers = workers.min(range.len()).min(64);
+        if workers <= 1 {
+            return self.filter_matching_v3_rows(range, filter);
+        }
+        // Parse BZF003 header + offsets ONCE on the parent thread, partition into byte-balanced
+        // ~2 MiB sequential batches, and dynamically work-steal across `workers` threads!
+        // Dynamic stealing eliminates stragglers from dense Solana slots AND keeps hybrid
+        // P-core + E-core CPUs 100% utilized until the final batch.
+        if let Some(slot_index) = &self.slot_offsets_v3
+            && let Some(offsets) = self.try_load_bzf003_offsets(range.clone())?
+        {
+            const STEAL_BATCH_BYTES: usize = 2 * 1024 * 1024;
+            let count = range.len();
+            let mut batches: Vec<(usize, usize)> = Vec::new();
+            let mut cur = 0usize;
+            while cur < count {
+                let start_off = offsets[cur];
+                let mut end = cur + 1;
+                while end < count && (offsets[end + 1] - start_off) as usize <= STEAL_BATCH_BYTES {
+                    end += 1;
+                }
+                batches.push((cur, end));
+                cur = end;
+            }
+            let active_workers = workers.min(batches.len());
+            if active_workers <= 1 {
+                return self.filter_bzf003_slice(slot_index, range.start, &offsets, filter);
+            }
+            let next_batch = AtomicUsize::new(0);
+            let mut batch_results: Vec<Option<Result<Vec<usize>>>> =
+                (0..batches.len()).map(|_| None).collect();
+            let results_mutex = Mutex::new(&mut batch_results);
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(active_workers);
+                for _ in 0..active_workers {
+                    let next_batch = &next_batch;
+                    let batches = &batches;
+                    let offsets = &offsets;
+                    let results_mutex = &results_mutex;
+                    handles.push(scope.spawn(move || {
+                        let mut batch_buf = Vec::new();
+                        with_tls_decode_state(|state| {
+                            let TlsDecodeState {
+                                decompressor,
+                                f0_buf,
+                                f0_header,
+                                f0_pubkey_scratch,
+                                ..
+                            } = &mut *state;
+                            loop {
+                                let bi = next_batch.fetch_add(1, Ordering::Relaxed);
+                                let Some(&(local_start, local_end)) = batches.get(bi) else {
+                                    break;
+                                };
+                                let res = (|| -> Result<Vec<usize>> {
+                                    let batch_start_off = offsets[local_start];
+                                    let batch_len = (offsets[local_end] - batch_start_off) as usize;
+                                    self.source.read_range_into(
+                                        FRAME0_SIDECAR_DATA,
+                                        batch_start_off,
+                                        batch_len,
+                                        &mut batch_buf,
+                                    )?;
+                                    let mut local_matched = Vec::new();
+                                    for local in local_start..local_end {
+                                        let row_number = range.start + local;
+                                        let entry = &slot_index.entries[row_number];
+                                        if entry.row.has_incomplete_metadata() {
+                                            local_matched.push(row_number);
+                                            continue;
+                                        }
+                                        let rel_start = (offsets[local] - batch_start_off) as usize;
+                                        let rel_end =
+                                            (offsets[local + 1] - batch_start_off) as usize;
+                                        let f0_z = &batch_buf[rel_start..rel_end];
+                                        let f0_unc = zstd_frame_exact_content_size(
+                                            entry.slot,
+                                            0,
+                                            f0_z,
+                                            self.options.max_block_bytes,
+                                        )?;
+                                        TlsDecodeState::decompress_into_vec(
+                                            decompressor,
+                                            f0_buf,
+                                            entry.slot,
+                                            f0_z,
+                                            f0_unc,
+                                        )?;
+                                        let hit = v3_frame0_matches_filter_raw_with_scratch(
+                                            f0_buf,
+                                            filter,
+                                            f0_pubkey_scratch,
+                                            f0_header,
+                                        )
+                                        .map_err(|message| Error::DecodeBlock {
+                                            slot: entry.slot,
+                                            message,
+                                        })?;
+                                        if hit {
+                                            local_matched.push(row_number);
+                                        }
+                                    }
+                                    Ok(local_matched)
+                                })();
+                                results_mutex.lock().unwrap()[bi] = Some(res);
+                            }
+                        });
+                    }));
+                }
+                for h in handles {
+                    h.join().expect("frame0 filter worker panicked");
+                }
+            });
+            let mut matched = Vec::new();
+            for part in batch_results {
+                matched.extend(part.expect("every batch completed")?);
+            }
+            return Ok(matched);
+        }
+        let chunk_len = range.len().div_ceil(workers);
+        let mut results: Vec<Result<Vec<usize>>> = Vec::with_capacity(workers);
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            let mut cur = range.start;
+            while cur < range.end {
+                let end = (cur + chunk_len).min(range.end);
+                handles.push(scope.spawn(move || self.filter_inline_v3_range(cur..end, filter)));
+                cur = end;
+            }
+            for h in handles {
+                results.push(h.join().unwrap_or_else(|_| {
+                    Err(Error::InvalidIndex("frame0 filter worker panicked".into()))
+                }));
+            }
+        });
+        let mut matched = Vec::new();
+        for part in results {
+            matched.extend(part?);
+        }
+        Ok(matched)
+    }
+
+    /// Frame-0-accelerated pubkey scan over `range`: skips non-matching V3 blocks at Frame 0.
+    pub fn scan_matching_range(
+        &self,
+        range: Range<usize>,
+        filter: &CompiledPubkeyFilter,
+    ) -> Result<Vec<ScannedBlock>> {
+        self.ensure_filter_binding(filter)?;
+        let f0_filter = filter.to_v3_frame0_filter(self.is_definitive_v3());
+        let rows = self.filter_matching_v3_rows(range, &f0_filter)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row_number in rows {
+            let decoded = self.read_block(row_number)?;
+            out.push(self.scan_decoded_block(filter, decoded)?);
+        }
+        Ok(out)
+    }
+
+    /// Frame-0-accelerated pubkey scan across the entire archive.
+    pub fn scan_matching(&self, filter: &CompiledPubkeyFilter) -> Result<Vec<ScannedBlock>> {
+        self.scan_matching_range(0..self.index.rows.len(), filter)
+    }
+
+    fn prepare_compressed_frames<'a>(
+        &self,
+        row: &ArchiveV2HotBlockIndexRow,
+        compressed: &'a [u8],
+    ) -> Result<(&'a [u8], usize, Option<[u32; 3]>)> {
+        if let Some(slot_index) = &self.slot_offsets_v3 {
+            let entry = slot_index
+                .entries
+                .get(row.block_id as usize)
+                .ok_or_else(|| {
+                    Error::InvalidIndex(format!(
+                        "Definitive V3 block_id {} out of bounds",
+                        row.block_id
+                    ))
+                })?;
+            let frames_len = entry.row.frames_len().map_err(Error::InvalidIndex)? as usize;
+            let expected_sig_bytes = entry.row.signature_bytes() as usize;
+            if compressed.len() != frames_len && compressed.len() != row.compressed_len as usize {
+                return Err(Error::InvalidBlock {
+                    slot: row.slot,
+                    message: format!(
+                        "compressed block slice is {} bytes, expected frames_len={frames_len} or compressed_len={}",
+                        compressed.len(),
+                        row.compressed_len
+                    ),
+                });
+            }
+            if compressed.len() == row.compressed_len as usize
+                && (frames_len > compressed.len()
+                    || compressed.len() - frames_len != expected_sig_bytes)
+            {
+                return Err(Error::InvalidBlock {
+                    slot: row.slot,
+                    message: format!(
+                        "Definitive V3 block frames_len={frames_len} + sig_bytes={expected_sig_bytes} != compressed_len={}",
+                        compressed.len()
+                    ),
+                });
+            }
+            let frames_compressed = &compressed[..frames_len];
+            let declared_lens = [
+                entry.row.f0_len as usize,
+                entry.row.f1_len as usize,
+                entry.row.f2_len as usize,
+                entry.row.f3_len as usize,
+            ];
+            let mut offset = 0usize;
+            let mut total_uncompressed = 0usize;
+            for (frame_idx, &declared_len) in declared_lens.iter().enumerate() {
+                let rem = frames_compressed
+                    .get(offset..)
+                    .ok_or_else(|| Error::InvalidBlock {
+                        slot: row.slot,
+                        message: format!("truncated Definitive V3 frame {frame_idx}"),
+                    })?;
+                let actual_len =
+                    zstd::zstd_safe::find_frame_compressed_size(rem).map_err(|code| {
+                        Error::DecodeBlock {
+                            slot: row.slot,
+                            message: format!(
+                                "invalid Definitive V3 zstd frame {frame_idx}: {}",
+                                zstd::zstd_safe::get_error_name(code)
+                            ),
+                        }
+                    })?;
+                if actual_len != declared_len {
+                    return Err(Error::InvalidBlock {
+                        slot: row.slot,
+                        message: format!(
+                            "Definitive V3 zstd frame {frame_idx} length {actual_len} != slot_offsets length {declared_len}"
+                        ),
+                    });
+                }
+                let frame_slice = &rem[..actual_len];
+                let frame_uncompressed = zstd_frame_exact_content_size(
+                    row.slot,
+                    frame_idx,
+                    frame_slice,
+                    self.options.max_block_bytes,
+                )?;
+                total_uncompressed = total_uncompressed
+                    .checked_add(frame_uncompressed)
+                    .filter(|&sum| sum <= self.options.max_block_bytes)
+                    .ok_or_else(|| Error::InvalidBlock {
+                        slot: row.slot,
+                        message: format!(
+                            "Definitive V3 block uncompressed size exceeds max_block_bytes ({})",
+                            self.options.max_block_bytes
+                        ),
+                    })?;
+                offset += actual_len;
+            }
+            if offset != frames_len {
+                return Err(Error::InvalidBlock {
+                    slot: row.slot,
+                    message: format!(
+                        "Definitive V3 4 frames consumed {offset} bytes, expected {frames_len}"
+                    ),
+                });
+            }
+            return Ok((
+                frames_compressed,
+                total_uncompressed,
+                Some(entry.row.slot_stored_lens()),
+            ));
+        }
+        let expected_slot_lens =
+            validate_exact_zstd_frame(row, compressed, self.is_compact_hot_payload())?;
+        Ok((
+            compressed,
+            row.uncompressed_len as usize,
+            expected_slot_lens,
+        ))
     }
 
     fn decode_compressed_block(
@@ -2288,15 +4565,50 @@ impl<S: RangeSource> ArchiveReader<S> {
         row: ArchiveV2HotBlockIndexRow,
         compressed: &[u8],
     ) -> Result<DecodedBlock> {
-        validate_exact_zstd_frame(&row, compressed)?;
-        let expected_length = row.uncompressed_len as usize;
-        let bytes = zstd::bulk::decompress(compressed, expected_length).map_err(|error| {
-            Error::DecodeBlock {
-                slot: row.slot,
-                message: format!("zstd frame: {error}"),
+        let (frames_compressed, expected_length, expected_slot_lens) =
+            self.prepare_compressed_frames(&row, compressed)?;
+        with_tls_decode_state(|state| {
+            if state.decompressor.is_none() {
+                state.decompressor =
+                    Some(
+                        zstd::bulk::Decompressor::new().map_err(|error| Error::DecodeBlock {
+                            slot: row.slot,
+                            message: format!("create zstd decompressor: {error}"),
+                        })?,
+                    );
             }
-        })?;
-        self.decode_uncompressed_block(row, &bytes)
+            let TlsDecodeState {
+                decompressor,
+                buf,
+                v3_scratch,
+                ..
+            } = state;
+            buf.clear();
+            if buf.capacity() < expected_length {
+                buf.reserve_exact(expected_length);
+            }
+            let written = decompressor
+                .as_mut()
+                .expect("initialized above")
+                .decompress_to_buffer(frames_compressed, buf)
+                .map_err(|error| Error::DecodeBlock {
+                    slot: row.slot,
+                    message: format!("zstd frame: {error}"),
+                })?;
+            if written != buf.len() {
+                return Err(Error::DecodeBlock {
+                    slot: row.slot,
+                    message: format!("zstd reported {written} output bytes, got {}", buf.len()),
+                });
+            }
+            self.decode_uncompressed_block_with_v3_scratch(
+                row,
+                buf,
+                expected_length,
+                expected_slot_lens,
+                v3_scratch,
+            )
+        })
     }
 
     fn decode_compressed_block_reusing(
@@ -2305,9 +4617,10 @@ impl<S: RangeSource> ArchiveReader<S> {
         compressed: &[u8],
         decompressor: &mut zstd::bulk::Decompressor<'static>,
         decompressed: &mut Vec<u8>,
+        v3_scratch: &mut V3DecodeScratch,
     ) -> Result<DecodedBlock> {
-        validate_exact_zstd_frame(&row, compressed)?;
-        let expected_length = row.uncompressed_len as usize;
+        let (frames_compressed, expected_length, expected_slot_lens) =
+            self.prepare_compressed_frames(&row, compressed)?;
         decompressed.clear();
         if decompressed.capacity() < expected_length {
             // `reserve_exact` is relative to the current length, which is zero
@@ -2315,7 +4628,7 @@ impl<S: RangeSource> ArchiveReader<S> {
             decompressed.reserve_exact(expected_length);
         }
         let written = decompressor
-            .decompress_to_buffer(compressed, decompressed)
+            .decompress_to_buffer(frames_compressed, decompressed)
             .map_err(|error| Error::DecodeBlock {
                 slot: row.slot,
                 message: format!("zstd frame: {error}"),
@@ -2329,25 +4642,36 @@ impl<S: RangeSource> ArchiveReader<S> {
                 ),
             });
         }
-        self.decode_uncompressed_block(row, decompressed)
+        self.decode_uncompressed_block_with_v3_scratch(
+            row,
+            decompressed,
+            expected_length,
+            expected_slot_lens,
+            v3_scratch,
+        )
     }
 
     fn decode_compressed_block_borrowed_reusing<'a>(
         &self,
         row: ArchiveV2HotBlockIndexRow,
-        compressed: &[u8],
+        compressed: &'a [u8],
         decompressor: &mut zstd::bulk::Decompressor<'static>,
         decompressed: &'a mut Vec<u8>,
+        v3_scratch: &mut V3DecodeScratch,
         discard_rewards: bool,
     ) -> Result<BorrowedDecodedBlock<'a>> {
-        validate_exact_zstd_frame(&row, compressed)?;
-        let expected_length = row.uncompressed_len as usize;
+        let (frames_compressed, expected_length, expected_slot_lens) =
+            self.prepare_compressed_frames(&row, compressed)?;
+        let inline_signatures = self
+            .slot_offsets_v3
+            .as_ref()
+            .map(|_| &compressed[frames_compressed.len()..]);
         decompressed.clear();
         if decompressed.capacity() < expected_length {
             decompressed.reserve_exact(expected_length);
         }
         let written = decompressor
-            .decompress_to_buffer(compressed, &mut *decompressed)
+            .decompress_to_buffer(frames_compressed, &mut *decompressed)
             .map_err(|error| Error::DecodeBlock {
                 slot: row.slot,
                 message: format!("zstd frame: {error}"),
@@ -2361,44 +4685,60 @@ impl<S: RangeSource> ArchiveReader<S> {
                 ),
             });
         }
-        self.decode_uncompressed_block_borrowed(row, decompressed, discard_rewards)
+        let mut decoded = self.decode_uncompressed_block_borrowed_with_v3_scratch(
+            row,
+            decompressed,
+            expected_length,
+            expected_slot_lens,
+            v3_scratch,
+            discard_rewards,
+        )?;
+        decoded.inline_signatures = inline_signatures;
+        Ok(decoded)
     }
 
+    #[cfg(test)]
     fn decode_uncompressed_block(
         &self,
         row: ArchiveV2HotBlockIndexRow,
         bytes: &[u8],
     ) -> Result<DecodedBlock> {
-        let expected_length = row.uncompressed_len as usize;
-        if bytes.len() != expected_length {
-            return Err(Error::InvalidBlock {
-                slot: row.slot,
-                message: format!(
-                    "zstd output is {} bytes, expected {}",
-                    bytes.len(),
-                    expected_length
-                ),
-            });
-        }
-        let block =
-            deserialize_archive_v2_hot_block_blob(bytes).map_err(|error| Error::DecodeBlock {
-                slot: row.slot,
-                message: error.to_string(),
-            })?;
-        validate_decoded_block(&row, &block)?;
-        Ok(DecodedBlock {
-            index_row: row,
-            block,
-        })
+        let mut scratch = V3DecodeScratch::default();
+        self.decode_uncompressed_block_with_v3_scratch(
+            row,
+            bytes,
+            row.uncompressed_len as usize,
+            None,
+            &mut scratch,
+        )
     }
 
+    #[cfg(test)]
     fn decode_uncompressed_block_borrowed<'a>(
         &self,
         row: ArchiveV2HotBlockIndexRow,
         bytes: &'a [u8],
         discard_rewards: bool,
     ) -> Result<BorrowedDecodedBlock<'a>> {
-        let expected_length = row.uncompressed_len as usize;
+        let mut scratch = V3DecodeScratch::default();
+        self.decode_uncompressed_block_borrowed_with_v3_scratch(
+            row,
+            bytes,
+            row.uncompressed_len as usize,
+            None,
+            &mut scratch,
+            discard_rewards,
+        )
+    }
+
+    fn decode_uncompressed_block_with_v3_scratch(
+        &self,
+        mut row: ArchiveV2HotBlockIndexRow,
+        bytes: &[u8],
+        expected_length: usize,
+        expected_slot_lens: Option<[u32; 3]>,
+        v3_scratch: &mut V3DecodeScratch,
+    ) -> Result<DecodedBlock> {
         if bytes.len() != expected_length {
             return Err(Error::InvalidBlock {
                 slot: row.slot,
@@ -2409,28 +4749,200 @@ impl<S: RangeSource> ArchiveReader<S> {
                 ),
             });
         }
-        let current = if discard_rewards {
-            deserialize_archive_v2_hot_block_blob_borrowed_current_without_rewards(bytes)
-                .map(BorrowedDecodedBlockPayload::CurrentWithoutRewards)
+        let block = if let Some(slot_index) = &self.slot_offsets_v3 {
+            let entry = slot_index
+                .entries
+                .get(row.block_id as usize)
+                .ok_or_else(|| {
+                    Error::InvalidIndex(format!(
+                        "Definitive V3 block_id {} out of bounds",
+                        row.block_id
+                    ))
+                })?;
+            let ctx = entry
+                .row
+                .to_frame0_context(&slot_index.header, entry.slot, entry.parent_slot)
+                .map_err(Error::InvalidIndex)?;
+            let (frame0, block) = self.decode_v3_concat_for_reader(
+                row.slot,
+                bytes,
+                Some(ctx),
+                true,
+                true,
+                v3_scratch,
+            )?;
+            if let Some(expected_lens) = expected_slot_lens
+                && frame0.slot_stored_lens != expected_lens
+            {
+                return Err(Error::InvalidBlock {
+                    slot: row.slot,
+                    message: format!(
+                        "V3 Frame 0 slot_stored_lens {:?} != compressed frame lengths {:?}",
+                        frame0.slot_stored_lens, expected_lens
+                    ),
+                });
+            }
+            row.tx_count = block.tx_count;
+            row.uncompressed_len = u32::try_from(bytes.len())
+                .map_err(|_| Error::Overflow("Definitive V3 uncompressed_len"))?;
+            block
+        } else if self.is_compact_hot_payload() {
+            let (frame0, block) = decode_v3_concat_uncompressed_with_scratch(
+                bytes, true, true, v3_scratch,
+            )
+            .map_err(|message| Error::DecodeBlock {
+                slot: row.slot,
+                message,
+            })?;
+            if let Some(expected_lens) = expected_slot_lens
+                && frame0.slot_stored_lens != expected_lens
+            {
+                return Err(Error::InvalidBlock {
+                    slot: row.slot,
+                    message: format!(
+                        "V3 Frame 0 slot_stored_lens {:?} != compressed frame lengths {:?}",
+                        frame0.slot_stored_lens, expected_lens
+                    ),
+                });
+            }
+            block
+        } else if self.is_canonical_v3() {
+            deserialize_archive_v3_hot_block_blob(bytes).map_err(|error| Error::DecodeBlock {
+                slot: row.slot,
+                message: error.to_string(),
+            })?
         } else {
-            deserialize_archive_v2_hot_block_blob_borrowed_current(bytes)
-                .map(BorrowedDecodedBlockPayload::Current)
+            deserialize_archive_v2_hot_block_blob(bytes).map_err(|error| Error::DecodeBlock {
+                slot: row.slot,
+                message: error.to_string(),
+            })?
         };
-        let block = match current {
-            Ok(block) => block,
-            Err(_) => BorrowedDecodedBlockPayload::OwnedFallback(
-                deserialize_archive_v2_hot_block_blob(bytes).map_err(|error| {
-                    Error::DecodeBlock {
-                        slot: row.slot,
-                        message: error.to_string(),
-                    }
-                })?,
-            ),
+        validate_decoded_block(&row, &block, self.format_version, self.meta_flags)?;
+        Ok(DecodedBlock {
+            index_row: row,
+            block,
+        })
+    }
+
+    fn decode_uncompressed_block_borrowed_with_v3_scratch<'a>(
+        &self,
+        mut row: ArchiveV2HotBlockIndexRow,
+        bytes: &'a [u8],
+        expected_length: usize,
+        expected_slot_lens: Option<[u32; 3]>,
+        v3_scratch: &mut V3DecodeScratch,
+        discard_rewards: bool,
+    ) -> Result<BorrowedDecodedBlock<'a>> {
+        if bytes.len() != expected_length {
+            return Err(Error::InvalidBlock {
+                slot: row.slot,
+                message: format!(
+                    "zstd output is {} bytes, expected {}",
+                    bytes.len(),
+                    expected_length
+                ),
+            });
+        }
+        let block = if let Some(slot_index) = &self.slot_offsets_v3 {
+            let entry = slot_index
+                .entries
+                .get(row.block_id as usize)
+                .ok_or_else(|| {
+                    Error::InvalidIndex(format!(
+                        "Definitive V3 block_id {} out of bounds",
+                        row.block_id
+                    ))
+                })?;
+            let ctx = entry
+                .row
+                .to_frame0_context(&slot_index.header, entry.slot, entry.parent_slot)
+                .map_err(Error::InvalidIndex)?;
+            let (frame0, mut block) = self.decode_v3_concat_for_reader(
+                row.slot,
+                bytes,
+                Some(ctx),
+                true,
+                true,
+                v3_scratch,
+            )?;
+            if let Some(expected_lens) = expected_slot_lens
+                && frame0.slot_stored_lens != expected_lens
+            {
+                return Err(Error::InvalidBlock {
+                    slot: row.slot,
+                    message: format!(
+                        "V3 Frame 0 slot_stored_lens {:?} != compressed frame lengths {:?}",
+                        frame0.slot_stored_lens, expected_lens
+                    ),
+                });
+            }
+            if discard_rewards {
+                block.header.rewards = None;
+            }
+            row.tx_count = block.tx_count;
+            row.uncompressed_len = u32::try_from(bytes.len())
+                .map_err(|_| Error::Overflow("Definitive V3 uncompressed_len"))?;
+            BorrowedDecodedBlockPayload::CompactV3(block)
+        } else if self.is_compact_hot_payload() {
+            let (frame0, mut block) = decode_v3_concat_uncompressed_with_scratch(
+                bytes, true, true, v3_scratch,
+            )
+            .map_err(|message| Error::DecodeBlock {
+                slot: row.slot,
+                message,
+            })?;
+            if let Some(expected_lens) = expected_slot_lens
+                && frame0.slot_stored_lens != expected_lens
+            {
+                return Err(Error::InvalidBlock {
+                    slot: row.slot,
+                    message: format!(
+                        "V3 Frame 0 slot_stored_lens {:?} != compressed frame lengths {:?}",
+                        frame0.slot_stored_lens, expected_lens
+                    ),
+                });
+            }
+            if discard_rewards {
+                block.header.rewards = None;
+            }
+            BorrowedDecodedBlockPayload::CompactV3(block)
+        } else if self.is_canonical_v3() {
+            if discard_rewards {
+                deserialize_archive_v3_hot_block_blob_borrowed_without_rewards(bytes)
+                    .map(BorrowedDecodedBlockPayload::CurrentWithoutRewards)
+            } else {
+                deserialize_archive_v3_hot_block_blob_borrowed(bytes)
+                    .map(BorrowedDecodedBlockPayload::Current)
+            }
+            .map_err(|error| Error::DecodeBlock {
+                slot: row.slot,
+                message: error.to_string(),
+            })?
+        } else {
+            let current = if discard_rewards {
+                deserialize_archive_v2_hot_block_blob_borrowed_current_without_rewards(bytes)
+                    .map(BorrowedDecodedBlockPayload::CurrentWithoutRewards)
+            } else {
+                deserialize_archive_v2_hot_block_blob_borrowed_current(bytes)
+                    .map(BorrowedDecodedBlockPayload::Current)
+            };
+            match current {
+                Ok(block) => block,
+                Err(_) => BorrowedDecodedBlockPayload::OwnedFallback(
+                    deserialize_archive_v2_hot_block_blob(bytes).map_err(|error| {
+                        Error::DecodeBlock {
+                            slot: row.slot,
+                            message: error.to_string(),
+                        }
+                    })?,
+                ),
+            }
         };
-        validate_borrowed_decoded_block(&row, &block)?;
+        validate_borrowed_decoded_block(&row, &block, self.format_version, self.meta_flags)?;
         Ok(BorrowedDecodedBlock {
             index_row: row,
             block,
+            inline_signatures: None,
         })
     }
 
@@ -2569,6 +5081,28 @@ impl<S: RangeSource> ArchiveReader<S> {
         })
     }
 
+    fn resolve_inline_signature_block(&self, ordinal: u64) -> Result<(usize, u64)> {
+        let idx = self
+            .index
+            .rows
+            .partition_point(|row| row.first_signature_ordinal <= ordinal)
+            .checked_sub(1)
+            .ok_or_else(|| {
+                Error::InvalidIndex(format!(
+                    "signature ordinal {ordinal} not mapped to any block"
+                ))
+            })?;
+        let row = &self.index.rows[idx];
+        let local = ordinal - row.first_signature_ordinal;
+        if local >= u64::from(row.signature_count) {
+            return Err(Error::InvalidIndex(format!(
+                "signature ordinal {ordinal} falls outside block {idx} signature_count {}",
+                row.signature_count
+            )));
+        }
+        Ok((idx, local))
+    }
+
     pub fn read_signature_ordinal(&self, ordinal: u64) -> Result<[u8; 64]> {
         if !self.signatures_available {
             return Err(Error::SignaturesUnavailable);
@@ -2579,22 +5113,113 @@ impl<S: RangeSource> ArchiveReader<S> {
                 self.total_signatures
             )));
         }
-        let offset = ordinal
-            .checked_mul(64)
-            .ok_or(Error::Overflow("signature byte offset"))?;
-        let bytes = self.source.read_range(SIGNATURES_FILE, offset, 64)?;
+        let (object, offset) = if self.slot_offsets_v3.is_some() {
+            let (block_id, local) = self.resolve_inline_signature_block(ordinal)?;
+            let (obj, base_off, _) = self.block_signature_location(block_id)?;
+            let off = base_off
+                .checked_add(
+                    local
+                        .checked_mul(64)
+                        .ok_or(Error::Overflow("inline signature byte offset"))?,
+                )
+                .ok_or(Error::Overflow("inline signature byte offset"))?;
+            (obj, off)
+        } else {
+            let off = ordinal
+                .checked_mul(64)
+                .ok_or(Error::Overflow("signature byte offset"))?;
+            (std::borrow::Cow::Borrowed(SIGNATURES_FILE), off)
+        };
+        let bytes = self.source.read_range(&object, offset, 64)?;
         let mut signature = [0u8; 64];
         signature.copy_from_slice(&bytes);
         Ok(signature)
+    }
+
+    /// Read `count` contiguous 64-byte signatures starting at `first_ordinal`
+    /// into `destination`, reusing its heap allocation.
+    pub fn read_signature_range_into(
+        &self,
+        first_ordinal: u64,
+        count: usize,
+        destination: &mut Vec<u8>,
+    ) -> Result<()> {
+        if !self.signatures_available {
+            return Err(Error::SignaturesUnavailable);
+        }
+        let count_u64 = u64::try_from(count).map_err(|_| Error::Overflow("signature count"))?;
+        let end = first_ordinal
+            .checked_add(count_u64)
+            .ok_or(Error::Overflow("signature range"))?;
+        if end > self.total_signatures {
+            return Err(Error::InvalidIndex(format!(
+                "signature range {first_ordinal}..{end} is outside {} signatures",
+                self.total_signatures
+            )));
+        }
+        if count == 0 {
+            destination.clear();
+            return Ok(());
+        }
+        let byte_len = count
+            .checked_mul(64)
+            .ok_or(Error::Overflow("signature byte length"))?;
+        if self.slot_offsets_v3.is_some() {
+            destination.clear();
+            destination.reserve(byte_len);
+            let mut cur = first_ordinal;
+            let mut remaining = count_u64;
+            while remaining > 0 {
+                let (block_id, local) = self.resolve_inline_signature_block(cur)?;
+                let row = &self.index.rows[block_id];
+                let avail_in_block = u64::from(row.signature_count) - local;
+                let take = remaining.min(avail_in_block);
+                let take_bytes = usize::try_from(take)
+                    .ok()
+                    .and_then(|n| n.checked_mul(64))
+                    .ok_or(Error::Overflow("inline signature chunk bytes"))?;
+                let (obj, base_off, _) = self.block_signature_location(block_id)?;
+                let off = base_off
+                    .checked_add(
+                        local
+                            .checked_mul(64)
+                            .ok_or(Error::Overflow("inline signature byte offset"))?,
+                    )
+                    .ok_or(Error::Overflow("inline signature byte offset"))?;
+                let start_len = destination.len();
+                destination.resize(start_len + take_bytes, 0);
+                self.source
+                    .read_range_into_slice(&obj, off, &mut destination[start_len..])?;
+                cur += take;
+                remaining -= take;
+            }
+            return Ok(());
+        }
+        let offset = first_ordinal
+            .checked_mul(64)
+            .ok_or(Error::Overflow("signature byte offset"))?;
+        self.source
+            .read_range_into(SIGNATURES_FILE, offset, byte_len, destination)?;
+        if destination.len() != byte_len {
+            return Err(Error::InvalidIndex(format!(
+                "short signature range read: expected {byte_len} bytes, got {}",
+                destination.len()
+            )));
+        }
+        Ok(())
     }
 
     pub fn read_transaction_signatures(
         &self,
         reference: SignatureReference,
     ) -> Result<Vec<[u8; 64]>> {
-        let offset = self.transaction_signature_offset(reference)?;
-        let length = usize::from(reference.count) * 64;
-        let bytes = self.source.read_range(SIGNATURES_FILE, offset, length)?;
+        let _ = self.transaction_signature_offset(reference)?;
+        let mut bytes = Vec::new();
+        self.read_signature_range_into(
+            reference.first_ordinal,
+            usize::from(reference.count),
+            &mut bytes,
+        )?;
         Ok(bytes
             .chunks_exact(64)
             .map(|bytes| {
@@ -2614,6 +5239,9 @@ impl<S: RangeSource> ArchiveReader<S> {
         let offset = self.transaction_signature_offset(reference)?;
         if reference.count == 0 {
             return Ok(None);
+        }
+        if self.slot_offsets_v3.is_some() {
+            return Ok(Some(self.read_signature_ordinal(reference.first_ordinal)?));
         }
         let mut signature = [0u8; 64];
         self.source
@@ -2652,7 +5280,41 @@ impl<S: RangeSource> ArchiveReader<S> {
     }
 }
 
-fn validate_exact_zstd_frame(row: &ArchiveV2HotBlockIndexRow, compressed: &[u8]) -> Result<()> {
+fn zstd_frame_exact_content_size(
+    slot: u64,
+    frame_idx: usize,
+    frame_slice: &[u8],
+    max_block_bytes: usize,
+) -> Result<usize> {
+    let content_size = zstd::zstd_safe::get_frame_content_size(frame_slice)
+        .map_err(|_| Error::DecodeBlock {
+            slot,
+            message: format!("Definitive V3 zstd frame {frame_idx} content size header error"),
+        })?
+        .ok_or_else(|| Error::InvalidBlock {
+            slot,
+            message: format!(
+                "Definitive V3 zstd frame {frame_idx} missing required Frame_Content_Size"
+            ),
+        })?;
+    let size = usize::try_from(content_size)
+        .map_err(|_| Error::Overflow("Definitive V3 frame uncompressed size"))?;
+    if size > max_block_bytes {
+        return Err(Error::InvalidBlock {
+            slot,
+            message: format!(
+                "Definitive V3 zstd frame {frame_idx} content size {size} exceeds max_block_bytes ({max_block_bytes})"
+            ),
+        });
+    }
+    Ok(size)
+}
+
+fn validate_exact_zstd_frame(
+    row: &ArchiveV2HotBlockIndexRow,
+    compressed: &[u8],
+    compact_hot_payload: bool,
+) -> Result<Option<[u32; 3]>> {
     if compressed.len() != row.compressed_len as usize {
         return Err(Error::InvalidBlock {
             slot: row.slot,
@@ -2663,26 +5325,70 @@ fn validate_exact_zstd_frame(row: &ArchiveV2HotBlockIndexRow, compressed: &[u8])
             ),
         });
     }
-    let first_frame_len =
-        zstd::zstd_safe::find_frame_compressed_size(compressed).map_err(|error_code| {
+    if !compact_hot_payload {
+        let first_frame_len =
+            zstd::zstd_safe::find_frame_compressed_size(compressed).map_err(|error_code| {
+                Error::DecodeBlock {
+                    slot: row.slot,
+                    message: format!(
+                        "invalid zstd frame: {}",
+                        zstd::zstd_safe::get_error_name(error_code)
+                    ),
+                }
+            })?;
+        if first_frame_len != compressed.len() {
+            return Err(Error::InvalidBlock {
+                slot: row.slot,
+                message: format!(
+                    "first zstd frame is {first_frame_len} bytes, but the index row contains {} bytes",
+                    compressed.len()
+                ),
+            });
+        }
+        return Ok(None);
+    }
+
+    let mut offset = 0usize;
+    let mut lens = [0u32; 4];
+    for (frame_idx, slot) in lens.iter_mut().enumerate() {
+        let rem = compressed
+            .get(offset..)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::InvalidBlock {
+                slot: row.slot,
+                message: format!("truncated 4-frame V3 block before zstd frame {frame_idx}"),
+            })?;
+        let frame_len = zstd::zstd_safe::find_frame_compressed_size(rem).map_err(|error_code| {
             Error::DecodeBlock {
                 slot: row.slot,
                 message: format!(
-                    "invalid zstd frame: {}",
+                    "invalid V3 zstd frame {frame_idx}: {}",
                     zstd::zstd_safe::get_error_name(error_code)
                 ),
             }
         })?;
-    if first_frame_len != compressed.len() {
+        let next_offset = offset
+            .checked_add(frame_len)
+            .ok_or(Error::Overflow("zstd frame offset"))?;
+        if next_offset > compressed.len() {
+            return Err(Error::InvalidBlock {
+                slot: row.slot,
+                message: format!("V3 zstd frame {frame_idx} exceeds row compressed_len"),
+            });
+        }
+        *slot = u32::try_from(frame_len).map_err(|_| Error::Overflow("V3 zstd frame len"))?;
+        offset = next_offset;
+    }
+    if offset != compressed.len() {
         return Err(Error::InvalidBlock {
             slot: row.slot,
             message: format!(
-                "first zstd frame is {first_frame_len} bytes, but the index row contains {} bytes",
+                "4-frame V3 block consumes {offset} bytes, but the index row contains {} bytes",
                 compressed.len()
             ),
         });
     }
-    Ok(())
+    Ok(Some([lens[1], lens[2], lens[3]]))
 }
 
 fn validate_ordered_parallel_config(config: OrderedParallelBlockConfig) -> Result<()> {
@@ -2751,6 +5457,7 @@ fn validate_ordered_parallel_config(config: OrderedParallelBlockConfig) -> Resul
 struct OrderedParallelBatchPlan {
     row_start: usize,
     row_end: usize,
+    shard_id: Option<u16>,
     compressed_offset: u64,
     compressed_len: usize,
     declared_uncompressed_bytes: u64,
@@ -2759,22 +5466,31 @@ struct OrderedParallelBatchPlan {
 
 fn ordered_parallel_batch_plans(
     rows: &[ArchiveV2HotBlockIndexRow],
+    slot_offsets_v3: Option<&DefinitiveV3SlotIndex>,
     range: Range<usize>,
     compressed_target: usize,
     uncompressed_budget: usize,
     max_blocks_per_batch: usize,
 ) -> Result<Vec<OrderedParallelBatchPlan>> {
+    let shard_of = |idx: usize| -> Option<u16> {
+        let so = slot_offsets_v3?;
+        so.entries.get(idx).and_then(|e| e.row.shard_id(&so.header))
+    };
     let mut plans = Vec::new();
     let mut start = range.start;
     let uncompressed_budget = u64::try_from(uncompressed_budget)
         .map_err(|_| Error::Overflow("parallel uncompressed batch budget"))?;
     while start < range.end {
         let first = rows[start];
+        let batch_shard = shard_of(start);
         let mut end = start;
         let mut compressed_len = 0usize;
         let mut declared_uncompressed_bytes = 0u64;
         let mut transaction_count = 0u64;
         while end < range.end {
+            if end > start && shard_of(end) != batch_shard {
+                break;
+            }
             let row = rows[end];
             if u64::from(row.tx_count) > MAX_ORDERED_PARALLEL_TRANSACTIONS_PER_BATCH {
                 return Err(Error::InvalidIndex(format!(
@@ -2798,11 +5514,27 @@ fn ordered_parallel_batch_plans(
             let next_compressed = compressed_len
                 .checked_add(row.compressed_len as usize)
                 .ok_or(Error::Overflow("parallel compressed batch length"))?;
+            // `I9`: Definitive V3 index rows omit `uncompressed_len` / `tx_count` (0); use
+            // conservative estimates (`frames_len * 4` and `signature_count.max(1)`) so batch
+            // memory & transaction caps still bound V3 parallel scans.
+            let est_uncompressed = if row.uncompressed_len == 0
+                && let Some(so) = slot_offsets_v3
+                && let Some(ent) = so.entries.get(end)
+            {
+                u64::from(ent.row.frames_len().unwrap_or(row.compressed_len)).saturating_mul(4)
+            } else {
+                u64::from(row.uncompressed_len)
+            };
+            let est_txs = if row.tx_count == 0 && slot_offsets_v3.is_some() {
+                u64::from(row.signature_count).max(1)
+            } else {
+                u64::from(row.tx_count)
+            };
             let next_uncompressed = declared_uncompressed_bytes
-                .checked_add(u64::from(row.uncompressed_len))
+                .checked_add(est_uncompressed)
                 .ok_or(Error::Overflow("parallel uncompressed batch length"))?;
             let next_transactions = transaction_count
-                .checked_add(u64::from(row.tx_count))
+                .checked_add(est_txs)
                 .ok_or(Error::Overflow("parallel transaction batch count"))?;
             if end > start
                 && (end - start >= max_blocks_per_batch
@@ -2820,6 +5552,7 @@ fn ordered_parallel_batch_plans(
         plans.push(OrderedParallelBatchPlan {
             row_start: start,
             row_end: end,
+            shard_id: batch_shard,
             compressed_offset: first.compressed_offset,
             compressed_len,
             declared_uncompressed_bytes,
@@ -2844,6 +5577,7 @@ fn coalesce_network_plans(
                 .checked_add(plan.compressed_len)
                 .ok_or(Error::Overflow("network compressed range"))?;
             if last.row_end == plan.row_start
+                && last.shard_id == plan.shard_id
                 && last
                     .compressed_offset
                     .checked_add(last.compressed_len as u64)
@@ -2969,10 +5703,12 @@ fn produce_concurrent_compressed_batches<S: RangeSource>(
                             let started = Instant::now();
                             let read =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let block_file =
+                                        archive.blocks_file_name_for_row(plan.row_start);
                                     archive
                                         .source
                                         .read_range_into(
-                                            BLOCKS_FILE,
+                                            &block_file,
                                             plan.compressed_offset,
                                             plan.compressed_len,
                                             &mut bytes,
@@ -3090,8 +5826,9 @@ fn produce_ordered_compressed_batches<S: RangeSource>(
             return Ok(stats);
         }
         let read_started = Instant::now();
+        let block_file = archive.blocks_file_name_for_row(plan.row_start);
         let read_result = archive.source.read_range_into(
-            BLOCKS_FILE,
+            &block_file,
             plan.compressed_offset,
             plan.compressed_len,
             &mut bytes,
@@ -3346,6 +6083,7 @@ impl<Output, E> OrderedRollingWindow<Output, E> {
         debug_assert_eq!(row_numbers.len(), outputs.len());
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if self.cancelled.load(Ordering::Acquire) {
+            // Caller-owned output destructors must never run under this lock.
             drop(state);
             outputs.clear();
             drop(result);
@@ -3358,6 +6096,8 @@ impl<Output, E> OrderedRollingWindow<Output, E> {
             let index = row_number % slots_len;
             debug_assert_eq!(state.slots[index].sequence, Some(row_number));
             debug_assert!(state.slots[index].result.is_none());
+            // Put any group error on the lowest row in this contiguous group so the ordered
+            // consumer encounters it first before reading any sibling output.
             let slot_res = first_result.take().unwrap_or(Ok(()));
             state.slots[index].result = Some((output, slot_res));
             if row_number == state.next_consume {
@@ -3542,6 +6282,7 @@ fn dispatch_ordered_compressed_batches<Output, E>(
 struct OrderedParallelWorker<T> {
     decompressor: Option<zstd::bulk::Decompressor<'static>>,
     decompressed: Vec<u8>,
+    v3_scratch: V3DecodeScratch,
     caller: T,
     used: bool,
     max_retained_decompressed_buffer_bytes: usize,
@@ -3591,6 +6332,7 @@ impl<T> OrderedParallelWorker<T> {
                     .as_mut()
                     .expect("decompressor was initialized above"),
                 &mut self.decompressed,
+                &mut self.v3_scratch,
                 discard_rewards,
             );
             self.decompress_decode_sum_time = self
@@ -3613,6 +6355,151 @@ impl<T> OrderedParallelWorker<T> {
                 .max(self.decompressed.capacity());
         }
         result
+    }
+}
+
+impl<S: RangeSource> ArchiveReader<S> {
+    fn resolve_v3_frame0_pubkeys(&self, frame0: &ArchiveV3Frame0Header) -> Result<Vec<[u8; 32]>> {
+        const HOT_PREFIX_KEYS: usize = 65_536;
+        let prefix = self.cached_registry_prefix.get_or_init(|| {
+            let entries = (self.registry_entries as usize).min(HOT_PREFIX_KEYS);
+            if entries == 0 {
+                return Vec::new();
+            }
+            self.source
+                .read_range(REGISTRY_FILE, 0, entries * 32)
+                .unwrap_or_default()
+        });
+        let prefix_entries = prefix.len() / 32;
+        let ids = &frame0.block_pubkey_ids;
+        let mut out = Vec::with_capacity(ids.len() + frame0.block_pubkey_raws.len());
+        let mut i = 0usize;
+        while i < ids.len() {
+            let id = ids[i];
+            if id == 0 || id > self.registry_entries {
+                return Err(Error::InvalidBlock {
+                    slot: frame0.slot,
+                    message: format!(
+                        "V3 Frame 0 pubkey id {id} out of range 1..={}",
+                        self.registry_entries
+                    ),
+                });
+            }
+            let idx = (id - 1) as usize;
+            if idx < prefix_entries {
+                let mut pk = [0u8; 32];
+                pk.copy_from_slice(&prefix[idx * 32..(idx + 1) * 32]);
+                out.push(pk);
+                i += 1;
+            } else {
+                let run_start = i;
+                let mut run_end = i + 1;
+                while run_end < ids.len()
+                    && ids[run_end] == ids[run_end - 1].saturating_add(1)
+                    && (run_end - run_start) < 256
+                {
+                    run_end += 1;
+                }
+                let run_len = run_end - run_start;
+                let off = u64::from(id - 1)
+                    .checked_mul(32)
+                    .ok_or(Error::Overflow("V3 registry pubkey offset"))?;
+                let bytes = self.source.read_range(REGISTRY_FILE, off, run_len * 32)?;
+                for chunk in bytes.chunks_exact(32) {
+                    let mut pk = [0u8; 32];
+                    pk.copy_from_slice(chunk);
+                    out.push(pk);
+                }
+                i = run_end;
+            }
+        }
+        out.extend_from_slice(&frame0.block_pubkey_raws);
+        Ok(out)
+    }
+
+    fn decode_v3_frames_for_reader(
+        &self,
+        slot: u64,
+        f0_header: &ArchiveV3Frame0Header,
+        f1_buf: &[u8],
+        f2_slice: Option<&[u8]>,
+        f3_slice: Option<&[u8]>,
+        v3_scratch: &mut V3DecodeScratch,
+    ) -> Result<ArchiveV2HotBlockBlob> {
+        if f0_header.format_version == ARCHIVE_V3_FRAME0_VERSION_V5 && f3_slice.is_some() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(Some(reg)) = self.cached_registry_mmap.get() {
+                return decode_v3_frames_to_hot_block_with_keys_and_scratch(
+                    f0_header,
+                    f1_buf,
+                    f2_slice,
+                    f3_slice,
+                    Some(V3KeySource::PostRemapRegistry(reg.as_bytes())),
+                    v3_scratch,
+                )
+                .map_err(|message| Error::DecodeBlock { slot, message });
+            }
+            let resolved = self.resolve_v3_frame0_pubkeys(f0_header)?;
+            return decode_v3_frames_to_hot_block_with_keys_and_scratch(
+                f0_header,
+                f1_buf,
+                f2_slice,
+                f3_slice,
+                Some(V3KeySource::Frame0Resolved(&resolved)),
+                v3_scratch,
+            )
+            .map_err(|message| Error::DecodeBlock { slot, message });
+        }
+        decode_v3_frames_to_hot_block_with_scratch(
+            f0_header, f1_buf, f2_slice, f3_slice, v3_scratch,
+        )
+        .map_err(|message| Error::DecodeBlock { slot, message })
+    }
+
+    fn decode_v3_concat_for_reader(
+        &self,
+        slot: u64,
+        bytes: &[u8],
+        ctx: Option<blockzilla_archive_v2::ArchiveV3Frame0Context>,
+        include_state: bool,
+        include_trace: bool,
+        v3_scratch: &mut V3DecodeScratch,
+    ) -> Result<(ArchiveV3Frame0Header, ArchiveV2HotBlockBlob)> {
+        if is_v3_frame0_v5(bytes) && include_trace {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(Some(reg)) = self.cached_registry_mmap.get() {
+                return decode_v3_concat_uncompressed_with_keys_and_scratch(
+                    bytes,
+                    ctx,
+                    include_state,
+                    include_trace,
+                    Some(V3KeySource::PostRemapRegistry(reg.as_bytes())),
+                    v3_scratch,
+                )
+                .map_err(|message| Error::DecodeBlock { slot, message });
+            }
+            let mut peek = bytes;
+            let f0_peek = decode_v3_frame0_prefix_with_context(&mut peek, ctx)
+                .map_err(|message| Error::DecodeBlock { slot, message })?;
+            let resolved = self.resolve_v3_frame0_pubkeys(&f0_peek)?;
+            return decode_v3_concat_uncompressed_with_keys_and_scratch(
+                bytes,
+                ctx,
+                include_state,
+                include_trace,
+                Some(V3KeySource::Frame0Resolved(&resolved)),
+                v3_scratch,
+            )
+            .map_err(|message| Error::DecodeBlock { slot, message });
+        }
+        decode_v3_concat_uncompressed_with_context_and_scratch(
+            bytes,
+            ctx,
+            include_state,
+            include_trace,
+            v3_scratch,
+        )
+        .map_err(|message| Error::DecodeBlock { slot, message })
     }
 }
 
@@ -3646,6 +6533,16 @@ impl ArchiveReader<PinnedLocalRangeSource> {
             prewarm,
         )
     }
+
+    /// Pre-populate the cached local `registry.bin` mmap for zero-syscall BZV3 v5 Frame 3 decoding.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prime_mmap_registry(&self) {
+        let _ = self.cached_registry_mmap.get_or_init(|| {
+            self.open_mmap_pubkey_registry_staged(None, u64::MAX, false)
+                .ok()
+                .map(|(reg, _)| reg)
+        });
+    }
 }
 
 pub struct BlockIterator<'a, S> {
@@ -3658,6 +6555,7 @@ pub struct BlockIterator<'a, S> {
     batch: Vec<u8>,
     decompressor: Option<zstd::bulk::Decompressor<'static>>,
     decompressed: Vec<u8>,
+    v3_scratch: V3DecodeScratch,
 }
 
 impl<S: RangeSource> Iterator for BlockIterator<'_, S> {
@@ -3716,6 +6614,7 @@ impl<S: RangeSource> Iterator for BlockIterator<'_, S> {
                     .as_mut()
                     .expect("decompressor was initialized above"),
                 &mut self.decompressed,
+                &mut self.v3_scratch,
             ),
         )
     }
@@ -3732,9 +6631,13 @@ impl<S: RangeSource> BlockIterator<'_, S> {
     fn refill(&mut self) -> Result<()> {
         self.batch_first = self.next;
         let first = self.archive.index.rows[self.next];
+        let batch_shard = self.archive.block_shard_id(self.next);
         let mut end = self.next + 1;
         let mut length = first.compressed_len as usize;
         while end < self.end {
+            if self.archive.block_shard_id(end) != batch_shard {
+                break;
+            }
             let next_length = self.archive.index.rows[end].compressed_len as usize;
             let Some(combined) = length.checked_add(next_length) else {
                 break;
@@ -3746,8 +6649,9 @@ impl<S: RangeSource> BlockIterator<'_, S> {
             end += 1;
         }
         self.batch_offset = first.compressed_offset;
+        let block_file = self.archive.blocks_file_name_for_row(self.next);
         self.archive.source.read_range_into(
-            BLOCKS_FILE,
+            &block_file,
             self.batch_offset,
             length,
             &mut self.batch,
@@ -3788,6 +6692,7 @@ pub struct BorrowedBlockStream<'a, S> {
     batch: Vec<u8>,
     decompressor: Option<zstd::bulk::Decompressor<'static>>,
     decompressed: Vec<u8>,
+    v3_scratch: V3DecodeScratch,
     io_stats: BorrowedBlockStreamIoStats,
 }
 
@@ -3856,13 +6761,14 @@ impl<S: RangeSource> BorrowedBlockStream<'_, S> {
                 .as_mut()
                 .expect("decompressor was initialized above"),
             &mut self.decompressed,
+            &mut self.v3_scratch,
             self.discard_rewards,
         );
-        if decoded.is_ok() {
+        if let Ok(ref block) = decoded {
             self.io_stats.decoded_bytes = match self
                 .io_stats
                 .decoded_bytes
-                .checked_add(u64::from(row.uncompressed_len))
+                .checked_add(u64::from(block.index_row.uncompressed_len))
             {
                 Some(total) => total,
                 None => {
@@ -3887,9 +6793,13 @@ impl<S: RangeSource> BorrowedBlockStream<'_, S> {
         self.batch_first = self.next;
         self.batch_end = self.next;
         let first = self.archive.index.rows[self.next];
+        let batch_shard = self.archive.block_shard_id(self.next);
         let mut end = self.next + 1;
         let mut length = first.compressed_len as usize;
         while end < self.end {
+            if self.archive.block_shard_id(end) != batch_shard {
+                break;
+            }
             let next_length = self.archive.index.rows[end].compressed_len as usize;
             let Some(combined) = length.checked_add(next_length) else {
                 break;
@@ -3901,8 +6811,9 @@ impl<S: RangeSource> BorrowedBlockStream<'_, S> {
             end += 1;
         }
         self.batch_offset = first.compressed_offset;
+        let block_file = self.archive.blocks_file_name_for_row(self.next);
         self.archive.source.read_range_into(
-            BLOCKS_FILE,
+            &block_file,
             self.batch_offset,
             length,
             &mut self.batch,
@@ -3963,7 +6874,12 @@ pub fn validate_generation_structure<S: RangeSource>(
     if !manifest.complete {
         return Err(Error::IncompleteGeneration);
     }
-    for required in REQUIRED_GENERATION_FILES {
+    let required: &[&str] = if manifest.is_definitive_v3() {
+        &ARCHIVE_V3_DEFINITIVE_SERVING_NON_BLOCK_REQUIRED_FILES
+    } else {
+        &REQUIRED_GENERATION_FILES
+    };
+    for required in required {
         manifest.required_file(required)?;
     }
     validate_manifest_files(source, manifest, options)?;
@@ -3995,15 +6911,59 @@ fn discover_archive_descriptor<S: RangeSource>(
     let mut objects = Vec::with_capacity(
         COMPACT_V2_REQUIRED_OBJECTS.len() + COMPACT_V2_OPTIONAL_OBJECTS.len() + 1,
     );
-    for name in COMPACT_V2_REQUIRED_OBJECTS {
-        let size = source
-            .size(name)?
-            .ok_or_else(|| Error::MissingLocalFile(name.to_owned()))?;
-        objects.push((name.to_owned(), size));
-    }
-    for name in COMPACT_V2_OPTIONAL_OBJECTS {
-        if let Some(size) = source.size(name)? {
+    if let Some(slot_offsets_size) = source.size(V3_SLOT_OFFSETS_FILE)? {
+        for name in ARCHIVE_V3_DEFINITIVE_SERVING_NON_BLOCK_REQUIRED_FILES {
+            let size = source
+                .size(name)?
+                .ok_or_else(|| Error::MissingLocalFile(name.to_owned()))?;
             objects.push((name.to_owned(), size));
+        }
+        if slot_offsets_size < ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN as u64 {
+            return Err(Error::InvalidIndex(format!(
+                "slot_offsets.bin is truncated ({slot_offsets_size} bytes)"
+            )));
+        }
+        let header_bytes =
+            source.read_range(V3_SLOT_OFFSETS_FILE, 0, ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN)?;
+        let header = decode_slot_offsets_v3_header(&header_bytes).map_err(Error::InvalidIndex)?;
+        if header.sharded_blocks() {
+            for sid in 0..header.shard_count {
+                let name = archive_v3_blocks_shard_file_name(sid);
+                let size = source
+                    .size(&name)?
+                    .ok_or_else(|| Error::MissingLocalFile(name.clone()))?;
+                objects.push((name, size));
+            }
+        } else {
+            let size = source
+                .size(V3_BLOCKS_FILE)?
+                .ok_or_else(|| Error::MissingLocalFile(V3_BLOCKS_FILE.to_owned()))?;
+            objects.push((V3_BLOCKS_FILE.to_owned(), size));
+        }
+        for name in [
+            ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE,
+            ARCHIVE_V2_POH_FILE,
+            ARCHIVE_V2_SHREDDING_FILE,
+            ARCHIVE_V2_PUBKEY_REGISTRY_COUNTS_FILE,
+            ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE,
+            FRAME0_SIDECAR_DATA,
+            CAR_SLOT_META_FILE,
+        ] {
+            if let Some(size) = source.size(name)? {
+                objects.push((name.to_owned(), size));
+            }
+        }
+    } else {
+        for name in COMPACT_V2_REQUIRED_OBJECTS {
+            let size = source
+                .size(name)?
+                .ok_or_else(|| Error::MissingLocalFile(name.to_owned()))?;
+            objects.push((name.to_owned(), size));
+        }
+        for name in COMPACT_V2_OPTIONAL_OBJECTS {
+            if let Some(size) = source.size(name)? {
+                objects.push((name.to_owned(), size));
+            }
         }
     }
     if identity.epoch == 0
@@ -4121,6 +7081,16 @@ fn validate_generation_layout<S: RangeSource>(
         ))
     })?;
 
+    if let Some(slot_offsets_size) = generation.file_size(V3_SLOT_OFFSETS_FILE) {
+        return validate_definitive_v3_layout(
+            source,
+            generation,
+            slot_offsets_size,
+            registry_entries,
+            options,
+        );
+    }
+
     let index_size = generation.required_file_size(BLOCK_INDEX_FILE)?;
     let max_index_size = (ARCHIVE_V2_HOT_INDEX_HEADER_LEN as u64)
         .checked_add(
@@ -4140,7 +7110,7 @@ fn validate_generation_layout<S: RangeSource>(
         .map_err(|_| Error::InvalidIndex("index size exceeds usize".into()))?;
     let index_bytes = source.read_range(BLOCK_INDEX_FILE, 0, index_length)?;
     let blocks_size = generation.required_file_size(BLOCKS_FILE)?;
-    let (index, total_signatures) = parse_and_validate_index(
+    let (index, total_signatures, format_version) = parse_and_validate_index(
         &index_bytes,
         blocks_size,
         generation.epoch(),
@@ -4166,8 +7136,14 @@ fn validate_generation_layout<S: RangeSource>(
     };
 
     let metadata_footer = generation.required_file_size(META_FILE)?;
-    let (metadata_footer, genesis) =
-        validate_metadata(source, metadata_footer, generation.epoch(), &index, options)?;
+    let (metadata_footer, genesis, meta_flags) = validate_metadata(
+        source,
+        metadata_footer,
+        generation.epoch(),
+        &index,
+        format_version,
+        options,
+    )?;
     let genesis_bin = validate_genesis_bin(
         source,
         generation.file_size(GENESIS_BIN_FILE),
@@ -4176,7 +7152,10 @@ fn validate_generation_layout<S: RangeSource>(
     )?;
     let binding = generation.binding()?;
     Ok(ValidatedGeneration {
+        format_version,
+        meta_flags,
         index,
+        slot_offsets_v3: None,
         genesis,
         genesis_bin,
         metadata_footer,
@@ -4184,6 +7163,259 @@ fn validate_generation_layout<S: RangeSource>(
         registry_entries,
         total_signatures,
         signatures_available,
+    })
+}
+
+fn validate_definitive_v3_layout<S: RangeSource>(
+    source: &S,
+    generation: GenerationLayout<'_>,
+    slot_offsets_size: u64,
+    registry_entries: u32,
+    _options: &OpenOptions,
+) -> Result<ValidatedGeneration> {
+    let max_slot_offsets_size = (ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN as u64)
+        .checked_add(
+            generation
+                .slots_per_epoch()
+                .checked_mul(ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN as u64)
+                .ok_or(Error::Overflow("maximum slot_offsets size"))?,
+        )
+        .ok_or(Error::Overflow("maximum slot_offsets size"))?;
+    if slot_offsets_size > max_slot_offsets_size {
+        return Err(Error::InvalidIndex(format!(
+            "slot_offsets.bin is {slot_offsets_size} bytes, above epoch maximum {max_slot_offsets_size}"
+        )));
+    }
+    let slot_offsets_len = usize::try_from(slot_offsets_size)
+        .map_err(|_| Error::InvalidIndex("slot_offsets.bin size exceeds usize".into()))?;
+    let slot_offsets_bytes = source.read_range(V3_SLOT_OFFSETS_FILE, 0, slot_offsets_len)?;
+    let (header, entries) =
+        parse_slot_offsets_v3_file(&slot_offsets_bytes).map_err(Error::InvalidIndex)?;
+
+    if u64::from(header.epoch) != generation.epoch() {
+        return Err(Error::InvalidIndex(format!(
+            "slot_offsets.bin epoch {} != expected {}",
+            header.epoch,
+            generation.epoch()
+        )));
+    }
+    if u64::from(header.slot_count) != generation.slots_per_epoch() {
+        return Err(Error::InvalidIndex(format!(
+            "slot_offsets.bin slot_count {} != expected {}",
+            header.slot_count,
+            generation.slots_per_epoch()
+        )));
+    }
+    if header.first_slot != generation.epoch_start_slot() {
+        return Err(Error::InvalidIndex(format!(
+            "slot_offsets.bin first_slot {} != expected {}",
+            header.first_slot,
+            generation.epoch_start_slot()
+        )));
+    }
+    if !header.canonical_v3()
+        || !header.compact_hot_payload()
+        || !header.inline_signatures()
+        || !(header.frame0_v4() || header.frame0_v5())
+    {
+        return Err(Error::InvalidIndex(format!(
+            "slot_offsets.bin missing required Definitive V3 flags: {:#x}",
+            header.flags
+        )));
+    }
+    if header.registry_pubkey_count != registry_entries {
+        return Err(Error::InvalidRegistry(format!(
+            "slot_offsets.bin registry_pubkey_count {} != registry.bin entries {registry_entries}",
+            header.registry_pubkey_count
+        )));
+    }
+    let shard_lengths =
+        slot_offsets_v3_shard_lengths(&header, &entries).map_err(Error::InvalidIndex)?;
+    let blocks_size = if header.sharded_blocks() {
+        if generation.file_size(V3_BLOCKS_FILE).is_some() {
+            return Err(Error::InvalidIndex(
+                "sharded Definitive V3 archive cannot also contain monolithic blocks.zstd".into(),
+            ));
+        }
+        let mut total = 0u64;
+        for (sid, &expected_len) in shard_lengths.iter().enumerate() {
+            let shard_name = archive_v3_blocks_shard_file_name(sid as u16);
+            let actual_len = generation.required_file_size(&shard_name)?;
+            if actual_len != expected_len {
+                return Err(Error::InvalidIndex(format!(
+                    "slot_offsets.bin expects {shard_name} to be {expected_len} bytes, actual {actual_len}"
+                )));
+            }
+            total = total
+                .checked_add(actual_len)
+                .ok_or(Error::Overflow("sharded blocks total bytes"))?;
+        }
+        // Fail closed if an extra shard beyond shard_count is listed.
+        if header.shard_count < blockzilla_archive_v2::ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS {
+            let extra = archive_v3_blocks_shard_file_name(header.shard_count);
+            if generation.file_size(&extra).is_some() {
+                return Err(Error::InvalidIndex(format!(
+                    "unexpected extra shard {extra} beyond slot_offsets shard_count {}",
+                    header.shard_count
+                )));
+            }
+        }
+        total
+    } else {
+        if generation
+            .file_size(&archive_v3_blocks_shard_file_name(0))
+            .is_some()
+        {
+            return Err(Error::InvalidIndex(
+                "monolithic Definitive V3 archive cannot contain sharded blocks-000.zstd".into(),
+            ));
+        }
+        generation.required_file_size(V3_BLOCKS_FILE)?
+    };
+    if header.blocks_bytes != blocks_size {
+        return Err(Error::InvalidIndex(format!(
+            "slot_offsets.bin blocks_bytes {} != blocks size {blocks_size}",
+            header.blocks_bytes
+        )));
+    }
+    let bhr_size = generation.required_file_size(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE)?;
+    if header.blockhash_registry_bytes() != bhr_size {
+        return Err(Error::InvalidIndex(format!(
+            "slot_offsets.bin expects blockhash_registry.bin {} bytes, actual {bhr_size}",
+            header.blockhash_registry_bytes()
+        )));
+    }
+    let vhr_actual = generation.file_size(ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE);
+    if header.vote_hash_row_len == 0 {
+        if vhr_actual.is_some() {
+            return Err(Error::InvalidIndex(
+                "slot_offsets.bin declares vote_hash_row_len == 0, but vote_hash_registry.bin is present"
+                    .into(),
+            ));
+        }
+    } else {
+        let Some(actual) = vhr_actual else {
+            return Err(Error::MissingFile(
+                ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE.to_owned(),
+            ));
+        };
+        if header.vote_hash_registry_bytes() != actual {
+            return Err(Error::InvalidIndex(format!(
+                "slot_offsets.bin expects vote_hash_registry.bin {} bytes, actual {actual}",
+                header.vote_hash_registry_bytes()
+            )));
+        }
+    }
+
+    let mut rows = Vec::with_capacity(entries.len());
+    let mut total_signatures = 0u64;
+    for entry in &entries {
+        let compressed_len = entry.row.compressed_len().map_err(Error::InvalidIndex)?;
+        rows.push(ArchiveV2HotBlockIndexRow {
+            block_id: entry.row.block_id,
+            slot: entry.slot,
+            compressed_offset: entry.row.byte_offset(&header),
+            compressed_len,
+            uncompressed_len: 0,
+            tx_count: 0,
+            first_tx_ordinal: 0,
+            signature_count: entry.row.signature_count,
+            first_signature_ordinal: total_signatures,
+        });
+        total_signatures = total_signatures
+            .checked_add(u64::from(entry.row.signature_count))
+            .ok_or(Error::Overflow("Definitive V3 total signatures"))?;
+    }
+
+    let mut meta_flags = WINCODE_ARCHIVE_V2_FLAG_LEB128
+        | WINCODE_ARCHIVE_V2_FLAG_ALL_PUBKEY_REF_COUNTS
+        | WINCODE_ARCHIVE_V3_FLAG_COMPACT_HOT_PAYLOAD;
+    if header.first_seen_registry() {
+        meta_flags |= WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY;
+    }
+    if header.has_replay_backfilled_metadata() {
+        meta_flags |= WINCODE_ARCHIVE_V3_FLAG_HAS_REPLAY_BACKFILLED_METADATA;
+    }
+
+    let index = ArchiveV2HotBlockIndex {
+        level: i32::from(header.zstd_level),
+        flags: ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD,
+        blob_file_bytes: blocks_size,
+        rows,
+    };
+
+    let genesis_bin = if let Some(file_size) = generation.file_size(GENESIS_BIN_FILE) {
+        if generation.epoch() != 0 {
+            return Err(Error::InvalidMetadata(format!(
+                "{GENESIS_BIN_FILE} is only valid for epoch 0"
+            )));
+        }
+        let length = usize::try_from(file_size)
+            .map_err(|_| Error::InvalidMetadata("genesis.bin size exceeds usize".into()))?;
+        if length == 0 || length > MAX_GENESIS_BIN_BYTES {
+            return Err(Error::InvalidMetadata(format!(
+                "{GENESIS_BIN_FILE} size {length} is invalid (must be 1..={MAX_GENESIS_BIN_BYTES})"
+            )));
+        }
+        let bytes = source.read_range(GENESIS_BIN_FILE, 0, length)?;
+        if header.hash_prefix() == 1
+            && bhr_size >= (ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN + 32) as u64
+        {
+            let bhr_genesis = source.read_range(
+                ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE,
+                ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN as u64,
+                32,
+            )?;
+            let actual_hash: [u8; 32] = Sha256::digest(&bytes).into();
+            if bhr_genesis.as_slice() != actual_hash {
+                return Err(Error::InvalidMetadata(
+                    "Definitive V3 epoch 0 genesis.bin SHA-256 does not match BZBHR001 record 0"
+                        .into(),
+                ));
+            }
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+
+    let metadata_footer = WincodeArchiveV2Footer {
+        blocks: entries.len() as u64,
+        transactions: 0,
+        entries: 0,
+        rewards: 0,
+        dataframes: 0,
+        subset_nodes_ignored: 0,
+        epoch_nodes_ignored: 0,
+        car_entries: 0,
+        car_payload_bytes: 0,
+        decoded_node_payload_bytes: 0,
+        tx_source_bytes: 0,
+        metadata_source_bytes: 0,
+        rewards_source_bytes: 0,
+        tx_raw_fallbacks: 0,
+        metadata_raw_fallbacks: 0,
+        rewards_raw_fallbacks: 0,
+        nonce_recent_blockhashes: 0,
+        decode_errors: Vec::new(),
+    };
+    let binding = generation.binding()?;
+    Ok(ValidatedGeneration {
+        format_version: ArchiveFormatVersion::CanonicalV3,
+        meta_flags,
+        index,
+        slot_offsets_v3: Some(DefinitiveV3SlotIndex {
+            header,
+            entries,
+            shard_lengths,
+        }),
+        genesis: None,
+        genesis_bin,
+        metadata_footer,
+        binding,
+        registry_entries,
+        total_signatures,
+        signatures_available: true,
     })
 }
 
@@ -4344,7 +7576,13 @@ fn validate_manifest_files<S: RangeSource>(
             HashVerification::ControlFiles => {
                 matches!(
                     file.name.as_str(),
-                    BLOCK_INDEX_FILE | META_FILE | REGISTRY_FILE | GENESIS_BIN_FILE
+                    BLOCK_INDEX_FILE
+                        | META_FILE
+                        | REGISTRY_FILE
+                        | GENESIS_BIN_FILE
+                        | V3_SLOT_OFFSETS_FILE
+                        | ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE
+                        | ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE
                 )
             }
             HashVerification::SizesOnly => false,
@@ -4430,7 +7668,7 @@ pub(crate) fn parse_and_validate_index(
     slots_per_epoch: u64,
     default_epoch_first_slot: u64,
     options: &OpenOptions,
-) -> Result<(ArchiveV2HotBlockIndex, u64)> {
+) -> Result<(ArchiveV2HotBlockIndex, u64, ArchiveFormatVersion)> {
     if bytes.len() < ARCHIVE_V2_HOT_INDEX_HEADER_LEN {
         return Err(Error::InvalidIndex("index header is truncated".into()));
     }
@@ -4438,11 +7676,15 @@ pub(crate) fn parse_and_validate_index(
         return Err(Error::InvalidIndex("bad index magic".into()));
     }
     let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
-    if version != ARCHIVE_V2_HOT_INDEX_VERSION {
-        return Err(Error::InvalidIndex(format!(
-            "unsupported index version {version}"
-        )));
-    }
+    let format_version = match version {
+        ARCHIVE_V2_HOT_INDEX_VERSION => ArchiveFormatVersion::V2,
+        ARCHIVE_V3_HOT_INDEX_VERSION => ArchiveFormatVersion::CanonicalV3,
+        _ => {
+            return Err(Error::InvalidIndex(format!(
+                "unsupported index version {version}"
+            )));
+        }
+    };
     if bytes[10..12] != [0, 0] {
         return Err(Error::InvalidIndex(
             "index header reserved bytes are non-zero".into(),
@@ -4452,6 +7694,12 @@ pub(crate) fn parse_and_validate_index(
     let blob_file_bytes = u64::from_le_bytes(bytes[20..28].try_into().unwrap());
     let level = i32::from_le_bytes(bytes[28..32].try_into().unwrap());
     let flags = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
+    if format_version == ArchiveFormatVersion::CanonicalV3 && !is_valid_archive_v3_zstd_level(level)
+    {
+        return Err(Error::InvalidIndex(format!(
+            "Canonical V3 index requires zstd level 3, 6, or -1, got {level}"
+        )));
+    }
     let unsupported_flags =
         flags & (ARCHIVE_V2_HOT_INDEX_FLAG_DICTIONARY | ARCHIVE_V2_HOT_INDEX_FLAG_RAW_BLOCKS);
     if unsupported_flags != 0 {
@@ -4459,7 +7707,12 @@ pub(crate) fn parse_and_validate_index(
             "reader requires independent dictionary-free zstd frames; flags={flags:#x}"
         )));
     }
-    if flags != 0 {
+    let allowed_flags = if format_version == ArchiveFormatVersion::CanonicalV3 {
+        ARCHIVE_V3_HOT_INDEX_KNOWN_FLAGS
+    } else {
+        0
+    };
+    if flags & !allowed_flags != 0 {
         return Err(Error::InvalidIndex(format!(
             "unknown index flags {flags:#x}"
         )));
@@ -4600,6 +7853,7 @@ pub(crate) fn parse_and_validate_index(
             rows,
         },
         expected_signature_ordinal,
+        format_version,
     ))
 }
 
@@ -4608,16 +7862,18 @@ fn validate_metadata<S: RangeSource>(
     metadata_size: u64,
     epoch: u64,
     index: &ArchiveV2HotBlockIndex,
+    expected_format: ArchiveFormatVersion,
     options: &OpenOptions,
-) -> Result<(WincodeArchiveV2Footer, Option<WincodeArchiveV2Genesis>)> {
+) -> Result<(WincodeArchiveV2Footer, Option<WincodeArchiveV2Genesis>, u32)> {
     let mut reader =
         RangeSourceReader::new(source, META_FILE, metadata_size, options.io_chunk_size);
     let mut position = 0usize;
     let mut saw_genesis = false;
     let mut genesis = None;
     let mut footer = None;
+    let mut header_flags = None;
     while let Some(mut frame) = read_frame(&mut reader, options.max_meta_frame_bytes)? {
-        let record = decode_hot_metadata_record(&mut frame, epoch, position)?;
+        let record = decode_hot_metadata_record(&mut frame, epoch, position, expected_format)?;
         if footer.is_some() {
             return Err(Error::InvalidMetadata(
                 "metadata contains records after its footer".into(),
@@ -4625,32 +7881,71 @@ fn validate_metadata<S: RangeSource>(
         }
         match (position, record) {
             (0, ArchiveV2HotMetaRecord::Header(header)) => {
-                if header.version != WINCODE_ARCHIVE_V2_HOT_BLOCK_VERSION {
-                    return Err(Error::InvalidMetadata(format!(
-                        "unsupported hot-block metadata version {}",
-                        header.version
-                    )));
+                match expected_format {
+                    ArchiveFormatVersion::CanonicalV3 => {
+                        if header.version != WINCODE_ARCHIVE_V3_HOT_BLOCK_VERSION {
+                            return Err(Error::InvalidMetadata(format!(
+                                "Canonical V3 metadata version must be {}, got {}",
+                                WINCODE_ARCHIVE_V3_HOT_BLOCK_VERSION, header.version
+                            )));
+                        }
+                        if header.flags & WINCODE_ARCHIVE_V2_FLAG_LEB128 == 0 {
+                            return Err(Error::InvalidMetadata(
+                                "Canonical V3 metadata header does not declare LEB128 encoding"
+                                    .into(),
+                            ));
+                        }
+                        if header.flags & WINCODE_ARCHIVE_V2_FLAG_NO_REGISTRY != 0 {
+                            return Err(Error::InvalidMetadata(
+                                "Canonical V3 metadata describes a no-registry archive".into(),
+                            ));
+                        }
+                        if header.flags & !WINCODE_ARCHIVE_V3_KNOWN_META_FLAGS != 0 {
+                            return Err(Error::InvalidMetadata(format!(
+                                "Canonical V3 metadata header has forbidden/unknown flags {:#x}",
+                                header.flags & !WINCODE_ARCHIVE_V3_KNOWN_META_FLAGS
+                            )));
+                        }
+                        let index_compact =
+                            (index.flags & ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD) != 0;
+                        let meta_compact =
+                            (header.flags & WINCODE_ARCHIVE_V3_FLAG_COMPACT_HOT_PAYLOAD) != 0;
+                        if index_compact != meta_compact {
+                            return Err(Error::InvalidMetadata(format!(
+                                "Canonical V3 index COMPACT_HOT_PAYLOAD ({index_compact}) disagrees with meta.wincode flag ({meta_compact})"
+                            )));
+                        }
+                    }
+                    ArchiveFormatVersion::V2 => {
+                        if header.version != WINCODE_ARCHIVE_V2_HOT_BLOCK_VERSION {
+                            return Err(Error::InvalidMetadata(format!(
+                                "unsupported hot-block metadata version {}",
+                                header.version
+                            )));
+                        }
+                        if header.flags & WINCODE_ARCHIVE_V2_FLAG_LEB128 == 0 {
+                            return Err(Error::InvalidMetadata(
+                                "metadata header does not declare LEB128 encoding".into(),
+                            ));
+                        }
+                        if header.flags & WINCODE_ARCHIVE_V2_FLAG_NO_REGISTRY != 0 {
+                            return Err(Error::InvalidMetadata(
+                                "metadata describes a no-registry archive".into(),
+                            ));
+                        }
+                        let known_flags = WINCODE_ARCHIVE_V2_FLAG_LEB128
+                            | WINCODE_ARCHIVE_V2_FLAG_NO_REGISTRY
+                            | WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY
+                            | WINCODE_ARCHIVE_V2_FLAG_ALL_PUBKEY_REF_COUNTS;
+                        if header.flags & !known_flags != 0 {
+                            return Err(Error::InvalidMetadata(format!(
+                                "metadata header has unknown flags {:#x}",
+                                header.flags & !known_flags
+                            )));
+                        }
+                    }
                 }
-                if header.flags & WINCODE_ARCHIVE_V2_FLAG_LEB128 == 0 {
-                    return Err(Error::InvalidMetadata(
-                        "metadata header does not declare LEB128 encoding".into(),
-                    ));
-                }
-                if header.flags & WINCODE_ARCHIVE_V2_FLAG_NO_REGISTRY != 0 {
-                    return Err(Error::InvalidMetadata(
-                        "metadata describes a no-registry archive".into(),
-                    ));
-                }
-                let known_flags = WINCODE_ARCHIVE_V2_FLAG_LEB128
-                    | WINCODE_ARCHIVE_V2_FLAG_NO_REGISTRY
-                    | WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY
-                    | WINCODE_ARCHIVE_V2_FLAG_ALL_PUBKEY_REF_COUNTS;
-                if header.flags & !known_flags != 0 {
-                    return Err(Error::InvalidMetadata(format!(
-                        "metadata header has unknown flags {:#x}",
-                        header.flags & !known_flags
-                    )));
-                }
+                header_flags = Some(header.flags);
             }
             (0, _) => {
                 return Err(Error::InvalidMetadata(
@@ -4673,6 +7968,13 @@ fn validate_metadata<S: RangeSource>(
         }
         position += 1;
     }
+    if expected_format == ArchiveFormatVersion::CanonicalV3 && epoch == 0 && genesis.is_none() {
+        return Err(Error::InvalidMetadata(
+            "Canonical V3 epoch 0 metadata must contain inline Genesis record".into(),
+        ));
+    }
+    let meta_flags = header_flags
+        .ok_or_else(|| Error::InvalidMetadata("metadata does not begin with a header".into()))?;
     let footer =
         footer.ok_or_else(|| Error::InvalidMetadata("metadata does not end in a footer".into()))?;
     let transactions = index.rows.iter().try_fold(0u64, |total, row| {
@@ -4689,18 +7991,22 @@ fn validate_metadata<S: RangeSource>(
             transactions
         )));
     }
-    Ok((footer, genesis))
+    Ok((footer, genesis, meta_flags))
 }
 
 fn decode_hot_metadata_record(
     frame: &mut [u8],
     epoch: u64,
     position: usize,
+    expected_format: ArchiveFormatVersion,
 ) -> Result<ArchiveV2HotMetaRecord> {
     // One historical epoch-0 Archive V2 generation encoded its Genesis record
-    // with discriminant 4. Interpret that byte only in the one position where
-    // Genesis is valid; unknown tags in every other context remain errors.
-    if epoch == 0 && position == 1 && frame.first() == Some(&HISTORICAL_EPOCH0_HOT_META_GENESIS_TAG)
+    // with discriminant 4. Interpret that byte only in V2 at the one position where
+    // Genesis is valid; Canonical V3 requires canonical discriminant 1.
+    if expected_format == ArchiveFormatVersion::V2
+        && epoch == 0
+        && position == 1
+        && frame.first() == Some(&HISTORICAL_EPOCH0_HOT_META_GENESIS_TAG)
     {
         frame[0] = ARCHIVE_V2_HOT_META_GENESIS_TAG;
     }
@@ -4758,6 +8064,8 @@ fn read_byte(reader: &mut impl Read) -> Result<Option<u8>> {
 fn validate_decoded_block(
     index: &ArchiveV2HotBlockIndexRow,
     block: &ArchiveV2HotBlockBlob,
+    format_version: ArchiveFormatVersion,
+    meta_flags: u32,
 ) -> Result<()> {
     validate_decoded_block_parts(
         index,
@@ -4767,12 +8075,16 @@ fn validate_decoded_block(
         block.tx_rows.iter().copied(),
         &block.message_bytes,
         &block.metadata_bytes,
+        format_version,
+        meta_flags,
     )
 }
 
 fn validate_borrowed_decoded_block(
     index: &ArchiveV2HotBlockIndexRow,
     block: &BorrowedDecodedBlockPayload<'_>,
+    format_version: ArchiveFormatVersion,
+    meta_flags: u32,
 ) -> Result<()> {
     match block {
         BorrowedDecodedBlockPayload::Current(block) => validate_decoded_block_parts(
@@ -4783,6 +8095,8 @@ fn validate_borrowed_decoded_block(
             block.tx_rows(),
             block.message_bytes,
             block.metadata_bytes,
+            format_version,
+            meta_flags,
         ),
         BorrowedDecodedBlockPayload::CurrentWithoutRewards(block) => validate_decoded_block_parts(
             index,
@@ -4792,8 +8106,13 @@ fn validate_borrowed_decoded_block(
             block.tx_rows(),
             block.message_bytes,
             block.metadata_bytes,
+            format_version,
+            meta_flags,
         ),
-        BorrowedDecodedBlockPayload::OwnedFallback(block) => validate_decoded_block(index, block),
+        BorrowedDecodedBlockPayload::CompactV3(block)
+        | BorrowedDecodedBlockPayload::OwnedFallback(block) => {
+            validate_decoded_block(index, block, format_version, meta_flags)
+        }
     }
 }
 
@@ -4806,6 +8125,8 @@ fn validate_decoded_block_parts(
     tx_rows: impl ExactSizeIterator<Item = ArchiveV2HotTxRow>,
     message_bytes: &[u8],
     metadata_bytes: &[u8],
+    format_version: ArchiveFormatVersion,
+    meta_flags: u32,
 ) -> Result<()> {
     let fail = |message: String| Error::InvalidBlock {
         slot: index.slot,
@@ -4839,12 +8160,41 @@ fn validate_decoded_block_parts(
                 row.tx_index
             )));
         }
-        if row.flags & !KNOWN_HOT_TX_FLAGS != 0 {
+        let known_flags = match format_version {
+            ArchiveFormatVersion::V2 => KNOWN_HOT_TX_FLAGS,
+            ArchiveFormatVersion::CanonicalV3 => ARCHIVE_V3_KNOWN_TX_FLAGS,
+        };
+        if row.flags & !known_flags != 0 {
             return Err(fail(format!(
                 "transaction {} has unknown flags {:#x}",
                 row.tx_index,
-                row.flags & !KNOWN_HOT_TX_FLAGS
+                row.flags & !known_flags
             )));
+        }
+        if format_version == ArchiveFormatVersion::CanonicalV3 {
+            if row.flags
+                & (ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK | ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK)
+                != 0
+            {
+                return Err(fail(format!(
+                    "transaction {} in Canonical V3 uses forbidden raw fallback flags {:#x}",
+                    row.tx_index, row.flags
+                )));
+            }
+            if row.flags & ARCHIVE_V3_REPLAY_PROVENANCE_TX_FLAGS != 0 {
+                if row.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0 {
+                    return Err(fail(format!(
+                        "transaction {} sets replay provenance bits without HAS_METADATA",
+                        row.tx_index
+                    )));
+                }
+                if meta_flags & WINCODE_ARCHIVE_V3_FLAG_HAS_REPLAY_BACKFILLED_METADATA == 0 {
+                    return Err(fail(format!(
+                        "transaction {} sets replay provenance bits without meta replay header flag",
+                        row.tx_index
+                    )));
+                }
+            }
         }
         if row.message_len == 0 || row.message_offset != expected_message_offset {
             return Err(fail(format!(
@@ -5397,4 +8747,3590 @@ fn checked_region<'a>(
             bytes.len()
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    include!("reader/pipeline_tests.rs");
+
+    use std::{
+        fs,
+        path::Path,
+        sync::{Arc, Barrier, Mutex},
+    };
+
+    use blockzilla_archive_v2::{
+        ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
+        ARCHIVE_V2_TX_FLAG_MESSAGE_V0, ArchiveV2HotBlockHeader, ArchiveV2HotInstruction,
+        ArchiveV2HotInstructionData, ArchiveV2HotLegacyMessage, ArchiveV2HotRewards,
+        ArchiveV2HotV0Message, WincodeArchiveV2Header, write_archive_v2_hot_block_index,
+    };
+    use blockzilla_compact::{
+        CompactInnerInstruction, CompactInnerInstructions, CompactMessageHeader, CompactReward,
+        CompactShredding, CompactTokenBalance, OwnedCompactRecentBlockhash,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::{
+        LocalRangeSource, PinnedLocalRangeSource, RegistryFilterCacheStats, SourceError,
+        SourceResult,
+        manifest::{GenerationFile, compute_generation_digest},
+    };
+
+    const EPOCH: u64 = 1;
+    const SLOTS_PER_EPOCH: u64 = 100;
+    const RAW_KEY: [u8; 32] = [3; 32];
+    const REGISTRY_KEY_ONE: [u8; 32] = [1; 32];
+    const REGISTRY_KEY_TWO: [u8; 32] = [2; 32];
+
+    struct Fixture {
+        directory: TempDir,
+    }
+
+    impl Fixture {
+        fn build() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            fs::write(
+                root.join(REGISTRY_FILE),
+                [REGISTRY_KEY_ONE.as_slice(), REGISTRY_KEY_TWO.as_slice()].concat(),
+            )
+            .unwrap();
+
+            let first_message = ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+                header: message_header(),
+                account_keys: vec![CompactPubkey::Id(1), CompactPubkey::Raw(RAW_KEY)],
+                recent_blockhash: OwnedCompactRecentBlockhash::Id(0),
+                instructions: Vec::new(),
+            });
+            let first_message =
+                wincode::config::serialize(&first_message, wincode_leb128_config()).unwrap();
+            let first_messages = [first_message.as_slice(), first_message.as_slice()].concat();
+            let first_block = ArchiveV2HotBlockBlob {
+                header: ArchiveV2HotBlockHeader {
+                    slot: 101,
+                    parent_slot: 100,
+                    blockhash_id: 1,
+                    previous_blockhash_id: 0,
+                    block_time: Some(1_700_000_001),
+                    block_height: Some(1000),
+                    rewards: Some(ArchiveV2HotRewards {
+                        num_partitions: Some(2),
+                        decoded: vec![CompactReward {
+                            pubkey: CompactPubkey::Raw([91; 32]),
+                            lamports: -17,
+                            post_balance: 90_000,
+                            reward_type: 3,
+                            commission: Some(7),
+                            commission_bps: None,
+                        }],
+                    }),
+                },
+                tx_count: 2,
+                tx_rows: vec![
+                    ArchiveV2HotTxRow {
+                        tx_index: 0,
+                        flags: 0,
+                        message_offset: 0,
+                        message_len: first_message.len() as u32,
+                        metadata_offset: 0,
+                        metadata_len: 0,
+                        signature_count: 2,
+                        reserved: [0; 3],
+                    },
+                    ArchiveV2HotTxRow {
+                        tx_index: 1,
+                        flags: 0,
+                        message_offset: first_message.len() as u32,
+                        message_len: first_message.len() as u32,
+                        metadata_offset: 0,
+                        metadata_len: 0,
+                        signature_count: 1,
+                        reserved: [0; 3],
+                    },
+                ],
+                message_bytes: first_messages,
+                metadata_bytes: Vec::new(),
+                consensus_block_id: Some([0x21; 32]),
+                block_markers: vec![vec![1, 2, 3]],
+            };
+
+            let second_message = ArchiveV2HotMessagePayload::V0(ArchiveV2HotV0Message {
+                header: message_header(),
+                account_keys: vec![CompactPubkey::Id(1)],
+                recent_blockhash: OwnedCompactRecentBlockhash::Id(1),
+                instructions: Vec::new(),
+                address_table_lookups: Vec::new(),
+            });
+            let second_message =
+                wincode::config::serialize(&second_message, wincode_leb128_config()).unwrap();
+            let second_metadata = CompactMetaV1 {
+                err: None,
+                fee: 5000,
+                pre_balances: Vec::new(),
+                post_balances: Vec::new(),
+                inner_instructions: None,
+                logs: None,
+                pre_token_balances: Vec::new(),
+                post_token_balances: Vec::new(),
+                rewards: Vec::new(),
+                loaded_writable_addresses: vec![CompactPubkey::Id(2)],
+                loaded_readonly_addresses: Vec::new(),
+                return_data: None,
+                compute_units_consumed: Some(42),
+                cost_units: None,
+            };
+            let second_metadata =
+                wincode::config::serialize(&second_metadata, wincode_leb128_config()).unwrap();
+            let second_block = ArchiveV2HotBlockBlob {
+                header: ArchiveV2HotBlockHeader {
+                    slot: 102,
+                    parent_slot: 101,
+                    blockhash_id: 2,
+                    previous_blockhash_id: 1,
+                    block_time: Some(1_700_000_002),
+                    block_height: Some(1001),
+                    rewards: None,
+                },
+                tx_count: 1,
+                tx_rows: vec![ArchiveV2HotTxRow {
+                    tx_index: 0,
+                    flags: ARCHIVE_V2_TX_FLAG_HAS_METADATA
+                        | ARCHIVE_V2_TX_FLAG_MESSAGE_V0
+                        | ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES,
+                    message_offset: 0,
+                    message_len: second_message.len() as u32,
+                    metadata_offset: 0,
+                    metadata_len: second_metadata.len() as u32,
+                    signature_count: 1,
+                    reserved: [0; 3],
+                }],
+                message_bytes: second_message,
+                metadata_bytes: second_metadata,
+
+                consensus_block_id: None,
+                block_markers: Vec::new(),
+            };
+
+            let first_uncompressed =
+                wincode::config::serialize(&first_block, wincode_leb128_config()).unwrap();
+            let second_uncompressed =
+                wincode::config::serialize(&second_block, wincode_leb128_config()).unwrap();
+            let first_compressed = zstd::bulk::compress(&first_uncompressed, 3).unwrap();
+            let second_compressed = zstd::bulk::compress(&second_uncompressed, 3).unwrap();
+            let blocks = [first_compressed.as_slice(), second_compressed.as_slice()].concat();
+            fs::write(root.join(BLOCKS_FILE), &blocks).unwrap();
+
+            let rows = vec![
+                ArchiveV2HotBlockIndexRow {
+                    block_id: 0,
+                    slot: 101,
+                    compressed_offset: 0,
+                    compressed_len: first_compressed.len() as u32,
+                    uncompressed_len: first_uncompressed.len() as u32,
+                    tx_count: 2,
+                    first_tx_ordinal: 0,
+                    first_signature_ordinal: 0,
+                    signature_count: 3,
+                },
+                ArchiveV2HotBlockIndexRow {
+                    block_id: 1,
+                    slot: 102,
+                    compressed_offset: first_compressed.len() as u64,
+                    compressed_len: second_compressed.len() as u32,
+                    uncompressed_len: second_uncompressed.len() as u32,
+                    tx_count: 1,
+                    first_tx_ordinal: 2,
+                    first_signature_ordinal: 3,
+                    signature_count: 1,
+                },
+            ];
+            write_archive_v2_hot_block_index(
+                &root.join(BLOCK_INDEX_FILE),
+                blocks.len() as u64,
+                3,
+                0,
+                &rows,
+            )
+            .unwrap();
+            fs::write(
+                root.join(SIGNATURES_FILE),
+                [
+                    [7u8; 64].as_slice(),
+                    [70u8; 64].as_slice(),
+                    [9u8; 64].as_slice(),
+                    [8u8; 64].as_slice(),
+                ]
+                .concat(),
+            )
+            .unwrap();
+
+            let metadata_records = [
+                ArchiveV2HotMetaRecord::Header(WincodeArchiveV2Header {
+                    version: WINCODE_ARCHIVE_V2_HOT_BLOCK_VERSION,
+                    flags: WINCODE_ARCHIVE_V2_FLAG_LEB128,
+                }),
+                ArchiveV2HotMetaRecord::Footer(WincodeArchiveV2Footer {
+                    blocks: 2,
+                    transactions: 3,
+                    ..WincodeArchiveV2Footer::default()
+                }),
+            ];
+            let mut metadata = Vec::new();
+            for record in metadata_records {
+                let bytes = wincode::config::serialize(&record, wincode_leb128_config()).unwrap();
+                write_u32_varint(&mut metadata, bytes.len() as u32);
+                metadata.extend_from_slice(&bytes);
+            }
+            fs::write(root.join(META_FILE), metadata).unwrap();
+
+            write_manifest(root, true, None);
+            Self { directory }
+        }
+
+        fn parallel_blocks(block_count: usize) -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            fs::write(root.join(REGISTRY_FILE), []).unwrap();
+
+            let mut blocks = Vec::new();
+            let mut rows = Vec::with_capacity(block_count);
+            for block_id in 0..block_count {
+                let slot = 101 + block_id as u64;
+                let block = ArchiveV2HotBlockBlob {
+                    header: ArchiveV2HotBlockHeader {
+                        slot,
+                        parent_slot: slot - 1,
+                        blockhash_id: block_id as u32 + 1,
+                        previous_blockhash_id: block_id as u32,
+                        block_time: None,
+                        block_height: None,
+                        rewards: None,
+                    },
+                    tx_count: 0,
+                    tx_rows: Vec::new(),
+                    message_bytes: Vec::new(),
+                    metadata_bytes: Vec::new(),
+
+                    consensus_block_id: None,
+                    block_markers: Vec::new(),
+                };
+                let uncompressed =
+                    wincode::config::serialize(&block, wincode_leb128_config()).unwrap();
+                let compressed = zstd::bulk::compress(&uncompressed, 1).unwrap();
+                rows.push(ArchiveV2HotBlockIndexRow {
+                    block_id: block_id as u32,
+                    slot,
+                    compressed_offset: blocks.len() as u64,
+                    compressed_len: compressed.len() as u32,
+                    uncompressed_len: uncompressed.len() as u32,
+                    tx_count: 0,
+                    first_tx_ordinal: 0,
+                    first_signature_ordinal: 0,
+                    signature_count: 0,
+                });
+                blocks.extend_from_slice(&compressed);
+            }
+            fs::write(root.join(BLOCKS_FILE), &blocks).unwrap();
+            write_archive_v2_hot_block_index(
+                &root.join(BLOCK_INDEX_FILE),
+                blocks.len() as u64,
+                1,
+                0,
+                &rows,
+            )
+            .unwrap();
+            let records = [
+                ArchiveV2HotMetaRecord::Header(WincodeArchiveV2Header {
+                    version: WINCODE_ARCHIVE_V2_HOT_BLOCK_VERSION,
+                    flags: WINCODE_ARCHIVE_V2_FLAG_LEB128,
+                }),
+                ArchiveV2HotMetaRecord::Footer(WincodeArchiveV2Footer {
+                    blocks: block_count as u64,
+                    transactions: 0,
+                    ..WincodeArchiveV2Footer::default()
+                }),
+            ];
+            let mut metadata = Vec::new();
+            for record in records {
+                let bytes = wincode::config::serialize(&record, wincode_leb128_config()).unwrap();
+                write_u32_varint(&mut metadata, bytes.len() as u32);
+                metadata.extend_from_slice(&bytes);
+            }
+            fs::write(root.join(META_FILE), metadata).unwrap();
+            fs::write(root.join(SIGNATURES_FILE), []).unwrap();
+            write_manifest(root, true, None);
+            Self { directory }
+        }
+
+        fn source(&self) -> LocalRangeSource {
+            LocalRangeSource::new(self.directory.path())
+        }
+    }
+
+    fn selector_row(flags: u32) -> ArchiveV2HotTxRow {
+        ArchiveV2HotTxRow {
+            tx_index: 0,
+            flags,
+            message_offset: 0,
+            message_len: 0,
+            metadata_offset: 0,
+            metadata_len: 0,
+            signature_count: 1,
+            reserved: [0; 3],
+        }
+    }
+
+    fn selector_instruction(program_id_index: u8) -> ArchiveV2HotInstruction {
+        ArchiveV2HotInstruction {
+            program_id_index,
+            accounts: Vec::new(),
+            data: ArchiveV2HotInstructionData::Raw(Vec::new()),
+        }
+    }
+
+    fn selector_message(
+        account_keys: Vec<CompactPubkey>,
+        instructions: Vec<ArchiveV2HotInstruction>,
+    ) -> ArchiveV2HotMessagePayload {
+        ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+            header: message_header(),
+            account_keys,
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(0),
+            instructions,
+        })
+    }
+
+    fn selector_metadata() -> CompactMetaV1 {
+        CompactMetaV1 {
+            err: None,
+            fee: 5_000,
+            pre_balances: Vec::new(),
+            post_balances: Vec::new(),
+            inner_instructions: None,
+            logs: None,
+            pre_token_balances: Vec::new(),
+            post_token_balances: Vec::new(),
+            rewards: Vec::new(),
+            loaded_writable_addresses: Vec::new(),
+            loaded_readonly_addresses: Vec::new(),
+            return_data: None,
+            compute_units_consumed: None,
+            cost_units: None,
+        }
+    }
+
+    fn decoded_single_transaction(
+        message_bytes: Vec<u8>,
+        metadata_bytes: Vec<u8>,
+        flags: u32,
+    ) -> DecodedBlock {
+        DecodedBlock {
+            index_row: ArchiveV2HotBlockIndexRow {
+                block_id: 0,
+                slot: 101,
+                compressed_offset: 0,
+                compressed_len: 0,
+                uncompressed_len: 0,
+                tx_count: 1,
+                first_tx_ordinal: 0,
+                first_signature_ordinal: 0,
+                signature_count: 1,
+            },
+            block: ArchiveV2HotBlockBlob {
+                header: ArchiveV2HotBlockHeader {
+                    slot: 101,
+                    parent_slot: 100,
+                    blockhash_id: 1,
+                    previous_blockhash_id: 0,
+                    block_time: None,
+                    block_height: None,
+                    rewards: None,
+                },
+                tx_count: 1,
+                tx_rows: vec![ArchiveV2HotTxRow {
+                    tx_index: 0,
+                    flags,
+                    message_offset: 0,
+                    message_len: message_bytes.len() as u32,
+                    metadata_offset: 0,
+                    metadata_len: metadata_bytes.len() as u32,
+                    signature_count: 1,
+                    reserved: [0; 3],
+                }],
+                message_bytes,
+                metadata_bytes,
+
+                consensus_block_id: None,
+                block_markers: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn compact_key_scan_filters_misses_and_keeps_original_signature_ordinals() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let replacement = wincode::config::serialize(
+            &selector_message(
+                vec![CompactPubkey::Id(2), CompactPubkey::Raw([9; 32])],
+                vec![],
+            ),
+            wincode_leb128_config(),
+        )
+        .unwrap();
+        for key in [REGISTRY_KEY_ONE, RAW_KEY] {
+            let filter = archive.compile_pubkey_filter([key]).unwrap();
+            let mut decoded = archive.blocks_range(0..1).unwrap().next().unwrap().unwrap();
+            let len = decoded.block.tx_rows[0].message_len as usize;
+            assert_eq!(replacement.len(), len);
+            decoded.block.message_bytes[..len].copy_from_slice(&replacement);
+
+            let scanned = archive
+                .scan_matching_decoded_block(&filter, &decoded)
+                .unwrap();
+            let [transaction] = scanned.transactions.as_slice() else {
+                panic!("expected one matched transaction");
+            };
+            assert_eq!(transaction.tx_index, 1);
+            assert_eq!(transaction.signatures.first_ordinal, 2);
+            assert_eq!(transaction.signatures.count, 1);
+            assert_eq!(
+                transaction.outcome,
+                TransactionMatch::Match {
+                    static_account: true,
+                    loaded_address: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn compact_key_scan_checks_v0_loaded_keys_and_fails_on_malformed_metadata() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let message = ArchiveV2HotMessagePayload::V0(ArchiveV2HotV0Message {
+            header: message_header(),
+            account_keys: vec![CompactPubkey::Id(1)],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(1),
+            instructions: Vec::new(),
+            address_table_lookups: vec![blockzilla_compact::OwnedCompactAddressTableLookup {
+                account_key: CompactPubkey::Raw(RAW_KEY),
+                writable_indexes: vec![0],
+                readonly_indexes: Vec::new(),
+            }],
+        });
+        let message = wincode::config::serialize(&message, wincode_leb128_config()).unwrap();
+        let mut metadata = selector_metadata();
+        metadata.loaded_writable_addresses = vec![CompactPubkey::Id(2)];
+        let metadata = wincode::config::serialize(&metadata, wincode_leb128_config()).unwrap();
+        let flags = ARCHIVE_V2_TX_FLAG_MESSAGE_V0 | ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES;
+        let loaded_filter = archive.compile_pubkey_filter([REGISTRY_KEY_TWO]).unwrap();
+        let scanned = archive
+            .scan_matching_decoded_block(
+                &loaded_filter,
+                &decoded_single_transaction(
+                    message.clone(),
+                    metadata.clone(),
+                    flags | ARCHIVE_V2_TX_FLAG_HAS_METADATA,
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            scanned.transactions[0].outcome,
+            TransactionMatch::Match {
+                static_account: false,
+                loaded_address: true
+            }
+        );
+
+        // A key used only to identify the lookup table does not match.
+        let miss_filter = archive.compile_pubkey_filter([RAW_KEY]).unwrap();
+        let scanned = archive
+            .scan_matching_decoded_block(
+                &miss_filter,
+                &decoded_single_transaction(
+                    message.clone(),
+                    metadata,
+                    flags | ARCHIVE_V2_TX_FLAG_HAS_METADATA,
+                ),
+            )
+            .unwrap();
+        assert!(scanned.transactions.is_empty());
+        let scanned = archive
+            .scan_matching_decoded_block(
+                &miss_filter,
+                &decoded_single_transaction(message.clone(), Vec::new(), flags),
+            )
+            .unwrap();
+        assert_eq!(
+            scanned.transactions[0].outcome,
+            TransactionMatch::Indeterminate(IndeterminateReason::V0LoadedAddressesUnavailable)
+        );
+        assert!(matches!(
+            archive.scan_matching_decoded_block(
+                &miss_filter,
+                &decoded_single_transaction(
+                    message,
+                    vec![0xff],
+                    flags | ARCHIVE_V2_TX_FLAG_HAS_METADATA
+                ),
+            ),
+            Err(Error::InvalidBlock { .. })
+        ));
+    }
+
+    #[test]
+    fn compact_key_scan_keeps_invalid_references_and_checks_nonmatching_message_tail() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let filter = archive.compile_pubkey_filter([RAW_KEY]).unwrap();
+        let encode = |id| {
+            wincode::config::serialize(
+                &selector_message(vec![CompactPubkey::Id(id)], Vec::new()),
+                wincode_leb128_config(),
+            )
+            .unwrap()
+        };
+        let invalid = archive
+            .scan_matching_decoded_block(
+                &filter,
+                &decoded_single_transaction(encode(3), Vec::new(), 0),
+            )
+            .unwrap();
+        assert_eq!(
+            invalid.transactions[0].outcome,
+            TransactionMatch::Indeterminate(IndeterminateReason::InvalidRegistryReference)
+        );
+
+        let mut malformed = encode(1);
+        malformed.push(0);
+        assert!(matches!(
+            archive.scan_matching_decoded_block(
+                &filter,
+                &decoded_single_transaction(malformed, Vec::new(), 0),
+            ),
+            Err(Error::InvalidBlock { .. })
+        ));
+    }
+
+    #[test]
+    fn registry_id_set_membership_equals_a_hash_set() {
+        let mut state = 0x853c_49e6_748f_ea9b_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for size in [0_usize, 1, 2, 5, 16, 17, 100, 1000] {
+            let ids: Vec<u32> = (0..size).map(|_| (next() % 5000) as u32 + 1).collect();
+            let set = RegistryIdSet::new(ids.iter().copied());
+            let reference: HashSet<u32> = ids.iter().copied().collect();
+            assert_eq!(set.len(), reference.len());
+            for probe in (0..=5002).chain([u32::MAX - 1, u32::MAX]) {
+                assert_eq!(
+                    set.contains(&probe),
+                    reference.contains(&probe),
+                    "{size} {probe}"
+                );
+            }
+        }
+        // The extreme IDs and duplicate IDs.
+        let ids = [u32::MAX, 0, 7, 7, u32::MAX];
+        let set = RegistryIdSet::new(ids);
+        let reference: HashSet<u32> = ids.into_iter().collect();
+        assert_eq!(set.len(), reference.len());
+        for probe in [0, 1, 6, 7, 8, u32::MAX - 1, u32::MAX] {
+            assert_eq!(set.contains(&probe), reference.contains(&probe), "{probe}");
+        }
+
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let filter = archive
+            .compile_pubkey_filter([REGISTRY_KEY_TWO, RAW_KEY, REGISTRY_KEY_TWO])
+            .unwrap();
+        assert_eq!(filter.registry_id_count(), 1);
+        assert_eq!(filter.pubkey_count(), 2);
+        for (id, expected) in [
+            (0, PubkeyReferenceMatch::InvalidRegistryReference),
+            (1, PubkeyReferenceMatch::NoMatch),
+            (2, PubkeyReferenceMatch::Match),
+            (3, PubkeyReferenceMatch::InvalidRegistryReference),
+        ] {
+            assert_eq!(
+                filter.classify_reference(&CompactPubkey::Id(id), archive.registry_entries),
+                expected
+            );
+        }
+    }
+
+    /// Scan one block in its owned form and in its borrowed current-schema
+    /// form, and return the shared `Debug` text of the two results.
+    fn owned_and_borrowed_matching_scan(
+        archive: &ArchiveReader<LocalRangeSource>,
+        filter: &CompiledPubkeyFilter,
+        mut decoded: DecodedBlock,
+    ) -> String {
+        let bytes = wincode::config::serialize(&decoded.block, wincode_leb128_config()).unwrap();
+        decoded.index_row.uncompressed_len = bytes.len() as u32;
+        let borrowed = archive
+            .decode_uncompressed_block_borrowed(decoded.index_row, &bytes, false)
+            .unwrap();
+        assert!(!borrowed.uses_owned_fallback());
+        let owned = format!(
+            "{:?}",
+            archive.scan_matching_decoded_block(filter, &decoded)
+        );
+        let lent = format!(
+            "{:?}",
+            archive.scan_matching_borrowed_block(filter, &borrowed)
+        );
+        assert_eq!(owned, lent);
+        owned
+    }
+
+    #[test]
+    fn borrowed_matching_scan_equals_the_owned_matching_scan() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let rows = archive.index().rows.len();
+        assert!(rows > 0);
+        let filters: Vec<Vec<[u8; 32]>> = vec![
+            vec![],
+            vec![REGISTRY_KEY_ONE],
+            vec![REGISTRY_KEY_TWO],
+            vec![RAW_KEY],
+            vec![REGISTRY_KEY_ONE, REGISTRY_KEY_TWO, RAW_KEY],
+        ];
+        let mut matched_transactions = Vec::new();
+        for keys in filters {
+            let filter = archive.compile_pubkey_filter(keys).unwrap();
+            let mut transactions = 0;
+            let owned: Vec<String> = archive
+                .blocks_range(0..rows)
+                .unwrap()
+                .map(|block| {
+                    let scanned = archive.scan_matching_decoded_block(&filter, &block.unwrap());
+                    transactions += scanned.as_ref().map_or(0, |block| block.transactions.len());
+                    format!("{scanned:?}")
+                })
+                .collect();
+            matched_transactions.push(transactions);
+            for discard_rewards in [false, true] {
+                let mut stream = if discard_rewards {
+                    archive.borrowed_blocks_without_rewards_range(0..rows)
+                } else {
+                    archive.borrowed_blocks_range(0..rows)
+                }
+                .unwrap();
+                let mut borrowed = Vec::new();
+                while let Some(block) = stream.next_block() {
+                    let block = block.unwrap();
+                    borrowed.push(format!(
+                        "{:?}",
+                        archive.scan_matching_borrowed_block(&filter, &block)
+                    ));
+                }
+                assert_eq!(owned, borrowed, "discard_rewards {discard_rewards}");
+            }
+            let mut scratch = RecycledBlockScratch::new();
+            for (row, expected) in owned.iter().enumerate() {
+                let block = archive
+                    .read_borrowed_block_reusing(row, &mut scratch, false)
+                    .unwrap();
+                assert_eq!(
+                    *expected,
+                    format!(
+                        "{:?}",
+                        archive.scan_matching_borrowed_block(&filter, &block)
+                    )
+                );
+            }
+            // The parallel workers scan the lent blocks, and the sink gets
+            // the owned results in row order.
+            let mut parallel = Vec::new();
+            archive
+                .process_borrowed_blocks_parallel_ordered(
+                    0..rows,
+                    OrderedParallelBlockConfig {
+                        decode_workers: 2,
+                        max_blocks_per_batch: 1,
+                        discard_rewards: true,
+                        ..OrderedParallelBlockConfig::default()
+                    },
+                    |_| Ok(()),
+                    |_, _, block| -> Result<String> {
+                        Ok(format!(
+                            "{:?}",
+                            archive.scan_matching_borrowed_block(&filter, &block)
+                        ))
+                    },
+                    |row, scanned| {
+                        parallel.push((row, scanned));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                parallel,
+                owned.iter().cloned().enumerate().collect::<Vec<_>>()
+            );
+        }
+        // The filters find matches, so the test does not compare only empty blocks.
+        assert_eq!(matched_transactions, vec![0, 3, 1, 2, 3]);
+
+        // A filter of a different reader gives the same error.
+        let other = ArchiveReader::open(fixture.source()).unwrap();
+        let foreign = other.compile_pubkey_filter([REGISTRY_KEY_ONE]).unwrap();
+        let owned = archive.read_block(0).unwrap();
+        let mut stream = archive.borrowed_blocks_range(0..1).unwrap();
+        let block = stream.next_block().unwrap().unwrap();
+        assert!(matches!(
+            archive.scan_matching_borrowed_block(&foreign, &block),
+            Err(Error::FilterBindingMismatch)
+        ));
+        assert_eq!(
+            format!(
+                "{:?}",
+                archive.scan_matching_decoded_block(&foreign, &owned)
+            ),
+            format!(
+                "{:?}",
+                archive.scan_matching_borrowed_block(&foreign, &block)
+            )
+        );
+    }
+
+    #[test]
+    fn borrowed_matching_scan_keeps_owned_outcomes_and_errors() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let v0 = wincode::config::serialize(
+            &ArchiveV2HotMessagePayload::V0(ArchiveV2HotV0Message {
+                header: message_header(),
+                account_keys: vec![CompactPubkey::Id(1)],
+                recent_blockhash: OwnedCompactRecentBlockhash::Id(1),
+                instructions: Vec::new(),
+                address_table_lookups: vec![blockzilla_compact::OwnedCompactAddressTableLookup {
+                    account_key: CompactPubkey::Raw(RAW_KEY),
+                    writable_indexes: vec![0],
+                    readonly_indexes: Vec::new(),
+                }],
+            }),
+            wincode_leb128_config(),
+        )
+        .unwrap();
+        let mut loaded = selector_metadata();
+        loaded.loaded_writable_addresses = vec![CompactPubkey::Id(2)];
+        let loaded = wincode::config::serialize(&loaded, wincode_leb128_config()).unwrap();
+        let legacy = |id| {
+            wincode::config::serialize(
+                &selector_message(vec![CompactPubkey::Id(id)], Vec::new()),
+                wincode_leb128_config(),
+            )
+            .unwrap()
+        };
+        let mut trailing = legacy(1);
+        trailing.push(0);
+        let v0_flags = ARCHIVE_V2_TX_FLAG_MESSAGE_V0 | ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES;
+        let with_metadata = v0_flags | ARCHIVE_V2_TX_FLAG_HAS_METADATA;
+        // Each case: name, filter key, message bytes, metadata bytes, row flags.
+        let cases = vec![
+            (
+                "loaded match",
+                REGISTRY_KEY_TWO,
+                v0.clone(),
+                loaded.clone(),
+                with_metadata,
+            ),
+            (
+                "loaded miss",
+                RAW_KEY,
+                v0.clone(),
+                loaded.clone(),
+                with_metadata,
+            ),
+            (
+                "loaded unavailable",
+                RAW_KEY,
+                v0.clone(),
+                Vec::new(),
+                v0_flags,
+            ),
+            (
+                "malformed metadata",
+                RAW_KEY,
+                v0.clone(),
+                vec![0xff],
+                with_metadata,
+            ),
+            (
+                "raw metadata",
+                RAW_KEY,
+                v0.clone(),
+                vec![1, 2, 3],
+                with_metadata | ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK,
+            ),
+            ("static match", REGISTRY_KEY_ONE, legacy(1), Vec::new(), 0),
+            ("invalid registry", RAW_KEY, legacy(3), Vec::new(), 0),
+            ("trailing message", RAW_KEY, trailing, Vec::new(), 0),
+            (
+                "raw transaction",
+                RAW_KEY,
+                vec![1, 2, 3],
+                Vec::new(),
+                ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK,
+            ),
+        ];
+        let mut results = Vec::new();
+        for (name, key, message, metadata, flags) in cases {
+            let filter = archive.compile_pubkey_filter([key]).unwrap();
+            let result = owned_and_borrowed_matching_scan(
+                &archive,
+                &filter,
+                decoded_single_transaction(message, metadata, flags),
+            );
+            results.push((name, result));
+        }
+        // The cases cover a match, a skipped miss, an indeterminate row and an error.
+        let text = |name| &results.iter().find(|(case, _)| *case == name).unwrap().1;
+        assert!(text("loaded match").contains("loaded_address: true"));
+        assert!(text("loaded miss").contains("transactions: []"));
+        assert!(text("loaded unavailable").contains("V0LoadedAddressesUnavailable"));
+        assert!(text("malformed metadata").starts_with("Err(InvalidBlock"));
+        assert!(text("raw metadata").contains("V0LoadedAddressesUnavailable"));
+        assert!(text("static match").contains("static_account: true"));
+        assert!(text("invalid registry").contains("InvalidRegistryReference"));
+        assert!(text("trailing message").starts_with("Err(InvalidBlock"));
+        assert!(text("raw transaction").contains("RawTransactionFallback"));
+    }
+
+    fn decode_hex(value: &str) -> Vec<u8> {
+        value
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                let digit = |byte: u8| match byte {
+                    b'0'..=b'9' => byte - b'0',
+                    b'a'..=b'f' => byte - b'a' + 10,
+                    _ => panic!("invalid lowercase hex fixture"),
+                };
+                (digit(pair[0]) << 4) | digit(pair[1])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn strict_program_selector_matches_direct_and_cpi_invocations() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let filter = archive.compile_pubkey_filter([REGISTRY_KEY_TWO]).unwrap();
+
+        let direct = selector_message(vec![CompactPubkey::Id(2)], vec![selector_instruction(0)]);
+        assert_eq!(
+            archive
+                .select_program_invocations(
+                    &filter,
+                    &selector_row(ARCHIVE_V2_TX_FLAG_HAS_METADATA),
+                    Some(&direct),
+                    Some(&selector_metadata()),
+                )
+                .unwrap(),
+            SelectorOutcome::Match(ProgramInvocationMatch {
+                direct_count: 1,
+                cpi_count: 0,
+            })
+        );
+
+        let cpi = selector_message(
+            vec![CompactPubkey::Id(1), CompactPubkey::Id(2)],
+            vec![selector_instruction(0)],
+        );
+        let mut metadata = selector_metadata();
+        metadata.inner_instructions = Some(vec![CompactInnerInstructions {
+            index: 0,
+            instructions: vec![CompactInnerInstruction {
+                program_id_index: 1,
+                accounts: Vec::new(),
+                data: Vec::new(),
+                stack_height: Some(2),
+            }],
+        }]);
+        assert_eq!(
+            archive
+                .select_program_invocations(
+                    &filter,
+                    &selector_row(
+                        ARCHIVE_V2_TX_FLAG_HAS_METADATA | ARCHIVE_V2_TX_FLAG_HAS_INNER_IX,
+                    ),
+                    Some(&cpi),
+                    Some(&metadata),
+                )
+                .unwrap(),
+            SelectorOutcome::Match(ProgramInvocationMatch {
+                direct_count: 0,
+                cpi_count: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn explicit_epoch_first_slot_controls_index_bounds() {
+        let fixture = Fixture::build();
+        let accepted = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            epoch_first_slot: Some(100),
+            ..OpenOptions::default()
+        };
+        ArchiveReader::open_with_options(fixture.source(), accepted).unwrap();
+
+        let rejected = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            epoch_first_slot: Some(0),
+            ..OpenOptions::default()
+        };
+        let error = ArchiveReader::open_with_options(fixture.source(), rejected).unwrap_err();
+        assert!(error.to_string().contains("outside epoch 1 range 0..=99"));
+    }
+
+    #[test]
+    fn strict_token_selector_matches_pre_post_and_raw_mint_references() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let filter = archive.compile_pubkey_filter([REGISTRY_KEY_TWO]).unwrap();
+        assert_eq!(filter.registry_id_for(&REGISTRY_KEY_TWO), Some(2));
+        assert!(
+            filter.matches_reference(&CompactPubkey::Raw(REGISTRY_KEY_TWO), &REGISTRY_KEY_TWO,)
+        );
+
+        let balance = |mint| CompactTokenBalance {
+            account_index: 0,
+            mint: Some(mint),
+            owner: None,
+            program_id: None,
+            amount: 1,
+            decimals: 6,
+        };
+        let mut metadata = selector_metadata();
+        metadata.pre_token_balances = vec![balance(CompactPubkey::Id(2))];
+        metadata.post_token_balances = vec![balance(CompactPubkey::Raw(REGISTRY_KEY_TWO))];
+        assert_eq!(
+            archive
+                .select_token_balances(
+                    &filter,
+                    &selector_row(
+                        ARCHIVE_V2_TX_FLAG_HAS_METADATA | ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES,
+                    ),
+                    Some(&metadata),
+                )
+                .unwrap(),
+            SelectorOutcome::Match(TokenBalanceMatch {
+                pre_count: 1,
+                post_count: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn strict_selectors_report_raw_invalid_and_missing_coverage() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let filter = archive.compile_pubkey_filter([REGISTRY_KEY_TWO]).unwrap();
+        let message = selector_message(vec![CompactPubkey::Id(2)], vec![selector_instruction(0)]);
+
+        for flags in [
+            ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK,
+            ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK | ARCHIVE_V2_TX_FLAG_HAS_INNER_IX,
+        ] {
+            assert_eq!(
+                archive
+                    .select_program_invocations(
+                        &filter,
+                        &selector_row(flags),
+                        Some(&message),
+                        None,
+                    )
+                    .unwrap(),
+                SelectorOutcome::Indeterminate(
+                    SelectorIndeterminateReason::RawMetadataFallback,
+                )
+            );
+            assert_eq!(
+                archive
+                    .select_token_balances(&filter, &selector_row(flags), None)
+                    .unwrap(),
+                SelectorOutcome::Indeterminate(SelectorIndeterminateReason::RawMetadataFallback,)
+            );
+        }
+
+        assert_eq!(
+            archive
+                .select_program_invocations(&filter, &selector_row(0), Some(&message), None,)
+                .unwrap(),
+            SelectorOutcome::Indeterminate(SelectorIndeterminateReason::MetadataUnavailable)
+        );
+        assert_eq!(
+            archive
+                .select_program_invocations(
+                    &filter,
+                    &selector_row(ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK),
+                    None,
+                    None,
+                )
+                .unwrap(),
+            SelectorOutcome::Indeterminate(SelectorIndeterminateReason::RawTransactionFallback,)
+        );
+
+        let invalid = selector_message(vec![CompactPubkey::Id(99)], vec![selector_instruction(0)]);
+        assert_eq!(
+            archive
+                .select_program_invocations(
+                    &filter,
+                    &selector_row(ARCHIVE_V2_TX_FLAG_HAS_METADATA),
+                    Some(&invalid),
+                    Some(&selector_metadata()),
+                )
+                .unwrap(),
+            SelectorOutcome::Indeterminate(SelectorIndeterminateReason::InvalidRegistryReference,)
+        );
+
+        let mut invalid_token = selector_metadata();
+        invalid_token.pre_token_balances = vec![CompactTokenBalance {
+            account_index: 0,
+            mint: Some(CompactPubkey::Id(99)),
+            owner: None,
+            program_id: None,
+            amount: 1,
+            decimals: 6,
+        }];
+        assert_eq!(
+            archive
+                .select_token_balances(
+                    &filter,
+                    &selector_row(
+                        ARCHIVE_V2_TX_FLAG_HAS_METADATA | ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES,
+                    ),
+                    Some(&invalid_token),
+                )
+                .unwrap(),
+            SelectorOutcome::Indeterminate(SelectorIndeterminateReason::InvalidRegistryReference,)
+        );
+    }
+
+    #[derive(Clone)]
+    struct CountingSource {
+        inner: LocalRangeSource,
+        reads: Arc<Mutex<Vec<(String, u64, usize)>>>,
+    }
+
+    impl CountingSource {
+        fn new(inner: LocalRangeSource) -> Self {
+            Self {
+                inner,
+                reads: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn clear(&self) {
+            self.reads.lock().unwrap().clear();
+        }
+
+        fn reads_for(&self, object: &str) -> Vec<(u64, usize)> {
+            self.reads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, _, _)| name == object)
+                .map(|(_, offset, length)| (*offset, *length))
+                .collect()
+        }
+    }
+
+    impl RangeSource for CountingSource {
+        fn size(&self, object: &str) -> SourceResult<Option<u64>> {
+            self.inner.size(object)
+        }
+
+        fn read_range(&self, object: &str, offset: u64, length: usize) -> SourceResult<Vec<u8>> {
+            self.reads
+                .lock()
+                .unwrap()
+                .push((object.to_owned(), offset, length));
+            self.inner.read_range(object, offset, length)
+        }
+    }
+
+    #[test]
+    fn cursor_seeks_and_skips_rejected_payloads() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let observed = source.clone();
+        let archive = ArchiveReader::open(source).unwrap();
+        let rows = &archive.index().rows;
+        observed.clear();
+
+        assert!(archive.block_cursor(0..3).is_err());
+        let mut cursor = archive.block_cursor(1..2).unwrap();
+        assert!(cursor.seek_row(0).is_err());
+        assert_eq!(cursor.seek_slot(rows[0].slot), 1);
+        assert_eq!(cursor.seek_slot(rows[1].slot + 1), 2);
+        assert!(cursor.next_block().unwrap().is_none());
+        assert_eq!(cursor.next_row(), 2);
+        assert!(observed.reads_for(BLOCKS_FILE).is_empty());
+
+        let mut cursor = archive.block_cursor(0..2).unwrap();
+        assert!(cursor.next_matching_block(|_| false).unwrap().is_none());
+        assert!(observed.reads_for(BLOCKS_FILE).is_empty());
+        cursor.seek_row(0).unwrap();
+        let entry = cursor
+            .next_matching_block(|row| row.slot == rows[1].slot)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.row, 1);
+        assert_eq!(entry.block.index_row.slot, rows[1].slot);
+        let transaction = entry.block.transactions().next().unwrap().unwrap();
+        assert_eq!(transaction.message_bytes, entry.block.message_bytes());
+        assert_eq!(transaction.metadata_bytes, entry.block.metadata_bytes());
+        assert_eq!(
+            transaction.first_signature_ordinal,
+            rows[1].first_signature_ordinal
+        );
+        assert!(cursor.next_block().unwrap().is_none());
+        assert_eq!(
+            observed.reads_for(BLOCKS_FILE),
+            [(rows[1].compressed_offset, rows[1].compressed_len as usize)]
+        );
+    }
+
+    #[test]
+    fn cursor_reuses_a_prefetch_across_seeks_and_lends_transaction_slices() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let observed = source.clone();
+        let archive = ArchiveReader::open(source).unwrap();
+        observed.clear();
+        let mut cursor = archive.block_cursor(0..2).unwrap();
+        let entry = cursor.next_block().unwrap().unwrap();
+        assert_eq!(entry.row, 0);
+        assert_eq!(entry.block.transactions().len(), 2);
+        for (transaction, signature_ordinal) in entry.block.transactions().zip([0, 2]) {
+            let transaction = transaction.unwrap();
+            assert_eq!(transaction.first_signature_ordinal, signature_ordinal);
+            assert!(transaction.metadata_bytes.is_empty());
+            let start = transaction.row.message_offset as usize;
+            let end = start + transaction.row.message_len as usize;
+            assert_eq!(
+                transaction.message_bytes,
+                &entry.block.message_bytes()[start..end]
+            );
+        }
+        cursor.seek_row(1).unwrap();
+        assert_eq!(cursor.next_block().unwrap().unwrap().row, 1);
+        cursor.seek_row(0).unwrap();
+        assert_eq!(cursor.next_block().unwrap().unwrap().row, 0);
+        assert_eq!(observed.reads_for(BLOCKS_FILE).len(), 1);
+    }
+
+    #[test]
+    fn cursor_leaves_a_read_error_available_for_retry() {
+        let fixture = Fixture::build();
+        let source = FailingBlocksSource {
+            inner: fixture.source(),
+        };
+        let archive = ArchiveReader::open_with_options(
+            source,
+            OpenOptions {
+                hash_verification: HashVerification::SizesOnly,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        let mut cursor = archive.block_cursor(0..2).unwrap();
+        assert!(cursor.next_block().is_err());
+        assert_eq!(cursor.next_row(), 0);
+        assert!(cursor.next_matching_block(|row| row.slot == 102).is_err());
+        assert_eq!(cursor.next_row(), 0);
+        assert!(cursor.next_block().is_err());
+    }
+
+    #[test]
+    fn cursor_discovers_before_processing_the_same_decode() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let observed = source.clone();
+        let archive = ArchiveReader::open(source).unwrap();
+        observed.clear();
+        let mut cursor = archive.block_cursor(0..1).unwrap();
+
+        let count = cursor
+            .next_block_with_discovery(
+                |entry| {
+                    let last = entry.block.transactions().last().unwrap()?;
+                    Ok((last.message_bytes.as_ptr(), last.first_signature_ordinal))
+                },
+                |entry, (message, ordinal)| {
+                    let last = entry.block.transactions().last().unwrap()?;
+                    assert_eq!(message, last.message_bytes.as_ptr());
+                    assert_eq!(ordinal, 2);
+                    Ok::<_, Error>(entry.block.tx_count())
+                },
+            )
+            .unwrap();
+        assert_eq!(count, Some(2));
+        assert_eq!(cursor.next_row(), 1);
+        assert_eq!(
+            cursor.io_stats().sequential.decoded_bytes,
+            u64::from(archive.index().rows[0].uncompressed_len)
+        );
+        assert_eq!(observed.reads_for(BLOCKS_FILE).len(), 1);
+        assert!(
+            cursor
+                .next_block_with_discovery::<(), (), Error>(
+                    |_| unreachable!("discovery at EOF"),
+                    |_, ()| unreachable!("processing at EOF"),
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cursor_leaves_failed_discovery_or_processing_available_for_retry() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let mut cursor = archive.block_cursor(0..2).unwrap();
+
+        assert!(
+            cursor
+                .next_block_with_discovery::<(), (), Error>(
+                    |_| Err(Error::InvalidIndex("discovery failed".into())),
+                    |_, ()| unreachable!("processing after failed discovery"),
+                )
+                .is_err()
+        );
+        assert_eq!(cursor.next_row(), 0);
+        assert!(
+            cursor
+                .next_block_with_discovery::<(), (), Error>(
+                    |_| Ok(()),
+                    |_, ()| Err(Error::InvalidIndex("processing failed".into())),
+                )
+                .is_err()
+        );
+        assert_eq!(cursor.next_row(), 0);
+        assert_eq!(cursor.next_block().unwrap().unwrap().row, 0);
+    }
+
+    #[test]
+    fn compact_pubkey_resolution_uses_one_exact_bounded_registry_read() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let observed = source.clone();
+        let archive = ArchiveReader::open(source).unwrap();
+        observed.clear();
+
+        assert_eq!(
+            archive
+                .resolve_pubkey(&CompactPubkey::Raw(RAW_KEY))
+                .unwrap(),
+            RAW_KEY
+        );
+        assert!(observed.reads_for(REGISTRY_FILE).is_empty());
+
+        assert_eq!(
+            archive.resolve_pubkey(&CompactPubkey::Id(2)).unwrap(),
+            REGISTRY_KEY_TWO
+        );
+        assert_eq!(observed.reads_for(REGISTRY_FILE), [(32, 32)]);
+
+        observed.clear();
+        assert!(matches!(
+            archive.resolve_pubkey(&CompactPubkey::Id(0)).unwrap_err(),
+            Error::InvalidRegistry(_)
+        ));
+        assert!(observed.reads_for(REGISTRY_FILE).is_empty());
+    }
+
+    fn private_registry_filter_cache() -> TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
+    #[test]
+    fn cached_pubkey_filter_rebinds_exact_positives_and_keeps_raw_and_negative_keys() {
+        let fixture = Fixture::build();
+        let root = fixture.directory.path();
+        let digest = Sha256::digest(fs::read(root.join(REGISTRY_FILE)).unwrap()).into();
+        let cache = private_registry_filter_cache();
+        let options = OpenOptions {
+            io_chunk_size: 32,
+            hash_verification: HashVerification::SizesOnly,
+            ..OpenOptions::default()
+        };
+        let archive =
+            ArchiveReader::open_with_options(PinnedLocalRangeSource::new(root), options).unwrap();
+        let (cold, cold_stats) = archive
+            .compile_pubkey_filter_cached(
+                [RAW_KEY, REGISTRY_KEY_TWO, RAW_KEY],
+                cache.path(),
+                digest,
+            )
+            .unwrap();
+        assert_eq!(
+            cold_stats,
+            RegistryFilterCacheStats {
+                cache_hit: false,
+                registry_read_calls: 2,
+                registry_read_bytes: 64,
+            }
+        );
+        let reopened = ArchiveReader::open(PinnedLocalRangeSource::new(root)).unwrap();
+        let (warm, warm_stats) = reopened
+            .compile_pubkey_filter_cached([REGISTRY_KEY_TWO, RAW_KEY], cache.path(), digest)
+            .unwrap();
+        assert_eq!(
+            warm_stats,
+            RegistryFilterCacheStats {
+                cache_hit: true,
+                registry_read_calls: 1,
+                registry_read_bytes: 32,
+            }
+        );
+        assert!(reopened.ensure_filter_binding(&warm).is_ok());
+        assert!(matches!(
+            reopened.ensure_filter_binding(&cold),
+            Err(Error::FilterBindingMismatch)
+        ));
+        for filter in [cold, warm] {
+            assert_eq!(filter.pubkey_count(), 2);
+            assert_eq!(filter.registry_id_count(), 1);
+            assert_eq!(filter.registry_id_for(&REGISTRY_KEY_TWO), Some(2));
+            assert_eq!(filter.registry_id_for(&RAW_KEY), None);
+            assert!(filter.matches_reference(&CompactPubkey::Raw(RAW_KEY), &RAW_KEY));
+            assert!(filter.matches_reference(&CompactPubkey::Id(2), &REGISTRY_KEY_TWO));
+            assert!(!filter.matches_reference(&CompactPubkey::Id(1), &RAW_KEY));
+        }
+
+        let (_, different_key_set) = reopened
+            .compile_pubkey_filter_cached([RAW_KEY], cache.path(), digest)
+            .unwrap();
+        assert!(!different_key_set.cache_hit);
+        assert_eq!(different_key_set.registry_read_bytes, 64);
+        let (_, negative_only) = reopened
+            .compile_pubkey_filter_cached([RAW_KEY], cache.path(), digest)
+            .unwrap();
+        assert!(negative_only.cache_hit);
+        assert_eq!(negative_only.registry_read_bytes, 0);
+    }
+
+    #[test]
+    fn cached_pubkey_filter_rebuilds_corruption_and_rejects_source_drift() {
+        let fixture = Fixture::build();
+        let root = fixture.directory.path();
+        let registry = root.join(REGISTRY_FILE);
+        let registry_bytes = fs::read(&registry).unwrap();
+        let digest = Sha256::digest(&registry_bytes).into();
+        let cache = private_registry_filter_cache();
+        let archive = ArchiveReader::open(PinnedLocalRangeSource::new(root)).unwrap();
+        let compile =
+            || archive.compile_pubkey_filter_cached([REGISTRY_KEY_TWO], cache.path(), digest);
+        assert!(!compile().unwrap().1.cache_hit);
+        assert!(matches!(
+            archive.compile_pubkey_filter_cached([REGISTRY_KEY_TWO], cache.path(), [0; 32]),
+            Err(Error::FileHash { .. })
+        ));
+        let mut entries = fs::read_dir(cache.path()).unwrap();
+        let entry = entries.next().unwrap().unwrap().path();
+        assert!(entries.next().is_none());
+        let mut corrupted = fs::read(&entry).unwrap();
+        *corrupted.last_mut().unwrap() ^= 1;
+        fs::write(&entry, corrupted).unwrap();
+        let (filter, rebuilt) = compile().unwrap();
+        assert!(!rebuilt.cache_hit);
+        assert_eq!(rebuilt.registry_read_bytes, 64);
+        assert_eq!(filter.registry_id_for(&REGISTRY_KEY_TWO), Some(2));
+
+        let mut wrong_positive = fs::read(&entry).unwrap();
+        // The scope hash can end with the same byte as this repeated-byte key.
+        // Use the encoded field offset, not a byte-pattern search across fields.
+        let key_offset = b"BZPKF001".len() + 32;
+        assert_eq!(
+            &wrong_positive[key_offset..key_offset + 32],
+            &REGISTRY_KEY_TWO
+        );
+        let id_offset = key_offset + 32;
+        wrong_positive[id_offset..id_offset + 4].copy_from_slice(&1u32.to_le_bytes());
+        let checksum_offset = wrong_positive.len() - 32;
+        let checksum = Sha256::digest(&wrong_positive[..checksum_offset]);
+        wrong_positive[checksum_offset..].copy_from_slice(&checksum);
+        fs::write(&entry, wrong_positive).unwrap();
+        let (filter, rebuilt) = compile().unwrap();
+        assert!(!rebuilt.cache_hit);
+        assert_eq!(rebuilt.registry_read_bytes, 32 + 64);
+        assert_eq!(filter.registry_id_for(&REGISTRY_KEY_TWO), Some(2));
+
+        let replacement = root.join("replacement-registry.bin");
+        fs::write(&replacement, registry_bytes).unwrap();
+        fs::rename(replacement, &registry).unwrap();
+        let reopened = ArchiveReader::open(PinnedLocalRangeSource::new(root)).unwrap();
+        let (_, replaced) = reopened
+            .compile_pubkey_filter_cached([REGISTRY_KEY_TWO], cache.path(), digest)
+            .unwrap();
+        assert!(!replaced.cache_hit);
+        assert_eq!(replaced.registry_read_bytes, 64);
+        fs::write(&registry, [0u8; 64]).unwrap();
+        assert!(matches!(
+            reopened.compile_pubkey_filter_cached([REGISTRY_KEY_TWO], cache.path(), digest),
+            Err(Error::Source(_))
+        ));
+    }
+
+    #[test]
+    fn cached_pubkey_filter_keeps_exact_semantics_above_the_cache_size_limit() {
+        let fixture = Fixture::build();
+        let root = fixture.directory.path();
+        let digest = Sha256::digest(fs::read(root.join(REGISTRY_FILE)).unwrap()).into();
+        let cache = private_registry_filter_cache();
+        let archive = ArchiveReader::open(PinnedLocalRangeSource::new(root)).unwrap();
+        let pubkeys = (0..65_536u32)
+            .map(|id| {
+                let mut key = [0; 32];
+                key[..4].copy_from_slice(&id.to_le_bytes());
+                key
+            })
+            .chain([REGISTRY_KEY_TWO]);
+        let (filter, stats) = archive
+            .compile_pubkey_filter_cached(pubkeys, cache.path(), digest)
+            .unwrap();
+        assert_eq!(filter.pubkey_count(), 65_537);
+        assert_eq!(filter.registry_id_for(&REGISTRY_KEY_TWO), Some(2));
+        assert!(!stats.cache_hit);
+        assert_eq!(stats.registry_read_bytes, 64);
+        assert!(fs::read_dir(cache.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn published_reader_binds_message_schema_and_uses_it_in_transaction_scan() {
+        let fixture = Fixture::build();
+        bind_schema_marker(
+            fixture.directory.path(),
+            crate::COMPACT_V2_MAY24_MESSAGE_SCHEMA_MARKER_FILE,
+            crate::COMPACT_V2_MAY24_MESSAGE_SCHEMA_MARKER_BYTES,
+        );
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        assert_eq!(
+            archive.message_schema(),
+            CompactV2MessageSchema::May24PreUnknownFallbacks
+        );
+        assert_eq!(
+            archive.metadata_schema(),
+            CompactV2MetadataSchema::CurrentTypedError
+        );
+
+        let historical_message = decode_hex(
+            "0002010206121813150e0d00c0e60c02040202000209ccf1736d29ad6e301871d2d5a34e01709272ebdc60b9b855a31b7c3036fae9360131c80106a1d8179137542a983437bdfe2a7ab2557f535c8a78722b68a49dc0000000000503030201000c030000000080c6a47e8d0300",
+        );
+        let filter = archive
+            .compile_pubkey_filter(std::iter::empty::<[u8; 32]>())
+            .unwrap();
+        let scanned = archive
+            .scan_decoded_block(
+                &filter,
+                decoded_single_transaction(historical_message, Vec::new(), 0),
+            )
+            .unwrap();
+        assert!(matches!(
+            scanned.transactions[0].message,
+            Some(ArchiveV2HotMessagePayload::Legacy(_))
+        ));
+    }
+
+    #[test]
+    fn published_reader_accepts_explicit_current_message_schema_marker() {
+        let fixture = Fixture::build();
+        bind_schema_marker(
+            fixture.directory.path(),
+            crate::COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE,
+            crate::COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_BYTES,
+        );
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        assert_eq!(archive.message_schema(), CompactV2MessageSchema::Current);
+    }
+
+    #[test]
+    fn published_reader_binds_legacy_metadata_schema_and_uses_it_in_scan() {
+        let fixture = Fixture::build();
+        bind_schema_marker(
+            fixture.directory.path(),
+            crate::COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_FILE,
+            crate::COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_BYTES,
+        );
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        assert_eq!(
+            archive.metadata_schema(),
+            CompactV2MetadataSchema::LegacyRawError
+        );
+
+        let message = selector_message(vec![CompactPubkey::Raw(RAW_KEY)], Vec::new());
+        let message = wincode::config::serialize(&message, wincode_leb128_config()).unwrap();
+        let epoch_900_metadata = vec![
+            0x01, 0x0d, 0x08, 0x00, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x90, 0x4e, 0x03, 0xcc, 0xef, 0xf0, 0xf2, 0x32, 0x80, 0xf6, 0xed, 0xdf, 0x09,
+            0x01, 0x03, 0xbc, 0xa1, 0xf0, 0xf2, 0x32, 0x80, 0xf6, 0xed, 0xdf, 0x09, 0x01, 0x01,
+            0x00, 0x01, 0x02, 0x0e, 0x03, 0x01, 0x16, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xb4, 0x10, 0x01, 0xe4, 0x1a,
+        ];
+        let filter = archive.compile_pubkey_filter([RAW_KEY]).unwrap();
+        let scanned = archive
+            .scan_decoded_block(
+                &filter,
+                decoded_single_transaction(
+                    message,
+                    epoch_900_metadata,
+                    ARCHIVE_V2_TX_FLAG_HAS_METADATA,
+                ),
+            )
+            .unwrap();
+        assert!(matches!(
+            scanned.transactions[0].metadata,
+            MetadataState::Decoded(ref metadata) if metadata.fee == 10_000
+        ));
+    }
+
+    #[derive(Clone)]
+    struct FailingBlocksSource {
+        inner: LocalRangeSource,
+    }
+
+    impl RangeSource for FailingBlocksSource {
+        fn size(&self, object: &str) -> SourceResult<Option<u64>> {
+            self.inner.size(object)
+        }
+
+        fn read_range(&self, object: &str, offset: u64, length: usize) -> SourceResult<Vec<u8>> {
+            if object == BLOCKS_FILE {
+                return Err(SourceError::Protocol(
+                    "injected ordered block read failure".into(),
+                ));
+            }
+            self.inner.read_range(object, offset, length)
+        }
+    }
+
+    #[test]
+    fn open_trusted_opens_without_a_published_manifest() {
+        let fixture = Fixture::build();
+        fs::remove_file(fixture.directory.path().join(GENERATION_MANIFEST_FILE)).unwrap();
+
+        let identity = crate::manifest::TrustedGenerationIdentity {
+            cluster_id: "testnet".into(),
+            epoch: EPOCH,
+            generation_id: "trusted-fixture".into(),
+            slots_per_epoch: SLOTS_PER_EPOCH,
+        };
+        let options = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            ..OpenOptions::default()
+        };
+        let archive = ArchiveReader::open_trusted(fixture.source(), identity, options).unwrap();
+        assert_eq!(archive.index().rows.len(), 2);
+        assert!(archive.published_manifest().is_none());
+        assert_eq!(
+            archive
+                .local_descriptor()
+                .expect("local descriptor")
+                .identity
+                .epoch,
+            EPOCH
+        );
+        assert_eq!(archive.epoch(), EPOCH);
+
+        let raw_filter = archive.compile_pubkey_filter([RAW_KEY]).unwrap();
+        let first = archive.scan(&raw_filter).unwrap().next().unwrap().unwrap();
+        assert_eq!(
+            first.transactions[0].outcome,
+            TransactionMatch::Match {
+                static_account: true,
+                loaded_address: false,
+            }
+        );
+    }
+
+    #[test]
+    fn open_trusted_rejects_non_sizes_only_verification() {
+        let fixture = Fixture::build();
+        fs::remove_file(fixture.directory.path().join(GENERATION_MANIFEST_FILE)).unwrap();
+
+        let identity = crate::manifest::TrustedGenerationIdentity {
+            cluster_id: "testnet".into(),
+            epoch: EPOCH,
+            generation_id: "trusted-fixture".into(),
+            slots_per_epoch: SLOTS_PER_EPOCH,
+        };
+        let error = ArchiveReader::open_trusted(fixture.source(), identity, OpenOptions::default())
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidLocalDescriptor(_)));
+    }
+
+    #[test]
+    fn strict_reader_matches_registry_raw_and_v0_loaded_pubkeys_and_reads_signatures() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        assert_eq!(archive.index().rows.len(), 2);
+        assert_eq!(archive.metadata_footer().transactions, 3);
+
+        let raw_filter = archive.compile_pubkey_filter([RAW_KEY]).unwrap();
+        let first = archive.scan(&raw_filter).unwrap().next().unwrap().unwrap();
+        assert_eq!(
+            first.transactions[0].outcome,
+            TransactionMatch::Match {
+                static_account: true,
+                loaded_address: false
+            }
+        );
+        assert_eq!(
+            archive
+                .read_transaction_signatures(first.transactions[0].signatures)
+                .unwrap(),
+            vec![[7u8; 64], [70u8; 64]]
+        );
+        assert_eq!(first.transactions[1].signatures.first_ordinal, 2);
+        assert_eq!(
+            archive
+                .read_transaction_signatures(first.transactions[1].signatures)
+                .unwrap(),
+            vec![[9u8; 64]]
+        );
+
+        let loaded_filter = archive.compile_pubkey_filter([REGISTRY_KEY_TWO]).unwrap();
+        let blocks: Vec<_> = archive
+            .scan(&loaded_filter)
+            .unwrap()
+            .map(|block| block.unwrap())
+            .collect();
+        assert_eq!(blocks[0].transactions[0].outcome, TransactionMatch::NoMatch);
+        assert_eq!(
+            blocks[1].transactions[0].outcome,
+            TransactionMatch::Match {
+                static_account: false,
+                loaded_address: true
+            }
+        );
+        assert!(matches!(
+            blocks[1].transactions[0].metadata,
+            MetadataState::Decoded(_)
+        ));
+        assert_eq!(archive.read_signature_ordinal(3).unwrap(), [8u8; 64]);
+    }
+
+    #[test]
+    fn first_transaction_signature_reads_one_signature_and_validates_the_full_reference() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let archive = ArchiveReader::open(source.clone()).unwrap();
+        let filter = archive.compile_pubkey_filter([RAW_KEY]).unwrap();
+        let first = archive.scan(&filter).unwrap().next().unwrap().unwrap();
+        let reference = first.transactions[0].signatures;
+        assert_eq!(reference.count, 2);
+        source.clear();
+
+        assert_eq!(
+            archive.read_first_transaction_signature(reference).unwrap(),
+            Some([7; 64]),
+        );
+        let empty = SignatureReference {
+            first_ordinal: archive.total_signatures,
+            count: 0,
+            ..reference
+        };
+        assert_eq!(
+            archive.read_first_transaction_signature(empty).unwrap(),
+            None
+        );
+        let past_end = SignatureReference {
+            first_ordinal: archive.total_signatures - 1,
+            ..reference
+        };
+        assert!(matches!(
+            archive.read_first_transaction_signature(past_end),
+            Err(Error::InvalidIndex(_))
+        ));
+        let other_reader = ArchiveReader::open(fixture.source()).unwrap();
+        assert!(matches!(
+            other_reader.read_first_transaction_signature(reference),
+            Err(Error::FilterBindingMismatch)
+        ));
+        assert_eq!(source.reads_for(SIGNATURES_FILE), vec![(0, 64)]);
+    }
+
+    #[test]
+    fn contiguous_signature_range_reads_exact_window_and_validates_bounds() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let archive = ArchiveReader::open(source.clone()).unwrap();
+        source.clear();
+        let mut buf = vec![0xAA; 128];
+
+        archive.read_signature_range_into(0, 0, &mut buf).unwrap();
+        assert!(buf.is_empty());
+        assert!(source.reads_for(SIGNATURES_FILE).is_empty());
+
+        let total = usize::try_from(archive.total_signatures()).unwrap();
+        assert!(total >= 2);
+        archive
+            .read_signature_range_into(0, total, &mut buf)
+            .unwrap();
+        assert_eq!(source.reads_for(SIGNATURES_FILE), vec![(0, total * 64)]);
+        assert_eq!(buf.len(), total * 64);
+        for ord in 0..total {
+            assert_eq!(
+                &buf[ord * 64..(ord + 1) * 64],
+                &archive.read_signature_ordinal(ord as u64).unwrap()
+            );
+        }
+
+        assert!(matches!(
+            archive.read_signature_range_into(archive.total_signatures(), 1, &mut buf),
+            Err(Error::InvalidIndex(_))
+        ));
+    }
+
+    #[test]
+    fn sequential_iterator_coalesces_adjacent_frames_into_one_range_read() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let options = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            ..OpenOptions::default()
+        };
+        let archive = ArchiveReader::open_with_options(source.clone(), options).unwrap();
+        source.clear();
+        let blocks: Vec<_> = archive.blocks().collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(blocks.len(), 2);
+        let reads = source.reads_for(BLOCKS_FILE);
+        assert_eq!(reads.len(), 1, "reads were {reads:?}");
+        assert_eq!(reads[0].0, 0);
+        assert_eq!(reads[0].1 as u64, archive.index().blob_file_bytes);
+    }
+
+    #[test]
+    fn concurrent_input_preserves_order_errors_and_buffer_limit() {
+        #[derive(Clone)]
+        struct RemoteFixture {
+            inner: LocalRangeSource,
+            state: Arc<(Mutex<(usize, usize)>, Condvar)>,
+            enabled: Arc<AtomicBool>,
+            fail_later: bool,
+        }
+        impl RangeSource for RemoteFixture {
+            fn recommended_read_concurrency(&self) -> usize {
+                8
+            }
+            fn size(&self, object: &str) -> SourceResult<Option<u64>> {
+                self.inner.size(object)
+            }
+            fn read_range(
+                &self,
+                object: &str,
+                offset: u64,
+                length: usize,
+            ) -> SourceResult<Vec<u8>> {
+                self.inner.read_range(object, offset, length)
+            }
+            fn read_range_into(
+                &self,
+                object: &str,
+                offset: u64,
+                length: usize,
+                bytes: &mut Vec<u8>,
+            ) -> SourceResult<()> {
+                if object != BLOCKS_FILE || !self.enabled.load(Ordering::Acquire) {
+                    return self.inner.read_range_into(object, offset, length, bytes);
+                }
+                let (lock, changed) = &*self.state;
+                let mut state = lock.lock().unwrap();
+                state.0 += 1;
+                state.1 = state.1.max(state.0);
+                changed.notify_all();
+                while state.1 < 2 {
+                    let (next, timeout) =
+                        changed.wait_timeout(state, Duration::from_secs(2)).unwrap();
+                    state = next;
+                    assert!(
+                        !timeout.timed_out(),
+                        "independent input reads did not overlap"
+                    );
+                }
+                drop(state);
+                if offset == 0 {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let result = if self.fail_later && offset != 0 {
+                    Err(SourceError::Protocol("later input failed".into()))
+                } else {
+                    self.inner.read_range_into(object, offset, length, bytes)
+                };
+                lock.lock().unwrap().0 -= 1;
+                result
+            }
+        }
+        for (fail_later, stop_sink) in [(false, false), (true, false), (false, true)] {
+            let fixture = Fixture::build();
+            let source = RemoteFixture {
+                inner: fixture.source(),
+                state: Arc::new((Mutex::new((0, 0)), Condvar::new())),
+                enabled: Arc::new(AtomicBool::new(false)),
+                fail_later,
+            };
+            let archive = ArchiveReader::open_with_options(
+                source.clone(),
+                OpenOptions {
+                    hash_verification: HashVerification::SizesOnly,
+                    ..OpenOptions::default()
+                },
+            )
+            .unwrap();
+            source.enabled.store(true, Ordering::Release);
+            let mut rows = Vec::new();
+            let result = archive.process_borrowed_blocks_parallel_ordered(
+                0..2,
+                OrderedParallelBlockConfig {
+                    compressed_buffer_count: 2,
+                    max_blocks_per_batch: 1,
+                    decode_workers: 2,
+                    ..OrderedParallelBlockConfig::default()
+                },
+                |_| Ok(()),
+                |_, row, _| -> Result<usize> { Ok(row) },
+                |row, value| {
+                    assert_eq!(row, value);
+                    rows.push(row);
+                    if stop_sink {
+                        Err(Error::InvalidMetadata("sink stopped".into()))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(*source.state.0.lock().unwrap(), (0, 2));
+            if fail_later {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("later input failed")
+                );
+                assert_eq!(rows, vec![0]);
+            } else if stop_sink {
+                assert!(result.unwrap_err().to_string().contains("sink stopped"));
+                assert_eq!(rows, vec![0]);
+            } else {
+                assert_eq!(result.unwrap().block_count, 2);
+                assert_eq!(rows, vec![0, 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_parallel_pipeline_reads_once_and_publishes_row_order() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let options = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            ..OpenOptions::default()
+        };
+        let archive = ArchiveReader::open_with_options(source.clone(), options).unwrap();
+        source.clear();
+
+        let completion_barrier = Arc::new(Barrier::new(2));
+        let completed = Arc::new(Mutex::new(Vec::new()));
+        let consumed = Arc::new(Mutex::new(Vec::new()));
+        let project_barrier = Arc::clone(&completion_barrier);
+        let project_completed = Arc::clone(&completed);
+        let ordered_consumed = Arc::clone(&consumed);
+        let stats = archive
+            .process_borrowed_blocks_parallel_ordered(
+                0..2,
+                OrderedParallelBlockConfig {
+                    decode_workers: 2,
+                    discard_rewards: true,
+                    ..OrderedParallelBlockConfig::default()
+                },
+                |_| Ok(()),
+                move |_, row_number, block| -> Result<u64> {
+                    project_barrier.wait();
+                    if row_number == 0 {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    project_completed.lock().unwrap().push(row_number);
+                    assert!(!block.uses_owned_fallback());
+                    Ok(block.header().slot)
+                },
+                move |row_number, slot| {
+                    ordered_consumed.lock().unwrap().push((row_number, slot));
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(*completed.lock().unwrap(), vec![1, 0]);
+        assert_eq!(*consumed.lock().unwrap(), vec![(0, 101), (1, 102)]);
+        assert_eq!(stats.block_count, 2);
+        assert_eq!(stats.batch_count, 1);
+        assert_eq!(stats.effective_workers, 2);
+        assert_eq!(stats.max_active_workers, 2);
+        assert_eq!(stats.max_blocks_per_batch, 2);
+        assert_eq!(stats.read_call_count, 1);
+        assert_eq!(stats.compressed_bytes, archive.index().blob_file_bytes);
+        assert_eq!(
+            stats.max_compressed_batch_bytes as u64,
+            archive.index().blob_file_bytes
+        );
+        assert_eq!(
+            stats.max_declared_uncompressed_batch_bytes,
+            archive
+                .index()
+                .rows
+                .iter()
+                .map(|row| u64::from(row.uncompressed_len))
+                .sum::<u64>()
+        );
+        assert!(
+            stats.max_retained_decompressed_buffer_bytes
+                >= archive
+                    .index()
+                    .rows
+                    .iter()
+                    .map(|row| row.uncompressed_len as usize)
+                    .max()
+                    .unwrap()
+        );
+        assert_eq!(
+            source.reads_for(BLOCKS_FILE),
+            vec![(0, archive.index().blob_file_bytes as usize)]
+        );
+    }
+
+    #[test]
+    fn ordered_parallel_uses_twelve_workers_across_twenty_four_delayed_tasks() {
+        const WORKERS: usize = 12;
+        const BLOCKS: usize = WORKERS * 2;
+
+        let fixture = Fixture::parallel_blocks(BLOCKS);
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let completion_barrier = Arc::new(Barrier::new(WORKERS));
+        let project_barrier = Arc::clone(&completion_barrier);
+        let consumed = Arc::new(Mutex::new(Vec::new()));
+        let ordered_consumed = Arc::clone(&consumed);
+
+        let stats = archive
+            .process_borrowed_blocks_parallel_ordered(
+                0..BLOCKS,
+                OrderedParallelBlockConfig {
+                    decode_workers: WORKERS,
+                    max_blocks_per_batch: BLOCKS,
+                    discard_rewards: true,
+                    ..OrderedParallelBlockConfig::default()
+                },
+                |_| Ok(()),
+                move |_, row_number, block| -> Result<usize> {
+                    project_barrier.wait();
+                    std::thread::sleep(Duration::from_millis(2));
+                    assert!(!block.uses_owned_fallback());
+                    Ok(row_number)
+                },
+                move |row_number, projected_row| {
+                    assert_eq!(projected_row, row_number);
+                    ordered_consumed.lock().unwrap().push(row_number);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(*consumed.lock().unwrap(), (0..BLOCKS).collect::<Vec<_>>());
+        assert_eq!(stats.block_count, BLOCKS as u64);
+        assert_eq!(stats.effective_workers, WORKERS);
+        assert_eq!(stats.max_active_workers, WORKERS);
+    }
+
+    #[test]
+    fn ordered_parallel_drains_final_wave_after_recycle_receiver_closes() {
+        const BLOCKS: usize = 5;
+        let fixture = Fixture::parallel_blocks(BLOCKS);
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let mut consumed = Vec::new();
+
+        archive
+            .process_borrowed_blocks_parallel_ordered(
+                0..BLOCKS,
+                OrderedParallelBlockConfig {
+                    decode_workers: 1,
+                    max_blocks_per_batch: BLOCKS,
+                    ..OrderedParallelBlockConfig::default()
+                },
+                |_| Ok(()),
+                |_, row_number, _| -> Result<usize> { Ok(row_number) },
+                |row_number, projected_row| {
+                    if row_number == 0 {
+                        // Let the decoder queue its short final wave and close
+                        // the optional projection-buffer recycle receiver.
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    assert_eq!(projected_row, row_number);
+                    consumed.push(row_number);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(consumed, (0..BLOCKS).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn ordered_parallel_empty_range_does_not_start_workers_or_read_blocks() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let options = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            ..OpenOptions::default()
+        };
+        let archive = ArchiveReader::open_with_options(source.clone(), options).unwrap();
+        source.clear();
+        let mut worker_states_created = 0usize;
+
+        let stats = archive
+            .process_borrowed_blocks_parallel_ordered(
+                1..1,
+                OrderedParallelBlockConfig::default(),
+                |_| {
+                    worker_states_created += 1;
+                    Ok(())
+                },
+                |_, _, _| -> Result<()> { panic!("empty range ran a projection") },
+                |_, ()| -> Result<()> { panic!("empty range published a result") },
+            )
+            .unwrap();
+
+        assert_eq!(worker_states_created, 0);
+        assert_eq!(stats, OrderedParallelBlockStats::default());
+        assert!(source.reads_for(BLOCKS_FILE).is_empty());
+    }
+
+    #[test]
+    fn ordered_parallel_fallible_worker_setup_stops_before_block_reads() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let options = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            ..OpenOptions::default()
+        };
+        let archive = ArchiveReader::open_with_options(source.clone(), options).unwrap();
+        source.clear();
+
+        let error = archive
+            .process_borrowed_blocks_parallel_ordered(
+                0..2,
+                OrderedParallelBlockConfig {
+                    decode_workers: 2,
+                    ..OrderedParallelBlockConfig::default()
+                },
+                |worker| -> Result<()> {
+                    Err(Error::InvalidRegistry(format!(
+                        "worker {worker} setup failed"
+                    )))
+                },
+                |_, _, _| -> Result<()> { panic!("failed setup ran a projection") },
+                |_, ()| -> Result<()> { panic!("failed setup published a result") },
+            )
+            .unwrap_err();
+
+        assert!(matches!(error, Error::InvalidRegistry(_)));
+        assert!(error.to_string().contains("worker 0 setup failed"));
+        assert!(source.reads_for(BLOCKS_FILE).is_empty());
+    }
+
+    #[test]
+    fn ordered_parallel_pipeline_splits_only_on_frame_boundaries() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let options = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            ..OpenOptions::default()
+        };
+        let archive = ArchiveReader::open_with_options(source.clone(), options).unwrap();
+        source.clear();
+        let first = archive.index().rows[0];
+        let second = archive.index().rows[1];
+        let mut slots = Vec::new();
+        let stats = archive
+            .process_borrowed_blocks_parallel_ordered(
+                0..2,
+                OrderedParallelBlockConfig {
+                    compressed_batch_target_bytes: first.compressed_len as usize,
+                    uncompressed_batch_budget_bytes: MAX_ORDERED_PARALLEL_UNCOMPRESSED_BATCH_BYTES,
+                    compressed_buffer_count: 2,
+                    decode_workers: 1,
+                    ..OrderedParallelBlockConfig::default()
+                },
+                |_| Ok(()),
+                |_, _, block| -> Result<u64> { Ok(block.header().slot) },
+                |_, slot| {
+                    slots.push(slot);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(slots, vec![101, 102]);
+        assert_eq!(stats.batch_count, 2);
+        assert_eq!(stats.read_call_count, 2);
+        assert_eq!(
+            source.reads_for(BLOCKS_FILE),
+            vec![
+                (first.compressed_offset, first.compressed_len as usize),
+                (second.compressed_offset, second.compressed_len as usize),
+            ]
+        );
+    }
+
+    #[test]
+    fn ordered_parallel_uncompressed_budget_splits_and_admits_one_oversized_frame() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let options = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            ..OpenOptions::default()
+        };
+        let archive = ArchiveReader::open_with_options(source.clone(), options).unwrap();
+        source.clear();
+        let rows = &archive.index().rows;
+        let mut slots = Vec::new();
+
+        let stats = archive
+            .process_borrowed_blocks_parallel_ordered(
+                0..rows.len(),
+                OrderedParallelBlockConfig {
+                    compressed_batch_target_bytes: archive.index().blob_file_bytes as usize,
+                    uncompressed_batch_budget_bytes: 1,
+                    compressed_buffer_count: 2,
+                    decode_workers: 2,
+                    ..OrderedParallelBlockConfig::default()
+                },
+                |_| Ok(()),
+                |_, _, block| -> Result<u64> { Ok(block.header().slot) },
+                |_, slot| {
+                    slots.push(slot);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(slots, vec![101, 102]);
+        assert_eq!(stats.batch_count, 2);
+        assert_eq!(stats.read_call_count, 2);
+        assert!(stats.max_declared_uncompressed_batch_bytes > 1);
+        assert_eq!(
+            source.reads_for(BLOCKS_FILE),
+            rows.iter()
+                .map(|row| (row.compressed_offset, row.compressed_len as usize))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn ordered_parallel_block_bound_splits_before_projection_results_can_accumulate() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let options = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            ..OpenOptions::default()
+        };
+        let archive = ArchiveReader::open_with_options(source.clone(), options).unwrap();
+        source.clear();
+        let mut slots = Vec::new();
+
+        let stats = archive
+            .process_borrowed_blocks_parallel_ordered(
+                0..archive.index().rows.len(),
+                OrderedParallelBlockConfig {
+                    compressed_batch_target_bytes: usize::MAX,
+                    uncompressed_batch_budget_bytes: MAX_ORDERED_PARALLEL_UNCOMPRESSED_BATCH_BYTES,
+                    max_blocks_per_batch: 1,
+                    compressed_buffer_count: 2,
+                    decode_workers: 2,
+                    retained_decompressed_bytes_per_worker: 0,
+                    ..OrderedParallelBlockConfig::default()
+                },
+                |_| Ok(()),
+                |_, _, block| -> Result<u64> { Ok(block.header().slot) },
+                |_, slot| {
+                    slots.push(slot);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(slots, vec![101, 102]);
+        assert_eq!(stats.batch_count, 2);
+        assert_eq!(stats.read_call_count, 2);
+        assert_eq!(stats.max_blocks_per_batch, 1);
+        assert_eq!(stats.max_retained_decompressed_buffer_bytes, 0);
+    }
+
+    #[test]
+    fn ordered_parallel_pipeline_selects_the_first_row_error() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let completion_barrier = Arc::new(Barrier::new(2));
+        let project_barrier = Arc::clone(&completion_barrier);
+        let consumed = Arc::new(Mutex::new(Vec::new()));
+        let ordered_consumed = Arc::clone(&consumed);
+        let error = archive
+            .process_borrowed_blocks_parallel_ordered(
+                0..2,
+                OrderedParallelBlockConfig {
+                    decode_workers: 2,
+                    ..OrderedParallelBlockConfig::default()
+                },
+                |_| Ok(()),
+                move |_, row_number, _| -> Result<()> {
+                    project_barrier.wait();
+                    if row_number == 0 {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(Error::InvalidBlock {
+                        slot: 101 + row_number as u64,
+                        message: format!("row {row_number} failed"),
+                    })
+                },
+                move |row_number, ()| {
+                    ordered_consumed.lock().unwrap().push(row_number);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+
+        assert!(matches!(error, Error::InvalidBlock { slot: 101, .. }));
+        assert!(error.to_string().contains("row 0 failed"));
+        assert!(consumed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ordered_parallel_transaction_budget_splits_and_rejects_one_oversized_row() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let mut rows = archive.index().rows.clone();
+        rows[0].tx_count = 70_000;
+        rows[1].tx_count = 70_000;
+
+        let plans = ordered_parallel_batch_plans(
+            &rows,
+            None,
+            0..rows.len(),
+            usize::MAX,
+            MAX_ORDERED_PARALLEL_UNCOMPRESSED_BATCH_BYTES,
+            MAX_ORDERED_PARALLEL_BLOCKS_PER_BATCH,
+        )
+        .unwrap();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].transaction_count, 70_000);
+        assert_eq!(plans[1].transaction_count, 70_000);
+
+        rows[0].tx_count = u32::try_from(MAX_ORDERED_PARALLEL_TRANSACTIONS_PER_BATCH + 1).unwrap();
+        let error = ordered_parallel_batch_plans(
+            &rows,
+            None,
+            0..1,
+            usize::MAX,
+            MAX_ORDERED_PARALLEL_UNCOMPRESSED_BATCH_BYTES,
+            MAX_ORDERED_PARALLEL_BLOCKS_PER_BATCH,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidIndex(_)));
+    }
+
+    #[test]
+    fn ordered_parallel_preserves_typed_project_and_consume_errors() {
+        #[derive(Debug)]
+        struct TypedError(&'static str);
+
+        impl From<Error> for TypedError {
+            fn from(_: Error) -> Self {
+                Self("reader")
+            }
+        }
+
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let project_error = archive
+            .process_borrowed_blocks_parallel_ordered(
+                0..1,
+                OrderedParallelBlockConfig {
+                    decode_workers: 1,
+                    ..OrderedParallelBlockConfig::default()
+                },
+                |_| Ok::<_, TypedError>(()),
+                |_, _, _| Err::<(), _>(TypedError("project")),
+                |_, ()| -> std::result::Result<(), TypedError> {
+                    panic!("failed projection published a result")
+                },
+            )
+            .unwrap_err();
+        assert_eq!(project_error.0, "project");
+
+        let consume_error = archive
+            .process_borrowed_blocks_parallel_ordered(
+                0..1,
+                OrderedParallelBlockConfig {
+                    decode_workers: 1,
+                    ..OrderedParallelBlockConfig::default()
+                },
+                |_| Ok::<_, TypedError>(()),
+                |_, _, _| Ok::<_, TypedError>(()),
+                |_, ()| Err(TypedError("consume")),
+            )
+            .unwrap_err();
+        assert_eq!(consume_error.0, "consume");
+    }
+
+    #[test]
+    fn ordered_parallel_early_error_releases_the_producer() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let options = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            ..OpenOptions::default()
+        };
+        let archive = ArchiveReader::open_with_options(source, options).unwrap();
+        let first_frame_bytes = archive.index().rows[0].compressed_len as usize;
+        let error = archive
+            .process_borrowed_blocks_parallel_ordered(
+                0..2,
+                OrderedParallelBlockConfig {
+                    compressed_batch_target_bytes: first_frame_bytes,
+                    compressed_buffer_count: 1,
+                    decode_workers: 1,
+                    ..OrderedParallelBlockConfig::default()
+                },
+                |_| Ok(()),
+                |_, row_number, _| -> Result<()> {
+                    Err(Error::InvalidBlock {
+                        slot: 101 + row_number as u64,
+                        message: "stop after the first ordered block".into(),
+                    })
+                },
+                |_, ()| Ok(()),
+            )
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidBlock { slot: 101, .. }));
+    }
+
+    #[test]
+    fn ordered_parallel_consume_error_releases_the_producer() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let first_frame_bytes = archive.index().rows[0].compressed_len as usize;
+
+        let error = archive
+            .process_borrowed_blocks_parallel_ordered(
+                0..2,
+                OrderedParallelBlockConfig {
+                    compressed_batch_target_bytes: first_frame_bytes,
+                    compressed_buffer_count: 1,
+                    decode_workers: 1,
+                    ..OrderedParallelBlockConfig::default()
+                },
+                |_| Ok(()),
+                |_, _, block| Ok(block.header().slot),
+                |row_number, _| {
+                    Err(Error::InvalidMetadata(format!(
+                        "stop while consuming row {row_number}"
+                    )))
+                },
+            )
+            .unwrap_err();
+
+        assert!(matches!(error, Error::InvalidMetadata(_)));
+        assert!(error.to_string().contains("consuming row 0"));
+    }
+
+    #[test]
+    fn ordered_parallel_source_error_releases_the_coordinator() {
+        let fixture = Fixture::build();
+        let source = FailingBlocksSource {
+            inner: fixture.source(),
+        };
+        let options = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            ..OpenOptions::default()
+        };
+        let archive = ArchiveReader::open_with_options(source, options).unwrap();
+
+        let error = archive
+            .process_borrowed_blocks_parallel_ordered(
+                0..2,
+                OrderedParallelBlockConfig {
+                    compressed_buffer_count: 1,
+                    decode_workers: 1,
+                    ..OrderedParallelBlockConfig::default()
+                },
+                |_| Ok(()),
+                |_, _, _| -> Result<()> { panic!("failed source ran a projection") },
+                |_, ()| -> Result<()> { panic!("failed source published a result") },
+            )
+            .unwrap_err();
+
+        assert!(matches!(error, Error::Source(SourceError::Protocol(_))));
+        assert!(
+            error
+                .to_string()
+                .contains("injected ordered block read failure")
+        );
+    }
+
+    #[test]
+    fn ordered_parallel_config_rejects_excessive_resources() {
+        let invalid = [
+            OrderedParallelBlockConfig {
+                decode_workers: MAX_ORDERED_PARALLEL_DECODE_WORKERS + 1,
+                ..OrderedParallelBlockConfig::default()
+            },
+            OrderedParallelBlockConfig {
+                compressed_buffer_count: MAX_ORDERED_PARALLEL_COMPRESSED_BUFFERS + 1,
+                ..OrderedParallelBlockConfig::default()
+            },
+            OrderedParallelBlockConfig {
+                uncompressed_batch_budget_bytes: MAX_ORDERED_PARALLEL_UNCOMPRESSED_BATCH_BYTES + 1,
+                ..OrderedParallelBlockConfig::default()
+            },
+            OrderedParallelBlockConfig {
+                max_blocks_per_batch: MAX_ORDERED_PARALLEL_BLOCKS_PER_BATCH + 1,
+                ..OrderedParallelBlockConfig::default()
+            },
+            OrderedParallelBlockConfig {
+                decode_workers: MAX_ORDERED_PARALLEL_DECODE_WORKERS,
+                retained_decompressed_bytes_per_worker:
+                    MAX_ORDERED_PARALLEL_RETAINED_DECOMPRESSED_BYTES
+                        / MAX_ORDERED_PARALLEL_DECODE_WORKERS
+                        + 1,
+                ..OrderedParallelBlockConfig::default()
+            },
+        ];
+        for config in invalid {
+            assert!(matches!(
+                validate_ordered_parallel_config(config),
+                Err(Error::InvalidManifest(_))
+            ));
+        }
+
+        assert!(
+            validate_ordered_parallel_config(OrderedParallelBlockConfig {
+                decode_workers: MAX_ORDERED_PARALLEL_DECODE_WORKERS,
+                compressed_buffer_count: MAX_ORDERED_PARALLEL_COMPRESSED_BUFFERS,
+                uncompressed_batch_budget_bytes: MAX_ORDERED_PARALLEL_UNCOMPRESSED_BATCH_BYTES,
+                max_blocks_per_batch: MAX_ORDERED_PARALLEL_BLOCKS_PER_BATCH,
+                retained_decompressed_bytes_per_worker:
+                    MAX_ORDERED_PARALLEL_RETAINED_DECOMPRESSED_BYTES
+                        / MAX_ORDERED_PARALLEL_DECODE_WORKERS,
+                ..OrderedParallelBlockConfig::default()
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn network_input_accepts_sixty_four_workers_and_keeps_the_byte_budget() {
+        let config = |network| OrderedParallelBlockConfig {
+            network_input: Some(network),
+            ..OrderedParallelBlockConfig::default()
+        };
+        let workers = |workers| {
+            config(NetworkInputConfig {
+                workers,
+                ..NetworkInputConfig::default()
+            })
+        };
+        assert_eq!(MAX_NETWORK_INPUT_WORKERS, 256);
+        for count in [1, 8, 16, 17, 63, 64, 128, MAX_NETWORK_INPUT_WORKERS] {
+            assert!(
+                validate_ordered_parallel_config(workers(count)).is_ok(),
+                "{count}"
+            );
+        }
+        let message = "invalid generation manifest: invalid network input workers, range, or byte budget (range must fit the budget)";
+        let budget = |max_buffer_bytes| {
+            config(NetworkInputConfig {
+                workers: MAX_NETWORK_INPUT_WORKERS,
+                range_bytes: 16 * 1024 * 1024,
+                max_buffer_bytes,
+            })
+        };
+        assert_eq!(MAX_NETWORK_INPUT_BUFFER_BYTES, 16 * 1024 * 1024 * 1024);
+        assert!(validate_ordered_parallel_config(budget(MAX_NETWORK_INPUT_BUFFER_BYTES)).is_ok());
+        for invalid in [
+            workers(0),
+            workers(MAX_NETWORK_INPUT_WORKERS + 1),
+            workers(usize::MAX),
+            budget(MAX_NETWORK_INPUT_BUFFER_BYTES + 1),
+            budget(8 * 1024 * 1024),
+        ] {
+            let error = validate_ordered_parallel_config(invalid).unwrap_err();
+            assert!(matches!(error, Error::InvalidManifest(_)));
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[test]
+    fn network_window_keeps_sixty_four_requests_in_flight_in_row_order() {
+        const WORKERS: usize = 64;
+        // The fixture epoch has 100 slots. More blocks than workers make a
+        // second wave of requests.
+        const BLOCKS: usize = 96;
+        const OVERLAP_GUARD: Duration = Duration::from_secs(10);
+
+        // A remote source with a high time to first byte. When `hold` is set,
+        // the first requests wait until `WORKERS` requests are in flight.
+        #[derive(Clone)]
+        struct Remote {
+            inner: LocalRangeSource,
+            in_flight: Arc<(Mutex<(usize, usize)>, Condvar)>,
+            hold: Arc<AtomicBool>,
+            reads: Arc<Mutex<Vec<(u64, usize)>>>,
+        }
+        impl RangeSource for Remote {
+            fn recommended_read_concurrency(&self) -> usize {
+                WORKERS
+            }
+            fn size(&self, object: &str) -> SourceResult<Option<u64>> {
+                self.inner.size(object)
+            }
+            fn read_range(
+                &self,
+                object: &str,
+                offset: u64,
+                length: usize,
+            ) -> SourceResult<Vec<u8>> {
+                self.inner.read_range(object, offset, length)
+            }
+            fn read_range_into(
+                &self,
+                object: &str,
+                offset: u64,
+                length: usize,
+                bytes: &mut Vec<u8>,
+            ) -> SourceResult<()> {
+                if object != BLOCKS_FILE {
+                    return self.inner.read_range_into(object, offset, length, bytes);
+                }
+                self.reads.lock().unwrap().push((offset, length));
+                let (lock, changed) = &*self.in_flight;
+                let mut state = lock.lock().unwrap();
+                state.0 += 1;
+                state.1 = state.1.max(state.0);
+                changed.notify_all();
+                while self.hold.load(Ordering::Acquire) && state.1 < WORKERS {
+                    let (next, timeout) = changed.wait_timeout(state, OVERLAP_GUARD).unwrap();
+                    state = next;
+                    if timeout.timed_out() && state.1 < WORKERS {
+                        state.0 -= 1;
+                        return Err(SourceError::Protocol(format!(
+                            "only {} of {WORKERS} requests were in flight",
+                            state.1
+                        )));
+                    }
+                }
+                drop(state);
+                let result = self.inner.read_range_into(object, offset, length, bytes);
+                lock.lock().unwrap().0 -= 1;
+                result
+            }
+        }
+
+        let fixture = Fixture::parallel_blocks(BLOCKS);
+        let local = ArchiveReader::open(fixture.source()).unwrap();
+        let expected: Vec<(usize, (u32, u64, u64))> = local
+            .blocks()
+            .enumerate()
+            .map(|(row, block)| {
+                let block = block.unwrap();
+                (
+                    row,
+                    (
+                        block.index_row.block_id,
+                        block.block.header.slot,
+                        block.block.header.parent_slot,
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(expected.len(), BLOCKS);
+        let frame = local
+            .index()
+            .rows
+            .iter()
+            .map(|row| row.compressed_len as usize)
+            .max()
+            .unwrap();
+        let minimum_frame = local
+            .index()
+            .rows
+            .iter()
+            .map(|row| row.compressed_len as usize)
+            .min()
+            .unwrap();
+        // Two frames do not fit one range, so each request reads one frame.
+        assert!(2 * minimum_frame > frame);
+
+        let run = |range: Range<usize>, max_buffer_bytes: usize, hold: bool| {
+            let source = Remote {
+                inner: fixture.source(),
+                in_flight: Arc::new((Mutex::new((0, 0)), Condvar::new())),
+                hold: Arc::new(AtomicBool::new(false)),
+                reads: Arc::new(Mutex::new(Vec::new())),
+            };
+            let archive = ArchiveReader::open_with_options(
+                source.clone(),
+                OpenOptions {
+                    hash_verification: HashVerification::SizesOnly,
+                    ..OpenOptions::default()
+                },
+            )
+            .unwrap();
+            // Count only the reads of the scan.
+            source.reads.lock().unwrap().clear();
+            *source.in_flight.0.lock().unwrap() = (0, 0);
+            source.hold.store(hold, Ordering::Release);
+            let mut consumed = Vec::new();
+            let stats = archive
+                .process_borrowed_blocks_parallel_ordered(
+                    range,
+                    OrderedParallelBlockConfig {
+                        network_input: Some(NetworkInputConfig {
+                            workers: WORKERS,
+                            range_bytes: frame,
+                            max_buffer_bytes,
+                        }),
+                        decode_workers: 4,
+                        max_blocks_per_batch: 1,
+                        discard_rewards: true,
+                        ..OrderedParallelBlockConfig::default()
+                    },
+                    |_| Ok(()),
+                    |_, _, block| -> Result<(u32, u64, u64)> {
+                        assert!(!block.uses_owned_fallback());
+                        Ok((
+                            block.index_row.block_id,
+                            block.header().slot,
+                            block.header().parent_slot,
+                        ))
+                    },
+                    |row, output| {
+                        consumed.push((row, output));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let (active, peak) = *source.in_flight.0.lock().unwrap();
+            assert_eq!(active, 0, "a request was still in flight after the scan");
+            let mut reads = source.reads.lock().unwrap().clone();
+            reads.sort_unstable();
+            (stats, consumed, peak, reads)
+        };
+
+        // 64 requests are in flight at the same time, and the sink still
+        // receives every block once in row order.
+        let (stats, consumed, peak, reads) = run(0..BLOCKS, WORKERS * frame, true);
+        assert_eq!(consumed, expected);
+        assert_eq!(peak, WORKERS);
+        assert_eq!(stats.input_workers, WORKERS);
+        assert_eq!(stats.input_buffer_count, WORKERS);
+        assert!(stats.input_buffer_capacity_bytes <= WORKERS * frame);
+        assert_eq!(stats.block_count, BLOCKS as u64);
+        assert_eq!(stats.read_call_count, BLOCKS as u64);
+        assert_eq!(stats.compressed_bytes, local.index().blob_file_bytes);
+        // Each frame is read once, with no gap and no overlap.
+        assert_eq!(reads.len(), BLOCKS);
+        let mut next = 0u64;
+        for ((offset, length), row) in reads.iter().zip(&local.index().rows) {
+            assert_eq!((*offset, *length), (next, row.compressed_len as usize));
+            next += *length as u64;
+        }
+        assert_eq!(next, local.index().blob_file_bytes);
+
+        // The byte budget still limits the requests in flight.
+        let (stats, consumed, peak, _) = run(0..BLOCKS, 10 * frame, false);
+        assert_eq!(consumed, expected);
+        assert_eq!(stats.input_workers, 10);
+        assert_eq!(stats.input_buffer_count, 10);
+        assert!(stats.input_buffer_capacity_bytes <= 10 * frame);
+        assert!(peak <= 10, "{peak} requests exceeded the byte budget");
+
+        // A short range does not start workers or buffers without a request.
+        let (stats, consumed, peak, reads) = run(5..10, WORKERS * frame, false);
+        assert_eq!(consumed, expected[5..10]);
+        assert_eq!(stats.input_workers, 5);
+        assert_eq!(stats.input_buffer_count, 5);
+        assert!(peak <= 5);
+        assert_eq!(reads.len(), 5);
+    }
+
+    #[test]
+    fn lending_stream_matches_owned_blocks_and_coalesces_the_same_range() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let options = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            ..OpenOptions::default()
+        };
+        let archive = ArchiveReader::open_with_options(source.clone(), options).unwrap();
+        let owned = archive.blocks().collect::<Result<Vec<_>>>().unwrap();
+
+        source.clear();
+        let mut stream = archive.borrowed_blocks();
+        assert_eq!(stream.len(), owned.len());
+        let mut number = 0usize;
+        while let Some(block) = stream.next_block() {
+            let block = block.unwrap();
+            let expected = &owned[number];
+            assert!(!block.uses_owned_fallback());
+            assert_eq!(block.index_row.block_id, expected.index_row.block_id);
+            assert_eq!(block.index_row.slot, expected.index_row.slot);
+            assert_eq!(block.header().slot, expected.block.header.slot);
+            assert_eq!(
+                block.header().parent_slot,
+                expected.block.header.parent_slot
+            );
+            assert_eq!(block.tx_count(), expected.block.tx_count);
+            assert_eq!(block.tx_rows_len(), expected.block.tx_rows.len());
+            assert_eq!(block.tx_rows().collect::<Vec<_>>(), expected.block.tx_rows);
+            assert_eq!(block.message_bytes(), expected.block.message_bytes);
+            assert_eq!(block.metadata_bytes(), expected.block.metadata_bytes);
+            assert_eq!(
+                block
+                    .header()
+                    .rewards
+                    .as_ref()
+                    .map(|rewards| rewards.decoded.len()),
+                expected
+                    .block
+                    .header
+                    .rewards
+                    .as_ref()
+                    .map(|rewards| rewards.decoded.len())
+            );
+            number += 1;
+        }
+        assert_eq!(number, owned.len());
+        assert!(stream.is_empty());
+        assert_eq!(source.reads_for(BLOCKS_FILE).len(), 1);
+    }
+
+    #[test]
+    fn recycled_borrowed_read_matches_owned_and_reuses_both_buffers() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let expected = archive.read_block(0).unwrap();
+        let mut scratch = RecycledBlockScratch::new();
+
+        for pass in 0..2 {
+            let block = archive
+                .read_borrowed_block_reusing(0, &mut scratch, false)
+                .unwrap();
+            assert!(!block.uses_owned_fallback());
+            assert_eq!(block.index_row.block_id, expected.index_row.block_id);
+            assert_eq!(block.index_row.slot, expected.index_row.slot);
+            assert_eq!(
+                block.index_row.compressed_offset,
+                expected.index_row.compressed_offset
+            );
+            assert_eq!(
+                block.index_row.first_tx_ordinal,
+                expected.index_row.first_tx_ordinal
+            );
+            assert_eq!(
+                block.index_row.first_signature_ordinal,
+                expected.index_row.first_signature_ordinal
+            );
+            assert_eq!(block.header().slot, expected.block.header.slot);
+            assert_eq!(
+                block.header().parent_slot,
+                expected.block.header.parent_slot
+            );
+            assert_eq!(block.tx_count(), expected.block.tx_count);
+            assert_eq!(block.tx_rows().collect::<Vec<_>>(), expected.block.tx_rows);
+            assert_eq!(block.message_bytes(), expected.block.message_bytes);
+            assert_eq!(block.metadata_bytes(), expected.block.metadata_bytes);
+            drop(block);
+
+            let stats = scratch.stats();
+            assert_eq!(stats.block_count, pass + 1);
+            assert_eq!(stats.compressed_buffer_growths, 1);
+            assert_eq!(stats.decompressed_buffer_growths, 1);
+            assert!(stats.compressed_buffer_capacity >= expected.index_row.compressed_len as usize);
+            assert!(
+                stats.decompressed_buffer_capacity >= expected.index_row.uncompressed_len as usize
+            );
+        }
+
+        let stats = scratch.stats();
+        assert_eq!(
+            stats.compressed_bytes,
+            u64::from(expected.index_row.compressed_len) * 2
+        );
+        assert_eq!(
+            stats.uncompressed_bytes,
+            u64::from(expected.index_row.uncompressed_len) * 2
+        );
+    }
+
+    #[test]
+    fn borrowed_into_owned_matches_owned_decode_and_rejects_discarded_rewards() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let expected = archive.read_block(0).unwrap();
+        let expected_bytes =
+            wincode::config::serialize(&expected.block, wincode_leb128_config()).unwrap();
+        let expected_rewards_field =
+            wincode::config::serialize(&expected.block.header.rewards, wincode_leb128_config())
+                .unwrap();
+        let mut scratch = RecycledBlockScratch::new();
+
+        let decoded = archive
+            .read_borrowed_block_reusing(0, &mut scratch, false)
+            .unwrap();
+        assert!(
+            decoded
+                .rewards_field_bytes()
+                .unwrap_err()
+                .to_string()
+                .contains("after decoding rewards")
+        );
+        let converted = decoded.into_owned().unwrap();
+        assert_eq!(converted.index_row.block_id, expected.index_row.block_id);
+        assert_eq!(converted.index_row.slot, expected.index_row.slot);
+        assert_eq!(converted.block.consensus_block_id, Some([0x21; 32]));
+        assert_eq!(converted.block.block_markers, vec![vec![1, 2, 3]]);
+        assert_eq!(
+            wincode::config::serialize(&converted.block, wincode_leb128_config()).unwrap(),
+            expected_bytes
+        );
+
+        let discarded = archive
+            .read_borrowed_block_reusing(0, &mut scratch, true)
+            .unwrap();
+        assert_eq!(
+            discarded.rewards_field_bytes().unwrap(),
+            expected_rewards_field
+        );
+        let error = discarded.into_owned().unwrap_err();
+        assert!(error.to_string().contains("rewards were discarded"));
+    }
+
+    #[test]
+    fn borrowed_recycled_read_requires_one_exact_zstd_frame() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let mut row = archive.index().rows[0];
+        let source = fixture.source();
+        let mut compressed = source
+            .read_range(
+                BLOCKS_FILE,
+                row.compressed_offset,
+                row.compressed_len as usize,
+            )
+            .unwrap();
+        let second_frame = compressed.clone();
+        compressed.extend_from_slice(&second_frame);
+        row.compressed_len = compressed.len() as u32;
+
+        let error = archive
+            .decode_compressed_block(row, &compressed)
+            .unwrap_err();
+        assert!(error.to_string().contains("first zstd frame"));
+    }
+
+    #[test]
+    fn ordered_parallel_pipeline_rejects_a_concatenated_frame() {
+        let fixture = Fixture::build();
+        let mut archive = ArchiveReader::open(fixture.source()).unwrap();
+        let mut blocks = fs::read(fixture.directory.path().join(BLOCKS_FILE)).unwrap();
+        let first_frame_end = archive.index.rows[0].compressed_len as usize;
+        let extra = zstd::bulk::compress(b"second-frame", 3).unwrap();
+        blocks.splice(first_frame_end..first_frame_end, extra.iter().copied());
+        fs::write(fixture.directory.path().join(BLOCKS_FILE), blocks).unwrap();
+
+        archive.index.rows[0].compressed_len = archive.index.rows[0]
+            .compressed_len
+            .checked_add(extra.len() as u32)
+            .unwrap();
+        archive.index.rows[1].compressed_offset = archive.index.rows[1]
+            .compressed_offset
+            .checked_add(extra.len() as u64)
+            .unwrap();
+        archive.index.blob_file_bytes = archive
+            .index
+            .blob_file_bytes
+            .checked_add(extra.len() as u64)
+            .unwrap();
+
+        let error = archive
+            .process_borrowed_blocks_parallel_ordered(
+                0..2,
+                OrderedParallelBlockConfig {
+                    decode_workers: 2,
+                    ..OrderedParallelBlockConfig::default()
+                },
+                |_| Ok(()),
+                |_, _, _| -> Result<()> { Ok(()) },
+                |_, ()| -> Result<()> { Ok(()) },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("first zstd frame"));
+    }
+
+    #[test]
+    fn reward_discarding_lending_stream_preserves_block_projection_and_borrows_regions() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let owned = archive.blocks().collect::<Result<Vec<_>>>().unwrap();
+        assert!(owned[0].block.header.rewards.is_some());
+
+        let mut stream = archive
+            .borrowed_blocks_without_rewards_range(0..owned.len())
+            .unwrap();
+        let mut number = 0usize;
+        while let Some(block) = stream.next_block() {
+            let block = block.unwrap();
+            let expected = &owned[number];
+            assert!(!block.uses_owned_fallback());
+            assert!(block.header().rewards.is_none());
+            assert_eq!(block.header().slot, expected.block.header.slot);
+            assert_eq!(
+                block.header().parent_slot,
+                expected.block.header.parent_slot
+            );
+            assert_eq!(
+                block.header().blockhash_id,
+                expected.block.header.blockhash_id
+            );
+            assert_eq!(
+                block.header().previous_blockhash_id,
+                expected.block.header.previous_blockhash_id
+            );
+            assert_eq!(block.header().block_time, expected.block.header.block_time);
+            assert_eq!(
+                block.header().block_height,
+                expected.block.header.block_height
+            );
+            assert_eq!(block.tx_count(), expected.block.tx_count);
+            assert_eq!(block.tx_rows().collect::<Vec<_>>(), expected.block.tx_rows);
+            assert_eq!(block.message_bytes(), expected.block.message_bytes);
+            assert_eq!(block.metadata_bytes(), expected.block.metadata_bytes);
+            number += 1;
+        }
+        assert_eq!(number, owned.len());
+    }
+
+    #[test]
+    fn lending_and_owned_paths_apply_identical_structural_validation() {
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let mut decoded = archive.read_block(0).unwrap();
+        decoded.block.tx_rows[0].reserved[0] = 1;
+        let bytes = wincode::config::serialize(&decoded.block, wincode_leb128_config()).unwrap();
+        let mut row = decoded.index_row;
+        row.uncompressed_len = bytes.len() as u32;
+
+        let owned_error = archive.decode_uncompressed_block(row, &bytes).unwrap_err();
+        let borrowed_error = archive
+            .decode_uncompressed_block_borrowed(row, &bytes, false)
+            .unwrap_err();
+        assert_eq!(owned_error.to_string(), borrowed_error.to_string());
+        assert!(owned_error.to_string().contains("non-zero reserved bytes"));
+    }
+
+    #[test]
+    fn lending_stream_decoder_preserves_legacy_owned_fallback() {
+        #[derive(wincode::SchemaWrite)]
+        struct LegacyBlock {
+            header: LegacyHeader,
+            tx_count: u32,
+            tx_rows: Vec<ArchiveV2HotTxRow>,
+            message_bytes: Vec<u8>,
+            metadata_bytes: Vec<u8>,
+        }
+
+        #[derive(wincode::SchemaWrite)]
+        struct LegacyHeader {
+            slot: u64,
+            parent_slot: u64,
+            blockhash_id: u32,
+            previous_blockhash_id: u32,
+            block_time: Option<i64>,
+            block_height: Option<u64>,
+            shredding: Vec<CompactShredding>,
+            rewards: Option<ArchiveV2HotRewards>,
+        }
+
+        let fixture = Fixture::build();
+        let archive = ArchiveReader::open(fixture.source()).unwrap();
+        let block = LegacyBlock {
+            header: LegacyHeader {
+                slot: 777,
+                parent_slot: 776,
+                blockhash_id: 3,
+                previous_blockhash_id: 2,
+                block_time: None,
+                block_height: Some(700),
+                shredding: vec![
+                    CompactShredding {
+                        entry_end_idx: 1,
+                        shred_end_idx: 2,
+                    },
+                    CompactShredding {
+                        entry_end_idx: 3,
+                        shred_end_idx: 4,
+                    },
+                ],
+                rewards: None,
+            },
+            tx_count: 0,
+            tx_rows: Vec::new(),
+            message_bytes: Vec::new(),
+            metadata_bytes: Vec::new(),
+        };
+        let bytes = wincode::config::serialize(&block, wincode_leb128_config()).unwrap();
+        let row = ArchiveV2HotBlockIndexRow {
+            block_id: 9,
+            slot: 777,
+            compressed_offset: 0,
+            compressed_len: 0,
+            uncompressed_len: bytes.len() as u32,
+            tx_count: 0,
+            first_tx_ordinal: 0,
+            first_signature_ordinal: 0,
+            signature_count: 0,
+        };
+
+        for discard_rewards in [false, true] {
+            let decoded = archive
+                .decode_uncompressed_block_borrowed(row, &bytes, discard_rewards)
+                .unwrap();
+            assert!(decoded.uses_owned_fallback());
+            assert!(
+                decoded
+                    .rewards_field_bytes()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("owned fallback")
+            );
+            assert_eq!(decoded.header().slot, 777);
+            assert_eq!(decoded.tx_rows_len(), 0);
+        }
+    }
+
+    #[test]
+    fn bounded_sequential_iterator_fetches_only_the_requested_rows() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let options = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            ..OpenOptions::default()
+        };
+        let archive = ArchiveReader::open_with_options(source.clone(), options).unwrap();
+        let second_row = archive.index().rows[1];
+
+        source.clear();
+        let mut blocks = archive.blocks_range(1..2).unwrap();
+        assert_eq!(blocks.len(), 1);
+        let decoded = blocks.next().unwrap().unwrap();
+        assert_eq!(decoded.index_row.block_id, second_row.block_id);
+        assert_eq!(decoded.index_row.slot, second_row.slot);
+        assert!(blocks.next().is_none());
+        assert_eq!(
+            source.reads_for(BLOCKS_FILE),
+            vec![(
+                second_row.compressed_offset,
+                second_row.compressed_len as usize,
+            )]
+        );
+
+        source.clear();
+        let mut empty = archive.blocks_range(1..1).unwrap();
+        assert_eq!(empty.len(), 0);
+        assert!(empty.next().is_none());
+        assert!(source.reads_for(BLOCKS_FILE).is_empty());
+
+        let reversed_start = archive.index().rows.len();
+        let reversed_end = reversed_start - 1;
+        assert!(matches!(
+            archive.blocks_range(reversed_start..reversed_end),
+            Err(Error::InvalidIndex(_))
+        ));
+        assert!(matches!(
+            archive.blocks_range(0..3),
+            Err(Error::InvalidIndex(_))
+        ));
+    }
+
+    #[test]
+    fn finalized_lookup_reads_one_exact_block_and_leaves_absence_unresolved() {
+        use crate::{BlockhashResolver, PreviousBlockhashTail, PreviousBlockhashTailSchema};
+
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let archive = ArchiveReader::open(source.clone()).unwrap();
+        let blockhashes = BlockhashResolver::from_bytes(
+            &[[0; 32], [1; 32], [2; 32]].concat(),
+            PreviousBlockhashTail {
+                schema: PreviousBlockhashTailSchema::CurrentHashAndSlot,
+                entries: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        source.clear();
+        let result = archive
+            .read_finalized_block(102, [2; 32], &blockhashes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.decoded.block.header.slot, 102);
+        assert_eq!(result.decoded.block.header.parent_slot, 101);
+        assert_eq!(result.blockhash, [2; 32]);
+        assert_eq!(result.parent_blockhash, Some([1; 32]));
+        assert_eq!(result.block_height, 1001);
+        let row = result.decoded.index_row;
+        assert_eq!(
+            source.reads_for(BLOCKS_FILE),
+            vec![(row.compressed_offset, row.compressed_len as usize)]
+        );
+
+        source.clear();
+        assert!(
+            archive
+                .read_finalized_block(100, [2; 32], &blockhashes)
+                .unwrap()
+                .is_none()
+        );
+        assert!(source.reads_for(BLOCKS_FILE).is_empty());
+        assert!(matches!(
+            archive.read_finalized_block(102, [1; 32], &blockhashes),
+            Err(Error::InvalidBlock { slot: 102, .. })
+        ));
+    }
+
+    #[test]
+    fn control_file_policy_does_not_download_blocks_or_signatures_during_open() {
+        let fixture = Fixture::build();
+        let source = CountingSource::new(fixture.source());
+        let options = OpenOptions {
+            hash_verification: HashVerification::ControlFiles,
+            ..OpenOptions::default()
+        };
+        let _archive = ArchiveReader::open_with_options(source.clone(), options).unwrap();
+        assert!(source.reads_for(BLOCKS_FILE).is_empty());
+        assert!(source.reads_for(SIGNATURES_FILE).is_empty());
+        assert!(!source.reads_for(REGISTRY_FILE).is_empty());
+        assert!(!source.reads_for(BLOCK_INDEX_FILE).is_empty());
+        assert!(!source.reads_for(META_FILE).is_empty());
+    }
+
+    #[test]
+    fn compressed_frame_limit_is_checked_before_reading_blocks() {
+        let fixture = Fixture::build();
+        let options = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            max_compressed_frame_bytes: 1,
+            ..OpenOptions::default()
+        };
+        let error = ArchiveReader::open_with_options(fixture.source(), options).unwrap_err();
+        assert!(matches!(error, Error::InvalidIndex(_)));
+        assert!(error.to_string().contains("compressed bytes"));
+    }
+
+    #[test]
+    fn raw_transaction_and_unavailable_v0_loaded_addresses_are_indeterminate() {
+        let fixture = Fixture::build();
+        let options = OpenOptions {
+            hash_verification: HashVerification::SizesOnly,
+            ..OpenOptions::default()
+        };
+        let archive = ArchiveReader::open_with_options(fixture.source(), options).unwrap();
+        let filter = archive.compile_pubkey_filter([REGISTRY_KEY_TWO]).unwrap();
+
+        let v0_message = ArchiveV2HotMessagePayload::V0(ArchiveV2HotV0Message {
+            header: message_header(),
+            account_keys: vec![CompactPubkey::Id(1)],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(0),
+            instructions: Vec::new(),
+            address_table_lookups: Vec::new(),
+        });
+        let v0_message = wincode::config::serialize(&v0_message, wincode_leb128_config()).unwrap();
+        let raw_fallback = vec![0xff];
+        let message_bytes = [raw_fallback.as_slice(), v0_message.as_slice()].concat();
+        let rows = vec![
+            ArchiveV2HotTxRow {
+                tx_index: 0,
+                flags: ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK,
+                message_offset: 0,
+                message_len: raw_fallback.len() as u32,
+                metadata_offset: 0,
+                metadata_len: 0,
+                signature_count: 1,
+                reserved: [0; 3],
+            },
+            ArchiveV2HotTxRow {
+                tx_index: 1,
+                flags: ARCHIVE_V2_TX_FLAG_MESSAGE_V0
+                    | ARCHIVE_V2_TX_FLAG_HAS_METADATA
+                    | ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES
+                    | ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK,
+                message_offset: raw_fallback.len() as u32,
+                message_len: v0_message.len() as u32,
+                metadata_offset: 0,
+                metadata_len: 1,
+                signature_count: 1,
+                reserved: [0; 3],
+            },
+        ];
+        let decoded = DecodedBlock {
+            index_row: ArchiveV2HotBlockIndexRow {
+                block_id: 0,
+                slot: 101,
+                compressed_offset: 0,
+                compressed_len: 1,
+                uncompressed_len: 1,
+                tx_count: 2,
+                first_tx_ordinal: 0,
+                first_signature_ordinal: 0,
+                signature_count: 2,
+            },
+            block: ArchiveV2HotBlockBlob {
+                header: ArchiveV2HotBlockHeader {
+                    slot: 101,
+                    parent_slot: 100,
+                    blockhash_id: 1,
+                    previous_blockhash_id: 0,
+                    block_time: None,
+                    block_height: None,
+                    rewards: None,
+                },
+                tx_count: 2,
+                tx_rows: rows,
+                message_bytes,
+                metadata_bytes: vec![0xaa],
+
+                consensus_block_id: None,
+                block_markers: Vec::new(),
+            },
+        };
+        let scanned = archive.scan_decoded_block(&filter, decoded).unwrap();
+        assert_eq!(
+            scanned.transactions[0].outcome,
+            TransactionMatch::Indeterminate(IndeterminateReason::RawTransactionFallback)
+        );
+        assert_eq!(
+            scanned.transactions[1].outcome,
+            TransactionMatch::Indeterminate(IndeterminateReason::V0LoadedAddressesUnavailable)
+        );
+        assert!(matches!(
+            scanned.transactions[1].metadata,
+            MetadataState::RawFallback
+        ));
+    }
+
+    #[test]
+    fn open_rejects_incomplete_and_missing_required_generation() {
+        let fixture = Fixture::build();
+        write_manifest(fixture.directory.path(), false, None);
+        assert!(matches!(
+            ArchiveReader::open(fixture.source()).unwrap_err(),
+            Error::IncompleteGeneration
+        ));
+
+        write_manifest(fixture.directory.path(), true, Some(META_FILE));
+        assert!(matches!(
+            ArchiveReader::open(fixture.source()).unwrap_err(),
+            Error::MissingFile(name) if name == META_FILE
+        ));
+    }
+
+    #[test]
+    fn historical_epoch0_genesis_tag_is_accepted_only_at_record_one() {
+        let record = ArchiveV2HotMetaRecord::Genesis(compatibility_test_genesis());
+        let canonical = wincode::config::serialize(&record, wincode_leb128_config()).unwrap();
+        assert_eq!(canonical[0], ARCHIVE_V2_HOT_META_GENESIS_TAG);
+
+        let mut historical = canonical.clone();
+        historical[0] = HISTORICAL_EPOCH0_HOT_META_GENESIS_TAG;
+        assert!(
+            decode_hot_metadata_record(
+                &mut historical.clone(),
+                0,
+                1,
+                ArchiveFormatVersion::CanonicalV3
+            )
+            .is_err()
+        );
+        let decoded =
+            decode_hot_metadata_record(&mut historical, 0, 1, ArchiveFormatVersion::V2).unwrap();
+        let ArchiveV2HotMetaRecord::Genesis(genesis) = decoded else {
+            panic!("historical tag did not decode as Genesis");
+        };
+        assert_eq!(genesis.genesis_bin_len, 17);
+        assert_eq!(historical[0], ARCHIVE_V2_HOT_META_GENESIS_TAG);
+
+        for (epoch, position) in [(0, 0), (0, 2), (1, 1)] {
+            let mut out_of_scope = canonical.clone();
+            out_of_scope[0] = HISTORICAL_EPOCH0_HOT_META_GENESIS_TAG;
+            assert!(matches!(
+                decode_hot_metadata_record(
+                    &mut out_of_scope,
+                    epoch,
+                    position,
+                    ArchiveFormatVersion::V2
+                ),
+                Err(Error::InvalidMetadata(message))
+                    if message.contains(&format!("decode record {position}"))
+            ));
+            assert_eq!(out_of_scope[0], HISTORICAL_EPOCH0_HOT_META_GENESIS_TAG);
+        }
+    }
+
+    #[test]
+    fn historical_epoch0_genesis_tag_does_not_accept_a_malformed_payload() {
+        let mut malformed = vec![HISTORICAL_EPOCH0_HOT_META_GENESIS_TAG];
+        assert!(matches!(
+            decode_hot_metadata_record(&mut malformed, 0, 1, ArchiveFormatVersion::V2),
+            Err(Error::InvalidMetadata(message)) if message.contains("decode record 1")
+        ));
+        assert_eq!(malformed[0], ARCHIVE_V2_HOT_META_GENESIS_TAG);
+    }
+
+    #[test]
+    fn exact_genesis_sidecar_is_bound_to_inline_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = b"launch-genesis-bytes";
+        fs::write(directory.path().join(GENESIS_BIN_FILE), bytes).unwrap();
+        let hash: [u8; 32] = Sha256::digest(bytes).into();
+        let inline = WincodeArchiveV2Genesis {
+            genesis_hash: hash,
+            genesis_bin_len: bytes.len() as u64,
+            creation_time_unix: 0,
+            cluster_id: 0,
+            ticks_per_slot: 64,
+            poh_params: blockzilla_archive_v2::WincodeArchiveV2GenesisPohParams {
+                tick_duration_secs: 0,
+                tick_duration_nanos: 400_000_000,
+                tick_count: None,
+                hashes_per_tick: Some(12_500),
+            },
+            fees: blockzilla_archive_v2::WincodeArchiveV2GenesisFeeParams {
+                target_lamports_per_sig: 10_000,
+                target_sigs_per_slot: 20_000,
+                min_lamports_per_sig: 5_000,
+                max_lamports_per_sig: 100_000,
+                burn_percent: 100,
+            },
+            rent: blockzilla_archive_v2::WincodeArchiveV2GenesisRentParams {
+                lamports_per_byte_year: 3_480,
+                exemption_threshold: 2.0,
+                burn_percent: 100,
+            },
+            inflation: blockzilla_archive_v2::WincodeArchiveV2GenesisInflationParams {
+                initial: 0.0,
+                terminal: 0.0,
+                taper: 0.0,
+                foundation: 0.0,
+                foundation_term: 0.0,
+                padding: 0.0f64.to_le_bytes(),
+            },
+            epoch_schedule: blockzilla_archive_v2::WincodeArchiveV2GenesisEpochSchedule {
+                slots_per_epoch: 432_000,
+                leader_schedule_slot_offset: 432_000,
+                warmup: false,
+                first_normal_epoch: 0,
+                first_normal_slot: 0,
+            },
+            accounts: Vec::new(),
+            builtins: Vec::new(),
+            reward_pools: Vec::new(),
+        };
+        let file = GenerationFile {
+            name: GENESIS_BIN_FILE.into(),
+            size: bytes.len() as u64,
+            sha256: hex_lower(&hash),
+        };
+        let manifest = GenerationManifest {
+            schema_version: 1,
+            format_version: None,
+            cluster_id: "mainnet-beta".into(),
+            epoch: 0,
+            generation_id: "genesis-test".into(),
+            generation_digest: "0".repeat(64),
+            slots_per_epoch: 432_000,
+            complete: true,
+            zstd_level: None,
+            registry_order: None,
+            tower_sync_canonical: None,
+            replay_metadata_provenance: None,
+            source_v2_digest: None,
+            seed: None,
+            converter_version: None,
+            verify_stride: None,
+            files: vec![file],
+        };
+        let loaded = validate_genesis_bin(
+            &LocalRangeSource::new(directory.path()),
+            manifest.file(GENESIS_BIN_FILE).map(|file| file.size),
+            manifest.epoch,
+            Some(&inline),
+        )
+        .unwrap();
+        assert_eq!(loaded.as_deref(), Some(bytes.as_slice()));
+
+        fs::write(
+            directory.path().join(GENESIS_BIN_FILE),
+            b"xaunch-genesis-bytes",
+        )
+        .unwrap();
+        let error = validate_genesis_bin(
+            &LocalRangeSource::new(directory.path()),
+            manifest.file(GENESIS_BIN_FILE).map(|file| file.size),
+            manifest.epoch,
+            Some(&inline),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("hash does not match"));
+    }
+
+    fn compatibility_test_genesis() -> WincodeArchiveV2Genesis {
+        WincodeArchiveV2Genesis {
+            genesis_hash: [9; 32],
+            genesis_bin_len: 17,
+            creation_time_unix: 1,
+            cluster_id: 2,
+            ticks_per_slot: 64,
+            poh_params: blockzilla_archive_v2::WincodeArchiveV2GenesisPohParams {
+                tick_duration_secs: 0,
+                tick_duration_nanos: 400_000_000,
+                tick_count: None,
+                hashes_per_tick: Some(12_500),
+            },
+            fees: blockzilla_archive_v2::WincodeArchiveV2GenesisFeeParams {
+                target_lamports_per_sig: 10_000,
+                target_sigs_per_slot: 20_000,
+                min_lamports_per_sig: 5_000,
+                max_lamports_per_sig: 100_000,
+                burn_percent: 100,
+            },
+            rent: blockzilla_archive_v2::WincodeArchiveV2GenesisRentParams {
+                lamports_per_byte_year: 3_480,
+                exemption_threshold: 2.0,
+                burn_percent: 100,
+            },
+            inflation: blockzilla_archive_v2::WincodeArchiveV2GenesisInflationParams {
+                initial: 0.0,
+                terminal: 0.0,
+                taper: 0.0,
+                foundation: 0.0,
+                foundation_term: 0.0,
+                padding: [0; 8],
+            },
+            epoch_schedule: blockzilla_archive_v2::WincodeArchiveV2GenesisEpochSchedule {
+                slots_per_epoch: 432_000,
+                leader_schedule_slot_offset: 432_000,
+                warmup: false,
+                first_normal_epoch: 0,
+                first_normal_slot: 0,
+            },
+            accounts: Vec::new(),
+            builtins: Vec::new(),
+            reward_pools: Vec::new(),
+        }
+    }
+
+    fn message_header() -> CompactMessageHeader {
+        CompactMessageHeader {
+            num_required_signatures: 1,
+            num_readonly_signed_accounts: 0,
+            num_readonly_unsigned_accounts: 0,
+        }
+    }
+
+    fn write_manifest(root: &Path, complete: bool, omit: Option<&str>) {
+        let mut files = Vec::new();
+        for name in [
+            BLOCKS_FILE,
+            BLOCK_INDEX_FILE,
+            META_FILE,
+            REGISTRY_FILE,
+            SIGNATURES_FILE,
+        ] {
+            if omit == Some(name) {
+                continue;
+            }
+            let bytes = fs::read(root.join(name)).unwrap();
+            files.push(GenerationFile {
+                name: name.into(),
+                size: bytes.len() as u64,
+                sha256: hex_lower(&Sha256::digest(&bytes)),
+            });
+        }
+        let mut manifest = GenerationManifest {
+            schema_version: 1,
+            format_version: None,
+            cluster_id: "testnet".into(),
+            epoch: EPOCH,
+            generation_id: "fixture-generation".into(),
+            generation_digest: "0".repeat(64),
+            slots_per_epoch: SLOTS_PER_EPOCH,
+            complete,
+            zstd_level: None,
+            registry_order: None,
+            tower_sync_canonical: None,
+            replay_metadata_provenance: None,
+            source_v2_digest: None,
+            seed: None,
+            converter_version: None,
+            verify_stride: None,
+            files,
+        };
+        manifest.generation_digest = compute_generation_digest(&manifest).unwrap();
+        fs::write(
+            root.join(GENERATION_MANIFEST_FILE),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn bind_schema_marker(root: &Path, name: &str, bytes: &[u8]) {
+        fs::write(root.join(name), bytes).unwrap();
+        let manifest_bytes = fs::read(root.join(GENERATION_MANIFEST_FILE)).unwrap();
+        let mut manifest = GenerationManifest::parse(&manifest_bytes).unwrap();
+        manifest.files.push(GenerationFile {
+            name: name.to_owned(),
+            size: bytes.len() as u64,
+            sha256: hex_lower(&Sha256::digest(bytes)),
+        });
+        manifest.generation_digest = compute_generation_digest(&manifest).unwrap();
+        fs::write(
+            root.join(GENERATION_MANIFEST_FILE),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn write_u32_varint(output: &mut Vec<u8>, mut value: u32) {
+        while value >= 0x80 {
+            output.push((value as u8) | 0x80);
+            value >>= 7;
+        }
+        output.push(value as u8);
+    }
 }
