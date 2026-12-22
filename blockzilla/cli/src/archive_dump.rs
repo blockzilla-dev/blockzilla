@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use blockzilla_compact_v2_reader::{
     CompactV2ParallelScanConfig, NetworkInputConfig, S3Credentials, S3SigV4Signer,
-    archive::{CompactV2Archive, CompactV2LocalDescriptor},
+    archive::{CompactV2Archive, CompactV2LocalDescriptor, V3TransactionMatchKind},
 };
 use blockzilla_model::{
     ArchiveInstructionSource, BlockSink, BlockView, Error, ExecutionStatus, ScanRequest,
@@ -263,6 +263,50 @@ pub fn execute(kind: Kind, args: Args) -> Result<()> {
         output: BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, io::stdout().lock()),
         scratch: Vec::new(),
     };
+    if archive.is_compact_hot_payload() {
+        let match_kind = match kind {
+            Kind::Wallet => V3TransactionMatchKind::RequiredSigner,
+            Kind::Program => V3TransactionMatchKind::InvokedProgram,
+        };
+        let stats = archive
+            .scan_v3_filtered_transactions(
+                match_kind,
+                key.expect("validated above"),
+                request.range,
+                workers,
+                |tx| {
+                    sink.scratch.clear();
+                    transaction_row(
+                        &mut sink.scratch,
+                        tx.slot,
+                        tx.tx_index,
+                        tx.status,
+                        tx.primary_signature.as_ref(),
+                    );
+                    sink.output.write_all(&sink.scratch).map_err(Error::sink)?;
+                    Ok(())
+                },
+            )
+            .context("V3 Frame-0 filtered archive scan did not complete")?;
+        sink.output.flush().context("flush output")?;
+        if args.stats {
+            let skip_pct = if stats.blocks_in_range > 0 {
+                (stats.blocks_skipped_by_frame0 as f64) * 100.0 / (stats.blocks_in_range as f64)
+            } else {
+                0.0
+            };
+            eprintln!(
+                "V3 Frame-0 filtered scan: blocks={} skipped_f0={} ({skip_pct:.2}%) decoded={} matched_txs={} f0_ms={:.1} decode_ms={:.1}",
+                stats.blocks_in_range,
+                stats.blocks_skipped_by_frame0,
+                stats.blocks_decoded,
+                stats.transactions_matched,
+                stats.frame0_filter_elapsed.as_secs_f64() * 1_000.0,
+                stats.decode_elapsed.as_secs_f64() * 1_000.0,
+            );
+        }
+        return Ok(());
+    }
     // The parallel reader serves requests without instruction payload bytes,
     // which holds for all three dumps.
     if workers > 0 {

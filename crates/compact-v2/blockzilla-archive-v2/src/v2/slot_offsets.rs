@@ -42,10 +42,34 @@ pub fn parse_archive_v3_blocks_shard_file_name(name: &str) -> Option<u16> {
     Some(id)
 }
 
+/// Static zero-allocation names for the first 64 `4 GiB` Definitive V3 block shards
+/// (`blocks-000.zstd .. blocks-063.zstd`, covering up to 256 GiB per epoch).
+const ARCHIVE_V3_BLOCKS_SHARD_NAMES: [&str; 64] = [
+    "blocks-000.zstd", "blocks-001.zstd", "blocks-002.zstd", "blocks-003.zstd",
+    "blocks-004.zstd", "blocks-005.zstd", "blocks-006.zstd", "blocks-007.zstd",
+    "blocks-008.zstd", "blocks-009.zstd", "blocks-010.zstd", "blocks-011.zstd",
+    "blocks-012.zstd", "blocks-013.zstd", "blocks-014.zstd", "blocks-015.zstd",
+    "blocks-016.zstd", "blocks-017.zstd", "blocks-018.zstd", "blocks-019.zstd",
+    "blocks-020.zstd", "blocks-021.zstd", "blocks-022.zstd", "blocks-023.zstd",
+    "blocks-024.zstd", "blocks-025.zstd", "blocks-026.zstd", "blocks-027.zstd",
+    "blocks-028.zstd", "blocks-029.zstd", "blocks-030.zstd", "blocks-031.zstd",
+    "blocks-032.zstd", "blocks-033.zstd", "blocks-034.zstd", "blocks-035.zstd",
+    "blocks-036.zstd", "blocks-037.zstd", "blocks-038.zstd", "blocks-039.zstd",
+    "blocks-040.zstd", "blocks-041.zstd", "blocks-042.zstd", "blocks-043.zstd",
+    "blocks-044.zstd", "blocks-045.zstd", "blocks-046.zstd", "blocks-047.zstd",
+    "blocks-048.zstd", "blocks-049.zstd", "blocks-050.zstd", "blocks-051.zstd",
+    "blocks-052.zstd", "blocks-053.zstd", "blocks-054.zstd", "blocks-055.zstd",
+    "blocks-056.zstd", "blocks-057.zstd", "blocks-058.zstd", "blocks-059.zstd",
+    "blocks-060.zstd", "blocks-061.zstd", "blocks-062.zstd", "blocks-063.zstd",
+];
+
 /// Resolve the Definitive V3 block store filename (`blocks-NNN.zstd` when sharded, else `blocks.zstd`).
-#[inline]
+#[inline(always)]
 pub fn archive_v3_blocks_file_name(shard_id: Option<u16>) -> std::borrow::Cow<'static, str> {
     match shard_id {
+        Some(id) if (id as usize) < ARCHIVE_V3_BLOCKS_SHARD_NAMES.len() => {
+            std::borrow::Cow::Borrowed(ARCHIVE_V3_BLOCKS_SHARD_NAMES[id as usize])
+        }
         Some(id) => std::borrow::Cow::Owned(archive_v3_blocks_shard_file_name(id)),
         None => std::borrow::Cow::Borrowed(ARCHIVE_V3_BLOCKS_FILE),
     }

@@ -140,19 +140,25 @@ pub use metadata_schema::{
     detect_compact_v2_metadata_schema, normalize_historical_metadata_bytes,
     select_compact_v2_metadata_schema, select_unpublished_compact_v2_metadata_schema,
 };
+pub use blockzilla_archive_v2::{
+    V3BlockSummaryCounts, V3Frame0BlockFilter, V3TxAccountScanMode, V3TxAccountScanScratch,
+    V3TxAccountsRef, count_v3_block_rows_only, count_v3_block_with_scratch,
+    v3_frame1_needs_frame2_for_accounts, visit_v3_block_tx_accounts_with_scratch,
+};
 pub use reader::{
     ArchiveFormatVersion, ArchiveGenerationDescriptor, ArchiveReader, ArchiveReaderSourceKind,
     BlockIterator, BorrowedBlockStream, BorrowedBlockStreamIoStats, BorrowedDecodedBlock,
     BorrowedDecodedTxRowIter, BorrowedTransaction, CompiledPubkeyFilter, DecodedBlock,
-    DefinitiveV3SlotIndex, GenerationBinding, HashVerification, IndeterminateReason, MAX_NETWORK_INPUT_BUFFER_BYTES,
-    MAX_NETWORK_INPUT_WORKERS, MAX_ORDERED_PARALLEL_BLOCKS_PER_BATCH,
-    MAX_ORDERED_PARALLEL_COMPRESSED_BUFFERS, MAX_ORDERED_PARALLEL_DECODE_WORKERS,
-    MAX_ORDERED_PARALLEL_RETAINED_DECOMPRESSED_BYTES, MAX_ORDERED_PARALLEL_TRANSACTIONS_PER_BATCH,
-    MAX_ORDERED_PARALLEL_UNCOMPRESSED_BATCH_BYTES, MetadataState, NetworkInputConfig, OpenOptions,
-    OrderedParallelBlockConfig, OrderedParallelBlockStats, ProgramInvocationMatch,
-    PubkeyReferenceMatch, RecycledBlockScratch, RecycledBlockStats, ScanIterator, ScannedBlock,
-    ScannedTransaction, SelectorIndeterminateReason, SelectorOutcome, SignatureReference,
-    TokenBalanceMatch, TransactionMatch, ValidatedGeneration, compact_v2_first_slot,
+    DefinitiveV3SlotIndex, GenerationBinding, HashVerification, IndeterminateReason,
+    MAX_NETWORK_INPUT_BUFFER_BYTES, MAX_NETWORK_INPUT_WORKERS,
+    MAX_ORDERED_PARALLEL_BLOCKS_PER_BATCH, MAX_ORDERED_PARALLEL_COMPRESSED_BUFFERS,
+    MAX_ORDERED_PARALLEL_DECODE_WORKERS, MAX_ORDERED_PARALLEL_RETAINED_DECOMPRESSED_BYTES,
+    MAX_ORDERED_PARALLEL_TRANSACTIONS_PER_BATCH, MAX_ORDERED_PARALLEL_UNCOMPRESSED_BATCH_BYTES,
+    MetadataState, NetworkInputConfig, OpenOptions, OrderedParallelBlockConfig,
+    OrderedParallelBlockStats, ProgramInvocationMatch, PubkeyReferenceMatch, RecycledBlockScratch,
+    RecycledBlockStats, ScanIterator, ScannedBlock, ScannedTransaction,
+    SelectorIndeterminateReason, SelectorOutcome, SignatureReference, TokenBalanceMatch,
+    TransactionMatch, V3FrameMode, ValidatedGeneration, compact_v2_first_slot,
     validate_generation_structure,
 };
 pub use registry_filter_cache::RegistryFilterCacheStats;
@@ -175,5 +181,6 @@ pub use transaction_lookup::LocatedArchiveTransaction;
 #[cfg(feature = "http")]
 pub use archive::{
     CompactV2Archive, CompactV2LocalDescriptor, CompactV2OpenOptions, CompactV2TransportKind,
-    CompactV2TransportReceipt,
+    CompactV2TransportReceipt, V3AccountTxHit, V3AccountTxRoles, V3AccountTxScanOptions,
+    V3FilteredTransactionScanStats, V3MatchedTransaction, V3TransactionMatchKind,
 };

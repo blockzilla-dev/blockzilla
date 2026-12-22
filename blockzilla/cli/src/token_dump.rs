@@ -13,15 +13,19 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use blockzilla_archive_v2::{FRAME0_SIDECAR_DATA, V3Frame0BlockFilter};
 use blockzilla_compact_v2_reader::{
     CompactV2MessageSchema, CompactV2MetadataSchema, HttpObjectPathLayout,
-    OrderedParallelBlockConfig, S3Credentials, S3SigV4Signer, SourceError,
+    OrderedParallelBlockConfig, RangeSource, S3Credentials, S3SigV4Signer, SourceError,
     archive::{ArchiveInstructionSource, BlockSink, BlockView, QueryError, QueryResult},
-    firehose::{FirehoseConfig, FirehoseProjectedBlock, stream_epoch_firehose_with_worker_state},
+    firehose::{
+        FirehoseConfig, FirehoseProjectedBlock, stream_epoch_firehose_with_filter,
+    },
     token_events::{
-        BlockTokenOps, CountingTokenEventSink, PubkeyId, TokenEventSink, TokenEventTracker,
-        TokenExtractorScratch, TokenProgramMatcher, TokenTrackerStats, TokenTrackingMode,
-        extract_block_token_ops, resolve_registry_ids_batched,
+        BlockTokenOps, CountingTokenEventSink, PubkeyId, SPL_TOKEN_PROGRAM_ID,
+        TOKEN_2022_PROGRAM_ID, TokenEventSink, TokenEventTracker, TokenExtractorScratch,
+        TokenProgramMatcher, TokenTrackerStats, TokenTrackingMode, extract_block_token_ops,
+        resolve_registry_ids_batched,
     },
 };
 use blockzilla_model::{ExecutionStatus, TokenBalanceCoverage, TokenBalanceSide};
@@ -642,6 +646,60 @@ struct FirehoseTokenSetup {
     bind_elapsed: Duration,
 }
 
+/// Build a zero-false-negative V3 Frame 0 block prefilter for SPL Token / Token-2022
+/// indexing (and optional `--mint` targets).
+///
+/// Every committed SPL Token / Token-2022 op invokes SPL Token or Token-2022
+/// (present in Frame 0 `block_program_ids`), and every op touching a target mint
+/// (including unchecked `Transfer`, `CloseAccount`, `SetAuthority`, and
+/// `InitializeMint`) references the mint in either `block_mints` (via runtime
+/// pre/post token balances) or `block_pubkey_ids` (via instruction accounts).
+fn build_token_frame0_filter(
+    matcher: &TokenProgramMatcher,
+    is_definitive_v3: bool,
+) -> V3Frame0BlockFilter {
+    let mut program_ids = Vec::with_capacity(2);
+    if let Some(id) = matcher.spl_token_id {
+        program_ids.push(id);
+    }
+    if let Some(id) = matcher.token_2022_id {
+        program_ids.push(id);
+    }
+    let program_raws = if is_definitive_v3 {
+        Vec::new()
+    } else {
+        vec![SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]
+    };
+    let mut impossible = is_definitive_v3 && program_ids.is_empty();
+
+    let mut mint_ids = Vec::with_capacity(matcher.target_mints.len());
+    let mut mint_raws = Vec::new();
+    if !matcher.target_mints.is_empty() {
+        for &(raw, id) in &matcher.target_mints {
+            if let Some(id) = id {
+                mint_ids.push(id);
+            }
+            if !is_definitive_v3 {
+                mint_raws.push(raw);
+            }
+        }
+        if is_definitive_v3 && mint_ids.is_empty() {
+            impossible = true;
+        }
+    }
+
+    V3Frame0BlockFilter {
+        any_pubkey_ids: Vec::new(),
+        any_pubkey_raws: Vec::new(),
+        any_program_ids: program_ids,
+        any_program_raws: program_raws,
+        any_mint_ids: mint_ids,
+        any_mint_raws: mint_raws,
+        impossible,
+    }
+    .normalized()
+}
+
 fn run_firehose_token_events(args: &TokenDumpArgs) -> Result<()> {
     let wall_t0 = Instant::now();
     let is_tty = !args.plain && io::stdout().is_terminal();
@@ -683,9 +741,9 @@ fn run_firehose_token_events(args: &TokenDumpArgs) -> Result<()> {
     let mut bind_elapsed = Duration::ZERO;
     let resolve_workers = config.net_workers.clamp(4, 64);
 
-    let report = stream_epoch_firehose_with_worker_state(
+    let report = stream_epoch_firehose_with_filter(
         &config,
-        |http, registry_entries, idx| {
+        |http, registry_entries, idx, is_definitive_v3| {
             let bind_t0 = Instant::now();
             let matcher = TokenProgramMatcher::bind_from_source(
                 http,
@@ -695,13 +753,14 @@ fn run_firehose_token_events(args: &TokenDumpArgs) -> Result<()> {
             )?;
             let bind_dt = bind_t0.elapsed();
             bind_elapsed = bind_dt;
+            let f0_filter = build_token_frame0_filter(&matcher, is_definitive_v3);
             *tracker.borrow_mut() = Some(TokenEventTracker::new(
                 tracking_mode,
                 registry_entries,
                 &matcher.target_mints,
             ));
             println!(
-                "  Index  : {} blocks · {} txs · {:.2} GiB zstd · index {:.0} ms + mphf bind {:.0} ms (spl={:?}, t22={:?})",
+                "  Index  : {} blocks · {} txs · {:.2} GiB zstd · index {:.0} ms + mphf bind {:.0} ms (spl={:?}, t22={:?}{})",
                 fmt_u64(idx.blocks),
                 fmt_u64(idx.transactions),
                 idx.compressed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -709,13 +768,17 @@ fn run_firehose_token_events(args: &TokenDumpArgs) -> Result<()> {
                 bind_dt.as_secs_f64() * 1_000.0,
                 matcher.spl_token_id,
                 matcher.token_2022_id,
+                if is_definitive_v3 { ", v3-f0-filter=on" } else { "" },
             );
             println!();
-            Ok(FirehoseTokenSetup {
-                matcher,
-                registry_entries,
-                bind_elapsed: bind_dt,
-            })
+            Ok((
+                FirehoseTokenSetup {
+                    matcher,
+                    registry_entries,
+                    bind_elapsed: bind_dt,
+                },
+                Some(f0_filter),
+            ))
         },
         |p| {
             let secs = p.elapsed.as_secs_f64().max(0.001);
@@ -775,17 +838,22 @@ fn run_firehose_token_events(args: &TokenDumpArgs) -> Result<()> {
         },
         |_worker_id, _setup| TokenExtractorScratch::new(),
         |scratch, setup, borrowed| {
-            let (tx_count, outer_tok, inner_tok, ops) = extract_block_token_ops(
-                scratch,
-                &setup.matcher,
-                CompactV2MessageSchema::Current,
-                CompactV2MetadataSchema::CurrentTypedError,
-                borrowed.registry_entries,
-                borrowed.row.slot,
-                borrowed.block.tx_rows(),
-                borrowed.block.message_bytes(),
-                borrowed.block.metadata_bytes(),
-            )?;
+            let (tx_count, outer_tok, inner_tok, ops) =
+                if let Some(f0) = borrowed.block.v3_skipped_frame0() {
+                    (u64::from(f0.tx_count), 0, 0, BlockTokenOps::default())
+                } else {
+                    extract_block_token_ops(
+                        scratch,
+                        &setup.matcher,
+                        CompactV2MessageSchema::Current,
+                        CompactV2MetadataSchema::CurrentTypedError,
+                        borrowed.registry_entries,
+                        borrowed.row.slot,
+                        borrowed.block.tx_rows(),
+                        borrowed.block.message_bytes(),
+                        borrowed.block.metadata_bytes(),
+                    )?
+                };
             let checksum = tx_count ^ ((ops.ops.len() as u64) << 17) ^ borrowed.row.slot;
             Ok(FirehoseProjectedBlock {
                 block_ordinal: borrowed.block_ordinal,
@@ -793,7 +861,7 @@ fn run_firehose_token_events(args: &TokenDumpArgs) -> Result<()> {
                 transactions: tx_count,
                 instructions: outer_tok + inner_tok,
                 inner_instructions: inner_tok,
-                decoded_bytes: u64::from(borrowed.row.uncompressed_len),
+                decoded_bytes: borrowed.decoded_bytes,
                 checksum,
                 value: ops,
             })
@@ -871,6 +939,7 @@ fn run_firehose_token_events(args: &TokenDumpArgs) -> Result<()> {
         report.decoded_bytes,
         report.wire_bytes,
         report.stream_wire_bytes,
+        report.skipped_blocks_by_frame0,
         stats,
         tracker.referenced_registry_ids().len(),
         tracker.inline_keys().len(),
@@ -928,41 +997,121 @@ fn run_local_token_events(args: &TokenDumpArgs) -> Result<()> {
     let registry_entries = reader.registry_entries();
 
     let stream_t0 = Instant::now();
-    let mut parallel = OrderedParallelBlockConfig {
-        decode_workers: workers,
-        discard_rewards: true,
-        ..OrderedParallelBlockConfig::default()
-    };
-    parallel.compressed_buffer_count = workers.clamp(1, 4);
-
     let mut local_decoded_bytes = 0u64;
-    let stats_reader = reader.process_borrowed_blocks_parallel_ordered(
-        start_row..end_row,
-        parallel,
-        |_| Ok::<_, anyhow::Error>(TokenExtractorScratch::new()),
-        |scratch, _row_idx, block| {
-            let slot = block.header().slot;
-            let unc_len = u64::from(block.index_row.uncompressed_len);
-            let (tx_count, _outer, _inner, ops) = extract_block_token_ops(
-                scratch,
-                &matcher,
-                message_schema,
-                metadata_schema,
-                registry_entries,
-                slot,
-                block.tx_rows(),
-                block.message_bytes(),
-                block.metadata_bytes(),
-            )?;
-            Ok((slot, tx_count, unc_len, ops))
-        },
-        |_row_idx, (slot, tx_count, unc_len, ops)| {
-            local_decoded_bytes += unc_len;
-            tracker
-                .process_block(slot, tx_count, &ops, &mut sink)
-                .map_err(anyhow::Error::from)
-        },
-    )?;
+    let mut local_compressed_bytes = 0u64;
+    let mut skipped_blocks_by_frame0 = 0u64;
+
+    let use_local_v3_frame0_filter = reader.is_compact_hot_payload()
+        && (!args.mints.is_empty()
+            || reader
+                .source()
+                .size(FRAME0_SIDECAR_DATA)
+                .ok()
+                .flatten()
+                .is_some());
+
+    if use_local_v3_frame0_filter {
+        let f0_filter = build_token_frame0_filter(&matcher, reader.is_definitive_v3());
+        let total_in_range = (end_row - start_row) as u64;
+        let matched_rows =
+            reader.filter_matching_v3_rows_parallel(start_row..end_row, &f0_filter, workers.max(1))?;
+        skipped_blocks_by_frame0 = total_in_range.saturating_sub(matched_rows.len() as u64);
+        tracker.stats.blocks = tracker.stats.blocks.saturating_add(skipped_blocks_by_frame0);
+
+        let worker_count = workers.clamp(1, 64).min(matched_rows.len().max(1));
+        let chunk_size = (worker_count * 4).clamp(16, 256);
+        for chunk in matched_rows.chunks(chunk_size) {
+            let next = AtomicUsize::new(0);
+            let mut results: Vec<Option<Result<(u64, u64, u64, u64, BlockTokenOps)>>> =
+                (0..chunk.len()).map(|_| None).collect();
+            let results_mutex = std::sync::Mutex::new(&mut results);
+            std::thread::scope(|scope| {
+                let active = worker_count.min(chunk.len());
+                let mut handles = Vec::with_capacity(active);
+                for _ in 0..active {
+                    let next = &next;
+                    let results_mutex = &results_mutex;
+                    let matcher = &matcher;
+                    handles.push(scope.spawn(move || {
+                        let mut scratch = TokenExtractorScratch::new();
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&row_idx) = chunk.get(idx) else {
+                                break;
+                            };
+                            let res = (|| -> Result<(u64, u64, u64, u64, BlockTokenOps)> {
+                                let decoded = reader.read_block(row_idx)?;
+                                let slot = decoded.block.header.slot;
+                                let comp_len = u64::from(decoded.index_row.compressed_len);
+                                let unc_len = u64::from(decoded.index_row.uncompressed_len);
+                                let (tx_count, _outer, _inner, ops) = extract_block_token_ops(
+                                    &mut scratch,
+                                    matcher,
+                                    message_schema,
+                                    metadata_schema,
+                                    registry_entries,
+                                    slot,
+                                    decoded.block.tx_rows.iter().copied(),
+                                    &decoded.block.message_bytes,
+                                    &decoded.block.metadata_bytes,
+                                )?;
+                                Ok((slot, tx_count, comp_len, unc_len, ops))
+                            })();
+                            results_mutex.lock().unwrap()[idx] = Some(res);
+                        }
+                    }));
+                }
+                for h in handles {
+                    h.join().expect("local v3 token decode worker panicked");
+                }
+            });
+            for slot_res in results {
+                let (slot, tx_count, comp_len, unc_len, ops) =
+                    slot_res.expect("chunk row completed")?;
+                local_compressed_bytes += comp_len;
+                local_decoded_bytes += unc_len;
+                tracker
+                    .process_block(slot, tx_count, &ops, &mut sink)
+                    .map_err(anyhow::Error::from)?;
+            }
+        }
+    } else {
+        let mut parallel = OrderedParallelBlockConfig {
+            decode_workers: workers,
+            discard_rewards: true,
+            ..OrderedParallelBlockConfig::default()
+        };
+        parallel.compressed_buffer_count = workers.clamp(1, 4);
+
+        let stats_reader = reader.process_borrowed_blocks_parallel_ordered(
+            start_row..end_row,
+            parallel,
+            |_| Ok::<_, anyhow::Error>(TokenExtractorScratch::new()),
+            |scratch, _row_idx, block| {
+                let slot = block.header().slot;
+                let unc_len = u64::from(block.index_row.uncompressed_len);
+                let (tx_count, _outer, _inner, ops) = extract_block_token_ops(
+                    scratch,
+                    &matcher,
+                    message_schema,
+                    metadata_schema,
+                    registry_entries,
+                    slot,
+                    block.tx_rows(),
+                    block.message_bytes(),
+                    block.metadata_bytes(),
+                )?;
+                Ok((slot, tx_count, unc_len, ops))
+            },
+            |_row_idx, (slot, tx_count, unc_len, ops)| {
+                local_decoded_bytes += unc_len;
+                tracker
+                    .process_block(slot, tx_count, &ops, &mut sink)
+                    .map_err(anyhow::Error::from)
+            },
+        )?;
+        local_compressed_bytes = stats_reader.compressed_bytes;
+    }
     let stream_elapsed = stream_t0.elapsed();
     archive.verify_local_unchanged()?;
 
@@ -1016,10 +1165,11 @@ fn run_local_token_events(args: &TokenDumpArgs) -> Result<()> {
         Duration::ZERO,
         bind_elapsed,
         stream_elapsed,
-        stats_reader.compressed_bytes,
+        local_compressed_bytes,
         local_decoded_bytes,
-        stats_reader.compressed_bytes,
-        stats_reader.compressed_bytes,
+        local_compressed_bytes,
+        local_compressed_bytes,
+        skipped_blocks_by_frame0,
         stats,
         tracker.referenced_registry_ids().len(),
         tracker.inline_keys().len(),
@@ -1043,6 +1193,7 @@ fn print_token_summary_box(
     decoded_bytes: u64,
     wire_bytes: u64,
     stream_wire_bytes: u64,
+    skipped_blocks_by_frame0: u64,
     stats: TokenTrackerStats,
     unique_reg_ids: usize,
     unique_inline_keys: usize,
@@ -1128,6 +1279,21 @@ fn print_token_summary_box(
         "{b_cyan}╠══════════════════════════════════════════════════════════════════════════════╣{reset}"
     );
     row(format!("Tracking Mode           : {mode}"), None);
+    if skipped_blocks_by_frame0 > 0 {
+        let skip_pct = if stats.blocks > 0 {
+            (skipped_blocks_by_frame0 as f64) * 100.0 / (stats.blocks as f64)
+        } else {
+            0.0
+        };
+        row(
+            format!(
+                "V3 Frame-0 Prefilter    : {} / {} blks skipped ({skip_pct:.2}%)",
+                fmt_u64(skipped_blocks_by_frame0),
+                fmt_u64(stats.blocks),
+            ),
+            None,
+        );
+    }
     row(
         format!(
             "Transactions            : {} total · {} tok-tx · {} failed skipped",

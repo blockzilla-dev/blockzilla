@@ -40,6 +40,8 @@ blockzilla-source-http = { version = "0.3.0", path = "../../source/blockzilla-so
 blockzilla-source-cache = { version = "0.3.0", path = "../../source/blockzilla-source-cache", optional = true }
 anyhow = "1.0.104"
 blockzilla-model = { version = "0.3.0", path = "../../blockzilla-model" }
+crossbeam-queue = "0.3"
+crossbeam-utils = "0.8"
 curve25519-dalek = { version = "5.0", default-features = false, features = ["alloc", "precomputed-tables"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"] }
 memmap2 = "0.9"
@@ -62,6 +64,11 @@ tempfile = "3.27.0"
 [[test]]
 name = "compact_v2_public_api"
 path = "tests/compact_v2_public_api.rs"
+required-features = ["http"]
+
+[[test]]
+name = "definitive_v3_optimizations"
+path = "tests/definitive_v3_optimizations.rs"
 required-features = ["http"]
 
 [[example]]

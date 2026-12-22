@@ -11,13 +11,16 @@ use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use crate::{
-    ArchiveIdentity, ArchiveReader, CachedHttpRangeSource, CompactV2InstructionSource,
-    CompactV2InstructionSourceError, HashVerification, HttpObjectIdentity, HttpObjectPathLayout,
+    ArchiveIdentity, ArchiveReader, CachedHttpRangeSource, CompactV2ExecutionStatus,
+    CompactV2InstructionSource, CompactV2InstructionSourceError, CompactV2MessageProjector,
+    CompactV2MetadataProjector, HashVerification, HttpObjectIdentity, HttpObjectPathLayout,
     HttpRangeCacheOptions, HttpRangeSource, HttpRangeSourceOptions, HttpRequestSigner, OpenOptions,
-    PinnedLocalRangeSource, RangeSource, SourceError, SourceResult, create_http_cache_directory,
+    PinnedLocalRangeSource, RangeSource, SourceError, SourceResult, V3FrameMode,
+    create_http_cache_directory,
 };
 pub use crate::{
     COMPACT_V2_PARTIAL_REGISTRY_PREFETCH_MIN_TRANSACTIONS,
@@ -29,7 +32,7 @@ pub use crate::{
 use crate::{CompactV2MessageSchema, CompactV2MetadataSchema};
 pub use blockzilla_model::{
     ArchiveFormat, ArchiveInstructionSource, ArchiveInstructionSourceExt, ArchiveIoSnapshot,
-    BlockSink, BlockView, Error as QueryError, ExecutionStatus, FnBlockSink,
+    BlockSink, BlockView, CoverageReason, Error as QueryError, ExecutionStatus, FnBlockSink,
     InstructionDataRequirement, RecordedTokenBalance, Result as QueryResult, ScanIoReceipt,
     ScanRange, ScanReceipt, ScanRequest, SourceIdentity, SourceVerification, TokenBalanceCoverage,
     TokenBalanceRequirement, TokenBalanceSide, TransactionView,
@@ -50,6 +53,9 @@ const REQUIRED_COMPACT_V2_OBJECTS: &[&str] = &[
 ];
 
 const OPTIONAL_COMPACT_V2_OBJECTS: &[&str] = &[
+    blockzilla_archive_v2::ARCHIVE_V3_SLOT_OFFSETS_FILE,
+    blockzilla_archive_v2::ARCHIVE_V3_BLOCKS_FILE,
+    blockzilla_archive_v2::FRAME0_SIDECAR_DATA,
     blockzilla_archive_v2::ARCHIVE_V2_SIGNATURES_FILE,
     blockzilla_archive_v2::ARCHIVE_V2_GENESIS_BIN_FILE,
     blockzilla_archive_v2::ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE,
@@ -426,13 +432,77 @@ impl NetworkObjectInventory {
             }
         });
         let mut objects = BTreeMap::new();
+        let has_definitive_v3 = names
+            .iter()
+            .zip(&results)
+            .find(|&(&(name, _), _)| name == blockzilla_archive_v2::ARCHIVE_V3_SLOT_OFFSETS_FILE)
+            .is_some_and(|(_, res)| matches!(res, Some(Ok(_))));
         for (&(name, required), result) in names.iter().zip(results) {
+            let effective_required = if has_definitive_v3 {
+                name == blockzilla_archive_v2::ARCHIVE_V2_PUBKEY_REGISTRY_FILE
+            } else {
+                required
+            };
             match result.expect("every object name has an identity result") {
                 Ok(identity) => {
                     objects.insert(name.to_owned(), identity);
                 }
-                Err(SourceError::NotFound(_)) if !required => {}
+                Err(SourceError::NotFound(_)) if !effective_required => {}
                 Err(error) => return Err(Error::RangeSource(error)),
+            }
+        }
+        if has_definitive_v3 {
+            let hdr_raw = http
+                .read_range(
+                    blockzilla_archive_v2::ARCHIVE_V3_SLOT_OFFSETS_FILE,
+                    0,
+                    blockzilla_archive_v2::ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN,
+                )
+                .map_err(Error::RangeSource)?;
+            let hdr = blockzilla_archive_v2::decode_slot_offsets_v3_header(&hdr_raw)
+                .map_err(Error::Geometry)?;
+            if hdr.sharded_blocks() {
+                let shard_names: Vec<String> = (0..hdr.shard_count)
+                    .map(blockzilla_archive_v2::archive_v3_blocks_shard_file_name)
+                    .collect();
+                let shard_workers = http
+                    .recommended_read_concurrency()
+                    .clamp(1, shard_names.len().max(1));
+                let mut shard_results: Vec<Option<SourceResult<HttpObjectIdentity>>> =
+                    (0..shard_names.len()).map(|_| None).collect();
+                let next_shard = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..shard_workers)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                let mut found = Vec::new();
+                                loop {
+                                    let idx = next_shard
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let Some(name) = shard_names.get(idx) else {
+                                        break found;
+                                    };
+                                    found.push((idx, http.strong_identity(name)));
+                                }
+                            })
+                        })
+                        .collect();
+                    for handle in handles {
+                        for (idx, res) in handle.join().expect("shard identity worker panicked") {
+                            shard_results[idx] = Some(res);
+                        }
+                    }
+                });
+                for (name, res) in shard_names.into_iter().zip(shard_results) {
+                    let identity = res
+                        .expect("every shard has an identity result")
+                        .map_err(Error::RangeSource)?;
+                    objects.insert(name, identity);
+                }
+            } else if !objects.contains_key(blockzilla_archive_v2::ARCHIVE_V3_BLOCKS_FILE) {
+                return Err(Error::RangeSource(SourceError::NotFound(
+                    blockzilla_archive_v2::ARCHIVE_V3_BLOCKS_FILE.to_owned(),
+                )));
             }
         }
         Ok(Self { objects })
@@ -911,6 +981,88 @@ impl CompactV2Archive {
         }
     }
 
+    /// Returns `true` when this archive uses the 4-frame Canonical/Definitive V3
+    /// hot payload format (supporting Frame 0 block-level indexing and selective
+    /// frame decoding).
+    pub fn is_compact_hot_payload(&self) -> bool {
+        match &self.source {
+            CompactV2ArchiveSource::Network(s) => s.reader().is_compact_hot_payload(),
+            CompactV2ArchiveSource::Local(s) => s.reader().is_compact_hot_payload(),
+        }
+    }
+
+    /// Returns `true` when this archive uses Definitive V3 (`slot_offsets.bin`,
+    /// inline signatures, Frame 0 v4, and optional 4 GiB sharded `blocks-NNN.zstd`).
+    pub fn is_definitive_v3(&self) -> bool {
+        match &self.source {
+            CompactV2ArchiveSource::Network(s) => s.reader().is_definitive_v3(),
+            CompactV2ArchiveSource::Local(s) => s.reader().is_definitive_v3(),
+        }
+    }
+
+    /// Frame-0-accelerated V3 scan for a single required signer (`wallet-dump`)
+    /// or invoked program (`program-dump`), preserving strict ascending
+    /// `(slot, tx_index)` order and exact parity with `scan_ordered_parallel`.
+    ///
+    /// - Skips every non-matching block at Frame 0 (using `BZF003` `frame0.zstd`
+    ///   when present or Frame-0-only range reads otherwise).
+    /// - For `RequiredSigner`, streams ONLY Frames 0 + 1 (`visit_v3_block_tx_accounts`
+    ///   with `fetch_frame2 = false`) with zero `ArchiveV2HotBlockBlob` materialization,
+    ///   preserving exact `ExecutionStatus` directly from Frame 1 `tx_flags`.
+    /// - Fetches primary signatures surgically (64 B per matching tx when <= 8
+    ///   matches in a block, or 1 block-sig read otherwise).
+    pub fn scan_v3_filtered_transactions<F>(
+        &self,
+        kind: V3TransactionMatchKind,
+        key: [u8; 32],
+        range: Option<ScanRange>,
+        workers: usize,
+        on_tx: F,
+    ) -> QueryResult<V3FilteredTransactionScanStats>
+    where
+        F: FnMut(V3MatchedTransaction) -> QueryResult<()>,
+    {
+        match &self.source {
+            CompactV2ArchiveSource::Network(s) => {
+                scan_v3_filtered_transactions_inner(s.reader(), kind, key, range, workers, on_tx)
+            }
+            CompactV2ArchiveSource::Local(s) => {
+                scan_v3_filtered_transactions_inner(s.reader(), kind, key, range, workers, on_tx)
+            }
+        }
+    }
+
+    /// Frame-0 + Frame-1 + Frame-2 zero-materialization V3 account→transaction scanner.
+    ///
+    /// Finds every transaction in `range` touching any pubkey in `accounts` across:
+    /// - required signers & static account keys (Frame 1)
+    /// - V0 ALT loaded writable & readonly addresses (Frame 2)
+    /// - outer instruction programs (Frame 1)
+    /// - pre/post token balance owners & mints (Frame 2, when `options.include_token_balances`)
+    ///
+    /// Never reads or decompresses Frame 3 (`41.4%` CPI + logs) and never materializes
+    /// `ArchiveV2HotBlockBlob` or `CompactMetaV1`. Delivers hits in strict ascending
+    /// `(slot, tx_index, account_slot)` order.
+    pub fn scan_v3_account_txs<F>(
+        &self,
+        accounts: &[[u8; 32]],
+        range: Option<ScanRange>,
+        options: V3AccountTxScanOptions,
+        on_hit: F,
+    ) -> QueryResult<V3FilteredTransactionScanStats>
+    where
+        F: FnMut(V3AccountTxHit) -> QueryResult<()>,
+    {
+        match &self.source {
+            CompactV2ArchiveSource::Network(s) => {
+                scan_v3_account_txs_inner(s.reader(), accounts, range, options, on_hit)
+            }
+            CompactV2ArchiveSource::Local(s) => {
+                scan_v3_account_txs_inner(s.reader(), accounts, range, options, on_hit)
+            }
+        }
+    }
+
     pub const fn transport_kind(&self) -> CompactV2TransportKind {
         self.transport_kind
     }
@@ -1313,6 +1465,38 @@ fn bounded_range(block_count: u32, first_block: u32, max_blocks: NonZeroU32) -> 
 }
 
 fn cache_objects(inventory: &NetworkObjectInventory, epoch: u64) -> Result<Vec<&'static str>> {
+    if inventory
+        .identity(blockzilla_archive_v2::ARCHIVE_V3_SLOT_OFFSETS_FILE)
+        .is_some()
+    {
+        let mut names = vec![
+            blockzilla_archive_v2::ARCHIVE_V3_SLOT_OFFSETS_FILE,
+            blockzilla_archive_v2::ARCHIVE_V2_PUBKEY_REGISTRY_FILE,
+        ];
+        for &opt in &[
+            blockzilla_archive_v2::ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE,
+            blockzilla_archive_v2::ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE,
+        ] {
+            if inventory.identity(opt).is_some() {
+                names.push(opt);
+            }
+        }
+        if epoch == 0
+            && inventory
+                .identity(blockzilla_archive_v2::ARCHIVE_V2_GENESIS_BIN_FILE)
+                .is_some()
+        {
+            names.push(blockzilla_archive_v2::ARCHIVE_V2_GENESIS_BIN_FILE);
+        }
+        for &name in &names {
+            if inventory.identity(name).is_none() {
+                return Err(Error::Geometry(format!(
+                    "required Definitive V3 object {name} is absent"
+                )));
+            }
+        }
+        return Ok(names);
+    }
     let mut names = vec![
         blockzilla_archive_v2::ARCHIVE_V2_BLOCK_INDEX_FILE,
         blockzilla_archive_v2::ARCHIVE_V2_META_FILE,
@@ -1333,6 +1517,903 @@ fn cache_objects(inventory: &NetworkObjectInventory, epoch: u64) -> Result<Vec<&
         }
     }
     Ok(names)
+}
+
+/// Filter target for [`CompactV2Archive::scan_v3_filtered_transactions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V3TransactionMatchKind {
+    /// Match transactions where `key` is a required signer (`wallet-dump`).
+    /// Uses `V3FrameMode::StateWithoutTrace` (Frames 0 + 1 + 2; skips Frame 3 CPI/Logs).
+    RequiredSigner,
+    /// Match transactions invoking `key` via outer instruction or inner CPI (`program-dump`).
+    InvokedProgram,
+}
+
+/// One matched transaction delivered by [`CompactV2Archive::scan_v3_filtered_transactions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V3MatchedTransaction {
+    pub slot: u64,
+    pub tx_index: u32,
+    pub status: ExecutionStatus,
+    pub primary_signature: Option<[u8; 64]>,
+}
+
+/// Telemetry returned by [`CompactV2Archive::scan_v3_filtered_transactions`] and
+/// [`CompactV2Archive::scan_v3_account_txs`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct V3FilteredTransactionScanStats {
+    pub blocks_in_range: u64,
+    pub blocks_skipped_by_frame0: u64,
+    pub blocks_decoded: u64,
+    pub transactions_matched: u64,
+    pub frame0_filter_elapsed: Duration,
+    pub decode_elapsed: Duration,
+}
+
+/// Bitmask describing how a monitored account participated in a matched transaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct V3AccountTxRoles(pub u8);
+
+impl V3AccountTxRoles {
+    pub const SIGNER: u8 = 1 << 0;
+    pub const STATIC_ACCOUNT: u8 = 1 << 1;
+    pub const LOADED_WRITABLE: u8 = 1 << 2;
+    pub const LOADED_READONLY: u8 = 1 << 3;
+    pub const OUTER_PROGRAM: u8 = 1 << 4;
+    pub const TOKEN_OWNER: u8 = 1 << 5;
+    pub const TOKEN_MINT: u8 = 1 << 6;
+
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn contains(self, flag: u8) -> bool {
+        (self.0 & flag) != 0
+    }
+}
+
+/// One transaction touching a monitored account returned by
+/// [`CompactV2Archive::scan_v3_account_txs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V3AccountTxHit {
+    pub slot: u64,
+    pub block_time: Option<i64>,
+    pub tx_index: u32,
+    /// Index into the caller's input `accounts` slice that matched.
+    pub account_slot: usize,
+    pub status: ExecutionStatus,
+    pub roles: V3AccountTxRoles,
+    pub primary_signature: Option<[u8; 64]>,
+}
+
+/// Options for [`CompactV2Archive::scan_v3_account_txs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V3AccountTxScanOptions {
+    /// Include Frame 2 `pre_token_balances` / `post_token_balances` owner & mint matches.
+    pub include_token_balances: bool,
+    /// Fetch the 64-byte primary signature for each matched transaction (surgically when sparse).
+    pub include_primary_signatures: bool,
+    /// Worker thread count (`0` or `1` runs sequentially).
+    pub workers: usize,
+}
+
+impl Default for V3AccountTxScanOptions {
+    fn default() -> Self {
+        Self {
+            include_token_balances: true,
+            include_primary_signatures: true,
+            workers: 1,
+        }
+    }
+}
+
+#[inline]
+fn execution_status_from_tx_flags(flags: u32) -> ExecutionStatus {
+    use blockzilla_archive_v2::{
+        ARCHIVE_V2_TX_FLAG_HAS_ERROR, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
+        ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK,
+    };
+    if flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0 {
+        ExecutionStatus::Unknown(CoverageReason::MetadataAbsent)
+    } else if flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK != 0 {
+        ExecutionStatus::Unknown(CoverageReason::RawMetadata)
+    } else if flags & ARCHIVE_V2_TX_FLAG_HAS_ERROR != 0 {
+        ExecutionStatus::Failed
+    } else {
+        ExecutionStatus::Succeeded
+    }
+}
+
+fn scan_v3_filtered_transactions_inner<S: RangeSource>(
+    reader: &ArchiveReader<S>,
+    kind: V3TransactionMatchKind,
+    key: [u8; 32],
+    range: Option<ScanRange>,
+    workers: usize,
+    mut on_tx: impl FnMut(V3MatchedTransaction) -> QueryResult<()>,
+) -> QueryResult<V3FilteredTransactionScanStats> {
+    use blockzilla_archive_v2::{
+        ARCHIVE_V2_TX_FLAG_HAS_METADATA, ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK,
+        ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK,
+    };
+
+    let map_reader_err = |e: crate::Error| QueryError::sink(std::io::Error::other(e.to_string()));
+    let total_rows = reader.index().rows.len();
+    let row_range = match range {
+        Some(r) => {
+            let start = r.first_block as usize;
+            let end = start.saturating_add(r.block_count.get() as usize);
+            if end > total_rows {
+                return Err(QueryError::sink(std::io::Error::other(format!(
+                    "scan range {start}..{end} is outside 0..{total_rows}"
+                ))));
+            }
+            start..end
+        }
+        None => 0..total_rows,
+    };
+    let blocks_in_range = row_range.len() as u64;
+    if row_range.is_empty() {
+        return Ok(V3FilteredTransactionScanStats::default());
+    }
+
+    let t_f0 = Instant::now();
+    let compiled = reader
+        .compile_pubkey_filter([key])
+        .map_err(map_reader_err)?;
+    let f0_filter = match kind {
+        V3TransactionMatchKind::RequiredSigner => {
+            compiled.to_v3_frame0_filter(reader.is_definitive_v3())
+        }
+        V3TransactionMatchKind::InvokedProgram => {
+            compiled.to_v3_frame0_program_filter(reader.is_definitive_v3())
+        }
+    };
+    let matched_rows = reader
+        .filter_matching_v3_rows_parallel(row_range, &f0_filter, workers.max(1))
+        .map_err(map_reader_err)?;
+    let frame0_filter_elapsed = t_f0.elapsed();
+    let blocks_decoded = matched_rows.len() as u64;
+    let blocks_skipped_by_frame0 = blocks_in_range.saturating_sub(blocks_decoded);
+    if matched_rows.is_empty() {
+        return Ok(V3FilteredTransactionScanStats {
+            blocks_in_range,
+            blocks_skipped_by_frame0,
+            blocks_decoded: 0,
+            transactions_matched: 0,
+            frame0_filter_elapsed,
+            decode_elapsed: Duration::ZERO,
+        });
+    }
+
+    let msg_projector =
+        CompactV2MessageProjector::new(reader.message_schema(), reader.registry_entries());
+    let meta_projector =
+        CompactV2MetadataProjector::new(reader.metadata_schema(), reader.registry_entries());
+    let key_id = compiled.registry_id_for(&key);
+    let matches_compact_key = |pk: blockzilla_primitives::CompactPubkey| -> bool {
+        match pk {
+            blockzilla_primitives::CompactPubkey::Id(id) => key_id == Some(id),
+            blockzilla_primitives::CompactPubkey::Raw(raw) => raw == key,
+        }
+    };
+
+    let process_one_row = |row_idx: usize| -> Result<Vec<V3MatchedTransaction>> {
+        let mut pending: Vec<(u32, u8, ExecutionStatus, usize)> = Vec::new();
+        let slot: u64;
+
+        if kind == V3TransactionMatchKind::RequiredSigner && reader.is_compact_hot_payload() {
+            // Fast zero-materialization F0+F1-only path (`31%` of block bytes, zero Frame 2/3
+            // Zstd decompression, zero `ArchiveV2HotBlockBlob` / Wincode re-materialization!).
+            let target_epoch_pk = match key_id {
+                Some(id) => blockzilla_primitives::CompactPubkey::Id(id),
+                None => blockzilla_primitives::CompactPubkey::Raw(key),
+            };
+            let mut target_local_pk: Option<Option<blockzilla_primitives::CompactPubkey>> = None;
+            let mut sig_offset_in_block = 0usize;
+            let slot_res = reader
+                .visit_v3_block_tx_accounts_borrowed(
+                    row_idx,
+                    blockzilla_archive_v2::V3TxAccountScanMode::AccountsOnly,
+                    false,
+                    |f0, tx| {
+                        let cur_sig_offset = sig_offset_in_block;
+                        sig_offset_in_block =
+                            sig_offset_in_block.saturating_add(usize::from(tx.signature_count));
+                        if tx.flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK != 0
+                            && tx.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0
+                        {
+                            return Err(crate::Error::InvalidBlock {
+                                slot: f0.slot,
+                                message: format!(
+                                    "tx {} has METADATA_RAW_FALLBACK without HAS_METADATA",
+                                    tx.tx_index
+                                ),
+                            });
+                        }
+                        if tx.is_raw_tx {
+                            return Ok(());
+                        }
+                        let local_pk = *target_local_pk.get_or_insert_with(|| {
+                            f0.find_local_id(target_epoch_pk)
+                                .map(blockzilla_primitives::CompactPubkey::Id)
+                        });
+                        if let Some(lpk) = local_pk
+                            && tx.required_signers().contains(&lpk)
+                        {
+                            pending.push((
+                                tx.tx_index,
+                                tx.signature_count,
+                                execution_status_from_tx_flags(tx.flags),
+                                cur_sig_offset,
+                            ));
+                        }
+                        Ok(())
+                    },
+                    |f0| f0.slot,
+                )
+                .map_err(Error::Reader)?;
+            slot = slot_res;
+        } else {
+            let mode = match kind {
+                V3TransactionMatchKind::RequiredSigner => V3FrameMode::StateWithoutTrace,
+                V3TransactionMatchKind::InvokedProgram => V3FrameMode::Full,
+            };
+            let decoded = reader
+                .read_block_frames(row_idx, mode)
+                .map_err(Error::Reader)?;
+            slot = decoded.block.header.slot;
+            let msg_lane = decoded.block.message_bytes.as_slice();
+            let meta_lane = decoded.block.metadata_bytes.as_slice();
+            let mut sig_offset_in_block = 0usize;
+
+            for tx_row in &decoded.block.tx_rows {
+                let cur_sig_offset = sig_offset_in_block;
+                sig_offset_in_block =
+                    sig_offset_in_block.saturating_add(usize::from(tx_row.signature_count));
+
+                if tx_row.flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK != 0
+                    && tx_row.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0
+                {
+                    return Err(Error::Geometry(format!(
+                        "slot {slot} tx {} has METADATA_RAW_FALLBACK without HAS_METADATA",
+                        tx_row.tx_index
+                    )));
+                }
+                if tx_row.flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK != 0 {
+                    if kind == V3TransactionMatchKind::InvokedProgram {
+                        return Err(Error::Geometry(format!(
+                            "slot {slot} tx {} uses TX_RAW_FALLBACK; complete CPI unavailable",
+                            tx_row.tx_index
+                        )));
+                    }
+                    continue;
+                }
+                let msg_start = tx_row.message_offset as usize;
+                let msg_end = msg_start
+                    .checked_add(tx_row.message_len as usize)
+                    .ok_or(Error::SizeOverflow)?;
+                let msg_bytes = msg_lane.get(msg_start..msg_end).ok_or_else(|| {
+                    Error::Geometry(format!(
+                        "slot {slot} tx {} message slice out of bounds",
+                        tx_row.tx_index
+                    ))
+                })?;
+
+                match kind {
+                    V3TransactionMatchKind::RequiredSigner => {
+                        let msg = msg_projector
+                            .project_with_instruction_data_for_programs(msg_bytes, &[], None)
+                            .map_err(|e| {
+                                Error::Geometry(format!("slot {slot} tx {} msg: {e}", tx_row.tx_index))
+                            })?;
+                        if !msg.required_signers().iter().copied().any(matches_compact_key) {
+                            continue;
+                        }
+                        pending.push((
+                            tx_row.tx_index,
+                            tx_row.signature_count,
+                            execution_status_from_tx_flags(tx_row.flags),
+                            cur_sig_offset,
+                        ));
+                    }
+                    V3TransactionMatchKind::InvokedProgram => {
+                        if tx_row.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0 {
+                            return Err(Error::Geometry(format!(
+                                "slot {slot} tx {} missing metadata; complete CPI unavailable",
+                                tx_row.tx_index
+                            )));
+                        }
+                        if tx_row.flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK != 0 {
+                            return Err(Error::Geometry(format!(
+                                "slot {slot} tx {} has raw fallback metadata; complete CPI unavailable",
+                                tx_row.tx_index
+                            )));
+                        }
+                        let msg = msg_projector
+                            .project_with_instruction_data_for_programs(msg_bytes, &[], None)
+                            .map_err(|e| {
+                                Error::Geometry(format!("slot {slot} tx {} msg: {e}", tx_row.tx_index))
+                            })?;
+                        let meta_start = tx_row.metadata_offset as usize;
+                        let meta_end = meta_start
+                            .checked_add(tx_row.metadata_len as usize)
+                            .ok_or(Error::SizeOverflow)?;
+                        let meta_bytes = meta_lane.get(meta_start..meta_end).ok_or_else(|| {
+                            Error::Geometry(format!(
+                                "slot {slot} tx {} metadata slice out of bounds",
+                                tx_row.tx_index
+                            ))
+                        })?;
+                        let meta = meta_projector
+                            .project_for_activity(meta_bytes, msg.count_limits())
+                            .map_err(|e| {
+                                Error::Geometry(format!("slot {slot} tx {} meta: {e}", tx_row.tx_index))
+                            })?;
+                        let Some(inner_groups) = &meta.inner_instructions else {
+                            return Err(Error::Geometry(format!(
+                                "slot {slot} tx {} missing CPI recording",
+                                tx_row.tx_index
+                            )));
+                        };
+                        let static_keys = msg.static_account_keys();
+                        let writable = &meta.loaded_writable_addresses;
+                        let readonly = &meta.loaded_readonly_addresses;
+                        let account_at = |idx: usize| -> Option<blockzilla_primitives::CompactPubkey> {
+                            if idx < static_keys.len() {
+                                return Some(static_keys[idx]);
+                            }
+                            let rem = idx - static_keys.len();
+                            if rem < writable.len() {
+                                return Some(writable[rem]);
+                            }
+                            readonly.get(rem - writable.len()).copied()
+                        };
+                        let outer_hit = msg.instructions().iter().any(|ix| {
+                            account_at(usize::from(ix.program_id_index()))
+                                .is_some_and(matches_compact_key)
+                        });
+                        let inner_hit = !outer_hit
+                            && inner_groups.iter().any(|group| {
+                                group.instructions.iter().any(|ix| {
+                                    usize::try_from(ix.program_id_index)
+                                        .ok()
+                                        .and_then(account_at)
+                                        .is_some_and(matches_compact_key)
+                                })
+                            });
+                        if !outer_hit && !inner_hit {
+                            continue;
+                        }
+                        let status = match meta.execution_status {
+                            CompactV2ExecutionStatus::Succeeded => ExecutionStatus::Succeeded,
+                            CompactV2ExecutionStatus::Failed { .. } => ExecutionStatus::Failed,
+                        };
+                        pending.push((tx_row.tx_index, tx_row.signature_count, status, cur_sig_offset));
+                    }
+                }
+            }
+        }
+
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::with_capacity(pending.len());
+        if pending.len() <= 8 {
+            for (tx_index, sig_count, status, sig_off) in pending {
+                let primary_signature = if sig_count == 0 {
+                    None
+                } else {
+                    Some(
+                        reader
+                            .read_single_signature_by_row(row_idx, sig_off as u64)
+                            .map_err(Error::Reader)?,
+                    )
+                };
+                out.push(V3MatchedTransaction {
+                    slot,
+                    tx_index,
+                    status,
+                    primary_signature,
+                });
+            }
+        } else {
+            let block_sigs = reader
+                .read_block_signatures(row_idx)
+                .map_err(Error::Reader)?;
+            for (tx_index, sig_count, status, sig_off) in pending {
+                let primary_signature = if sig_count == 0 {
+                    None
+                } else {
+                    block_sigs.get(sig_off).copied()
+                };
+                out.push(V3MatchedTransaction {
+                    slot,
+                    tx_index,
+                    status,
+                    primary_signature,
+                });
+            }
+        }
+        Ok(out)
+    };
+
+    let t_dec = Instant::now();
+    let mut transactions_matched = 0u64;
+    let worker_count = workers.min(matched_rows.len()).min(64);
+    run_ordered_parallel_rows(&matched_rows, worker_count, process_one_row, |txs| {
+        for tx in txs {
+            transactions_matched += 1;
+            on_tx(tx)?;
+        }
+        Ok(())
+    })?;
+    Ok(V3FilteredTransactionScanStats {
+        blocks_in_range,
+        blocks_skipped_by_frame0,
+        blocks_decoded,
+        transactions_matched,
+        frame0_filter_elapsed,
+        decode_elapsed: t_dec.elapsed(),
+    })
+}
+
+/// Run `process_one_row` across ONE persistent pool of `worker_count` scoped OS threads,
+/// streaming outputs to `on_row_output` in strict ascending index order. Keeps every worker's
+/// thread-local Zstd decompressor, frame buffers, and decode scratch hot across the entire scan
+/// (eliminating per-chunk thread-spawn/join churn and mutex contention).
+fn run_ordered_parallel_rows<T, F, C>(
+    matched_rows: &[usize],
+    worker_count: usize,
+    process_one_row: F,
+    mut on_row_output: C,
+) -> QueryResult<()>
+where
+    T: Send,
+    F: Fn(usize) -> Result<T> + Sync,
+    C: FnMut(T) -> QueryResult<()>,
+{
+    if worker_count <= 1 || matched_rows.len() <= 1 {
+        for &row_idx in matched_rows {
+            let item = process_one_row(row_idx)
+                .map_err(|e| QueryError::sink(std::io::Error::other(e.to_string())))?;
+            on_row_output(item)?;
+        }
+        return Ok(());
+    }
+    let window = (worker_count * 4).clamp(32, 256);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Result<T>)>(window);
+    let total = matched_rows.len();
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let tx = tx.clone();
+            let next_idx = &next_idx;
+            let stop = &stop;
+            let process_one_row = &process_one_row;
+            handles.push(scope.spawn(move || {
+                loop {
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&row_idx) = matched_rows.get(idx) else {
+                        break;
+                    };
+                    let res = process_one_row(row_idx);
+                    if tx.send((idx, res)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        drop(tx);
+
+        let mut pending: std::collections::BTreeMap<usize, Result<T>> =
+            std::collections::BTreeMap::new();
+        let mut next_emit = 0usize;
+        let mut outcome: QueryResult<()> = Ok(());
+
+        while next_emit < total {
+            let Ok((idx, res)) = rx.recv() else {
+                break;
+            };
+            if idx == next_emit {
+                match res {
+                    Ok(item) => {
+                        if let Err(err) = on_row_output(item) {
+                            stop.store(true, std::sync::atomic::Ordering::Release);
+                            outcome = Err(err);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        stop.store(true, std::sync::atomic::Ordering::Release);
+                        outcome = Err(QueryError::sink(std::io::Error::other(e.to_string())));
+                        break;
+                    }
+                }
+                next_emit += 1;
+                while let Some(res) = pending.remove(&next_emit) {
+                    match res {
+                        Ok(item) => {
+                            if let Err(err) = on_row_output(item) {
+                                stop.store(true, std::sync::atomic::Ordering::Release);
+                                outcome = Err(err);
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            stop.store(true, std::sync::atomic::Ordering::Release);
+                            outcome = Err(QueryError::sink(std::io::Error::other(e.to_string())));
+                            break;
+                        }
+                    }
+                    next_emit += 1;
+                }
+                if outcome.is_err() {
+                    break;
+                }
+            } else {
+                pending.insert(idx, res);
+            }
+        }
+        drop(rx);
+        for h in handles {
+            let _ = h.join();
+        }
+        outcome
+    })
+}
+
+fn scan_v3_account_txs_inner<S: RangeSource>(
+    reader: &ArchiveReader<S>,
+    accounts: &[[u8; 32]],
+    range: Option<ScanRange>,
+    options: V3AccountTxScanOptions,
+    mut on_hit: impl FnMut(V3AccountTxHit) -> QueryResult<()>,
+) -> QueryResult<V3FilteredTransactionScanStats> {
+    use blockzilla_archive_v2::V3TxAccountScanMode;
+    use blockzilla_primitives::CompactPubkey;
+
+    let map_reader_err = |e: crate::Error| QueryError::sink(std::io::Error::other(e.to_string()));
+    if !reader.is_compact_hot_payload() {
+        return Err(QueryError::sink(std::io::Error::other(
+            "scan_v3_account_txs requires a 4-frame Canonical/Definitive V3 archive",
+        )));
+    }
+    let total_rows = reader.index().rows.len();
+    let row_range = match range {
+        Some(r) => {
+            let start = r.first_block as usize;
+            let end = start.saturating_add(r.block_count.get() as usize);
+            if end > total_rows {
+                return Err(QueryError::sink(std::io::Error::other(format!(
+                    "scan range {start}..{end} is outside 0..{total_rows}"
+                ))));
+            }
+            start..end
+        }
+        None => 0..total_rows,
+    };
+    let blocks_in_range = row_range.len() as u64;
+    if row_range.is_empty() || accounts.is_empty() {
+        return Ok(V3FilteredTransactionScanStats {
+            blocks_in_range,
+            blocks_skipped_by_frame0: blocks_in_range,
+            ..Default::default()
+        });
+    }
+
+    let workers = options.workers.max(1);
+    let t_f0 = Instant::now();
+    let compiled = reader
+        .compile_pubkey_filter(accounts.iter().copied())
+        .map_err(map_reader_err)?;
+    let f0_filter = compiled.to_v3_frame0_filter(reader.is_definitive_v3());
+    let matched_rows = reader
+        .filter_matching_v3_rows_parallel(row_range, &f0_filter, workers)
+        .map_err(map_reader_err)?;
+    let frame0_filter_elapsed = t_f0.elapsed();
+    let blocks_decoded = matched_rows.len() as u64;
+    let blocks_skipped_by_frame0 = blocks_in_range.saturating_sub(blocks_decoded);
+    if matched_rows.is_empty() {
+        return Ok(V3FilteredTransactionScanStats {
+            blocks_in_range,
+            blocks_skipped_by_frame0,
+            blocks_decoded: 0,
+            transactions_matched: 0,
+            frame0_filter_elapsed,
+            decode_elapsed: Duration::ZERO,
+        });
+    }
+
+    let target_epoch_pks: Vec<CompactPubkey> = accounts
+        .iter()
+        .map(|k| match compiled.registry_id_for(k) {
+            Some(id) => CompactPubkey::Id(id),
+            None => CompactPubkey::Raw(*k),
+        })
+        .collect();
+    let scan_mode = if options.include_token_balances {
+        V3TxAccountScanMode::WithTokenBalances
+    } else {
+        V3TxAccountScanMode::AccountsOnly
+    };
+    let need_sigs = options.include_primary_signatures;
+
+    let process_one_row = |row_idx: usize| -> Result<Vec<V3AccountTxHit>> {
+        // (tx_index, sig_count, sig_off, account_slot, status, roles)
+        let mut pending: Vec<(u32, u8, usize, usize, ExecutionStatus, V3AccountTxRoles)> =
+            Vec::new();
+        // Initialized once on tx 0: sorted `(local_id, account_slot)` entries present in this block.
+        let mut local_targets: Option<Vec<(u32, usize)>> = None;
+        let mut role_bits: Vec<u8> = Vec::new();
+        let mut touched_slots: Vec<usize> = Vec::new();
+        let mut sig_offset_in_block = 0usize;
+
+        let (slot, block_time) = reader
+            .visit_v3_block_tx_accounts_borrowed(
+                row_idx,
+                scan_mode,
+                true,
+                |f0, tx| {
+                    let cur_sig_offset = sig_offset_in_block;
+                    sig_offset_in_block =
+                        sig_offset_in_block.saturating_add(usize::from(tx.signature_count));
+                    if tx.is_raw_tx {
+                        return Ok(());
+                    }
+                    let targets = local_targets.get_or_insert_with(|| {
+                        let mut v = Vec::new();
+                        for (slot_idx, &epk) in target_epoch_pks.iter().enumerate() {
+                            if let Some(lid) = f0.find_local_id(epk) {
+                                v.push((lid, slot_idx));
+                            }
+                        }
+                        v.sort_unstable();
+                        v
+                    });
+                    if targets.is_empty() {
+                        return Ok(());
+                    }
+
+                    if targets.len() == 1 {
+                        let (t_lid, account_slot) = targets[0];
+                        let t_pk = CompactPubkey::Id(t_lid);
+                        let mut bits = 0u8;
+                        let req_sigs = tx.required_signers();
+                        if req_sigs.contains(&t_pk) {
+                            bits |= V3AccountTxRoles::SIGNER | V3AccountTxRoles::STATIC_ACCOUNT;
+                        } else if tx.static_keys[req_sigs.len()..].contains(&t_pk) {
+                            bits |= V3AccountTxRoles::STATIC_ACCOUNT;
+                        }
+                        if tx.loaded_writable.contains(&t_pk) {
+                            bits |= V3AccountTxRoles::LOADED_WRITABLE;
+                        }
+                        if tx.loaded_readonly.contains(&t_pk) {
+                            bits |= V3AccountTxRoles::LOADED_READONLY;
+                        }
+                        if tx
+                            .outer_program_indices
+                            .iter()
+                            .any(|&idx| tx.account_at(usize::from(idx)) == Some(t_pk))
+                        {
+                            bits |= V3AccountTxRoles::OUTER_PROGRAM;
+                        }
+                        if tx.token_owners.contains(&t_pk) {
+                            bits |= V3AccountTxRoles::TOKEN_OWNER;
+                        }
+                        if tx.token_mints.contains(&t_pk) {
+                            bits |= V3AccountTxRoles::TOKEN_MINT;
+                        }
+                        if bits != 0 {
+                            pending.push((
+                                tx.tx_index,
+                                tx.signature_count,
+                                cur_sig_offset,
+                                account_slot,
+                                execution_status_from_tx_flags(tx.flags),
+                                V3AccountTxRoles(bits),
+                            ));
+                        }
+                        return Ok(());
+                    }
+
+                    if role_bits.len() != targets.len() {
+                        role_bits.resize(targets.len(), 0);
+                    }
+                    touched_slots.clear();
+                    let min_lid = targets[0].0;
+                    let max_lid = targets[targets.len() - 1].0;
+                    let linear_mode = targets.len() <= 8;
+                    let mut mark = |pk: CompactPubkey, bit: u8| {
+                        if let CompactPubkey::Id(lid) = pk {
+                            if lid < min_lid || lid > max_lid {
+                                return;
+                            }
+                            if linear_mode {
+                                for (i, &(tid, _)) in targets.iter().enumerate() {
+                                    if tid == lid {
+                                        if role_bits[i] == 0 {
+                                            touched_slots.push(i);
+                                        }
+                                        role_bits[i] |= bit;
+                                    } else if tid > lid {
+                                        break;
+                                    }
+                                }
+                            } else {
+                                let pos = targets.partition_point(|&(id, _)| id < lid);
+                                let mut i = pos;
+                                while i < targets.len() && targets[i].0 == lid {
+                                    if role_bits[i] == 0 {
+                                        touched_slots.push(i);
+                                    }
+                                    role_bits[i] |= bit;
+                                    i += 1;
+                                }
+                            }
+                        }
+                    };
+                    let req_sigs = tx.required_signers();
+                    for &pk in req_sigs {
+                        mark(
+                            pk,
+                            V3AccountTxRoles::SIGNER | V3AccountTxRoles::STATIC_ACCOUNT,
+                        );
+                    }
+                    for &pk in &tx.static_keys[req_sigs.len()..] {
+                        mark(pk, V3AccountTxRoles::STATIC_ACCOUNT);
+                    }
+                    for &pk in tx.loaded_writable {
+                        mark(pk, V3AccountTxRoles::LOADED_WRITABLE);
+                    }
+                    for &pk in tx.loaded_readonly {
+                        mark(pk, V3AccountTxRoles::LOADED_READONLY);
+                    }
+                    for &idx in tx.outer_program_indices {
+                        if let Some(pk) = tx.account_at(usize::from(idx)) {
+                            mark(pk, V3AccountTxRoles::OUTER_PROGRAM);
+                        }
+                    }
+                    for &pk in tx.token_owners {
+                        mark(pk, V3AccountTxRoles::TOKEN_OWNER);
+                    }
+                    for &pk in tx.token_mints {
+                        mark(pk, V3AccountTxRoles::TOKEN_MINT);
+                    }
+                    if !touched_slots.is_empty() {
+                        touched_slots.sort_unstable_by_key(|&i| targets[i].1);
+                        let status = execution_status_from_tx_flags(tx.flags);
+                        for &i in &touched_slots {
+                            let bits = role_bits[i];
+                            role_bits[i] = 0;
+                            pending.push((
+                                tx.tx_index,
+                                tx.signature_count,
+                                cur_sig_offset,
+                                targets[i].1,
+                                status,
+                                V3AccountTxRoles(bits),
+                            ));
+                        }
+                    }
+                    Ok(())
+                },
+                |f0| (f0.slot, f0.block_time),
+            )
+            .map_err(Error::Reader)?;
+
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::with_capacity(pending.len());
+        if !need_sigs {
+            for (tx_index, _, _, account_slot, status, roles) in pending {
+                out.push(V3AccountTxHit {
+                    slot,
+                    block_time,
+                    tx_index,
+                    account_slot,
+                    status,
+                    roles,
+                    primary_signature: None,
+                });
+            }
+            return Ok(out);
+        }
+
+        // Count unique matched transactions so surgical vs block-sig threshold is exact.
+        let mut unique_txs = 0usize;
+        let mut prev_tx = u32::MAX;
+        for &(tx_index, _, _, _, _, _) in &pending {
+            if tx_index != prev_tx {
+                unique_txs += 1;
+                prev_tx = tx_index;
+            }
+        }
+        if unique_txs <= 8 {
+            let mut last_tx = u32::MAX;
+            let mut last_sig: Option<[u8; 64]> = None;
+            for (tx_index, sig_count, sig_off, account_slot, status, roles) in pending {
+                if tx_index != last_tx {
+                    last_tx = tx_index;
+                    last_sig = if sig_count == 0 {
+                        None
+                    } else {
+                        Some(
+                            reader
+                                .read_single_signature_by_row(row_idx, sig_off as u64)
+                                .map_err(Error::Reader)?,
+                        )
+                    };
+                }
+                out.push(V3AccountTxHit {
+                    slot,
+                    block_time,
+                    tx_index,
+                    account_slot,
+                    status,
+                    roles,
+                    primary_signature: last_sig,
+                });
+            }
+        } else {
+            let block_sigs = reader
+                .read_block_signatures(row_idx)
+                .map_err(Error::Reader)?;
+            for (tx_index, sig_count, sig_off, account_slot, status, roles) in pending {
+                let primary_signature = if sig_count == 0 {
+                    None
+                } else {
+                    block_sigs.get(sig_off).copied()
+                };
+                out.push(V3AccountTxHit {
+                    slot,
+                    block_time,
+                    tx_index,
+                    account_slot,
+                    status,
+                    roles,
+                    primary_signature,
+                });
+            }
+        }
+        Ok(out)
+    };
+
+    let t_dec = Instant::now();
+    let mut transactions_matched = 0u64;
+    let worker_count = workers.min(matched_rows.len()).min(64);
+    run_ordered_parallel_rows(&matched_rows, worker_count, process_one_row, |hits| {
+        for hit in hits {
+            transactions_matched += 1;
+            on_hit(hit)?;
+        }
+        Ok(())
+    })?;
+
+    Ok(V3FilteredTransactionScanStats {
+        blocks_in_range,
+        blocks_skipped_by_frame0,
+        blocks_decoded,
+        transactions_matched,
+        frame0_filter_elapsed,
+        decode_elapsed: t_dec.elapsed(),
+    })
 }
 
 fn mainnet_first_slot(epoch: u64) -> Result<u64> {

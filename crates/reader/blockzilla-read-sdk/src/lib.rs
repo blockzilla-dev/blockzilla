@@ -20,7 +20,7 @@ mod wire_profile_audit;
 
 pub use error::{Error, Result, SourceError};
 #[cfg(feature = "http")]
-pub use http::{HttpRangeSource, HttpRangeSourceOptions};
+pub use http::{HttpObjectPathLayout, HttpRangeSource, HttpRangeSourceOptions};
 pub use message_projection::{
     ArchiveV2InstructionProgramSemantics, ArchiveV2MessageProjector, BorrowedArchiveV2Instruction,
     MAX_MESSAGE_ACCOUNTS, MessageProjectionError, MessageProjectionResult,
@@ -40,6 +40,7 @@ pub use metadata_wire_profile::{
 pub use publication_lock::{
     ARCHIVE_V2_PUBLICATION_LOCK_FILE, ArchiveV2PublicationLock, acquire_archive_v2_publication_lock,
 };
+pub use blockzilla_archive_v2::V3Frame0BlockFilter;
 pub use reader::{
     ArchiveReader, BatchBarrierBlockStats, BlockIterator, BorrowedBlockStream,
     BorrowedDecodedBlock, BorrowedDecodedTxRowIter, CompiledPubkeyFilter, DecodedBlock,
@@ -50,7 +51,7 @@ pub use reader::{
     MAX_ORDERED_PARALLEL_UNCOMPRESSED_BATCH_BYTES, MetadataState, OpenOptions,
     OrderedParallelBlockConfig, OrderedParallelBlockStats, ProfiledGenerationBinding, ScanIterator,
     ScannedBlock, ScannedTransaction, SignatureReference, TransactionMatch, TransactionRowOrder,
-    ValidatedGeneration, validate_generation_structure,
+    V3FrameMode, ValidatedGeneration, validate_generation_structure,
     validate_generation_structure_with_metadata_admission,
 };
 pub use registry_index_admission::{

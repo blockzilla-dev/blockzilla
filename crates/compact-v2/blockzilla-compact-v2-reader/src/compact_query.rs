@@ -3077,7 +3077,7 @@ impl<S: RangeSource> ContiguousSignatureScan<'_, S> {
                 )
             })?;
         if expected.block_id != row.block_id
-            || expected.tx_count != row.tx_count
+            || (!self.reader.is_definitive_v3() && expected.tx_count != row.tx_count)
             || expected.first_signature_ordinal != row.first_signature_ordinal
             || expected.signature_count != row.signature_count
         {
@@ -3171,6 +3171,35 @@ fn load_signature_batch<S: RangeSource>(
         )
     })?;
     let first_signature_ordinal = first.first_signature_ordinal;
+    if reader.is_definitive_v3() {
+        validate_signature_row(first, true)?;
+        let mut raw = Vec::new();
+        reader.read_block_signatures_into(start, &mut raw)?;
+        io.record(raw.len())?;
+        let signature_count = usize::try_from(first.signature_count).map_err(|_| {
+            CompactV2InstructionSourceError::Invalid("signature count overflow".into())
+        })?;
+        if raw.len() != signature_count * SIGNATURE_BYTES {
+            return Err(CompactV2InstructionSourceError::Invalid(format!(
+                "Definitive V3 block {} inline signatures len {} != {}",
+                first.block_id,
+                raw.len(),
+                signature_count * SIGNATURE_BYTES
+            )));
+        }
+        signatures.clear();
+        signatures.reserve(signature_count);
+        for chunk in raw.chunks_exact(SIGNATURE_BYTES) {
+            let mut sig = [0u8; SIGNATURE_BYTES];
+            sig.copy_from_slice(chunk);
+            signatures.push(sig);
+        }
+        return Ok(SignatureBatch {
+            block_range: start..start + 1,
+            first_signature_ordinal,
+            signatures,
+        });
+    }
     let mut expected_ordinal = first_signature_ordinal;
     let mut block_end = start;
     while block_end < requested_end {
@@ -3185,7 +3214,7 @@ fn load_signature_batch<S: RangeSource>(
                 row.block_id
             )));
         }
-        validate_signature_row(row)?;
+        validate_signature_row(row, false)?;
         let next_ordinal = expected_ordinal
             .checked_add(u64::from(row.signature_count))
             .ok_or_else(|| {
@@ -3270,6 +3299,7 @@ fn load_signature_batch<S: RangeSource>(
 
 fn validate_signature_row(
     row: &blockzilla_archive_v2::ArchiveV2HotBlockIndexRow,
+    is_definitive_v3: bool,
 ) -> CompactV2InstructionSourceResult<()> {
     let length = usize::try_from(row.signature_count)
         .ok()
@@ -3277,12 +3307,16 @@ fn validate_signature_row(
         .ok_or_else(|| {
             CompactV2InstructionSourceError::Invalid("block signature byte length overflow".into())
         })?;
-    let row_bound = usize::try_from(row.tx_count)
-        .ok()
-        .and_then(|count| count.checked_mul(usize::from(u8::MAX)))
-        .and_then(|count| count.checked_mul(SIGNATURE_BYTES))
-        .unwrap_or(usize::MAX)
-        .min(MAX_SIGNATURE_BYTES_PER_BLOCK);
+    let row_bound = if is_definitive_v3 {
+        MAX_SIGNATURE_BYTES_PER_BLOCK
+    } else {
+        usize::try_from(row.tx_count)
+            .ok()
+            .and_then(|count| count.checked_mul(usize::from(u8::MAX)))
+            .and_then(|count| count.checked_mul(SIGNATURE_BYTES))
+            .unwrap_or(usize::MAX)
+            .min(MAX_SIGNATURE_BYTES_PER_BLOCK)
+    };
     if length > row_bound {
         return Err(CompactV2InstructionSourceError::Invalid(format!(
             "block {} signature window is {length} bytes, above {row_bound}",

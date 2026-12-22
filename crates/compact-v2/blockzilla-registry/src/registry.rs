@@ -78,7 +78,11 @@ pub struct FileBackedKeyIndex {
     tags_offset: u64,
 }
 
-/// Minimal immutable byte source used by [`RangeBackedKeyIndex`].
+/// Result alias used by [`KeyIndexRangeSource`] so downstream crates need not depend on `anyhow`.
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+pub type KeyIndexResult<T> = Result<T>;
+
+/// Minimal immutable byte source used by [`RangeBackedKeyIndex`] and [`CompactMphfIndex`].
 ///
 /// The archive SDK can implement this trait over an authenticated HTTP range
 /// source without making `blockzilla-format` depend on one transport crate.
@@ -89,6 +93,43 @@ pub trait KeyIndexRangeSource {
 
     /// Read exactly one bounded byte range from the same bound object.
     fn read_exact_range(&self, offset: u64, length: usize) -> Result<Vec<u8>>;
+
+    /// Zero-allocation positioned read into a caller-provided slice.
+    fn read_exact_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        let bytes = self.read_exact_range(offset, dst.len())?;
+        anyhow::ensure!(
+            bytes.len() == dst.len(),
+            "registry range source returned {} bytes; expected {}",
+            bytes.len(),
+            dst.len()
+        );
+        dst.copy_from_slice(&bytes);
+        Ok(())
+    }
+}
+
+/// Source-independent compact MPHF header + `GOFunction` tail for O(1) pubkey-to-ID lookups.
+///
+/// Unlike [`RangeBackedKeyIndex<S>`], this struct does not own the byte source so an
+/// `ArchiveReader<S>` can cache it inside a `OnceLock` without requiring `S: Clone`, then pass
+/// `&source` on each lookup (2 tiny stack-allocated reads: 8-byte tag + 4-byte ID).
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+pub struct CompactMphfIndex {
+    mphf: fmph::GOFunction,
+    len: usize,
+    values_offset: u64,
+    tags_offset: u64,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+impl std::fmt::Debug for CompactMphfIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompactMphfIndex")
+            .field("len", &self.len)
+            .field("values_offset", &self.values_offset)
+            .field("tags_offset", &self.tags_offset)
+            .finish()
+    }
 }
 
 /// Read-only registry lookup over an immutable range source.
@@ -232,6 +273,8 @@ impl KeyIndex {
             "registry file {} length changed during mmap",
             path.display()
         );
+        #[cfg(target_os = "linux")]
+        let _ = mmap.advise(memmap2::Advice::HugePage);
         #[cfg(unix)]
         let _ = mmap.advise(memmap2::Advice::WillNeed);
 
@@ -558,6 +601,8 @@ impl FileBackedKeyIndex {
         // identities before and after this admission scan.
         let tables = unsafe { MmapOptions::new().map(&self.file) }
             .context("map retained registry.mphf value and tag tables")?;
+        #[cfg(target_os = "linux")]
+        let _ = tables.advise(memmap2::Advice::HugePage);
         anyhow::ensure!(
             tables.len() as u64 == registry_index_bytes,
             "registry.mphf changed while its tables were mapped"
@@ -862,6 +907,122 @@ impl<S: KeyIndexRangeSource> RangeBackedKeyIndex<S> {
             value.len()
         );
         let id = u32::from_le_bytes(value.as_slice().try_into().unwrap());
+        anyhow::ensure!(
+            id != 0 && id as usize <= self.len,
+            "registry index id {id} is outside 1..={}",
+            self.len
+        );
+        Ok(Some(id))
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+impl CompactMphfIndex {
+    /// Load and validate only the 20-byte header and compact `GOFunction` MPHF tail from `source`.
+    pub fn open(source: &impl KeyIndexRangeSource) -> Result<Self> {
+        let file_len = source.object_len().context("query registry index length")?;
+        anyhow::ensure!(
+            file_len >= KEY_INDEX_HEADER_LEN as u64,
+            "registry index is shorter than its header"
+        );
+        let mut header = [0u8; KEY_INDEX_HEADER_LEN];
+        source
+            .read_exact_range_into(0, &mut header)
+            .context("read registry index header")?;
+        let layout = decode_key_index_layout(file_len, &header, "range-backed registry.mphf")?;
+        let tail_len_u64 = layout
+            .file_len
+            .checked_sub(layout.mphf_offset)
+            .context("registry index MPHF offset exceeds object length")?;
+        anyhow::ensure!(
+            tail_len_u64 <= MAX_RANGE_KEY_INDEX_MPHF_BYTES,
+            "registry index MPHF tail has {tail_len_u64} bytes; range-reader limit is {MAX_RANGE_KEY_INDEX_MPHF_BYTES}"
+        );
+        let tail_len = usize::try_from(tail_len_u64)
+            .context("registry index MPHF tail length exceeds usize")?;
+        let tail = source
+            .read_exact_range(layout.mphf_offset, tail_len)
+            .context("read registry index MPHF tail")?;
+        anyhow::ensure!(
+            tail.len() == tail_len,
+            "registry index MPHF source returned {} bytes; expected {tail_len}",
+            tail.len()
+        );
+        let expected = preflight_go_function(tail.as_slice(), tail_len_u64, layout.len)
+            .context("preflight registry MPHF")?;
+        let mut cursor = Cursor::new(tail.as_slice());
+        let mphf = fmph::GOFunction::read(&mut cursor).context("read registry MPHF")?;
+        anyhow::ensure!(
+            cursor.position() == tail_len_u64,
+            "registry MPHF decoder did not consume the exact tail"
+        );
+        let decoded_group_count = mphf.level_sizes().iter().try_fold(0usize, |sum, groups| {
+            sum.checked_add(*groups)
+                .context("decoded registry MPHF group count overflow")
+        })?;
+        anyhow::ensure!(
+            mphf.level_sizes().len() == expected.level_count
+                && decoded_group_count == expected.group_count,
+            "decoded registry MPHF geometry differs from its preflight"
+        );
+        Ok(Self {
+            mphf,
+            len: layout.len,
+            values_offset: layout.values_offset,
+            tags_offset: layout.tags_offset,
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Zero-allocation O(1) checked lookup using `source` (1× 8B tag read + 1× 4B value read).
+    pub fn lookup(&self, source: &impl KeyIndexRangeSource, key: &[u8; 32]) -> Result<Option<u32>> {
+        let Some(index) = self
+            .mphf
+            .get(key)
+            .and_then(|index| usize::try_from(index).ok())
+        else {
+            return Ok(None);
+        };
+        if index >= self.len {
+            return Ok(None);
+        }
+        let tag_offset = self
+            .tags_offset
+            .checked_add(
+                (index as u64)
+                    .checked_mul(8)
+                    .context("registry tag offset overflow")?,
+            )
+            .context("registry tag offset overflow")?;
+        let mut tag_bytes = [0u8; 8];
+        source
+            .read_exact_range_into(tag_offset, &mut tag_bytes)
+            .context("read registry index tag")?;
+        if u64::from_le_bytes(tag_bytes) != key_tag(key) {
+            return Ok(None);
+        }
+        let value_offset = self
+            .values_offset
+            .checked_add(
+                (index as u64)
+                    .checked_mul(4)
+                    .context("registry value offset overflow")?,
+            )
+            .context("registry value offset overflow")?;
+        let mut val_bytes = [0u8; 4];
+        source
+            .read_exact_range_into(value_offset, &mut val_bytes)
+            .context("read registry index value")?;
+        let id = u32::from_le_bytes(val_bytes);
         anyhow::ensure!(
             id != 0 && id as usize <= self.len,
             "registry index id {id} is outside 1..={}",

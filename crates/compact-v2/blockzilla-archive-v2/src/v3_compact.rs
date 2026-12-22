@@ -33,11 +33,13 @@ use blockzilla_primitives::{
 use wincode::SchemaRead;
 
 use crate::{
-    ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
+    ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX, ARCHIVE_V2_TX_FLAG_HAS_ERROR,
+    ARCHIVE_V2_TX_FLAG_HAS_INNER_IX, ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES,
+    ARCHIVE_V2_TX_FLAG_HAS_METADATA, ARCHIVE_V2_TX_FLAG_MESSAGE_V0,
     ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK, ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK,
-    ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader, ArchiveV2HotMessagePayload,
-    ArchiveV2HotRewards, ArchiveV2HotTxRow, ArchiveV2VoteHashRef,
-    deserialize_archive_v2_hot_block_blob, deserialize_archive_v2_hot_block_blob_borrowed_current,
+    ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader, ArchiveV2HotMessagePayload, ArchiveV2HotRewards,
+    ArchiveV2HotTxRow, ArchiveV2VoteHashRef, deserialize_archive_v2_hot_block_blob,
+    deserialize_archive_v2_hot_block_blob_borrowed_current,
 };
 
 /// `archive-v2-meta.wincode` Header flag bit signalling §2.3.1 4-frame `COMPACT_HOT_PAYLOAD`.
@@ -781,7 +783,7 @@ pub struct CompactRowRestart {
 }
 
 /// Decoded Frame 0 directory, exact 3-axis filter sets, and mint table.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArchiveV3Frame0Header {
     pub slot: u64,
     pub parent_slot: u64,
@@ -842,6 +844,40 @@ impl ArchiveV3Frame0Header {
     pub fn contains_mint(&self, mint: CompactPubkey) -> bool {
         self.find_local_id(mint)
             .is_some_and(|lid| self.block_mints.iter().any(|m| m.mint == CompactPubkey::Id(lid)))
+    }
+
+    /// Compute `(local_signature_ordinal_start, signature_count)` for `tx_index` directly from
+    /// Frame 0's RLE-decoded `signature_counts` in `< 1 µs` (no Frame 1 decode required).
+    /// Returns `None` if `tx_index >= tx_count` or this is a legacy v2 Frame 0 without `signature_counts`.
+    #[inline]
+    pub fn tx_signature_slice_range(&self, tx_index: usize) -> Option<(u64, u32)> {
+        if !self.has_signature_counts() || tx_index >= self.signature_counts.len() {
+            return None;
+        }
+        let mut start = 0u64;
+        for &c in &self.signature_counts[..tx_index] {
+            start += u64::from(c);
+        }
+        Some((start, u32::from(self.signature_counts[tx_index])))
+    }
+
+    /// Collect 1-based block-local pubkey IDs matching any of `ids` / `raws` into `out` (cleared first).
+    /// Useful for O(1) local-ID transaction-level filtering once a block passes Frame 0 prefiltering.
+    pub fn matched_local_ids(&self, ids: &[u32], raws: &[[u8; 32]], out: &mut Vec<u32>) {
+        out.clear();
+        for &id in ids {
+            if let Ok(pos) = self.block_pubkey_ids.binary_search(&id) {
+                out.push((pos as u32) + 1);
+            }
+        }
+        let k_id = self.block_pubkey_ids.len() as u32;
+        for raw in raws {
+            if let Ok(pos) = self.block_pubkey_raws.binary_search(raw) {
+                out.push(k_id + (pos as u32) + 1);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
     }
 
     /// Map an epoch-level `CompactPubkey` (`Id` or `Raw`) to its 1-based unified local index
@@ -1188,6 +1224,439 @@ impl ArchiveV3Frame0Header {
 
         Ok(())
     }
+}
+
+/// Fast sorted-slice intersection (`O(m log K)` for small `needles`, `O(m + K)` merge for large).
+#[inline]
+fn sorted_intersects<T: Ord>(haystack: &[T], needles: &[T]) -> bool {
+    if haystack.is_empty() || needles.is_empty() {
+        return false;
+    }
+    if needles.len() <= 8 {
+        return needles.iter().any(|n| haystack.binary_search(n).is_ok());
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < haystack.len() && j < needles.len() {
+        match haystack[i].cmp(&needles[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => return true,
+        }
+    }
+    false
+}
+
+/// Zero-false-negative block-level prefilter evaluated against 4-frame Canonical/Definitive V3
+/// Frame 0 (`ArchiveV3Frame0Header`) in `< 50 ns` BEFORE decompressing Frames 1, 2, or 3.
+///
+/// Each non-empty predicate group is ANDed together (OR within each group):
+/// - `any_pubkey_ids` / `any_pubkey_raws`: block references at least one listed pubkey
+///   (signers, static accounts, loaded ALT addresses, programs, or mints).
+/// - `any_program_ids` / `any_program_raws`: block invokes at least one listed program
+///   (covers both outer instructions and inner CPIs).
+/// - `any_mint_ids` / `any_mint_raws`: block references at least one listed mint in
+///   `block_mints` OR `block_pubkey_ids`/`block_pubkey_raws` (0% FN even on `InitializeMint`
+///   transactions with zero pre/post token balances).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct V3Frame0BlockFilter {
+    pub any_pubkey_ids: Vec<u32>,
+    pub any_pubkey_raws: Vec<[u8; 32]>,
+    pub any_program_ids: Vec<u32>,
+    pub any_program_raws: Vec<[u8; 32]>,
+    pub any_mint_ids: Vec<u32>,
+    pub any_mint_raws: Vec<[u8; 32]>,
+    /// True when a required filter group had zero matching keys in a registry-only epoch,
+    /// allowing instant 0-byte skipping of every block without even reading Frame 0.
+    pub impossible: bool,
+}
+
+impl V3Frame0BlockFilter {
+    /// Normalize (sort + dedup) all internal ID/key slices for fast binary-search / merge checks.
+    pub fn normalized(mut self) -> Self {
+        self.any_pubkey_ids.sort_unstable();
+        self.any_pubkey_ids.dedup();
+        self.any_pubkey_raws.sort_unstable();
+        self.any_pubkey_raws.dedup();
+        self.any_program_ids.sort_unstable();
+        self.any_program_ids.dedup();
+        self.any_program_raws.sort_unstable();
+        self.any_program_raws.dedup();
+        self.any_mint_ids.sort_unstable();
+        self.any_mint_ids.dedup();
+        self.any_mint_raws.sort_unstable();
+        self.any_mint_raws.dedup();
+        self
+    }
+
+    pub fn for_pubkeys(
+        ids: impl IntoIterator<Item = u32>,
+        raws: impl IntoIterator<Item = [u8; 32]>,
+    ) -> Self {
+        Self {
+            any_pubkey_ids: ids.into_iter().collect(),
+            any_pubkey_raws: raws.into_iter().collect(),
+            ..Self::default()
+        }
+        .normalized()
+    }
+
+    pub fn for_programs(
+        ids: impl IntoIterator<Item = u32>,
+        raws: impl IntoIterator<Item = [u8; 32]>,
+    ) -> Self {
+        Self {
+            any_program_ids: ids.into_iter().collect(),
+            any_program_raws: raws.into_iter().collect(),
+            ..Self::default()
+        }
+        .normalized()
+    }
+
+    pub fn for_mints(
+        ids: impl IntoIterator<Item = u32>,
+        raws: impl IntoIterator<Item = [u8; 32]>,
+    ) -> Self {
+        Self {
+            any_mint_ids: ids.into_iter().collect(),
+            any_mint_raws: raws.into_iter().collect(),
+            ..Self::default()
+        }
+        .normalized()
+    }
+
+    /// Returns `true` when at least one predicate (or `impossible`) is active.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.impossible
+            || !self.any_pubkey_ids.is_empty()
+            || !self.any_pubkey_raws.is_empty()
+            || !self.any_program_ids.is_empty()
+            || !self.any_program_raws.is_empty()
+            || !self.any_mint_ids.is_empty()
+            || !self.any_mint_raws.is_empty()
+    }
+
+    /// Evaluate the block-level filter against a decoded V3 Frame 0 header.
+    #[inline]
+    pub fn matches(&self, f0: &ArchiveV3Frame0Header) -> bool {
+        if self.impossible {
+            return false;
+        }
+        if !self.any_pubkey_ids.is_empty() || !self.any_pubkey_raws.is_empty() {
+            let hit = sorted_intersects(&f0.block_pubkey_ids, &self.any_pubkey_ids)
+                || sorted_intersects(&f0.block_pubkey_raws, &self.any_pubkey_raws);
+            if !hit {
+                return false;
+            }
+        }
+        if !self.any_program_ids.is_empty() || !self.any_program_raws.is_empty() {
+            let hit = sorted_intersects(&f0.block_program_ids, &self.any_program_ids)
+                || sorted_intersects(&f0.block_program_raws, &self.any_program_raws);
+            if !hit {
+                return false;
+            }
+        }
+        if !self.any_mint_ids.is_empty() || !self.any_mint_raws.is_empty() {
+            // Check both `block_mints` (token balances) and `block_pubkey_ids`/`block_pubkey_raws`
+            // (mint accounts in `InitializeMint` / `InitializeAccount` with zero balances).
+            let hit = sorted_intersects(&f0.block_pubkey_ids, &self.any_mint_ids)
+                || sorted_intersects(&f0.block_pubkey_raws, &self.any_mint_raws)
+                || self
+                    .any_mint_ids
+                    .iter()
+                    .any(|&id| f0.contains_mint(CompactPubkey::Id(id)))
+                || self
+                    .any_mint_raws
+                    .iter()
+                    .any(|&raw| f0.contains_mint(CompactPubkey::Raw(raw)));
+            if !hit {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Zero-allocation raw Frame 0 block filter evaluation directly over uncompressed `BZV3` bytes.
+///
+/// For `BZV3 v4` (Definitive V3), this skips `signature_counts` RLE expansion without allocating
+/// or zero-filling `tx_count` bytes, streams `block_pubkey_ids` gap-deltas with branchless BMI2
+/// `_pext_u32` (on x86_64+BMI2), early-exits the instant `id > max_target` for pubkey/mint-only
+/// filters, and never parses `block_blockhash_ids`, `block_vote_refs`, or `block_mints`.
+///
+/// For legacy `BZV3 v2/v3` Frame 0 headers, reuses `header_scratch` (`decode_v3_frame0_into`)
+/// so all formats execute with zero per-block heap allocations.
+pub fn v3_frame0_matches_filter_raw_with_scratch(
+    bytes: &[u8],
+    filter: &V3Frame0BlockFilter,
+    pubkey_scratch: &mut Vec<u32>,
+    header_scratch: &mut ArchiveV3Frame0Header,
+) -> Result<bool, String> {
+    if filter.impossible {
+        return Ok(false);
+    }
+    if !filter.is_active() {
+        return Ok(true);
+    }
+    if !is_v3_frame0(bytes) {
+        return Err(err_static(
+            "missing or unsupported BZV3 Frame 0 magic/version",
+        ));
+    }
+    let version = bytes[4];
+    if version != ARCHIVE_V3_FRAME0_VERSION_V4 {
+        decode_v3_frame0_into_with_context(bytes, None, header_scratch)?;
+        return Ok(filter.matches(header_scratch));
+    }
+
+    let mut r = &bytes[5..];
+    if r.len() < 4 {
+        return Err(err_static("BZV3 v4 Frame 0 truncated before tx_count"));
+    }
+    let tx_count = u32::from_le_bytes(r[0..4].try_into().unwrap());
+    r = &r[4..];
+
+    // 1. Validate & skip signature_counts RLE without allocating or filling `tx_count` bytes.
+    skip_frame0_rle_signature_counts(&mut r, tx_count)?;
+
+    let need_pubkeys = !filter.any_pubkey_ids.is_empty() || !filter.any_pubkey_raws.is_empty();
+    let need_programs = !filter.any_program_ids.is_empty() || !filter.any_program_raws.is_empty();
+    let need_mints = !filter.any_mint_ids.is_empty() || !filter.any_mint_raws.is_empty();
+
+    // BZV3 v4 is strictly registry-only (`block_pubkey_raws` & `block_program_raws` are empty).
+    if (need_pubkeys && filter.any_pubkey_ids.is_empty())
+        || (need_programs && filter.any_program_ids.is_empty())
+        || (need_mints && filter.any_mint_ids.is_empty())
+    {
+        return Ok(false);
+    }
+
+    // Fast streaming path: when `any_program_ids` is NOT active, every v4 pubkey and every v4
+    // mint lives in strictly ascending `block_pubkey_ids`, so we intersect on the fly in
+    // registers with ZERO buffer writes and early-exit as soon as `id > max_target`!
+    if !need_programs {
+        let count = read_u32(&mut r)? as usize;
+        if count == 0 {
+            return Ok(false);
+        }
+        // Single-group streaming intersection (99%+ of queries: wallet(s) OR mint(s)).
+        if need_pubkeys ^ need_mints {
+            let needles = if need_pubkeys {
+                &filter.any_pubkey_ids
+            } else {
+                &filter.any_mint_ids
+            };
+            return stream_u32_gaps_intersects(&mut r, count, needles);
+        }
+        // Both pubkey and mint predicates active (ANDed): single streaming pass with early exit!
+        let pk_needles = &filter.any_pubkey_ids;
+        let mint_needles = &filter.any_mint_ids;
+        let mut pi = 0usize;
+        let mut mi = 0usize;
+        let mut hit_pk = false;
+        let mut hit_mint = false;
+        let max_target = (*pk_needles.last().unwrap()).max(*mint_needles.last().unwrap());
+        let mut prev = 0u32;
+        for i in 0..count {
+            let gap = read_u32_gap(&mut r)?;
+            if gap == 0 {
+                return Err(err_static("block_pubkey_ids contains zero gap/id"));
+            }
+            let id = if i == 0 {
+                gap
+            } else {
+                prev.checked_add(gap)
+                    .ok_or_else(|| err_static("block_pubkey_ids id overflow"))?
+            };
+            prev = id;
+            if !hit_pk {
+                while pi < pk_needles.len() && pk_needles[pi] < id {
+                    pi += 1;
+                }
+                if pi < pk_needles.len() && pk_needles[pi] == id {
+                    hit_pk = true;
+                }
+            }
+            if !hit_mint {
+                while mi < mint_needles.len() && mint_needles[mi] < id {
+                    mi += 1;
+                }
+                if mi < mint_needles.len() && mint_needles[mi] == id {
+                    hit_mint = true;
+                }
+            }
+            if hit_pk && hit_mint {
+                return Ok(true);
+            }
+            if id > max_target {
+                return Ok(false);
+            }
+        }
+        return Ok(false);
+    }
+
+    // Program predicate active: decode `block_pubkey_ids` into reusable `pubkey_scratch` so
+    // `block_program_lids` (1-based local IDs) map to epoch IDs in O(1).
+    read_u32_gaps_into(&mut r, "block_pubkey_ids", pubkey_scratch)?;
+    if need_pubkeys && !sorted_intersects(pubkey_scratch, &filter.any_pubkey_ids) {
+        return Ok(false);
+    }
+    if need_mints && !sorted_intersects(pubkey_scratch, &filter.any_mint_ids) {
+        return Ok(false);
+    }
+
+    // Stream `block_program_lids`: since both `lids` and `pubkey_scratch` are strictly
+    // ascending, the resolved epoch program IDs are also strictly ascending -> merge & early-exit!
+    let prog_count = read_u32(&mut r)? as usize;
+    if prog_count == 0 {
+        return Ok(false);
+    }
+    let max_lid = pubkey_scratch.len() as u32;
+    let needles = &filter.any_program_ids;
+    let max_prog_target = *needles.last().unwrap();
+    let mut prev_lid = 0u32;
+    let mut ni = 0usize;
+    for i in 0..prog_count {
+        let gap = read_u32_gap(&mut r)?;
+        let lid = if i == 0 {
+            if gap == 0 {
+                return Err(err_static(
+                    "BZV3 v4 block_program_lids cannot contain local ID 0",
+                ));
+            }
+            gap
+        } else {
+            if gap == 0 {
+                return Err(err_static("non-ascending BZV3 v4 block_program_lids gap"));
+            }
+            prev_lid
+                .checked_add(gap)
+                .ok_or_else(|| err_static("BZV3 v4 block_program_lids overflow"))?
+        };
+        if lid > max_lid {
+            return Err(format!(
+                "BZV3 v4 block_program local ID {lid} out of bounds (table size {max_lid})"
+            ));
+        }
+        prev_lid = lid;
+        let epk_id = pubkey_scratch[(lid - 1) as usize];
+        while ni < needles.len() && needles[ni] < epk_id {
+            ni += 1;
+        }
+        if ni < needles.len() && needles[ni] == epk_id {
+            return Ok(true);
+        }
+        if epk_id > max_prog_target {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
+#[inline(always)]
+fn skip_frame0_rle_signature_counts(r: &mut &[u8], tx_count: u32) -> Result<(), String> {
+    let tx_expected = tx_count as usize;
+    if tx_expected > MAX_FRAME0_TX_COUNT {
+        return Err(format!(
+            "BZV3 Frame 0 tx_count {tx_expected} exceeds bound {MAX_FRAME0_TX_COUNT}"
+        ));
+    }
+    let run_count = read_u32(r)? as usize;
+    if run_count > tx_expected {
+        return Err(format!(
+            "BZV3 Frame 0 signature RLE run count {run_count} exceeds tx_count {tx_expected}"
+        ));
+    }
+    let mut total = 0usize;
+    for _ in 0..run_count {
+        let run_len = read_u32(r)? as usize;
+        let _sig_count = read_u8(r)?;
+        if run_len == 0 {
+            return Err(err_static(
+                "BZV3 Frame 0 signature RLE run_len cannot be zero",
+            ));
+        }
+        total = total.saturating_add(run_len);
+        if total > tx_expected {
+            return Err(err_static(
+                "BZV3 Frame 0 signature RLE total exceeds tx_count",
+            ));
+        }
+    }
+    if total != tx_expected {
+        return Err(format!(
+            "BZV3 Frame 0 signature RLE total {total} != tx_count {tx_expected}"
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn stream_u32_gaps_intersects(
+    r: &mut &[u8],
+    count: usize,
+    needles: &[u32],
+) -> Result<bool, String> {
+    let mut s = *r;
+    if needles.len() == 1 {
+        let target = needles[0];
+        let mut prev = 0u32;
+        for _ in 0..count {
+            let gap = read_u32_fast(&mut s)?;
+            if gap == 0 {
+                return Err(err_static("block_pubkey_ids contains zero gap/id"));
+            }
+            let id = prev
+                .checked_add(gap)
+                .ok_or_else(|| err_static("block_pubkey_ids id overflow"))?;
+            prev = id;
+            if id >= target {
+                *r = s;
+                return Ok(id == target);
+            }
+        }
+        *r = s;
+        return Ok(false);
+    }
+    let max_target = *needles.last().unwrap();
+    let mut ni = 0usize;
+    let mut cur_target = needles[0];
+    let mut prev = 0u32;
+    for _ in 0..count {
+        let gap = read_u32_fast(&mut s)?;
+        if gap == 0 {
+            return Err(err_static("block_pubkey_ids contains zero gap/id"));
+        }
+        let id = prev
+            .checked_add(gap)
+            .ok_or_else(|| err_static("block_pubkey_ids id overflow"))?;
+        prev = id;
+        if id >= cur_target {
+            if id == cur_target {
+                *r = s;
+                return Ok(true);
+            }
+            if id > max_target {
+                *r = s;
+                return Ok(false);
+            }
+            ni += 1;
+            while ni < needles.len() && needles[ni] < id {
+                ni += 1;
+            }
+            if ni >= needles.len() {
+                *r = s;
+                return Ok(false);
+            }
+            cur_target = needles[ni];
+            if id == cur_target {
+                *r = s;
+                return Ok(true);
+            }
+        }
+    }
+    *r = s;
+    Ok(false)
 }
 
 /// Decoded Frame 1 (Slot 1: Ledger).
@@ -1897,6 +2366,16 @@ pub fn decode_v3_frame0_v4_sig_counts(bytes: &[u8]) -> Result<(u32, Vec<u8>), St
 }
 
 fn decode_frame0_rle_signature_counts(r: &mut &[u8], tx_count: u32) -> Result<Vec<u8>, String> {
+    let mut sigs = Vec::with_capacity((tx_count as usize).min(MAX_FRAME0_TX_COUNT));
+    decode_frame0_rle_signature_counts_into(r, tx_count, &mut sigs)?;
+    Ok(sigs)
+}
+
+fn decode_frame0_rle_signature_counts_into(
+    r: &mut &[u8],
+    tx_count: u32,
+    sigs: &mut Vec<u8>,
+) -> Result<(), String> {
     let tx_expected = tx_count as usize;
     if tx_expected > MAX_FRAME0_TX_COUNT {
         return Err(format!(
@@ -1909,7 +2388,10 @@ fn decode_frame0_rle_signature_counts(r: &mut &[u8], tx_count: u32) -> Result<Ve
             "BZV3 Frame 0 signature RLE run count {run_count} exceeds tx_count {tx_expected}"
         ));
     }
-    let mut sigs = Vec::with_capacity(tx_expected);
+    sigs.clear();
+    if sigs.capacity() < tx_expected {
+        sigs.reserve(tx_expected);
+    }
     for _ in 0..run_count {
         let run_len = read_u32(r)? as usize;
         let sig_count = read_u8(r)?;
@@ -1927,7 +2409,7 @@ fn decode_frame0_rle_signature_counts(r: &mut &[u8], tx_count: u32) -> Result<Ve
             sigs.len()
         ));
     }
-    Ok(sigs)
+    Ok(())
 }
 
 /// Decode uncompressed Frame 0 bytes (fail-closed on trailing bytes or unsorted filter lists).
@@ -1941,12 +2423,32 @@ pub fn decode_v3_frame0_with_context(
     bytes: &[u8],
     ctx: Option<ArchiveV3Frame0Context>,
 ) -> Result<ArchiveV3Frame0Header, String> {
+    let mut out = ArchiveV3Frame0Header::default();
+    decode_v3_frame0_into_with_context(bytes, ctx, &mut out)?;
+    Ok(out)
+}
+
+/// Zero-allocation Frame 0 decoder reusing all 6 internal `Vec`s in `out`.
+pub fn decode_v3_frame0_into(
+    bytes: &[u8],
+    out: &mut ArchiveV3Frame0Header,
+) -> Result<(), String> {
+    decode_v3_frame0_into_with_context(bytes, None, out)
+}
+
+/// Zero-allocation Frame 0 decoder (`v2`, `v3`, or stripped `v4` with external `BZSLOF3!` context)
+/// reusing all internal `Vec` capacities in `out` across blocks (~3M fewer `malloc`/`free` per epoch).
+pub fn decode_v3_frame0_into_with_context(
+    bytes: &[u8],
+    ctx: Option<ArchiveV3Frame0Context>,
+    out: &mut ArchiveV3Frame0Header,
+) -> Result<(), String> {
     let mut r = bytes;
-    let h = decode_v3_frame0_prefix_with_context(&mut r, ctx)?;
+    decode_v3_frame0_prefix_into_with_context(&mut r, ctx, out)?;
     if !r.is_empty() {
         return Err(format!("BZV3 Frame 0 has {} trailing bytes", r.len()));
     }
-    Ok(h)
+    Ok(())
 }
 
 /// Decode uncompressed Frame 0 from the front of `r`, advancing `r` to byte 0 of Frame 1.
@@ -1959,11 +2461,31 @@ pub fn decode_v3_frame0_prefix_with_context(
     r: &mut &[u8],
     ctx: Option<ArchiveV3Frame0Context>,
 ) -> Result<ArchiveV3Frame0Header, String> {
+    let mut out = ArchiveV3Frame0Header::default();
+    decode_v3_frame0_prefix_into_with_context(r, ctx, &mut out)?;
+    Ok(out)
+}
+
+/// Zero-allocation prefix Frame 0 decoder (`v2`, `v3`, or stripped `v4` with `ctx`) reusing `out`.
+pub fn decode_v3_frame0_prefix_into_with_context(
+    r: &mut &[u8],
+    ctx: Option<ArchiveV3Frame0Context>,
+    out: &mut ArchiveV3Frame0Header,
+) -> Result<(), String> {
     if !is_v3_frame0(r) {
         return Err("missing or unsupported BZV3 Frame 0 magic/version".to_string());
     }
     let version = r[4];
     *r = &r[5..];
+    out.block_pubkey_ids.clear();
+    out.block_pubkey_raws.clear();
+    out.block_program_ids.clear();
+    out.block_program_raws.clear();
+    out.block_blockhash_ids.clear();
+    out.block_vote_refs.clear();
+    out.block_mints.clear();
+    out.signature_counts.clear();
+
     if version == ARCHIVE_V3_FRAME0_VERSION_V4 {
         let ctx = ctx.ok_or_else(|| {
             "BZV3 v4 Frame 0 requires ArchiveV3Frame0Context from slot_offsets.bin or BZV3RES1"
@@ -1975,13 +2497,13 @@ pub fn decode_v3_frame0_prefix_with_context(
         let tx_count = u32::from_le_bytes(r[0..4].try_into().unwrap());
         *r = &r[4..];
 
-        let signature_counts = decode_frame0_rle_signature_counts(r, tx_count)?;
-        let block_pubkey_ids = read_u32_gaps(r, "block_pubkey_ids")?;
-        let max_lid = block_pubkey_ids.len() as u32;
+        decode_frame0_rle_signature_counts_into(r, tx_count, &mut out.signature_counts)?;
+        read_u32_gaps_into(r, "block_pubkey_ids", &mut out.block_pubkey_ids)?;
+        let max_lid = out.block_pubkey_ids.len() as u32;
 
         // 3. block_program_lids (1-based local IDs into block_pubkey_ids -> resolve to epoch IDs in O(1))
         let prog_count = read_u32(r)? as usize;
-        let mut block_program_ids = Vec::with_capacity(prog_count.min(4096));
+        out.block_program_ids.reserve(prog_count.min(4096));
         let mut prev_prog_lid = 0u32;
         for i in 0..prog_count {
             let gap = read_u32(r)?;
@@ -2004,11 +2526,12 @@ pub fn decode_v3_frame0_prefix_with_context(
                 ));
             }
             prev_prog_lid = lid;
-            block_program_ids.push(block_pubkey_ids[(lid - 1) as usize]);
+            out.block_program_ids
+                .push(out.block_pubkey_ids[(lid - 1) as usize]);
         }
 
         let bh_count = read_u32(r)? as usize;
-        let mut block_blockhash_ids = Vec::with_capacity(bh_count.min(1024));
+        out.block_blockhash_ids.reserve(bh_count.min(1024));
         let mut prev_bh = 0i64;
         for i in 0..bh_count {
             let d = read_i64(r)?;
@@ -2021,13 +2544,13 @@ pub fn decode_v3_frame0_prefix_with_context(
                 prev_bh.checked_add(d).ok_or("blockhash id overflow")?
             };
             prev_bh = val;
-            block_blockhash_ids
+            out.block_blockhash_ids
                 .push(i32::try_from(val).map_err(|_| "blockhash id out of i32")?);
         }
 
         // 5. block_vote_refs (bit-packed `(gap << 2) | presence_mask`)
         let vr_count = read_u32(r)? as usize;
-        let mut block_vote_refs = Vec::with_capacity(vr_count.min(1024));
+        out.block_vote_refs.reserve(vr_count.min(1024));
         let mut prev_vb = 0u32;
         for i in 0..vr_count {
             let packed = read_u32(r)?;
@@ -2045,14 +2568,14 @@ pub fn decode_v3_frame0_prefix_with_context(
                 prev_vb.checked_add(gap).ok_or("vote ref block_id overflow")?
             };
             prev_vb = bid;
-            block_vote_refs.push(CompactVoteRef {
+            out.block_vote_refs.push(CompactVoteRef {
                 block_id: bid,
                 presence_mask: mask,
             });
         }
 
         let mint_count = read_u32(r)? as usize;
-        let mut block_mints = Vec::with_capacity(mint_count.min(4096));
+        out.block_mints.reserve(mint_count.min(4096));
         for _ in 0..mint_count {
             let mint_lid = read_u32(r)?;
             if mint_lid == 0 || mint_lid > max_lid {
@@ -2067,7 +2590,7 @@ pub fn decode_v3_frame0_prefix_with_context(
                 ));
             }
             let decimals = read_u8(r)?;
-            block_mints.push(CompactBlockMint {
+            out.block_mints.push(CompactBlockMint {
                 mint: CompactPubkey::Id(mint_lid),
                 program_id: if prog_lid == 0 {
                     None
@@ -2078,26 +2601,17 @@ pub fn decode_v3_frame0_prefix_with_context(
             });
         }
 
-        return Ok(ArchiveV3Frame0Header {
-            slot: ctx.slot,
-            parent_slot: ctx.parent_slot,
-            blockhash_id: ctx.blockhash_id,
-            previous_blockhash_id: ctx.previous_blockhash_id,
-            block_time: ctx.block_time,
-            block_height: ctx.block_height,
-            reward_count: ctx.reward_count,
-            has_rewards_envelope: ctx.has_rewards_envelope,
-            tx_count,
-            slot_stored_lens: ctx.slot_stored_lens,
-            block_pubkey_ids,
-            block_pubkey_raws: Vec::new(),
-            block_program_ids,
-            block_program_raws: Vec::new(),
-            block_blockhash_ids,
-            block_vote_refs,
-            block_mints,
-            signature_counts,
-        });
+        out.slot = ctx.slot;
+        out.parent_slot = ctx.parent_slot;
+        out.blockhash_id = ctx.blockhash_id;
+        out.previous_blockhash_id = ctx.previous_blockhash_id;
+        out.block_time = ctx.block_time;
+        out.block_height = ctx.block_height;
+        out.reward_count = ctx.reward_count;
+        out.has_rewards_envelope = ctx.has_rewards_envelope;
+        out.tx_count = tx_count;
+        out.slot_stored_lens = ctx.slot_stored_lens;
+        return Ok(());
     }
 
     let slot = read_u64(r)?;
@@ -2123,30 +2637,30 @@ pub fn decode_v3_frame0_prefix_with_context(
     let tx_count = read_u32(r)?;
     let slot_stored_lens = [read_u32(r)?, read_u32(r)?, read_u32(r)?];
 
-    let block_pubkey_ids = read_u32_gaps(r, "block_pubkey_ids")?;
+    read_u32_gaps_into(r, "block_pubkey_ids", &mut out.block_pubkey_ids)?;
     let raw_pk_count = read_u32(r)? as usize;
-    let mut block_pubkey_raws = Vec::with_capacity(raw_pk_count.min(4096));
+    out.block_pubkey_raws.reserve(raw_pk_count.min(4096));
     for i in 0..raw_pk_count {
         let raw = read_fixed32(r)?;
-        if i > 0 && raw <= block_pubkey_raws[i - 1] {
+        if i > 0 && raw <= out.block_pubkey_raws[i - 1] {
             return Err("non-ascending block_pubkey_raws".to_string());
         }
-        block_pubkey_raws.push(raw);
+        out.block_pubkey_raws.push(raw);
     }
 
-    let block_program_ids = read_u32_gaps(r, "block_program_ids")?;
+    read_u32_gaps_into(r, "block_program_ids", &mut out.block_program_ids)?;
     let raw_prog_count = read_u32(r)? as usize;
-    let mut block_program_raws = Vec::with_capacity(raw_prog_count.min(1024));
+    out.block_program_raws.reserve(raw_prog_count.min(1024));
     for i in 0..raw_prog_count {
         let raw = read_fixed32(r)?;
-        if i > 0 && raw <= block_program_raws[i - 1] {
+        if i > 0 && raw <= out.block_program_raws[i - 1] {
             return Err("non-ascending block_program_raws".to_string());
         }
-        block_program_raws.push(raw);
+        out.block_program_raws.push(raw);
     }
 
     let bh_count = read_u32(r)? as usize;
-    let mut block_blockhash_ids = Vec::with_capacity(bh_count.min(1024));
+    out.block_blockhash_ids.reserve(bh_count.min(1024));
     let mut prev_bh = 0i64;
     for i in 0..bh_count {
         let d = read_i64(r)?;
@@ -2159,11 +2673,12 @@ pub fn decode_v3_frame0_prefix_with_context(
             prev_bh.checked_add(d).ok_or("blockhash id overflow")?
         };
         prev_bh = val;
-        block_blockhash_ids.push(i32::try_from(val).map_err(|_| "blockhash id out of i32")?);
+        out.block_blockhash_ids
+            .push(i32::try_from(val).map_err(|_| "blockhash id out of i32")?);
     }
 
     let vr_count = read_u32(r)? as usize;
-    let mut block_vote_refs = Vec::with_capacity(vr_count.min(1024));
+    out.block_vote_refs.reserve(vr_count.min(1024));
     let mut prev_vb = 0u32;
     for i in 0..vr_count {
         let gap = read_u32(r)?;
@@ -2180,51 +2695,40 @@ pub fn decode_v3_frame0_prefix_with_context(
             return Err(format!("invalid vote ref presence_mask {mask}"));
         }
         prev_vb = bid;
-        block_vote_refs.push(CompactVoteRef {
+        out.block_vote_refs.push(CompactVoteRef {
             block_id: bid,
             presence_mask: mask,
         });
     }
 
     let mint_count = read_u32(r)? as usize;
-    let mut block_mints = Vec::with_capacity(mint_count.min(4096));
+    out.block_mints.reserve(mint_count.min(4096));
     for _ in 0..mint_count {
         let mint = read_cpk(r)?;
         let program_id = read_opt_cpk(r)?;
         let decimals = read_u8(r)?;
-        block_mints.push(CompactBlockMint {
+        out.block_mints.push(CompactBlockMint {
             mint,
             program_id,
             decimals,
         });
     }
 
-    let signature_counts = if version == ARCHIVE_V3_FRAME0_VERSION {
-        decode_frame0_rle_signature_counts(r, tx_count)?
-    } else {
-        Vec::new()
-    };
+    if version == ARCHIVE_V3_FRAME0_VERSION {
+        decode_frame0_rle_signature_counts_into(r, tx_count, &mut out.signature_counts)?;
+    }
 
-    Ok(ArchiveV3Frame0Header {
-        slot,
-        parent_slot,
-        blockhash_id,
-        previous_blockhash_id,
-        block_time,
-        block_height,
-        reward_count,
-        has_rewards_envelope,
-        tx_count,
-        slot_stored_lens,
-        block_pubkey_ids,
-        block_pubkey_raws,
-        block_program_ids,
-        block_program_raws,
-        block_blockhash_ids,
-        block_vote_refs,
-        block_mints,
-        signature_counts,
-    })
+    out.slot = slot;
+    out.parent_slot = parent_slot;
+    out.blockhash_id = blockhash_id;
+    out.previous_blockhash_id = previous_blockhash_id;
+    out.block_time = block_time;
+    out.block_height = block_height;
+    out.reward_count = reward_count;
+    out.has_rewards_envelope = has_rewards_envelope;
+    out.tx_count = tx_count;
+    out.slot_stored_lens = slot_stored_lens;
+    Ok(())
 }
 
 /// Decode uncompressed Frame 1 (Slot 1: Ledger) bytes.
@@ -4912,6 +5416,1469 @@ impl<'a, 's> V3DirectCursor<'a, 's> {
     }
 }
 
+/// Generation-stamped dense set for 1-based block-local pubkey IDs (`O(1)` reset & membership).
+struct DenseLocalSet {
+    gens: Vec<u32>,
+    cur_gen: u32,
+    fallback_ids: FastSet<u32>,
+    fallback_raws: HashSet<[u8; 32]>,
+}
+
+impl DenseLocalSet {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            gens: vec![0u32; cap + 1],
+            cur_gen: 0,
+            fallback_ids: FastSet::default(),
+            fallback_raws: HashSet::new(),
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self, max_local_id: usize) {
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.gens.fill(0);
+            self.cur_gen = 1;
+        }
+        if self.gens.len() <= max_local_id {
+            self.gens.resize(max_local_id + 1, 0);
+        }
+        if !self.fallback_ids.is_empty() {
+            self.fallback_ids.clear();
+        }
+        if !self.fallback_raws.is_empty() {
+            self.fallback_raws.clear();
+        }
+    }
+
+    /// Marks `pk` as seen and returns `true` iff `pk` was previously unseen in this block.
+    #[inline(always)]
+    fn mark_if_unseen(&mut self, pk: CompactPubkey) -> bool {
+        match pk {
+            CompactPubkey::Id(id) => self.mark_if_unseen_id(id),
+            CompactPubkey::Raw(raw) => self.fallback_raws.insert(raw),
+        }
+    }
+
+    /// Direct 4-byte local-ID fast path (zero `CompactPubkey` enum branching).
+    #[inline(always)]
+    fn mark_if_unseen_id(&mut self, id: u32) -> bool {
+        let idx = id as usize;
+        if idx < self.gens.len() {
+            // SAFETY: `idx < self.gens.len()` verified above.
+            let slot = unsafe { self.gens.get_unchecked_mut(idx) };
+            if *slot == self.cur_gen {
+                false
+            } else {
+                *slot = self.cur_gen;
+                true
+            }
+        } else {
+            self.fallback_ids.insert(id)
+        }
+    }
+}
+
+/// Lightweight token account metadata (mint + owner in block-local `CompactPubkey` space)
+/// tracked by [`visit_v3_block_tx_accounts_with_scratch`] in [`V3TxAccountScanMode::WithTokenBalances`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LiteTokMeta {
+    mint: Option<CompactPubkey>,
+    owner: Option<CompactPubkey>,
+}
+
+impl LiteTokMeta {
+    const EMPTY: Self = Self {
+        mint: None,
+        owner: None,
+    };
+}
+
+/// Scanning detail level for [`visit_v3_block_tx_accounts_with_scratch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V3TxAccountScanMode {
+    /// Extract static account keys, ALT loaded writable/readonly addresses,
+    /// and outer instruction program indices. Skips Frame 2 token-balance
+    /// state tracking completely (fastest mode for `BZAX02` and `wallet-dump`).
+    AccountsOnly,
+    /// Extract everything in [`Self::AccountsOnly`] plus block-local token
+    /// balance `owner` and `mint` keys from Frame 2 (`pre_token_balances` ∪
+    /// `post_token_balances`), without materializing `ArchiveV2HotBlockBlob`.
+    WithTokenBalances,
+}
+
+/// Borrowed zero-allocation view of one transaction's touched accounts in
+/// **block-local** `CompactPubkey` space (1-based indices into `frame0.block_pubkey_ids`
+/// / `frame0.block_pubkey_raws`).
+#[derive(Debug, Clone, Copy)]
+pub struct V3TxAccountsRef<'a> {
+    pub tx_index: u32,
+    pub flags: u32,
+    pub signature_count: u8,
+    pub num_required_signatures: u8,
+    /// `true` when `ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK` is set (account slices are empty).
+    pub is_raw_tx: bool,
+    /// Static message account keys in message order (`0..num_required_signatures` are signers).
+    pub static_keys: &'a [CompactPubkey],
+    /// V0 ALT loaded writable addresses (populated when `frame2_bytes` is `Some`).
+    pub loaded_writable: &'a [CompactPubkey],
+    /// V0 ALT loaded readonly addresses (populated when `frame2_bytes` is `Some`).
+    pub loaded_readonly: &'a [CompactPubkey],
+    /// Outer (top-level) instruction `program_id_index` bytes (index into `static_keys ++ loaded_writable ++ loaded_readonly`).
+    pub outer_program_indices: &'a [u8],
+    /// Block-local token account owners appearing in pre/post token balances
+    /// (populated when `frame2_bytes` is `Some` and `mode == WithTokenBalances`).
+    pub token_owners: &'a [CompactPubkey],
+    /// Block-local token mints appearing in pre/post token balances
+    /// (populated when `frame2_bytes` is `Some` and `mode == WithTokenBalances`).
+    pub token_mints: &'a [CompactPubkey],
+}
+
+impl<'a> V3TxAccountsRef<'a> {
+    #[inline]
+    pub fn required_signers(&self) -> &'a [CompactPubkey] {
+        let n = usize::from(self.num_required_signatures).min(self.static_keys.len());
+        &self.static_keys[..n]
+    }
+
+    #[inline]
+    pub fn account_at(&self, idx: usize) -> Option<CompactPubkey> {
+        if idx < self.static_keys.len() {
+            return Some(self.static_keys[idx]);
+        }
+        let rem = idx - self.static_keys.len();
+        if rem < self.loaded_writable.len() {
+            return Some(self.loaded_writable[rem]);
+        }
+        self.loaded_readonly
+            .get(rem - self.loaded_writable.len())
+            .copied()
+    }
+
+    #[inline]
+    pub const fn has_metadata(&self) -> bool {
+        (self.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA) != 0
+    }
+
+    #[inline]
+    pub const fn has_error(&self) -> bool {
+        (self.flags & ARCHIVE_V2_TX_FLAG_HAS_ERROR) != 0
+    }
+
+    #[inline]
+    pub const fn has_loaded_addresses(&self) -> bool {
+        (self.flags & ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES) != 0
+    }
+
+    #[inline]
+    pub const fn is_message_v0(&self) -> bool {
+        (self.flags & ARCHIVE_V2_TX_FLAG_MESSAGE_V0) != 0
+    }
+}
+
+/// Reusable per-worker scratch for [`visit_v3_block_tx_accounts_with_scratch`]
+/// (zero per-transaction heap allocations across an entire epoch).
+pub struct V3TxAccountScanScratch {
+    tx_flags: Vec<u32>,
+    alt_cache: AltCache,
+    alt_local_cache: FastMap<u64, u32>,
+    sol_seen: DenseLocalSet,
+    tok_state: DenseLocalMap<LiteTokMeta>,
+    all_keys: Vec<CompactPubkey>,
+    local_keys: Vec<u32>,
+    alt_slots: Vec<(CompactPubkey, u8)>,
+    alt_w_local: Vec<(u32, u8)>,
+    alt_r_local: Vec<(u32, u8)>,
+    outer_program_indices: Vec<u8>,
+    token_owners: Vec<CompactPubkey>,
+    token_mints: Vec<CompactPubkey>,
+    pre_tb_gen: Vec<u32>,
+    pre_tb_val: Vec<LiteTokMeta>,
+    post_tb_gen: Vec<u32>,
+    post_tb_val: Vec<LiteTokMeta>,
+    tb_gen: u32,
+}
+
+impl Default for V3TxAccountScanScratch {
+    fn default() -> Self {
+        Self {
+            tx_flags: Vec::with_capacity(4096),
+            alt_cache: AltCache::with_capacity(1024),
+            alt_local_cache: FastMap::with_capacity_and_hasher(1024, Default::default()),
+            sol_seen: DenseLocalSet::with_capacity(4096),
+            tok_state: DenseLocalMap::with_capacity(4096, LiteTokMeta::EMPTY),
+            all_keys: Vec::with_capacity(128),
+            local_keys: Vec::with_capacity(128),
+            alt_slots: Vec::with_capacity(64),
+            alt_w_local: Vec::with_capacity(64),
+            alt_r_local: Vec::with_capacity(64),
+            outer_program_indices: Vec::with_capacity(16),
+            token_owners: Vec::with_capacity(16),
+            token_mints: Vec::with_capacity(16),
+            pre_tb_gen: Vec::with_capacity(128),
+            pre_tb_val: Vec::with_capacity(128),
+            post_tb_gen: Vec::with_capacity(128),
+            post_tb_val: Vec::with_capacity(128),
+            tb_gen: 0,
+        }
+    }
+}
+
+impl V3TxAccountScanScratch {
+    #[inline]
+    fn reset_block(&mut self, max_local_id: usize, need_frame2: bool, track_tokens: bool) {
+        self.tx_flags.clear();
+        if need_frame2 {
+            self.alt_cache.clear();
+            self.alt_local_cache.clear();
+            self.sol_seen.reset(max_local_id);
+            if track_tokens {
+                self.tok_state.reset(max_local_id, LiteTokMeta::EMPTY);
+            }
+        }
+    }
+
+    #[inline]
+    fn ensure_tb_slots(&mut self, len: usize) -> u32 {
+        self.tb_gen = self.tb_gen.wrapping_add(1);
+        if self.tb_gen == 0 {
+            self.pre_tb_gen.fill(0);
+            self.post_tb_gen.fill(0);
+            self.tb_gen = 1;
+        }
+        if self.pre_tb_gen.len() < len {
+            self.pre_tb_gen.resize(len, 0);
+            self.pre_tb_val.resize(len, LiteTokMeta::EMPTY);
+            self.post_tb_gen.resize(len, 0);
+            self.post_tb_val.resize(len, LiteTokMeta::EMPTY);
+        }
+        self.tb_gen
+    }
+}
+
+/// Inspect ONLY Frame 1's `tx_flags` header (without decoding any messages) and
+/// return `true` iff at least one transaction in the block is a V0 or ALT-loaded
+/// transaction (`ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES | ARCHIVE_V2_TX_FLAG_MESSAGE_V0`).
+///
+/// When this returns `false`, [`V3TxAccountScanMode::AccountsOnly`] callers such
+/// as `BZAX02` can skip decompressing **both** Frame 2 and Frame 3!
+pub fn v3_frame1_needs_frame2_for_accounts(
+    frame1_bytes: &[u8],
+    tx_count: u32,
+) -> Result<bool, String> {
+    let mut r = frame1_bytes;
+    let expected_restarts = tx_count.div_ceil(ARCHIVE_V3_ROW_RESTART_INTERVAL) as usize;
+    let restart_count = read_u32(&mut r)? as usize;
+    if restart_count != expected_restarts {
+        return Err(format!(
+            "Frame 1 row_restarts count {restart_count} differs from expected {expected_restarts}"
+        ));
+    }
+    skip_n_varints(&mut r, restart_count * 4)?;
+    let flag_count = read_u32(&mut r)? as usize;
+    if flag_count != tx_count as usize {
+        return Err(format!(
+            "Frame 1 tx_flags len {flag_count} differs from tx_count {tx_count}"
+        ));
+    }
+    const NEED_F2_MASK: u32 =
+        ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES | ARCHIVE_V2_TX_FLAG_MESSAGE_V0;
+    for _ in 0..flag_count {
+        if (read_u32(&mut r)? & NEED_F2_MASK) != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[inline]
+fn skip_v3_frame2_block_rewards<'a>(
+    frame0: &ArchiveV3Frame0Header,
+    frame2_bytes: &'a [u8],
+) -> Result<&'a [u8], String> {
+    let mut r = frame2_bytes;
+    let mut _nm = false;
+    let (has_envelope, actual_rc) = match read_u8(&mut r)? {
+        0 => (false, 0u32),
+        1 => {
+            match read_u8(&mut r)? {
+                0 => {}
+                1 => {
+                    let _ = read_u64_track(&mut r, &mut _nm)?;
+                }
+                t => return Err(format!("invalid block_rewards num_partitions tag {t}")),
+            }
+            let len_u64 = read_u64_track(&mut r, &mut _nm)?;
+            let count = usize::try_from(len_u64)
+                .map_err(|_| "block_rewards sequence length overflow".to_string())?;
+            let elem_size = core::mem::size_of::<CompactReward>();
+            if elem_size != 0 && count > MAX_BLOCK_REWARDS_BYTES / elem_size {
+                return Err(format!(
+                    "block_rewards sequence length {count} exceeds preallocation limit"
+                ));
+            }
+            for _ in 0..count {
+                let _pk = read_cpk_track(&mut r, &mut _nm)?;
+                let _lamports = read_u64_track(&mut r, &mut _nm)?;
+                let _post_balance = read_u64_track(&mut r, &mut _nm)?;
+                let _reward_type = read_u32_track(&mut r, &mut _nm)?;
+                match read_u8(&mut r)? {
+                    0 => {}
+                    1 => {
+                        let _ = read_u8(&mut r)?;
+                    }
+                    t => return Err(format!("invalid reward commission Option tag {t}")),
+                }
+            }
+            let rc = u32::try_from(count).map_err(|_| "block_rewards count overflow")?;
+            (true, rc)
+        }
+        t => return Err(format!("invalid block_rewards Option tag {t}")),
+    };
+    if has_envelope != frame0.has_rewards_envelope {
+        return Err("Frame 2 block_rewards presence disagrees with Frame 0".to_string());
+    }
+    if frame0.reward_count == ARCHIVE_V3_REWARD_COUNT_DEFERRED {
+        if actual_rc == 0 {
+            return Err(
+                "Frame 2 block_rewards unexpectedly empty for non-empty rewards_kind".to_string(),
+            );
+        }
+    } else if actual_rc != frame0.reward_count {
+        return Err(format!(
+            "Frame 2 reward_count {actual_rc} differs from Frame 0 {}",
+            frame0.reward_count
+        ));
+    }
+    let state_len = read_u32(&mut r)? as usize;
+    let state_bytes = read_slice(&mut r, state_len)?;
+    if !r.is_empty() {
+        return Err(format!("BZV3 Frame 2 has {} trailing bytes", r.len()));
+    }
+    Ok(state_bytes)
+}
+
+#[inline]
+fn skip_tok_override_state(r: &mut &[u8]) -> Result<(), String> {
+    let _mint = read_opt_cpk(r)?;
+    let _owner = read_opt_cpk(r)?;
+    let _program_id = read_opt_cpk(r)?;
+    let _decimals = read_u8(r)?;
+    let _amount = read_u64(r)?;
+    Ok(())
+}
+
+#[inline]
+fn decode_lite_tok_override_state(r: &mut &[u8]) -> Result<LiteTokMeta, String> {
+    let mint = read_opt_cpk(r)?;
+    let owner = read_opt_cpk(r)?;
+    let _program_id = read_opt_cpk(r)?;
+    let _decimals = read_u8(r)?;
+    let _amount = read_u64(r)?;
+    Ok(LiteTokMeta { mint, owner })
+}
+
+#[inline]
+fn scan_message_accounts_local(
+    r: &mut &[u8],
+    need_alt_slots: bool,
+    all_keys: &mut Vec<CompactPubkey>,
+    outer_program_indices: &mut Vec<u8>,
+    alt_slots: &mut Vec<(CompactPubkey, u8)>,
+) -> Result<(u8, usize, usize), String> {
+    let mut _nm = false;
+    let variant = read_u32_track(r, &mut _nm)?;
+    let header = read_message_header(r)?;
+    if variant == 2 {
+        let _ = <CompactTransactionConfig as SchemaRead<ReadCfg>>::get(&mut *r)
+            .map_err(|e| format!("decode V1 config: {e}"))?;
+    } else if variant > 2 {
+        return Err(format!("invalid message variant {variant}"));
+    }
+
+    let key_count = read_seq_len_track::<CompactPubkey>(r, &mut _nm)?;
+    all_keys.reserve(key_count);
+    for _ in 0..key_count {
+        all_keys.push(read_cpk_track(r, &mut _nm)?);
+    }
+
+    // Recent blockhash
+    match read_u32_track(r, &mut _nm)? {
+        0 => {
+            let _ = read_i32_track(r, &mut _nm)?;
+        }
+        1 => {
+            let _ = read_fixed32(r)?;
+        }
+        other => return Err(format!("invalid recent_blockhash variant {other}")),
+    }
+
+    // Top-level instructions: capture outer program_id_index and skip accounts + data
+    let ix_count = read_seq_len_track::<u8>(r, &mut _nm)?;
+    outer_program_indices.reserve(ix_count);
+    for _ in 0..ix_count {
+        outer_program_indices.push(read_u8(r)?);
+        let _accts = read_byte_slice_track(r, &mut _nm)?;
+        let data_tag = read_u32_track(r, &mut _nm)?;
+        match data_tag {
+            0 | 1 | 2 => {
+                let _raw = read_byte_slice_track(r, &mut _nm)?;
+            }
+            3 => skip_compute_budget(r, &mut _nm)?,
+            4 => skip_system_instruction(r, &mut _nm)?,
+            5 => {
+                let _ = skip_vote_state_update(r, &mut _nm)?;
+            }
+            6 | 7 => {
+                let _ = skip_vote_state_update(r, &mut _nm)?;
+                let _ = read_vote_hash_ref(r, &mut _nm)?;
+            }
+            8 => {
+                let _ = skip_vote_state_update(r, &mut _nm)?;
+                let _ = read_vote_hash_ref(r, &mut _nm)?;
+                let _ = read_vote_hash_ref(r, &mut _nm)?;
+            }
+            other => return Err(format!("invalid instruction data variant {other}")),
+        }
+    }
+
+    let mut expected_w_len = 0usize;
+    let mut expected_r_len = 0usize;
+    if variant == 1 {
+        let lookup_count = read_seq_len_track::<CompactPubkey>(r, &mut _nm)?;
+        if lookup_count > 0 {
+            let lookups_start = *r;
+            for _ in 0..lookup_count {
+                let lak = read_cpk_track(r, &mut _nm)?;
+                let w_idxs = read_byte_slice_track(r, &mut _nm)?;
+                let r_idxs = read_byte_slice_track(r, &mut _nm)?;
+                if need_alt_slots {
+                    for &idx in w_idxs {
+                        alt_slots.push((lak, idx));
+                    }
+                }
+                expected_w_len += w_idxs.len();
+                expected_r_len += r_idxs.len();
+            }
+            if need_alt_slots && expected_r_len > 0 {
+                let mut rr = lookups_start;
+                let mut _nm2 = false;
+                for _ in 0..lookup_count {
+                    let lak = read_cpk_track(&mut rr, &mut _nm2)?;
+                    let _w = read_byte_slice_track(&mut rr, &mut _nm2)?;
+                    let r_idxs = read_byte_slice_track(&mut rr, &mut _nm2)?;
+                    for &idx in r_idxs {
+                        alt_slots.push((lak, idx));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((header.num_required_signatures, expected_w_len, expected_r_len))
+}
+
+/// Zero-materialization streaming account→transaction scanner over uncompressed V3 Frames 0, 1,
+/// and (optionally) 2.
+///
+/// - **Never touches Frame 3** (`41.4%` CPI + logs) or trailing `raw_sigs` (`~25%`).
+/// - **Never materializes `ArchiveV2HotBlockBlob`**, `CompactMetaV1`, SOL balance vectors,
+///   or `block_rewards`.
+/// - Emits every transaction's touched accounts in **block-local** `CompactPubkey` space so
+///   callers (`BZAX02`, `wallet-dump`, `scan_v3_account_txs`) match target accounts directly
+///   against `frame0.find_local_id(...)` in O(1) or map `local_id -> epoch_id` straight from
+///   `frame0.block_pubkey_ids`.
+/// - Passing `frame2_bytes = None` scans Frame 1 only (static keys, required signers, outer
+///   program indices, and `tx_flags`), skipping Frame 2 decompression completely.
+pub fn visit_v3_block_tx_accounts_with_scratch<E, F>(
+    frame0: &ArchiveV3Frame0Header,
+    frame1_bytes: &[u8],
+    frame2_bytes: Option<&[u8]>,
+    mode: V3TxAccountScanMode,
+    scratch: &mut V3TxAccountScanScratch,
+    mut on_tx: F,
+) -> Result<(), E>
+where
+    E: From<String>,
+    F: FnMut(V3TxAccountsRef<'_>) -> Result<(), E>,
+{
+    let need_frame2 = frame2_bytes.is_some();
+    let track_tokens = need_frame2 && mode == V3TxAccountScanMode::WithTokenBalances;
+    let max_local_id = frame0.block_pubkey_ids.len() + frame0.block_pubkey_raws.len();
+    scratch.reset_block(max_local_id, need_frame2, track_tokens);
+
+    let f1 = decode_v3_frame1_borrowed(frame1_bytes, frame0.tx_count, &mut scratch.tx_flags)
+        .map_err(E::from)?;
+    let mut state_r = match frame2_bytes {
+        Some(b) => Some(skip_v3_frame2_block_rewards(frame0, b).map_err(E::from)?),
+        None => None,
+    };
+
+    let mut msg_r = f1.message_bytes;
+    let total_txs = scratch.tx_flags.len();
+    let mut _nm = false;
+
+    for ti in 0..total_txs {
+        let flags = scratch.tx_flags[ti];
+        let is_raw_tx = (flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK) != 0;
+
+        scratch.all_keys.clear();
+        scratch.outer_program_indices.clear();
+        scratch.alt_slots.clear();
+        scratch.token_owners.clear();
+        scratch.token_mints.clear();
+
+        let sig_count: u8;
+        let num_required_signatures: u8;
+        let expected_w_len: usize;
+        let expected_r_len: usize;
+
+        if is_raw_tx {
+            let len = read_u32(&mut msg_r).map_err(E::from)? as usize;
+            let raw = read_slice(&mut msg_r, len).map_err(E::from)?;
+            sig_count = raw.first().copied().unwrap_or(0);
+            num_required_signatures = 0;
+            expected_w_len = 0;
+            expected_r_len = 0;
+        } else {
+            let (sc, w_len, r_len) = scan_message_accounts_local(
+                &mut msg_r,
+                need_frame2,
+                &mut scratch.all_keys,
+                &mut scratch.outer_program_indices,
+                &mut scratch.alt_slots,
+            )
+            .map_err(|e| E::from(format!("scan Frame 1 tx {ti} message: {e}")))?;
+            sig_count = sc;
+            num_required_signatures = sc;
+            expected_w_len = w_len;
+            expected_r_len = r_len;
+        }
+
+        let static_len = scratch.all_keys.len();
+        let mut loaded_w_len = 0usize;
+        let mut loaded_r_len = 0usize;
+
+        if (flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA) != 0
+            && let Some(sr) = state_r.as_mut()
+        {
+            let mask = read_u8(sr).map_err(E::from)?;
+
+            // 1. err -> skip in-place
+            if (mask & META_STATE_BIT_ERR) != 0 {
+                skip_compact_tx_error(sr, &mut _nm)
+                    .map_err(|e| E::from(format!("scan Frame 2 tx {ti} err: {e}")))?;
+            }
+
+            // 2. custom fee delta -> skip 1 varint
+            if (mask & META_STATE_BIT_CUSTOM_FEE) != 0 {
+                skip_n_varints(sr, 1).map_err(E::from)?;
+            }
+
+            // 3. loaded addresses -> append directly onto scratch.all_keys
+            if (mask & META_STATE_BIT_LOADED_ADDRS) != 0 {
+                match read_u8(sr).map_err(E::from)? {
+                    1 => {
+                        let total = scratch.alt_slots.len();
+                        if expected_w_len + expected_r_len != total {
+                            return Err(E::from(format!("tx {ti} ALT loaded length mismatch")));
+                        }
+                        scratch.all_keys.reserve(total);
+                        for idx_i in 0..total {
+                            let (alt_pk, idx) = scratch.alt_slots[idx_i];
+                            let pk = scratch
+                                .alt_cache
+                                .get_or_try_insert_with(alt_pk, idx, || read_cpk(sr))
+                                .map_err(E::from)?;
+                            scratch.all_keys.push(pk);
+                        }
+                        loaded_w_len = expected_w_len;
+                        loaded_r_len = expected_r_len;
+                    }
+                    2 => {
+                        let lw_len = read_u32(sr).map_err(E::from)? as usize;
+                        scratch.all_keys.reserve(lw_len.min(1024));
+                        for _ in 0..lw_len {
+                            scratch.all_keys.push(read_cpk(sr).map_err(E::from)?);
+                        }
+                        let lr_len = read_u32(sr).map_err(E::from)? as usize;
+                        scratch.all_keys.reserve(lr_len.min(1024));
+                        for _ in 0..lr_len {
+                            scratch.all_keys.push(read_cpk(sr).map_err(E::from)?);
+                        }
+                        loaded_w_len = lw_len;
+                        loaded_r_len = lr_len;
+                    }
+                    m => return Err(E::from(format!("tx {ti} invalid ALT mode {m}"))),
+                }
+            }
+
+            // 4. SOL balances -> skip in-place using only key membership (zero lamport arrays!)
+            let sol_hdr = read_u8(sr).map_err(E::from)?;
+            if (sol_hdr & 1) != 0 {
+                if sol_hdr != 0x01 {
+                    return Err(E::from(format!(
+                        "tx {ti} invalid SOL RawFallback header {sol_hdr:#x}"
+                    )));
+                }
+                let pre_n = read_u32(sr).map_err(E::from)? as usize;
+                skip_n_varints(sr, pre_n).map_err(E::from)?;
+                let post_n = read_u32(sr).map_err(E::from)? as usize;
+                skip_n_varints(sr, post_n).map_err(E::from)?;
+            } else {
+                let has_pre_ov = (sol_hdr & (1 << 1)) != 0;
+                let inline_ch = (sol_hdr >> 2) as usize;
+                let changed_count = if inline_ch == 63 {
+                    read_u32(sr).map_err(E::from)? as usize
+                } else {
+                    inline_ch
+                };
+                let mut unseen = 0usize;
+                for &pk in &scratch.all_keys {
+                    if scratch.sol_seen.mark_if_unseen(pk) {
+                        unseen += 1;
+                    }
+                }
+                if unseen > 0 {
+                    skip_n_varints(sr, unseen).map_err(E::from)?;
+                }
+                if has_pre_ov {
+                    let ov_count = read_u32(sr).map_err(E::from)? as usize;
+                    skip_n_varints(
+                        sr,
+                        ov_count
+                            .checked_mul(2)
+                            .ok_or_else(|| E::from("SOL pre_override count overflow".to_string()))?,
+                    )
+                    .map_err(E::from)?;
+                }
+                if changed_count > 0 {
+                    skip_n_varints(
+                        sr,
+                        changed_count
+                            .checked_mul(2)
+                            .ok_or_else(|| E::from("SOL changed count overflow".to_string()))?,
+                    )
+                    .map_err(E::from)?;
+                }
+            }
+
+            // 5. Token balances: skip in-place for AccountsOnly, or track local (mint, owner)
+            let op_count = if (mask & META_STATE_BIT_TOKEN_OPS) != 0 {
+                read_u32(sr).map_err(E::from)?
+            } else {
+                0
+            };
+            if !track_tokens {
+                if op_count == TOKEN_OP_RAW_FALLBACK_SENTINEL {
+                    for _ in 0..2 {
+                        let count = read_seq_len_track::<CompactTokenBalance>(sr, &mut _nm)
+                            .map_err(E::from)?;
+                        for _ in 0..count {
+                            let _ = read_token_balance_track(sr, &mut _nm).map_err(E::from)?;
+                        }
+                    }
+                } else if op_count > 0 {
+                    for _ in 0..op_count {
+                        let tag = read_u8(sr).map_err(E::from)?;
+                        let _pd = read_u32(sr).map_err(E::from)?;
+                        match tag & 0x07 {
+                            0 => skip_n_varints(sr, 1).map_err(E::from)?,
+                            1 => {
+                                let kind = (tag >> 3) & 0x03;
+                                let _mint_idx = read_u32(sr).map_err(E::from)?;
+                                let _owner = read_cpk(sr).map_err(E::from)?;
+                                skip_n_varints(sr, if kind == 1 { 2 } else { 1 })
+                                    .map_err(E::from)?;
+                            }
+                            2 | 3 => {}
+                            4 => {
+                                let pmask = read_u8(sr).map_err(E::from)?;
+                                if (pmask & 1) != 0 {
+                                    skip_tok_override_state(sr).map_err(E::from)?;
+                                }
+                                if (pmask & 2) != 0 {
+                                    skip_tok_override_state(sr).map_err(E::from)?;
+                                }
+                            }
+                            other => {
+                                return Err(E::from(format!("invalid token op_code {other}")));
+                            }
+                        }
+                    }
+                }
+            } else if op_count == TOKEN_OP_RAW_FALLBACK_SENTINEL {
+                for _ in 0..2 {
+                    let count = read_seq_len_track::<CompactTokenBalance>(sr, &mut _nm)
+                        .map_err(E::from)?;
+                    for _ in 0..count {
+                        let tb = read_token_balance_track(sr, &mut _nm).map_err(E::from)?;
+                        if let Some(o) = tb.owner {
+                            scratch.token_owners.push(o);
+                        }
+                        if let Some(m) = tb.mint {
+                            scratch.token_mints.push(m);
+                        }
+                    }
+                }
+            } else if op_count > 0 || !scratch.tok_state.is_empty() {
+                let keys_len = scratch.all_keys.len();
+                let cur_gen = scratch.ensure_tb_slots(keys_len);
+                let mut max_touched = 0usize;
+
+                if !scratch.tok_state.is_empty() {
+                    for i in 0..keys_len {
+                        if let Some(&st) = scratch.tok_state.get(scratch.all_keys[i]) {
+                            scratch.pre_tb_gen[i] = cur_gen;
+                            scratch.pre_tb_val[i] = st;
+                            scratch.post_tb_gen[i] = cur_gen;
+                            scratch.post_tb_val[i] = st;
+                            max_touched = i + 1;
+                        }
+                    }
+                }
+
+                let mut idx = 0u32;
+                for oi in 0..op_count {
+                    let tag = read_u8(sr).map_err(E::from)?;
+                    let pd = read_u32(sr).map_err(E::from)?;
+                    idx = if oi == 0 {
+                        pd
+                    } else {
+                        if pd == 0 {
+                            return Err(E::from("non-ascending token op index".to_string()));
+                        }
+                        idx.checked_add(pd)
+                            .ok_or_else(|| E::from("token op index overflow".to_string()))?
+                    };
+                    let iu = idx as usize;
+                    if iu >= keys_len {
+                        return Err(E::from(format!(
+                            "tx {ti} token op idx {idx} out of bounds"
+                        )));
+                    }
+                    if iu + 1 > max_touched {
+                        max_touched = iu + 1;
+                    }
+                    match tag & 0x07 {
+                        0 => {
+                            skip_n_varints(sr, 1).map_err(E::from)?;
+                            if scratch.post_tb_gen[iu] != cur_gen {
+                                return Err(E::from(
+                                    "token delta op on unpredicted index".to_string(),
+                                ));
+                            }
+                        }
+                        1 => {
+                            let kind = (tag >> 3) & 0x03;
+                            let mint_idx = read_u32(sr).map_err(E::from)? as usize;
+                            let bm = frame0
+                                .block_mints
+                                .get(mint_idx)
+                                .ok_or_else(|| E::from("mint_idx out of bounds".to_string()))?;
+                            let owner = Some(read_cpk(sr).map_err(E::from)?);
+                            skip_n_varints(sr, if kind == 1 { 2 } else { 1 }).map_err(E::from)?;
+                            let st = LiteTokMeta {
+                                mint: Some(bm.mint),
+                                owner,
+                            };
+                            if kind == 0 || kind == 1 || kind == 2 {
+                                scratch.pre_tb_gen[iu] = cur_gen;
+                                scratch.pre_tb_val[iu] = st;
+                            }
+                            if kind == 0 || kind == 1 || kind == 3 {
+                                scratch.post_tb_gen[iu] = cur_gen;
+                                scratch.post_tb_val[iu] = st;
+                            }
+                        }
+                        2 => {
+                            if scratch.post_tb_gen[iu] == cur_gen {
+                                scratch.post_tb_gen[iu] = 0;
+                            }
+                        }
+                        3 => {
+                            scratch.pre_tb_gen[iu] = 0;
+                            scratch.post_tb_gen[iu] = 0;
+                        }
+                        4 => {
+                            let pmask = read_u8(sr).map_err(E::from)?;
+                            scratch.pre_tb_gen[iu] = 0;
+                            scratch.post_tb_gen[iu] = 0;
+                            if (pmask & 1) != 0 {
+                                scratch.pre_tb_val[iu] =
+                                    decode_lite_tok_override_state(sr).map_err(E::from)?;
+                                scratch.pre_tb_gen[iu] = cur_gen;
+                            }
+                            if (pmask & 2) != 0 {
+                                scratch.post_tb_val[iu] =
+                                    decode_lite_tok_override_state(sr).map_err(E::from)?;
+                                scratch.post_tb_gen[iu] = cur_gen;
+                            }
+                        }
+                        other => return Err(E::from(format!("invalid token op_code {other}"))),
+                    }
+                }
+
+                for i in 0..max_touched {
+                    let has_post = scratch.post_tb_gen[i] == cur_gen;
+                    let has_pre = scratch.pre_tb_gen[i] == cur_gen;
+                    if has_post {
+                        let post_val = scratch.post_tb_val[i];
+                        if let Some(o) = post_val.owner {
+                            scratch.token_owners.push(o);
+                        }
+                        if let Some(m) = post_val.mint {
+                            scratch.token_mints.push(m);
+                        }
+                        if has_pre {
+                            let pre_val = scratch.pre_tb_val[i];
+                            if pre_val.owner != post_val.owner
+                                && let Some(o) = pre_val.owner
+                            {
+                                scratch.token_owners.push(o);
+                            }
+                            if pre_val.mint != post_val.mint
+                                && let Some(m) = pre_val.mint
+                            {
+                                scratch.token_mints.push(m);
+                            }
+                        }
+                        scratch.tok_state.insert(scratch.all_keys[i], post_val);
+                    } else if has_pre {
+                        let pre_val = scratch.pre_tb_val[i];
+                        if let Some(o) = pre_val.owner {
+                            scratch.token_owners.push(o);
+                        }
+                        if let Some(m) = pre_val.mint {
+                            scratch.token_mints.push(m);
+                        }
+                        scratch.tok_state.remove(scratch.all_keys[i]);
+                    }
+                }
+            }
+
+            // 6. tx rewards -> skip in-place
+            if (mask & META_STATE_BIT_REWARDS) != 0 {
+                let _ = skip_rewards(sr, &mut _nm, V3PubkeyRemap::default(), None)
+                    .map_err(|e| E::from(format!("scan Frame 2 tx {ti} rewards: {e}")))?;
+            }
+
+            // 7. return_data -> skip in-place
+            if (mask & META_STATE_BIT_RETURN_DATA) != 0 {
+                let _pid = read_cpk_track(sr, &mut _nm).map_err(E::from)?;
+                let _data = read_byte_slice_track(sr, &mut _nm).map_err(E::from)?;
+            }
+
+            // 8 & 9. compute_units_consumed & cost_units -> skip 1 varint each
+            if (mask & META_STATE_BIT_COMPUTE_UNITS) != 0 {
+                skip_n_varints(sr, 1).map_err(E::from)?;
+            }
+            if (mask & META_STATE_BIT_COST_UNITS) != 0 {
+                skip_n_varints(sr, 1).map_err(E::from)?;
+            }
+        }
+
+        let loaded_w_end = static_len + loaded_w_len;
+        let loaded_r_end = loaded_w_end + loaded_r_len;
+        on_tx(V3TxAccountsRef {
+            tx_index: ti as u32,
+            flags,
+            signature_count: sig_count,
+            num_required_signatures,
+            is_raw_tx,
+            static_keys: &scratch.all_keys[..static_len],
+            loaded_writable: &scratch.all_keys[static_len..loaded_w_end],
+            loaded_readonly: &scratch.all_keys[loaded_w_end..loaded_r_end],
+            outer_program_indices: &scratch.outer_program_indices,
+            token_owners: &scratch.token_owners,
+            token_mints: &scratch.token_mints,
+        })?;
+    }
+
+    if !msg_r.is_empty() {
+        return Err(E::from(format!(
+            "Frame 1 message_bytes has {} trailing bytes",
+            msg_r.len()
+        )));
+    }
+    if let Some(sr) = state_r
+        && !sr.is_empty()
+    {
+        return Err(E::from(format!(
+            "Frame 2 state_bytes has {} trailing bytes",
+            sr.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Verified per-block transaction/instruction summary returned by [`count_v3_block_with_scratch`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct V3BlockSummaryCounts {
+    pub transactions: u64,
+    pub instructions: u64,
+    pub inner_instructions: u64,
+    pub incomplete_instructions: u64,
+    pub incomplete_cpi: u64,
+    pub checksum: u64,
+}
+
+#[inline]
+fn count_inner_instructions(r: &mut &[u8], nm: &mut bool) -> Result<Option<u64>, String> {
+    match read_u8(r)? {
+        0 => Ok(None),
+        1 => {
+            let group_count = read_seq_len_track::<u32>(r, nm)?;
+            let mut total = 0u64;
+            for _ in 0..group_count {
+                let _index = read_u32_track(r, nm)?;
+                let ix_count = read_seq_len_track::<u32>(r, nm)?;
+                total += ix_count as u64;
+                for _ in 0..ix_count {
+                    let _prog = read_u32_track(r, nm)?;
+                    let _accts = read_byte_slice_track(r, nm)?;
+                    let _data = read_byte_slice_track(r, nm)?;
+                    match read_u8(r)? {
+                        0 => {}
+                        1 => {
+                            let _stack = read_u32_track(r, nm)?;
+                        }
+                        t => return Err(format!("invalid stack_height Option tag {t}")),
+                    }
+                }
+            }
+            Ok(Some(total))
+        }
+        t => Err(format!("invalid inner_instructions Option tag {t}")),
+    }
+}
+
+#[inline(always)]
+fn read_local_id_checked(r: &mut &[u8], max_local_id: u32, nm: &mut bool) -> Result<u32, String> {
+    let lid = read_u32_track(r, nm)?;
+    if lid.wrapping_sub(1) < max_local_id {
+        Ok(lid)
+    } else if lid == 0 {
+        Err("BZV3 payload forbids inline CompactPubkey::Raw".to_string())
+    } else {
+        Err(format!(
+            "V3 local pubkey id {lid} out of bounds (table size {max_local_id})"
+        ))
+    }
+}
+
+#[inline(always)]
+fn read_local_id_strict(r: &mut &[u8], max_local_id: u32) -> Result<u32, String> {
+    let lid = read_u32(r)?;
+    if lid.wrapping_sub(1) < max_local_id {
+        Ok(lid)
+    } else if lid == 0 {
+        Err("BZV3 payload forbids inline CompactPubkey::Raw".to_string())
+    } else {
+        Err(format!(
+            "V3 local pubkey id {lid} out of bounds (table size {max_local_id})"
+        ))
+    }
+}
+
+#[inline(always)]
+fn scan_message_summary_local<const NEED_FRAME2: bool>(
+    r: &mut &[u8],
+    max_local_id: u32,
+    local_keys: &mut Vec<u32>,
+    alt_w_local: &mut Vec<(u32, u8)>,
+    alt_r_local: &mut Vec<(u32, u8)>,
+) -> Result<(u32, u8, usize, usize, usize), String> {
+    let mut _nm = false;
+    let variant = read_u32_track(r, &mut _nm)?;
+    let header = read_message_header(r)?;
+    if variant == 2 {
+        let _ = <CompactTransactionConfig as SchemaRead<ReadCfg>>::get(&mut *r)
+            .map_err(|e| format!("decode V1 config: {e}"))?;
+    } else if variant > 2 {
+        return Err(format!("invalid message variant {variant}"));
+    }
+
+    let key_count = read_seq_len_track::<CompactPubkey>(r, &mut _nm)?;
+    if NEED_FRAME2 {
+        local_keys.reserve(key_count);
+    }
+    for _ in 0..key_count {
+        let lid = read_local_id_checked(r, max_local_id, &mut _nm)?;
+        if NEED_FRAME2 {
+            local_keys.push(lid);
+        }
+    }
+
+    match read_u32_track(r, &mut _nm)? {
+        0 => {
+            let _ = read_i32_track(r, &mut _nm)?;
+        }
+        1 => {
+            let _ = read_fixed32(r)?;
+        }
+        other => return Err(format!("invalid recent_blockhash variant {other}")),
+    }
+
+    let ix_count = read_seq_len_track::<u8>(r, &mut _nm)?;
+    for _ in 0..ix_count {
+        let _prog = read_u8(r)?;
+        let _accts = read_byte_slice_track(r, &mut _nm)?;
+        let data_tag = read_u32_track(r, &mut _nm)?;
+        match data_tag {
+            0 | 1 | 2 => {
+                let _raw = read_byte_slice_track(r, &mut _nm)?;
+            }
+            3 => skip_compute_budget(r, &mut _nm)?,
+            4 => skip_system_instruction(r, &mut _nm)?,
+            5 => {
+                let _ = skip_vote_state_update(r, &mut _nm)?;
+            }
+            6 | 7 => {
+                let _ = skip_vote_state_update(r, &mut _nm)?;
+                let _ = read_vote_hash_ref(r, &mut _nm)?;
+            }
+            8 => {
+                let _ = skip_vote_state_update(r, &mut _nm)?;
+                let _ = read_vote_hash_ref(r, &mut _nm)?;
+                let _ = read_vote_hash_ref(r, &mut _nm)?;
+            }
+            other => return Err(format!("invalid instruction data variant {other}")),
+        }
+    }
+
+    let mut expected_w_len = 0usize;
+    let mut expected_r_len = 0usize;
+    if variant == 1 {
+        let lookup_count = read_seq_len_track::<CompactPubkey>(r, &mut _nm)?;
+        // Single-pass V0 ALT lookup scan (collect writable and readonly into dense 8-byte tuples).
+        for _ in 0..lookup_count {
+            let lak_lid = read_local_id_checked(r, max_local_id, &mut _nm)?;
+            let w_idxs = read_byte_slice_track(r, &mut _nm)?;
+            let r_idxs = read_byte_slice_track(r, &mut _nm)?;
+            if NEED_FRAME2 {
+                for &idx in w_idxs {
+                    alt_w_local.push((lak_lid, idx));
+                }
+                for &idx in r_idxs {
+                    alt_r_local.push((lak_lid, idx));
+                }
+            }
+            expected_w_len += w_idxs.len();
+            expected_r_len += r_idxs.len();
+        }
+    }
+
+    Ok((
+        variant,
+        header.num_required_signatures,
+        ix_count,
+        expected_w_len,
+        expected_r_len,
+    ))
+}
+
+/// Zero-materialization full/selective V3 block decoder & counter for high-throughput
+/// firehose TPS streaming (`Full` = F0+F1+F2+F3, `State` = F0+F1+F2, `Ledger` = F0+F1).
+///
+/// Decodes and validates every transaction message, flag invariant (`V0`, `HAS_ERROR`,
+/// `HAS_LOADED_ADDRESSES`, `HAS_INNER_IX`), ALT loaded address count, inner CPI instruction
+/// count, and log stream directly from the V3 frames without allocating `ArchiveV2HotBlockBlob`
+/// or re-serializing Wincode.
+pub fn count_v3_block_with_scratch(
+    frame0: &ArchiveV3Frame0Header,
+    frame1_bytes: &[u8],
+    frame2_bytes: Option<&[u8]>,
+    frame3_bytes: Option<&[u8]>,
+    scratch: &mut V3TxAccountScanScratch,
+) -> Result<V3BlockSummaryCounts, String> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("popcnt")
+        && std::arch::is_x86_feature_detected!("bmi1")
+        && std::arch::is_x86_feature_detected!("bmi2")
+    {
+        // SAFETY: Runtime CPUID verified AVX2 + POPCNT + BMI1 + BMI2 support.
+        return unsafe {
+            count_v3_block_with_scratch_avx2(frame0, frame1_bytes, frame2_bytes, frame3_bytes, scratch)
+        };
+    }
+    count_v3_block_with_scratch_impl::<false>(
+        frame0,
+        frame1_bytes,
+        frame2_bytes,
+        frame3_bytes,
+        scratch,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt,bmi1,bmi2")]
+unsafe fn count_v3_block_with_scratch_avx2(
+    frame0: &ArchiveV3Frame0Header,
+    frame1_bytes: &[u8],
+    frame2_bytes: Option<&[u8]>,
+    frame3_bytes: Option<&[u8]>,
+    scratch: &mut V3TxAccountScanScratch,
+) -> Result<V3BlockSummaryCounts, String> {
+    count_v3_block_with_scratch_impl::<true>(
+        frame0,
+        frame1_bytes,
+        frame2_bytes,
+        frame3_bytes,
+        scratch,
+    )
+}
+
+#[inline(always)]
+fn count_v3_block_with_scratch_impl<const USE_AVX2: bool>(
+    frame0: &ArchiveV3Frame0Header,
+    frame1_bytes: &[u8],
+    frame2_bytes: Option<&[u8]>,
+    frame3_bytes: Option<&[u8]>,
+    scratch: &mut V3TxAccountScanScratch,
+) -> Result<V3BlockSummaryCounts, String> {
+    let need_frame2 = frame2_bytes.is_some();
+    let max_local_id = frame0.block_pubkey_ids.len() + frame0.block_pubkey_raws.len();
+    let max_local_id_u32 = u32::try_from(max_local_id).map_err(|_| "local pubkey table overflow")?;
+    scratch.reset_block(max_local_id, need_frame2, false);
+
+    let f1 = decode_v3_frame1_borrowed(frame1_bytes, frame0.tx_count, &mut scratch.tx_flags)?;
+    let mut state_r = match frame2_bytes {
+        Some(b) => Some(skip_v3_frame2_block_rewards(frame0, b)?),
+        None => None,
+    };
+    let mut trace_r = frame3_bytes;
+
+    let mut msg_r = f1.message_bytes;
+    let total_txs = scratch.tx_flags.len();
+    let has_f0_sigs = frame0.has_signature_counts();
+    let mut _nm = false;
+    let mut out = V3BlockSummaryCounts::default();
+
+    for ti in 0..total_txs {
+        let flags = scratch.tx_flags[ti];
+        if (flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK) != 0
+            && (flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA) == 0
+        {
+            return Err(format!("tx {ti}: raw metadata flag without metadata"));
+        }
+        out.transactions += 1;
+
+        let is_raw_tx = (flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK) != 0;
+        let has_metadata = (flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA) != 0;
+        let raw_metadata = (flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK) != 0;
+
+        if need_frame2 {
+            scratch.local_keys.clear();
+            scratch.alt_w_local.clear();
+            scratch.alt_r_local.clear();
+        }
+
+        let mut ix_count = 0usize;
+        let mut expected_w_len = 0usize;
+        let mut expected_r_len = 0usize;
+
+        if is_raw_tx {
+            let len = read_u32(&mut msg_r)? as usize;
+            let _raw = read_slice(&mut msg_r, len)?;
+            out.incomplete_instructions += 1;
+            out.incomplete_cpi += 1;
+        } else {
+            let (variant, sig_count, top_ix, w_len, r_len) = if need_frame2 {
+                scan_message_summary_local::<true>(
+                    &mut msg_r,
+                    max_local_id_u32,
+                    &mut scratch.local_keys,
+                    &mut scratch.alt_w_local,
+                    &mut scratch.alt_r_local,
+                )
+            } else {
+                scan_message_summary_local::<false>(
+                    &mut msg_r,
+                    max_local_id_u32,
+                    &mut scratch.local_keys,
+                    &mut scratch.alt_w_local,
+                    &mut scratch.alt_r_local,
+                )
+            }
+            .map_err(|e| format!("count Frame 1 tx {ti} message: {e}"))?;
+            if has_f0_sigs && frame0.signature_counts[ti] != sig_count {
+                return Err(format!(
+                    "tx {ti}: signature count {sig_count} differs from Frame 0 {}",
+                    frame0.signature_counts[ti]
+                ));
+            }
+            if (variant == 1) != ((flags & ARCHIVE_V2_TX_FLAG_MESSAGE_V0) != 0) {
+                return Err(format!("tx {ti}: message version differs from row flags"));
+            }
+            ix_count = top_ix;
+            expected_w_len = w_len;
+            expected_r_len = r_len;
+        }
+
+        if !has_metadata {
+            if (flags
+                & (ARCHIVE_V2_TX_FLAG_HAS_ERROR
+                    | ARCHIVE_V2_TX_FLAG_HAS_INNER_IX
+                    | ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES))
+                != 0
+            {
+                return Err(format!("tx {ti}: metadata flags without metadata"));
+            }
+            if !is_raw_tx {
+                out.incomplete_cpi += 1;
+                if expected_w_len + expected_r_len == 0 {
+                    out.instructions += ix_count as u64;
+                } else {
+                    out.incomplete_instructions += 1;
+                }
+            }
+            continue;
+        }
+
+        if let Some(sr) = state_r.as_mut() {
+            let mask = read_u8(sr)?;
+            if !is_raw_tx && !raw_metadata {
+                let has_err = (mask & META_STATE_BIT_ERR) != 0;
+                if ((flags & ARCHIVE_V2_TX_FLAG_HAS_ERROR) != 0) != has_err {
+                    return Err(format!("tx {ti}: error flag differs from metadata"));
+                }
+                if ((flags & ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES) != 0)
+                    != (expected_w_len + expected_r_len != 0)
+                {
+                    return Err(format!("tx {ti}: loaded-key flag differs from metadata"));
+                }
+            }
+
+            if (mask & META_STATE_BIT_ERR) != 0 {
+                skip_compact_tx_error(sr, &mut _nm)
+                    .map_err(|e| format!("count Frame 2 tx {ti} err: {e}"))?;
+            }
+            if (mask & META_STATE_BIT_CUSTOM_FEE) != 0 {
+                skip_varint(sr)?;
+            }
+            if (mask & META_STATE_BIT_LOADED_ADDRS) != 0 {
+                match read_u8(sr)? {
+                    1 => {
+                        let total = scratch.alt_w_local.len() + scratch.alt_r_local.len();
+                        if expected_w_len + expected_r_len != total {
+                            return Err(format!("tx {ti} ALT loaded length mismatch"));
+                        }
+                        scratch.local_keys.reserve(total);
+                        for &(alt_lid, idx) in scratch
+                            .alt_w_local
+                            .iter()
+                            .chain(scratch.alt_r_local.iter())
+                        {
+                            let cache_key = (u64::from(alt_lid) << 8) | u64::from(idx);
+                            let lid = match scratch.alt_local_cache.entry(cache_key) {
+                                Entry::Occupied(e) => *e.get(),
+                                Entry::Vacant(e) => {
+                                    let v = read_local_id_strict(sr, max_local_id_u32)?;
+                                    e.insert(v);
+                                    v
+                                }
+                            };
+                            scratch.local_keys.push(lid);
+                        }
+                    }
+                    2 => {
+                        let lw_len = read_u32(sr)? as usize;
+                        scratch.local_keys.reserve(lw_len.min(1024));
+                        for _ in 0..lw_len {
+                            scratch
+                                .local_keys
+                                .push(read_local_id_strict(sr, max_local_id_u32)?);
+                        }
+                        let lr_len = read_u32(sr)? as usize;
+                        scratch.local_keys.reserve(lr_len.min(1024));
+                        for _ in 0..lr_len {
+                            scratch
+                                .local_keys
+                                .push(read_local_id_strict(sr, max_local_id_u32)?);
+                        }
+                    }
+                    m => return Err(format!("tx {ti} invalid ALT mode {m}")),
+                }
+            }
+
+            // SOL balances: 4-byte local ID membership + AVX2/SWAR varint skip
+            let sol_hdr = read_u8(sr)?;
+            if (sol_hdr & 1) != 0 {
+                if sol_hdr != 0x01 {
+                    return Err(format!("tx {ti} invalid SOL RawFallback header {sol_hdr:#x}"));
+                }
+                let pre_n = read_u32(sr)? as usize;
+                skip_n_varints_mode::<USE_AVX2>(sr, pre_n)?;
+                let post_n = read_u32(sr)? as usize;
+                skip_n_varints_mode::<USE_AVX2>(sr, post_n)?;
+            } else {
+                let has_pre_ov = (sol_hdr & (1 << 1)) != 0;
+                let inline_ch = (sol_hdr >> 2) as usize;
+                let changed_count = if inline_ch == 63 {
+                    read_u32(sr)? as usize
+                } else {
+                    inline_ch
+                };
+                let mut unseen = 0usize;
+                for &lid in &scratch.local_keys {
+                    if scratch.sol_seen.mark_if_unseen_id(lid) {
+                        unseen += 1;
+                    }
+                }
+                if unseen > 0 {
+                    skip_n_varints_mode::<USE_AVX2>(sr, unseen)?;
+                }
+                if has_pre_ov {
+                    let ov_count = read_u32(sr)? as usize;
+                    skip_n_varints_mode::<USE_AVX2>(
+                        sr,
+                        ov_count
+                            .checked_mul(2)
+                            .ok_or_else(|| "SOL pre_override count overflow".to_string())?,
+                    )?;
+                }
+                if changed_count > 0 {
+                    skip_n_varints_mode::<USE_AVX2>(
+                        sr,
+                        changed_count
+                            .checked_mul(2)
+                            .ok_or_else(|| "SOL changed count overflow".to_string())?,
+                    )?;
+                }
+            }
+
+            // Token ops: skip in-place
+            let op_count = if (mask & META_STATE_BIT_TOKEN_OPS) != 0 {
+                read_u32(sr)?
+            } else {
+                0
+            };
+            if op_count == TOKEN_OP_RAW_FALLBACK_SENTINEL {
+                for _ in 0..2 {
+                    let count = read_seq_len_track::<CompactTokenBalance>(sr, &mut _nm)?;
+                    for _ in 0..count {
+                        let _ = read_token_balance_track(sr, &mut _nm)?;
+                    }
+                }
+            } else if op_count > 0 {
+                for _ in 0..op_count {
+                    let tag = read_u8(sr)?;
+                    let _pd = read_u32(sr)?;
+                    match tag & 0x07 {
+                        0 => skip_varint(sr)?,
+                        1 => {
+                            let kind = (tag >> 3) & 0x03;
+                            let _mint_idx = read_u32(sr)?;
+                            let _owner = read_cpk(sr)?;
+                            skip_varint(sr)?;
+                            if kind == 1 {
+                                skip_varint(sr)?;
+                            }
+                        }
+                        2 | 3 => {}
+                        4 => {
+                            let pmask = read_u8(sr)?;
+                            if (pmask & 1) != 0 {
+                                skip_tok_override_state(sr)?;
+                            }
+                            if (pmask & 2) != 0 {
+                                skip_tok_override_state(sr)?;
+                            }
+                        }
+                        other => return Err(format!("invalid token op_code {other}")),
+                    }
+                }
+            }
+
+            if (mask & META_STATE_BIT_REWARDS) != 0 {
+                let _ = skip_rewards(sr, &mut _nm, V3PubkeyRemap::default(), None)
+                    .map_err(|e| format!("count Frame 2 tx {ti} rewards: {e}"))?;
+            }
+            if (mask & META_STATE_BIT_RETURN_DATA) != 0 {
+                let _pid = read_cpk_track(sr, &mut _nm)?;
+                let _data = read_byte_slice_track(sr, &mut _nm)?;
+            }
+            if (mask & META_STATE_BIT_COMPUTE_UNITS) != 0 {
+                skip_varint(sr)?;
+            }
+            if (mask & META_STATE_BIT_COST_UNITS) != 0 {
+                skip_varint(sr)?;
+            }
+        }
+
+        if let Some(tr) = trace_r.as_mut() {
+            let inner_opt = count_inner_instructions(tr, &mut _nm)
+                .map_err(|e| format!("count Frame 3 tx {ti} inner_instructions: {e}"))?;
+            skip_logs_fast::<USE_AVX2>(tr)
+                .map_err(|e| format!("count Frame 3 tx {ti} logs: {e}"))?;
+            if !is_raw_tx && !raw_metadata {
+                if ((flags & ARCHIVE_V2_TX_FLAG_HAS_INNER_IX) != 0) != inner_opt.is_some() {
+                    return Err(format!("tx {ti}: CPI flag differs from metadata"));
+                }
+                let inner = inner_opt.unwrap_or(0);
+                out.instructions += (ix_count as u64) + inner;
+                out.inner_instructions += inner;
+                out.incomplete_cpi += u64::from(inner_opt.is_none());
+            }
+        } else if !is_raw_tx {
+            out.instructions += ix_count as u64;
+            out.incomplete_cpi += 1;
+        }
+    }
+
+    if !msg_r.is_empty() {
+        return Err(format!(
+            "Frame 1 message_bytes has {} trailing bytes",
+            msg_r.len()
+        ));
+    }
+    if let Some(sr) = state_r
+        && !sr.is_empty()
+    {
+        return Err(format!(
+            "Frame 2 state_bytes has {} trailing bytes",
+            sr.len()
+        ));
+    }
+    if let Some(tr) = trace_r
+        && !tr.is_empty()
+    {
+        return Err(format!(
+            "Frame 3 trace_bytes has {} trailing bytes",
+            tr.len()
+        ));
+    }
+
+    out.checksum = out.transactions ^ (out.instructions << 17) ^ frame0.slot;
+    Ok(out)
+}
+
+/// Ultra-fast `Block`-level V3 summary counter: validates Frame 1 container + `tx_flags`
+/// without decoding individual transaction messages, Frame 2, or Frame 3.
+pub fn count_v3_block_rows_only(
+    frame0: &ArchiveV3Frame0Header,
+    frame1_bytes: &[u8],
+    scratch: &mut V3TxAccountScanScratch,
+) -> Result<V3BlockSummaryCounts, String> {
+    scratch.tx_flags.clear();
+    let f1 = decode_v3_frame1_borrowed(frame1_bytes, frame0.tx_count, &mut scratch.tx_flags)?;
+    let mut chk = f1.message_bytes.len() as u64;
+    for &flags in &scratch.tx_flags {
+        chk = chk.wrapping_add(u64::from(flags));
+    }
+    Ok(V3BlockSummaryCounts {
+        transactions: scratch.tx_flags.len() as u64,
+        instructions: 0,
+        inner_instructions: 0,
+        incomplete_instructions: 0,
+        incomplete_cpi: 0,
+        checksum: chk,
+    })
+}
+
 // ---- Zero-Alloc Wire Scanners & Local-ID Rewriters (Encode & Decode) ----
 
 #[inline(always)]
@@ -6251,6 +8218,183 @@ fn skip_inner_instructions(
     }
 }
 
+#[inline(always)]
+fn skip_pubkey_or_string(r: &mut &[u8], nm: &mut bool) -> Result<(), String> {
+    match read_u32_track(r, nm)? {
+        0 => {
+            let _ = read_cpk_track(r, nm)?;
+            Ok(())
+        }
+        1 => {
+            let _ = read_u32_track(r, nm)?;
+            Ok(())
+        }
+        other => Err(format!("invalid PubkeyOrString variant {other}")),
+    }
+}
+
+#[inline(always)]
+fn skip_system_address(r: &mut &[u8], nm: &mut bool) -> Result<(), String> {
+    match read_u32_track(r, nm)? {
+        0 => skip_pubkey_or_string(r, nm),
+        1 => {
+            skip_pubkey_or_string(r, nm)?;
+            match read_u8(r)? {
+                0 => Ok(()),
+                1 => skip_pubkey_or_string(r, nm),
+                t => Err(format!("invalid SystemAddress base Option tag {t}")),
+            }
+        }
+        other => Err(format!("invalid SystemAddress variant {other}")),
+    }
+}
+
+#[inline(always)]
+fn skip_nonce_action(r: &mut &[u8], nm: &mut bool) -> Result<(), String> {
+    let a = read_u32_track(r, nm)?;
+    if a <= 3 {
+        Ok(())
+    } else {
+        Err(format!("invalid NonceAction variant {a}"))
+    }
+}
+
+/// Zero-allocation skipper for `LogEvent::System(SystemProgramLog)` (all 23 variants `0..=22`).
+#[inline]
+fn skip_system_program_log(r: &mut &[u8], nm: &mut bool) -> Result<(), String> {
+    match read_u32_track(r, nm)? {
+        0 => {
+            let v = read_u32_track(r, nm)?;
+            if v == 0 {
+                Ok(())
+            } else {
+                Err(format!("invalid SystemInstructionLog variant {v}"))
+            }
+        }
+        1 | 13 => {
+            let _ = read_cpk_track(r, nm)?;
+            skip_pubkey_or_string(r, nm)
+        }
+        2 | 3 | 4 | 5 | 7 | 8 => skip_system_address(r, nm),
+        6 | 12 => {
+            let _ = read_u64_track(r, nm)?;
+            let _ = read_u64_track(r, nm)?;
+            Ok(())
+        }
+        9 => {
+            let _ = read_u64_track(r, nm)?;
+            Ok(())
+        }
+        10 | 14 | 15 => Ok(()),
+        11 => {
+            let _ = read_cpk_track(r, nm)?;
+            Ok(())
+        }
+        16 => {
+            let _ = read_u32_track(r, nm)?;
+            Ok(())
+        }
+        17 | 18 | 19 | 20 => {
+            skip_nonce_action(r, nm)?;
+            skip_pubkey_or_string(r, nm)
+        }
+        21 => {
+            skip_nonce_action(r, nm)?;
+            let _ = read_u64_track(r, nm)?;
+            let _ = read_u64_track(r, nm)?;
+            Ok(())
+        }
+        22 => skip_nonce_action(r, nm),
+        other => Err(format!("invalid SystemProgramLog variant {other}")),
+    }
+}
+
+/// Zero-allocation, zero-collect Frame 3 log skipper for `count_v3_block_with_scratch`.
+/// Fast-skips `System(0)` without Wincode heap deserialization and uses AVX2/SWAR
+/// `skip_n_varints_mode` for `StringTable` and `DataTable`.
+#[inline]
+fn skip_logs_fast<const USE_AVX2: bool>(r: &mut &[u8]) -> Result<(), String> {
+    let mut _nm = false;
+    match read_u8(r)? {
+        0 => Ok(()),
+        1 => {
+            let ev_count = read_seq_len_track::<LogEvent>(r, &mut _nm)?;
+            for _ in 0..ev_count {
+                let before = *r;
+                let tag = read_u32_track(r, &mut _nm)?;
+                match tag {
+                    1 | 2 | 9 | 10 | 11 | 12 | 13 | 38 | 39 | 43 => {}
+                    6 | 28 | 29 | 31 | 32 | 33 | 36 | 37 | 44 | 45 => {
+                        skip_varint(r)?;
+                    }
+                    17 => {
+                        skip_varint(r)?;
+                        skip_varint(r)?;
+                    }
+                    3 | 4 | 15 | 18 | 19 | 24 | 25 | 26 | 27 | 40 | 41 | 42 => {
+                        let _ = read_cpk_track(r, &mut _nm)?;
+                    }
+                    14 => {
+                        let _ = read_cpk_track(r, &mut _nm)?;
+                        let _ = read_u8(r)?;
+                    }
+                    16 => {
+                        let _ = read_cpk_track(r, &mut _nm)?;
+                        skip_varint(r)?;
+                        skip_varint(r)?;
+                    }
+                    20 | 21 | 22 | 23 | 30 => {
+                        let _ = read_cpk_track(r, &mut _nm)?;
+                        skip_varint(r)?;
+                    }
+                    34 | 35 => {
+                        let _ = read_opt_cpk_track(r, &mut _nm)?;
+                    }
+                    5 | 8 => {
+                        if let Some(res) = try_skip_fast_program_log(r, &mut _nm) {
+                            res?;
+                            continue;
+                        }
+                        *r = before;
+                        if <LogEvent as SchemaRead<StrictCfg>>::get(&mut *r).is_err() {
+                            *r = before;
+                            <LogEvent as SchemaRead<ReadCfg>>::get(&mut *r)
+                                .map_err(|e| format!("decode LogEvent: {e}"))?;
+                        }
+                    }
+                    7 => {
+                        let _ = read_cpk_track(r, &mut _nm)?;
+                        if let Some(res) = try_skip_fast_program_log(r, &mut _nm) {
+                            res?;
+                            continue;
+                        }
+                        *r = before;
+                        if <LogEvent as SchemaRead<StrictCfg>>::get(&mut *r).is_err() {
+                            *r = before;
+                            <LogEvent as SchemaRead<ReadCfg>>::get(&mut *r)
+                                .map_err(|e| format!("decode LogEvent: {e}"))?;
+                        }
+                    }
+                    0 => {
+                        skip_system_program_log(r, &mut _nm)?;
+                    }
+                    other => return Err(format!("invalid LogEvent discriminant {other}")),
+                }
+            }
+            let str_lens = read_seq_len_track::<u32>(r, &mut _nm)?;
+            skip_n_varints_mode::<USE_AVX2>(r, str_lens)?;
+            let _str_bytes = read_byte_slice_track(r, &mut _nm)?;
+            let arr_len = read_seq_len_track::<u32>(r, &mut _nm)?;
+            skip_n_varints_mode::<USE_AVX2>(r, arr_len)?;
+            let chunk_len = read_seq_len_track::<u32>(r, &mut _nm)?;
+            skip_n_varints_mode::<USE_AVX2>(r, chunk_len)?;
+            let _data_bytes = read_byte_slice_track(r, &mut _nm)?;
+            Ok(())
+        }
+        t => Err(format!("invalid logs Option tag {t}")),
+    }
+}
+
 #[inline]
 fn skip_logs(
     r: &mut &[u8],
@@ -7283,25 +9427,84 @@ fn write_u32_gaps(out: &mut Vec<u8>, sorted: &[u32], name: &str) -> Result<(), S
     Ok(())
 }
 
-fn read_u32_gaps(r: &mut &[u8], name: &str) -> Result<Vec<u32>, String> {
-    let count = read_u32(r)? as usize;
-    let mut out = Vec::with_capacity(count.min(8192));
+#[cold]
+#[inline(never)]
+fn err_static(msg: &'static str) -> String {
+    msg.to_string()
+}
+
+/// Low-latency strict minimal LEB128 u32 reader with 1/2/3-byte inline fast paths and `#[cold]`
+/// out-of-line error construction (avoids 9-cycle BMI2 `_pext_u32` loop-carried stall on 1–2 B gaps).
+#[inline(always)]
+fn read_u32_fast(r: &mut &[u8]) -> Result<u32, String> {
+    let s = *r;
+    if s.is_empty() {
+        return Err(err_static("unexpected EOF reading u32"));
+    }
+    let b0 = s[0];
+    if b0 < 0x80 {
+        *r = &s[1..];
+        return Ok(u32::from(b0));
+    }
+    if s.len() >= 2 {
+        let b1 = s[1];
+        if b1 < 0x80 {
+            if b1 == 0 {
+                return Err(err_static("non-minimal LEB128 u32"));
+            }
+            *r = &s[2..];
+            return Ok(u32::from(b0 & 0x7f) | (u32::from(b1) << 7));
+        }
+        if s.len() >= 3 {
+            let b2 = s[2];
+            if b2 < 0x80 {
+                if b2 == 0 {
+                    return Err(err_static("non-minimal LEB128 u32"));
+                }
+                *r = &s[3..];
+                return Ok(
+                    u32::from(b0 & 0x7f) | (u32::from(b1 & 0x7f) << 7) | (u32::from(b2) << 14),
+                );
+            }
+        }
+    }
+    read_u32_slow(r, b0)
+}
+
+#[cold]
+#[inline(never)]
+fn read_u32_slow(r: &mut &[u8], b0: u8) -> Result<u32, String> {
+    let v = read_u64_multi_strict(r, b0)?;
+    u32::try_from(v).map_err(|_| err_static("LEB128 u32 overflow"))
+}
+
+#[inline(always)]
+fn read_u32_gap(r: &mut &[u8]) -> Result<u32, String> {
+    read_u32_fast(r)
+}
+
+fn read_u32_gaps_into(r: &mut &[u8], name: &str, out: &mut Vec<u32>) -> Result<(), String> {
+    let count = read_u32_fast(r)? as usize;
+    out.clear();
+    let reserve = count.min(8192);
+    if out.capacity() < reserve {
+        out.reserve(reserve);
+    }
+    let mut s = *r;
     let mut prev = 0u32;
-    for i in 0..count {
-        let gap = read_u32(r)?;
+    for _ in 0..count {
+        let gap = read_u32_fast(&mut s)?;
         if gap == 0 {
             return Err(format!("{name} contains zero gap/id"));
         }
-        let id = if i == 0 {
-            gap
-        } else {
-            prev.checked_add(gap)
-                .ok_or_else(|| format!("{name} id overflow"))?
-        };
+        let id = prev
+            .checked_add(gap)
+            .ok_or_else(|| format!("{name} id overflow"))?;
         prev = id;
         out.push(id);
     }
-    Ok(out)
+    *r = s;
+    Ok(())
 }
 
 #[inline(always)]
@@ -7347,11 +9550,33 @@ fn skip_varint(r: &mut &[u8]) -> Result<(), String> {
 
 #[inline(always)]
 fn skip_n_varints(r: &mut &[u8], count: usize) -> Result<(), String> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        return skip_n_varints_mode::<true>(r, count);
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    skip_n_varints_mode::<false>(r, count)
+}
+
+/// 32-byte/iteration AVX2 `_mm256_movemask_epi8` + 8-byte SWAR varint skipper
+/// enforcing the exact 10-byte LEB128 u64 limit without scalar byte-by-byte branching.
+#[inline(always)]
+fn skip_n_varints_mode<const USE_AVX2: bool>(r: &mut &[u8], count: usize) -> Result<(), String> {
     let bytes = *r;
     let len = bytes.len();
     let mut i = 0usize;
     let mut rem = count;
     let mut cont_run = 0usize;
+
+    #[cfg(target_arch = "x86_64")]
+    if USE_AVX2 && rem > 32 && len >= 32 {
+        // SAFETY: `USE_AVX2` is only `true` inside `#[target_feature(enable = "avx2,...")]`
+        // or when compiled with `target_feature = "avx2"`.
+        let (ni, nrem, ncont) = unsafe { skip_n_varints_avx2_loop(bytes, rem) }?;
+        i = ni;
+        rem = nrem;
+        cont_run = ncont;
+    }
 
     // SWAR 8-byte-at-a-time branchless varint skip: counts terminating bytes (MSB == 0)
     // via single POPCNT while enforcing the exact 10-byte LEB128 u64 limit.
@@ -7399,6 +9624,40 @@ fn skip_n_varints(r: &mut &[u8], count: usize) -> Result<(), String> {
     }
     *r = &bytes[i..];
     Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+unsafe fn skip_n_varints_avx2_loop(
+    bytes: &[u8],
+    mut rem: usize,
+) -> Result<(usize, usize, usize), String> {
+    use core::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_movemask_epi8};
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let mut i = 0usize;
+    let mut cont_run = 0usize;
+    while rem > 32 && i + 32 <= len {
+        // SAFETY: `i + 32 <= len`, unaligned load is valid.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let cont_mask = _mm256_movemask_epi8(v) as u32;
+        let term_mask = !cont_mask;
+        if term_mask == 0 {
+            return Err("varint overflow".to_string());
+        }
+        let lead_cont = term_mask.trailing_zeros() as usize;
+        let c2 = cont_mask & (cont_mask >> 1);
+        let c4 = c2 & (c2 >> 2);
+        let c8 = c4 & (c4 >> 4);
+        let has_10_cont = (c8 & (c2 >> 8)) != 0;
+        if cont_run + lead_cont >= 10 || has_10_cont {
+            return Err("varint overflow".to_string());
+        }
+        cont_run = term_mask.leading_zeros() as usize;
+        rem -= term_mask.count_ones() as usize;
+        i += 32;
+    }
+    Ok((i, rem, cont_run))
 }
 
 #[inline(always)]
@@ -7463,6 +9722,32 @@ fn read_u64(r: &mut &[u8]) -> Result<u64, String> {
 #[inline]
 fn read_u64_multi_strict(r: &mut &[u8], b0: u8) -> Result<u64, String> {
     let s = *r;
+    if s.len() >= 2 {
+        let b1 = s[1];
+        if b1 < 0x80 {
+            if b1 == 0 {
+                return Err("non-minimal LEB128 u64".to_string());
+            }
+            *r = &s[2..];
+            return Ok(u64::from(b0 & 0x7f) | (u64::from(b1) << 7));
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    if s.len() >= 8 {
+        let word = u64::from_le_bytes(s[..8].try_into().unwrap());
+        let term = (!word) & 0x8080_8080_8080_8080u64;
+        if term != 0 {
+            let tz = term.trailing_zeros();
+            if ((word >> (tz - 7)) & 0x7f) == 0 {
+                return Err("non-minimal LEB128 u64".to_string());
+            }
+            let n = ((tz >> 3) + 1) as usize;
+            let mask = 0x7f7f_7f7f_7f7f_7f7fu64 >> (63 - tz);
+            let val = unsafe { core::arch::x86_64::_pext_u64(word, mask) };
+            *r = &s[n..];
+            return Ok(val);
+        }
+    }
     let mut val = u64::from(b0 & 0x7f);
     let max_i = s.len().min(10);
     let mut i = 1usize;
@@ -7489,26 +9774,11 @@ fn read_u64_multi_strict(r: &mut &[u8], b0: u8) -> Result<u64, String> {
 }
 
 /// Historical-tolerant LEB128 u64 reader that flips `*nm = true` if non-minimal bytes appear.
+/// Checks 1-byte (`< 0x80`) BEFORE entering multi-byte BMI2 `_pext_u64` to preserve 1-cycle
+/// critical-path latency on ~90% of varints.
 #[inline(always)]
 fn read_u64_track(r: &mut &[u8], nm: &mut bool) -> Result<u64, String> {
     let s = *r;
-    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
-    if s.len() >= 8 {
-        let word = u64::from_le_bytes(s[..8].try_into().unwrap());
-        let term = (!word) & 0x8080_8080_8080_8080u64;
-        if term != 0 {
-            let tz = term.trailing_zeros();
-            let n = ((tz >> 3) + 1) as usize;
-            if n > 1 && ((word >> (tz - 7)) & 0x7f) == 0 {
-                *nm = true;
-            }
-            let mask = 0x7f7f_7f7f_7f7f_7f7fu64 >> (63 - tz);
-            let val = unsafe { core::arch::x86_64::_pext_u64(word, mask) };
-            *r = &s[n..];
-            return Ok(val);
-        }
-        return read_u64_multi_track(r, s[0], nm);
-    }
     if s.is_empty() {
         return Err("unexpected EOF reading u64".to_string());
     }
@@ -7523,6 +9793,32 @@ fn read_u64_track(r: &mut &[u8], nm: &mut bool) -> Result<u64, String> {
 #[inline]
 fn read_u64_multi_track(r: &mut &[u8], b0: u8, nm: &mut bool) -> Result<u64, String> {
     let s = *r;
+    if s.len() >= 2 {
+        let b1 = s[1];
+        if b1 < 0x80 {
+            if b1 == 0 {
+                *nm = true;
+            }
+            *r = &s[2..];
+            return Ok(u64::from(b0 & 0x7f) | (u64::from(b1) << 7));
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    if s.len() >= 8 {
+        let word = u64::from_le_bytes(s[..8].try_into().unwrap());
+        let term = (!word) & 0x8080_8080_8080_8080u64;
+        if term != 0 {
+            let tz = term.trailing_zeros();
+            let n = ((tz >> 3) + 1) as usize;
+            if ((word >> (tz - 7)) & 0x7f) == 0 {
+                *nm = true;
+            }
+            let mask = 0x7f7f_7f7f_7f7f_7f7fu64 >> (63 - tz);
+            let val = unsafe { core::arch::x86_64::_pext_u64(word, mask) };
+            *r = &s[n..];
+            return Ok(val);
+        }
+    }
     let mut val = u64::from(b0 & 0x7f);
     let max_i = s.len().min(10);
     let mut i = 1usize;
@@ -7568,6 +9864,22 @@ fn read_u32(r: &mut &[u8]) -> Result<u32, String> {
             *r = &s[2..];
             return Ok(u32::from(b0 & 0x7f) | (u32::from(b1) << 7));
         }
+        #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+        if s.len() >= 4 {
+            let word = u32::from_le_bytes(s[..4].try_into().unwrap());
+            let term = (!word) & 0x8080_8080u32;
+            if term != 0 {
+                let tz = term.trailing_zeros();
+                if ((word >> (tz - 7)) & 0x7f) == 0 {
+                    return Err("non-minimal LEB128 u32".to_string());
+                }
+                let n = ((tz >> 3) + 1) as usize;
+                let mask = 0x7f7f_7f7fu32 >> (31 - tz);
+                let val = unsafe { core::arch::x86_64::_pext_u32(word, mask) };
+                *r = &s[n..];
+                return Ok(val);
+            }
+        }
         if s.len() >= 3 {
             let b2 = s[2];
             if b2 < 0x80 {
@@ -7588,24 +9900,6 @@ fn read_u32(r: &mut &[u8]) -> Result<u32, String> {
 #[inline(always)]
 fn read_u32_track(r: &mut &[u8], nm: &mut bool) -> Result<u32, String> {
     let s = *r;
-    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
-    if s.len() >= 4 {
-        let word = u32::from_le_bytes(s[..4].try_into().unwrap());
-        let term = (!word) & 0x8080_8080u32;
-        if term != 0 {
-            let tz = term.trailing_zeros();
-            let n = ((tz >> 3) + 1) as usize;
-            if n > 1 && ((word >> (tz - 7)) & 0x7f) == 0 {
-                *nm = true;
-            }
-            let mask = 0x7f7f_7f7fu32 >> (31 - tz);
-            let val = unsafe { core::arch::x86_64::_pext_u32(word, mask) };
-            *r = &s[n..];
-            return Ok(val);
-        }
-        let v = read_u64_multi_track(r, s[0], nm)?;
-        return u32::try_from(v).map_err(|_| "LEB128 u32 overflow".to_string());
-    }
     if s.is_empty() {
         return Err("unexpected EOF reading u32".to_string());
     }
@@ -7622,6 +9916,22 @@ fn read_u32_track(r: &mut &[u8], nm: &mut bool) -> Result<u32, String> {
             }
             *r = &s[2..];
             return Ok(u32::from(b0 & 0x7f) | (u32::from(b1) << 7));
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+        if s.len() >= 4 {
+            let word = u32::from_le_bytes(s[..4].try_into().unwrap());
+            let term = (!word) & 0x8080_8080u32;
+            if term != 0 {
+                let tz = term.trailing_zeros();
+                let n = ((tz >> 3) + 1) as usize;
+                if ((word >> (tz - 7)) & 0x7f) == 0 {
+                    *nm = true;
+                }
+                let mask = 0x7f7f_7f7fu32 >> (31 - tz);
+                let val = unsafe { core::arch::x86_64::_pext_u32(word, mask) };
+                *r = &s[n..];
+                return Ok(val);
+            }
         }
         if s.len() >= 3 {
             let b2 = s[2];
@@ -8846,5 +11156,886 @@ mod tests {
         assert_eq!(blob_dec.block_markers, block.block_markers);
         assert_eq!(blob_dec.message_bytes, block.message_bytes);
         assert_eq!(blob_dec.metadata_bytes, block.metadata_bytes);
+    }
+
+    #[test]
+    fn v3_frame0_block_filter_and_tx_sig_slice_range() {
+        let f0 = ArchiveV3Frame0Header {
+            slot: 100,
+            parent_slot: 99,
+            blockhash_id: 10,
+            previous_blockhash_id: 9,
+            block_time: Some(1_700_000_000),
+            block_height: Some(50),
+            tx_count: 3,
+            reward_count: 0,
+            has_rewards_envelope: false,
+            slot_stored_lens: [1, 2, 3],
+            block_pubkey_ids: vec![5, 10, 42, 99],
+            block_pubkey_raws: vec![[7u8; 32]],
+            block_program_ids: vec![10, 99],
+            block_program_raws: Vec::new(),
+            block_blockhash_ids: vec![9, 10],
+            block_vote_refs: Vec::new(),
+            block_mints: vec![CompactBlockMint {
+                mint: CompactPubkey::Id(3), // local ID 3 -> epoch ID 42
+                program_id: Some(CompactPubkey::Id(2)),
+                decimals: 6,
+            }],
+            signature_counts: vec![1, 3, 2],
+        };
+
+        assert_eq!(f0.tx_signature_slice_range(0), Some((0, 1)));
+        assert_eq!(f0.tx_signature_slice_range(1), Some((1, 3)));
+        assert_eq!(f0.tx_signature_slice_range(2), Some((4, 2)));
+        assert_eq!(f0.tx_signature_slice_range(3), None);
+
+        let mut lids = Vec::new();
+        f0.matched_local_ids(&[42, 777, 5], &[[7u8; 32]], &mut lids);
+        assert_eq!(lids, vec![1, 3, 5]);
+
+        assert!(V3Frame0BlockFilter::default().matches(&f0));
+        assert!(V3Frame0BlockFilter::for_pubkeys([42], []).matches(&f0));
+        assert!(!V3Frame0BlockFilter::for_pubkeys([43], []).matches(&f0));
+        assert!(V3Frame0BlockFilter::for_pubkeys([], [[7u8; 32]]).matches(&f0));
+        assert!(V3Frame0BlockFilter::for_programs([99], []).matches(&f0));
+        assert!(!V3Frame0BlockFilter::for_programs([42], []).matches(&f0));
+        assert!(V3Frame0BlockFilter::for_mints([42], []).matches(&f0));
+        assert!(!V3Frame0BlockFilter::for_mints([43], []).matches(&f0));
+        // Conjunctive AND across program + mint groups
+        let mut combined = V3Frame0BlockFilter::for_programs([10], []);
+        combined.any_mint_ids = vec![42];
+        assert!(combined.matches(&f0));
+        combined.any_mint_ids = vec![43];
+        assert!(!combined.matches(&f0));
+        combined.impossible = true;
+        assert!(!combined.matches(&f0));
+    }
+
+    #[test]
+    fn visit_v3_block_tx_accounts_matches_full_decode_across_alt_tokens_and_errors() {
+        let cfg = wincode_leb128_config();
+        // tx 0: Legacy, opens/modifies token account on key Id(1) owned by Id(11), mint Id(10)
+        let m0 = ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![CompactPubkey::Id(1), CompactPubkey::Id(2)],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(10),
+            instructions: vec![ArchiveV2HotInstruction {
+                program_id_index: 1,
+                accounts: vec![0],
+                data: ArchiveV2HotInstructionData::Raw(vec![1, 2, 3]),
+            }],
+        });
+        let meta0 = CompactMetaV1 {
+            err: None,
+            fee: 5_000,
+            pre_balances: vec![1_000_000, 1],
+            post_balances: vec![995_000, 1],
+            inner_instructions: Some(vec![]),
+            logs: None,
+            pre_token_balances: vec![CompactTokenBalance {
+                account_index: 0,
+                mint: Some(CompactPubkey::Id(10)),
+                owner: Some(CompactPubkey::Id(11)),
+                program_id: Some(CompactPubkey::Id(2)),
+                amount: 500,
+                decimals: 6,
+            }],
+            post_token_balances: vec![CompactTokenBalance {
+                account_index: 0,
+                mint: Some(CompactPubkey::Id(10)),
+                owner: Some(CompactPubkey::Id(11)),
+                program_id: Some(CompactPubkey::Id(2)),
+                amount: 450,
+                decimals: 6,
+            }],
+            rewards: vec![],
+            loaded_writable_addresses: vec![],
+            loaded_readonly_addresses: vec![],
+            return_data: None,
+            compute_units_consumed: Some(1_000),
+            cost_units: Some(2_000),
+        };
+
+        // tx 1: V0 with ALT lookup (cache miss), custom fee, err, token delta + new token acct on loaded key, return_data
+        let m1 = ArchiveV2HotMessagePayload::V0(ArchiveV2HotV0Message {
+            header: CompactMessageHeader {
+                num_required_signatures: 2,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![
+                CompactPubkey::Id(1),
+                CompactPubkey::Id(7),
+                CompactPubkey::Id(3),
+            ],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(10),
+            instructions: vec![
+                ArchiveV2HotInstruction {
+                    program_id_index: 2,
+                    accounts: vec![0, 3],
+                    data: ArchiveV2HotInstructionData::Raw(vec![9, 8]),
+                },
+                ArchiveV2HotInstruction {
+                    program_id_index: 4,
+                    accounts: vec![1],
+                    data: ArchiveV2HotInstructionData::Raw(vec![7]),
+                },
+            ],
+            address_table_lookups: vec![OwnedCompactAddressTableLookup {
+                account_key: CompactPubkey::Id(4),
+                writable_indexes: vec![0],
+                readonly_indexes: vec![1],
+            }],
+        });
+        let meta1 = CompactMetaV1 {
+            err: Some(CompactTransactionError::InstructionError(
+                0,
+                CompactInstructionError::Custom(7),
+            )),
+            fee: 15_000,
+            pre_balances: vec![995_000, 50_000, 1, 100, 200],
+            post_balances: vec![980_000, 50_000, 1, 100, 200],
+            inner_instructions: Some(vec![]),
+            logs: None,
+            pre_token_balances: vec![CompactTokenBalance {
+                account_index: 0,
+                mint: Some(CompactPubkey::Id(10)),
+                owner: Some(CompactPubkey::Id(11)),
+                program_id: Some(CompactPubkey::Id(2)),
+                amount: 450,
+                decimals: 6,
+            }],
+            post_token_balances: vec![
+                CompactTokenBalance {
+                    account_index: 0,
+                    mint: Some(CompactPubkey::Id(10)),
+                    owner: Some(CompactPubkey::Id(11)),
+                    program_id: Some(CompactPubkey::Id(2)),
+                    amount: 400,
+                    decimals: 6,
+                },
+                CompactTokenBalance {
+                    account_index: 3,
+                    mint: Some(CompactPubkey::Id(12)),
+                    owner: Some(CompactPubkey::Id(13)),
+                    program_id: Some(CompactPubkey::Id(2)),
+                    amount: 99,
+                    decimals: 9,
+                },
+            ],
+            rewards: vec![CompactReward {
+                pubkey: CompactPubkey::Id(14),
+                lamports: 10,
+                post_balance: 10,
+                reward_type: 1,
+                commission: None,
+            }],
+            loaded_writable_addresses: vec![CompactPubkey::Id(5)],
+            loaded_readonly_addresses: vec![CompactPubkey::Id(6)],
+            return_data: Some(blockzilla_compact::CompactReturnData {
+                program_id: CompactPubkey::Id(3),
+                data: vec![0xde, 0xad],
+            }),
+            compute_units_consumed: Some(3_000),
+            cost_units: None,
+        };
+
+        // tx 2: V0 hitting ALT cache + closing token acct 3 (pre only!) + changing owner on acct 0 (override!)
+        let m2 = ArchiveV2HotMessagePayload::V0(ArchiveV2HotV0Message {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![CompactPubkey::Id(1), CompactPubkey::Id(3)],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(10),
+            instructions: vec![ArchiveV2HotInstruction {
+                program_id_index: 1,
+                accounts: vec![0, 2],
+                data: ArchiveV2HotInstructionData::Raw(vec![5]),
+            }],
+            address_table_lookups: vec![OwnedCompactAddressTableLookup {
+                account_key: CompactPubkey::Id(4),
+                writable_indexes: vec![0],
+                readonly_indexes: vec![1],
+            }],
+        });
+        let meta2 = CompactMetaV1 {
+            err: None,
+            fee: 5_000,
+            pre_balances: vec![980_000, 1, 100, 200],
+            post_balances: vec![975_000, 1, 100, 200],
+            inner_instructions: Some(vec![]),
+            logs: None,
+            pre_token_balances: vec![
+                CompactTokenBalance {
+                    account_index: 0,
+                    mint: Some(CompactPubkey::Id(10)),
+                    owner: Some(CompactPubkey::Id(11)),
+                    program_id: Some(CompactPubkey::Id(2)),
+                    amount: 400,
+                    decimals: 6,
+                },
+                CompactTokenBalance {
+                    account_index: 2,
+                    mint: Some(CompactPubkey::Id(12)),
+                    owner: Some(CompactPubkey::Id(13)),
+                    program_id: Some(CompactPubkey::Id(2)),
+                    amount: 99,
+                    decimals: 9,
+                },
+            ],
+            post_token_balances: vec![CompactTokenBalance {
+                account_index: 0,
+                mint: Some(CompactPubkey::Id(10)),
+                owner: Some(CompactPubkey::Id(15)), // owner changed -> Override op!
+                program_id: Some(CompactPubkey::Id(2)),
+                amount: 400,
+                decimals: 6,
+            }],
+            rewards: vec![],
+            loaded_writable_addresses: vec![CompactPubkey::Id(5)],
+            loaded_readonly_addresses: vec![CompactPubkey::Id(6)],
+            return_data: None,
+            compute_units_consumed: None,
+            cost_units: Some(500),
+        };
+
+        let em0 = wincode::config::serialize(&m0, cfg).unwrap();
+        let em1 = wincode::config::serialize(&m1, cfg).unwrap();
+        let em2 = wincode::config::serialize(&m2, cfg).unwrap();
+        let ed0 = wincode::config::serialize(&meta0, cfg).unwrap();
+        let ed1 = wincode::config::serialize(&meta1, cfg).unwrap();
+        let ed2 = wincode::config::serialize(&meta2, cfg).unwrap();
+
+        let mut message_bytes = Vec::new();
+        let mut metadata_bytes = Vec::new();
+        let mut tx_rows = Vec::new();
+        for (ti, (em, ed, flags, sigs)) in [
+            (em0, ed0, ARCHIVE_V2_TX_FLAG_HAS_METADATA, 1u8),
+            (
+                em1,
+                ed1,
+                ARCHIVE_V2_TX_FLAG_HAS_METADATA
+                    | ARCHIVE_V2_TX_FLAG_HAS_ERROR
+                    | ARCHIVE_V2_TX_FLAG_MESSAGE_V0
+                    | ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES,
+                2u8,
+            ),
+            (
+                em2,
+                ed2,
+                ARCHIVE_V2_TX_FLAG_HAS_METADATA
+                    | ARCHIVE_V2_TX_FLAG_MESSAGE_V0
+                    | ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES,
+                1u8,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let m_off = message_bytes.len() as u32;
+            message_bytes.extend_from_slice(&em);
+            let d_off = metadata_bytes.len() as u32;
+            metadata_bytes.extend_from_slice(&ed);
+            tx_rows.push(ArchiveV2HotTxRow {
+                tx_index: ti as u32,
+                flags,
+                message_offset: m_off,
+                message_len: em.len() as u32,
+                metadata_offset: d_off,
+                metadata_len: ed.len() as u32,
+                signature_count: sigs,
+                reserved: [0; 3],
+            });
+        }
+
+        let orig = ArchiveV2HotBlockBlob {
+            header: ArchiveV2HotBlockHeader {
+                slot: 475_000_000,
+                parent_slot: 474_999_999,
+                blockhash_id: 1,
+                previous_blockhash_id: 0,
+                block_time: Some(1_760_000_000),
+                block_height: Some(450_000_000),
+                rewards: Some(ArchiveV2HotRewards {
+                    num_partitions: Some(1),
+                    decoded: vec![CompactReward {
+                        pubkey: CompactPubkey::Id(16),
+                        lamports: 42_000,
+                        post_balance: 1_042_000,
+                        reward_type: 1,
+                        commission: Some(5),
+                    }],
+                }),
+            },
+            tx_count: 3,
+            tx_rows,
+            message_bytes,
+            metadata_bytes,
+            consensus_block_id: None,
+            block_markers: vec![],
+        };
+
+        let parts = encode_v3_frames_from_hot_block(&orig).unwrap();
+        assert!(v3_frame1_needs_frame2_for_accounts(&parts.frame1_bytes, 3).unwrap());
+
+        let mut scan_scratch = V3TxAccountScanScratch::default();
+
+        // 1. WithTokenBalances mode: verify 100% exact parity with original tx accounts, signers,
+        // loaded writable/readonly, outer program indices, token owners, and token mints.
+        let mut seen = Vec::new();
+        visit_v3_block_tx_accounts_with_scratch::<String, _>(
+            &parts.frame0,
+            &parts.frame1_bytes,
+            Some(&parts.frame2_bytes),
+            V3TxAccountScanMode::WithTokenBalances,
+            &mut scan_scratch,
+            |tx| {
+                let res_slice = |s: &[CompactPubkey]| -> Vec<CompactPubkey> {
+                    s.iter()
+                        .map(|&pk| parts.frame0.resolve_local_cpk(pk).unwrap())
+                        .collect()
+                };
+                let sort_key = |pk: &CompactPubkey| match *pk {
+                    CompactPubkey::Id(id) => (0u8, id, [0u8; 32]),
+                    CompactPubkey::Raw(r) => (1u8, 0u32, r),
+                };
+                let mut owners = res_slice(tx.token_owners);
+                owners.sort_unstable_by_key(sort_key);
+                owners.dedup();
+                let mut mints = res_slice(tx.token_mints);
+                mints.sort_unstable_by_key(sort_key);
+                mints.dedup();
+                seen.push((
+                    tx.tx_index,
+                    tx.flags,
+                    tx.signature_count,
+                    tx.num_required_signatures,
+                    res_slice(tx.static_keys),
+                    res_slice(tx.loaded_writable),
+                    res_slice(tx.loaded_readonly),
+                    tx.outer_program_indices.to_vec(),
+                    owners,
+                    mints,
+                ));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(seen.len(), 3);
+        // tx 0
+        assert_eq!(seen[0].0, 0);
+        assert_eq!(seen[0].2, 1);
+        assert_eq!(seen[0].4, vec![CompactPubkey::Id(1), CompactPubkey::Id(2)]);
+        assert!(seen[0].5.is_empty());
+        assert!(seen[0].6.is_empty());
+        assert_eq!(seen[0].7, vec![1]);
+        assert_eq!(seen[0].8, vec![CompactPubkey::Id(11)]);
+        assert_eq!(seen[0].9, vec![CompactPubkey::Id(10)]);
+        // tx 1 (ALT miss + new token acct on loaded key)
+        assert_eq!(seen[1].0, 1);
+        assert_eq!(seen[1].2, 2);
+        assert_eq!(seen[1].3, 2);
+        assert_eq!(
+            seen[1].4,
+            vec![CompactPubkey::Id(1), CompactPubkey::Id(7), CompactPubkey::Id(3)]
+        );
+        assert_eq!(seen[1].5, vec![CompactPubkey::Id(5)]);
+        assert_eq!(seen[1].6, vec![CompactPubkey::Id(6)]);
+        assert_eq!(seen[1].7, vec![2, 4]);
+        assert_eq!(seen[1].8, vec![CompactPubkey::Id(11), CompactPubkey::Id(13)]);
+        assert_eq!(seen[1].9, vec![CompactPubkey::Id(10), CompactPubkey::Id(12)]);
+        // tx 2 (ALT hit + closed token acct + owner override!)
+        assert_eq!(seen[2].0, 2);
+        assert_eq!(seen[2].4, vec![CompactPubkey::Id(1), CompactPubkey::Id(3)]);
+        assert_eq!(seen[2].5, vec![CompactPubkey::Id(5)]);
+        assert_eq!(seen[2].6, vec![CompactPubkey::Id(6)]);
+        assert_eq!(seen[2].7, vec![1]);
+        assert_eq!(
+            seen[2].8,
+            vec![CompactPubkey::Id(11), CompactPubkey::Id(13), CompactPubkey::Id(15)]
+        );
+        assert_eq!(seen[2].9, vec![CompactPubkey::Id(10), CompactPubkey::Id(12)]);
+
+        // 2. AccountsOnly mode: exact same static/loaded/outer_program_indices, empty token slices.
+        let mut acct_only_count = 0usize;
+        visit_v3_block_tx_accounts_with_scratch::<String, _>(
+            &parts.frame0,
+            &parts.frame1_bytes,
+            Some(&parts.frame2_bytes),
+            V3TxAccountScanMode::AccountsOnly,
+            &mut scan_scratch,
+            |tx| {
+                let i = tx.tx_index as usize;
+                let res = |s: &[CompactPubkey]| -> Vec<CompactPubkey> {
+                    s.iter()
+                        .map(|&pk| parts.frame0.resolve_local_cpk(pk).unwrap())
+                        .collect()
+                };
+                assert_eq!(res(tx.static_keys), seen[i].4);
+                assert_eq!(res(tx.loaded_writable), seen[i].5);
+                assert_eq!(res(tx.loaded_readonly), seen[i].6);
+                assert_eq!(tx.outer_program_indices, seen[i].7.as_slice());
+                assert!(tx.token_owners.is_empty());
+                assert!(tx.token_mints.is_empty());
+                acct_only_count += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(acct_only_count, 3);
+
+        // 3. F0+F1 only (frame2_bytes = None): exact signers, flags (HAS_METADATA/HAS_ERROR intact!), static keys.
+        let mut f1_flags = Vec::new();
+        visit_v3_block_tx_accounts_with_scratch::<String, _>(
+            &parts.frame0,
+            &parts.frame1_bytes,
+            None,
+            V3TxAccountScanMode::AccountsOnly,
+            &mut scan_scratch,
+            |tx| {
+                assert!(tx.has_metadata());
+                assert_eq!(tx.has_error(), tx.tx_index == 1);
+                assert!(tx.loaded_writable.is_empty());
+                assert!(tx.loaded_readonly.is_empty());
+                f1_flags.push((tx.tx_index, tx.required_signers().len(), tx.has_error()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(f1_flags, vec![(0, 1, false), (1, 2, true), (2, 1, false)]);
+    }
+
+    #[test]
+    fn count_v3_block_with_scratch_matches_full_state_ledger_and_block_modes() {
+        let cfg = wincode_leb128_config();
+        let m0 = ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![CompactPubkey::Id(1), CompactPubkey::Id(2)],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(10),
+            instructions: vec![ArchiveV2HotInstruction {
+                program_id_index: 1,
+                accounts: vec![0],
+                data: ArchiveV2HotInstructionData::Raw(vec![1, 2, 3]),
+            }],
+        });
+        let meta0 = CompactMetaV1 {
+            err: None,
+            fee: 5_000,
+            pre_balances: vec![1_000_000, 1],
+            post_balances: vec![995_000, 1],
+            inner_instructions: Some(vec![CompactInnerInstructions {
+                index: 0,
+                instructions: vec![
+                    CompactInnerInstruction {
+                        program_id_index: 1,
+                        accounts: vec![0],
+                        data: vec![0xaa],
+                        stack_height: Some(2),
+                    },
+                    CompactInnerInstruction {
+                        program_id_index: 1,
+                        accounts: vec![0],
+                        data: vec![0xbb],
+                        stack_height: Some(2),
+                    },
+                ],
+            }]),
+            logs: None,
+            pre_token_balances: vec![],
+            post_token_balances: vec![],
+            rewards: vec![],
+            loaded_writable_addresses: vec![],
+            loaded_readonly_addresses: vec![],
+            return_data: None,
+            compute_units_consumed: Some(1_000),
+            cost_units: None,
+        };
+        let m1 = ArchiveV2HotMessagePayload::V0(ArchiveV2HotV0Message {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![CompactPubkey::Id(1), CompactPubkey::Id(3)],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(10),
+            instructions: vec![
+                ArchiveV2HotInstruction {
+                    program_id_index: 1,
+                    accounts: vec![0],
+                    data: ArchiveV2HotInstructionData::Raw(vec![9]),
+                },
+                ArchiveV2HotInstruction {
+                    program_id_index: 1,
+                    accounts: vec![0],
+                    data: ArchiveV2HotInstructionData::Raw(vec![8]),
+                },
+            ],
+            address_table_lookups: vec![OwnedCompactAddressTableLookup {
+                account_key: CompactPubkey::Id(4),
+                writable_indexes: vec![0],
+                readonly_indexes: vec![1],
+            }],
+        });
+        let meta1 = CompactMetaV1 {
+            err: Some(CompactTransactionError::AccountInUse),
+            fee: 5_000,
+            pre_balances: vec![995_000, 1, 10, 20],
+            post_balances: vec![990_000, 1, 10, 20],
+            inner_instructions: Some(vec![]),
+            logs: None,
+            pre_token_balances: vec![],
+            post_token_balances: vec![],
+            rewards: vec![],
+            loaded_writable_addresses: vec![CompactPubkey::Id(5)],
+            loaded_readonly_addresses: vec![CompactPubkey::Id(6)],
+            return_data: None,
+            compute_units_consumed: None,
+            cost_units: None,
+        };
+
+        let em0 = wincode::config::serialize(&m0, cfg).unwrap();
+        let em1 = wincode::config::serialize(&m1, cfg).unwrap();
+        let ed0 = wincode::config::serialize(&meta0, cfg).unwrap();
+        let ed1 = wincode::config::serialize(&meta1, cfg).unwrap();
+
+        let mut message_bytes = Vec::new();
+        let mut metadata_bytes = Vec::new();
+        message_bytes.extend_from_slice(&em0);
+        let m1_off = message_bytes.len() as u32;
+        message_bytes.extend_from_slice(&em1);
+        metadata_bytes.extend_from_slice(&ed0);
+        let d1_off = metadata_bytes.len() as u32;
+        metadata_bytes.extend_from_slice(&ed1);
+
+        let orig = ArchiveV2HotBlockBlob {
+            header: ArchiveV2HotBlockHeader {
+                slot: 475_000_001,
+                parent_slot: 475_000_000,
+                blockhash_id: 2,
+                previous_blockhash_id: 1,
+                block_time: Some(1_760_000_001),
+                block_height: Some(450_000_001),
+                rewards: None,
+            },
+            tx_count: 2,
+            tx_rows: vec![
+                ArchiveV2HotTxRow {
+                    tx_index: 0,
+                    flags: ARCHIVE_V2_TX_FLAG_HAS_METADATA | ARCHIVE_V2_TX_FLAG_HAS_INNER_IX,
+                    message_offset: 0,
+                    message_len: em0.len() as u32,
+                    metadata_offset: 0,
+                    metadata_len: ed0.len() as u32,
+                    signature_count: 1,
+                    reserved: [0; 3],
+                },
+                ArchiveV2HotTxRow {
+                    tx_index: 1,
+                    flags: ARCHIVE_V2_TX_FLAG_HAS_METADATA
+                        | ARCHIVE_V2_TX_FLAG_HAS_INNER_IX
+                        | ARCHIVE_V2_TX_FLAG_HAS_ERROR
+                        | ARCHIVE_V2_TX_FLAG_MESSAGE_V0
+                        | ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES,
+                    message_offset: m1_off,
+                    message_len: em1.len() as u32,
+                    metadata_offset: d1_off,
+                    metadata_len: ed1.len() as u32,
+                    signature_count: 1,
+                    reserved: [0; 3],
+                },
+            ],
+            message_bytes,
+            metadata_bytes,
+            consensus_block_id: None,
+            block_markers: vec![],
+        };
+
+        let parts = encode_v3_frames_from_hot_block(&orig).unwrap();
+        let mut scratch = V3TxAccountScanScratch::default();
+
+        // Full (F0+F1+F2+F3): 2 txs, 1 + 2 outer + 2 inner = 5 ix, 2 inner_ix!
+        let full = count_v3_block_with_scratch(
+            &parts.frame0,
+            &parts.frame1_bytes,
+            Some(&parts.frame2_bytes),
+            Some(&parts.frame3_bytes),
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(full.transactions, 2);
+        assert_eq!(full.instructions, 5);
+        assert_eq!(full.inner_instructions, 2);
+        assert_eq!(full.incomplete_cpi, 0);
+        assert_eq!(full.checksum, 2u64 ^ (5u64 << 17) ^ 475_000_001);
+
+        // State (F0+F1+F2): 2 txs, 3 outer ix, 0 inner_ix
+        let state = count_v3_block_with_scratch(
+            &parts.frame0,
+            &parts.frame1_bytes,
+            Some(&parts.frame2_bytes),
+            None,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(state.transactions, 2);
+        assert_eq!(state.instructions, 3);
+        assert_eq!(state.inner_instructions, 0);
+
+        // Ledger (F0+F1): 2 txs, 3 outer ix, 0 inner_ix
+        let ledger = count_v3_block_with_scratch(
+            &parts.frame0,
+            &parts.frame1_bytes,
+            None,
+            None,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(ledger.transactions, 2);
+        assert_eq!(ledger.instructions, 3);
+        assert_eq!(ledger.inner_instructions, 0);
+
+        // Block (rows only): 2 txs
+        let blk = count_v3_block_rows_only(&parts.frame0, &parts.frame1_bytes, &mut scratch).unwrap();
+        assert_eq!(blk.transactions, 2);
+
+        // Zero-alloc Frame 0 decode reuse parity across v3 and v4
+        let enc_v3 = parts.frame0.encode().unwrap();
+        let mut reused = ArchiveV3Frame0Header::default();
+        decode_v3_frame0_into(&enc_v3, &mut reused).unwrap();
+        assert_eq!(reused, parts.frame0);
+        // Second call into the same struct must overwrite cleanly without stale elements
+        decode_v3_frame0_into(&enc_v3, &mut reused).unwrap();
+        assert_eq!(reused, parts.frame0);
+    }
+
+    #[test]
+    fn skip_system_program_log_matches_wincode_across_all_23_variants() {
+        use blockzilla_program_logs::program_logs::system_program::{
+            NonceAction, PubkeyOrString, SystemAddress, SystemInstructionLog, SystemProgramLog,
+        };
+        let cfg = wincode_leb128_config();
+        let pk = CompactPubkey::Id(7);
+        let pos_pk = PubkeyOrString::Pubkey(CompactPubkey::Id(9));
+        let pos_txt = PubkeyOrString::Text(42);
+        let addr_pk = SystemAddress::Pubkey(pos_pk);
+        let addr_dbg_some = SystemAddress::Debug {
+            address: pos_txt,
+            base: Some(pos_pk),
+        };
+        let addr_dbg_none = SystemAddress::Debug {
+            address: pos_pk,
+            base: None,
+        };
+        let cases = [
+            SystemProgramLog::Instruction(SystemInstructionLog::RevokePendingActivation),
+            SystemProgramLog::CreateAddressMismatch {
+                provided_addr: pk,
+                derived_addr: pos_txt,
+            },
+            SystemProgramLog::CreateAccountAlreadyInUse { addr: addr_pk },
+            SystemProgramLog::AllocateAlreadyInUse { addr: addr_dbg_some },
+            SystemProgramLog::AllocateToMustSign { addr: addr_dbg_none },
+            SystemProgramLog::AllocateAccountAlreadyInUse { addr: addr_pk },
+            SystemProgramLog::AllocateRequestedTooLarge {
+                requested: 1_000_000,
+                max_allowed: 10_000_000,
+            },
+            SystemProgramLog::AssignAccountMustSign { addr: addr_dbg_some },
+            SystemProgramLog::CreateAccountAccountAlreadyInUse { addr: addr_dbg_none },
+            SystemProgramLog::CreateAccountDataSizeLimitedInInnerInstructions { limit: 10_240 },
+            SystemProgramLog::TransferFromMustNotCarryData,
+            SystemProgramLog::TransferFromMustSign { from: pk },
+            SystemProgramLog::TransferInsufficient {
+                have: 500,
+                need: 900_000,
+            },
+            SystemProgramLog::TransferFromAddressMismatch {
+                provided_addr: pk,
+                derived_addr: pos_pk,
+            },
+            SystemProgramLog::AdvanceNonceRecentBlockhashesEmpty,
+            SystemProgramLog::InitializeNonceRecentBlockhashesEmpty,
+            SystemProgramLog::AuthorizeNonceAccount { msg: 123 },
+            SystemProgramLog::NonceAccountMustBeWriteable {
+                action: NonceAction::Advance,
+                account: pos_pk,
+            },
+            SystemProgramLog::NonceAccountMustBeSigner {
+                action: NonceAction::Withdraw,
+                account: pos_txt,
+            },
+            SystemProgramLog::NonceAccountMustSign {
+                action: NonceAction::Initialize,
+                account: pos_pk,
+            },
+            SystemProgramLog::NonceAccountStateInvalid {
+                action: NonceAction::Authorize,
+                account: pos_txt,
+            },
+            SystemProgramLog::NonceInsufficientLamports {
+                action: NonceAction::Withdraw,
+                have: 1,
+                need: 2_000_000,
+            },
+            SystemProgramLog::NonceCanOnlyAdvanceOncePerSlot {
+                action: NonceAction::Advance,
+            },
+        ];
+        for (idx, sys) in cases.iter().enumerate() {
+            let ev = LogEvent::System(*sys);
+            let mut bytes = wincode::config::serialize(&ev, cfg).unwrap();
+            bytes.push(0xAA); // sentinel byte
+            let mut r = bytes.as_slice();
+            let mut nm = false;
+            assert_eq!(read_u32_track(&mut r, &mut nm).unwrap(), 0);
+            skip_system_program_log(&mut r, &mut nm)
+                .unwrap_or_else(|e| panic!("variant {idx} failed: {e}"));
+            assert_eq!(r, &[0xAA], "variant {idx} consumed wrong byte count");
+        }
+    }
+
+    #[test]
+    fn skip_n_varints_handles_long_runs_and_exact_10_byte_overflow_boundary() {
+        // 64 mixed 1..=10-byte varints (exercises AVX2 32-byte loop + SWAR 8-byte loop + scalar tail)
+        let mut buf = Vec::new();
+        let vals: [u64; 64] = core::array::from_fn(|i| match i % 5 {
+            0 => i as u64,
+            1 => 300 + i as u64,
+            2 => 100_000 + i as u64,
+            3 => 1u64 << 42,
+            _ => u64::MAX, // 10-byte max valid LEB128 (9 continuation bytes + 1 term byte)
+        });
+        for v in vals {
+            write_u64(&mut buf, v);
+        }
+        buf.push(0x5A);
+        let mut r = buf.as_slice();
+        skip_n_varints(&mut r, vals.len()).unwrap();
+        assert_eq!(r, &[0x5A]);
+
+        // 10 continuation bytes inside a 64-varint buffer MUST fail overflow!
+        let mut bad = vec![0x01u8; 25];
+        bad.extend_from_slice(&[0x80u8; 10]); // 10 continuation bytes -> >= 11-byte varint!
+        bad.push(0x01);
+        bad.extend_from_slice(&[0x01u8; 40]);
+        let mut br = bad.as_slice();
+        assert!(skip_n_varints(&mut br, 60).is_err());
+    }
+
+    #[test]
+    fn v3_frame0_matches_filter_raw_matches_full_decode_across_all_predicates() {
+        let f0 = ArchiveV3Frame0Header {
+            slot: 100,
+            parent_slot: 99,
+            blockhash_id: 1,
+            previous_blockhash_id: 0,
+            block_time: Some(1_700_000_000),
+            block_height: Some(50),
+            reward_count: 0,
+            has_rewards_envelope: false,
+            tx_count: 4,
+            slot_stored_lens: [10, 20, 30],
+            block_pubkey_ids: vec![2, 150, 20_000, 1_500_000, 24_000_000],
+            block_pubkey_raws: Vec::new(),
+            block_program_ids: vec![150, 1_500_000],
+            block_program_raws: Vec::new(),
+            block_blockhash_ids: vec![1],
+            block_vote_refs: Vec::new(),
+            block_mints: vec![CompactBlockMint {
+                mint: CompactPubkey::Id(3), // local ID 3 -> epoch ID 20_000
+                program_id: Some(CompactPubkey::Id(2)),
+                decimals: 6,
+            }],
+            signature_counts: vec![1, 1, 2, 1],
+        };
+        let mut raw_v4 = Vec::new();
+        f0.encode_v4_into(&mut raw_v4).unwrap();
+        let ctx = ArchiveV3Frame0Context {
+            slot: f0.slot,
+            parent_slot: f0.parent_slot,
+            blockhash_id: f0.blockhash_id,
+            previous_blockhash_id: f0.previous_blockhash_id,
+            block_time: f0.block_time,
+            block_height: f0.block_height,
+            reward_count: f0.reward_count,
+            has_rewards_envelope: f0.has_rewards_envelope,
+            slot_stored_lens: f0.slot_stored_lens,
+        };
+        let decoded = decode_v3_frame0_with_context(&raw_v4, Some(ctx)).unwrap();
+
+        let filters = vec![
+            V3Frame0BlockFilter::default(),
+            V3Frame0BlockFilter {
+                impossible: true,
+                ..V3Frame0BlockFilter::default()
+            },
+            V3Frame0BlockFilter::for_pubkeys([1], []),
+            V3Frame0BlockFilter::for_pubkeys([2], []),
+            V3Frame0BlockFilter::for_pubkeys([150], []),
+            V3Frame0BlockFilter::for_pubkeys([20_000], []),
+            V3Frame0BlockFilter::for_pubkeys([24_000_000], []),
+            V3Frame0BlockFilter::for_pubkeys([24_000_001], []),
+            V3Frame0BlockFilter::for_pubkeys([1, 3, 19_999, 20_001, 25_000_000], []),
+            V3Frame0BlockFilter::for_pubkeys([1, 3, 1_500_000, 25_000_000], []),
+            V3Frame0BlockFilter::for_pubkeys([], [[7u8; 32]]),
+            V3Frame0BlockFilter::for_programs([2], []),
+            V3Frame0BlockFilter::for_programs([150], []),
+            V3Frame0BlockFilter::for_programs([1_500_000], []),
+            V3Frame0BlockFilter::for_programs([24_000_000], []),
+            V3Frame0BlockFilter::for_mints([20_000], []),
+            V3Frame0BlockFilter::for_mints([999_999], []),
+            V3Frame0BlockFilter {
+                any_pubkey_ids: vec![2],
+                any_mint_ids: vec![20_000],
+                ..V3Frame0BlockFilter::default()
+            }
+            .normalized(),
+            V3Frame0BlockFilter {
+                any_pubkey_ids: vec![2],
+                any_mint_ids: vec![999_999],
+                ..V3Frame0BlockFilter::default()
+            }
+            .normalized(),
+            V3Frame0BlockFilter {
+                any_pubkey_ids: vec![24_000_000],
+                any_program_ids: vec![1_500_000],
+                any_mint_ids: vec![20_000],
+                ..V3Frame0BlockFilter::default()
+            }
+            .normalized(),
+            V3Frame0BlockFilter {
+                any_pubkey_ids: vec![24_000_000],
+                any_program_ids: vec![20_000], // not a program!
+                any_mint_ids: vec![20_000],
+                ..V3Frame0BlockFilter::default()
+            }
+            .normalized(),
+        ];
+
+        let mut pk_scratch = Vec::new();
+        let mut hdr_scratch = ArchiveV3Frame0Header::default();
+        for (i, flt) in filters.iter().enumerate() {
+            let expected = flt.matches(&decoded);
+            let actual = v3_frame0_matches_filter_raw_with_scratch(
+                &raw_v4,
+                flt,
+                &mut pk_scratch,
+                &mut hdr_scratch,
+            )
+            .unwrap();
+            assert_eq!(actual, expected, "filter case {i} mismatch: {flt:?}");
+        }
     }
 }

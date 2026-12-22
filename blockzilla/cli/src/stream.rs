@@ -444,14 +444,35 @@ fn run_direct_https_stream(args: &StreamArgs) -> Result<()> {
         &config,
         |idx| {
             if is_summary {
-                println!(
-                    "  Index  : {} blocks · {} txs · {:.2} GiB zstd · downloaded & verified in {:.0} ms (included in total)",
-                    fmt_u64(idx.blocks),
-                    fmt_u64(idx.transactions),
-                    idx.compressed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                    idx.elapsed.as_secs_f64() * 1_000.0,
-                );
+                if idx.is_definitive_v3 {
+                    let shard_note = if idx.shard_count > 0 {
+                        format!("Definitive V3, {} shards", idx.shard_count)
+                    } else {
+                        "Definitive V3".to_string()
+                    };
+                    println!(
+                        "  Index  : {} blocks · {} sigs · {:.2} GiB ({}) · downloaded & verified in {:.0} ms (included in total)",
+                        fmt_u64(idx.blocks),
+                        fmt_u64(idx.signatures),
+                        idx.compressed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                        shard_note,
+                        idx.elapsed.as_secs_f64() * 1_000.0,
+                    );
+                } else {
+                    println!(
+                        "  Index  : {} blocks · {} txs · {:.2} GiB zstd · downloaded & verified in {:.0} ms (included in total)",
+                        fmt_u64(idx.blocks),
+                        fmt_u64(idx.transactions),
+                        idx.compressed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                        idx.elapsed.as_secs_f64() * 1_000.0,
+                    );
+                }
                 println!();
+            } else if idx.is_definitive_v3 {
+                eprintln!(
+                    "Streaming {} Definitive V3 blocks ({} signatures). JSON summaries go to stdout.",
+                    idx.blocks, idx.signatures
+                );
             } else {
                 eprintln!(
                     "Streaming {} blocks ({} transactions). JSON summaries go to stdout.",
@@ -682,6 +703,553 @@ fn run_direct_https_stream(args: &StreamArgs) -> Result<()> {
     Ok(())
 }
 
+fn run_local_v3_summary_stream(
+    args: &StreamArgs,
+    archive: &CompactV2Archive,
+    started: Instant,
+) -> Result<()> {
+    use blockzilla_archive_v2::{
+        ArchiveV3Frame0Header, V3TxAccountScanScratch, archive_v3_blocks_file_name,
+        archive_v3_blocks_shard_file_name, count_v3_block_rows_only, count_v3_block_with_scratch,
+        decode_v3_frame0_into, decode_v3_frame0_into_with_context,
+    };
+    use blockzilla_compact_v2_reader::RangeSource;
+    use std::sync::atomic::AtomicU64;
+
+    let reader = archive
+        .local_reader()
+        .context("local summary requires a local ArchiveReader")?;
+    let is_tty = !args.plain && io::stdout().is_terminal();
+    let decode_level = match args.decode.unwrap_or(StreamDecodeLevel::Full) {
+        StreamDecodeLevel::Full => FirehoseDecodeLevel::Full,
+        StreamDecodeLevel::State => FirehoseDecodeLevel::State,
+        StreamDecodeLevel::Ledger => FirehoseDecodeLevel::Ledger,
+        StreamDecodeLevel::Block => FirehoseDecodeLevel::Block,
+    };
+    let level_label = match decode_level {
+        FirehoseDecodeLevel::Full => "full (V3 direct zero-mat: F0+F1+F2+F3 + every tx/ix/cpi)",
+        FirehoseDecodeLevel::State => "state (V3 direct zero-mat: F0+F1+F2, skip CPI+logs)",
+        FirehoseDecodeLevel::Ledger => "ledger (V3 direct zero-mat: F0+F1, skip state+trace)",
+        FirehoseDecodeLevel::Block => "block (V3 direct zero-mat: F0+F1 rows only)",
+    };
+
+    let total_rows = reader.index().rows.len();
+    let start_row = args.scan.first_block as usize;
+    anyhow::ensure!(
+        start_row <= total_rows,
+        "first_block {start_row} > total_rows {total_rows}"
+    );
+    let end_row = match args.scan.max_blocks {
+        Some(max_b) => start_row.saturating_add(max_b.get() as usize).min(total_rows),
+        None => total_rows,
+    };
+    let row_count = end_row - start_row;
+    let workers = args.scan.resolved_threads().min(row_count.max(1));
+
+    if is_tty {
+        println!("\x1b[1;36m⚡ BLOCKZILLA STREAM\x1b[0m — Local V3 Zero-Materialization Epoch Benchmark");
+    } else {
+        println!("BLOCKZILLA STREAM — Local V3 Zero-Materialization Epoch Benchmark");
+    }
+    if let Some(dir) = &args.source.archive_dir {
+        println!("  Source : {}", dir.display());
+    }
+    println!(
+        "  Config : epoch={} · blocks={} · dw={} · decode={}",
+        args.source.epoch,
+        fmt_u64(row_count as u64),
+        workers,
+        level_label,
+    );
+
+    let stream_start = Instant::now();
+    // Pre-mmap local Definitive V3 / 4-frame V3 block files so worker threads read compressed
+    // frames zero-copy with zero pread(2) syscalls, zero resize(0) zero-fill, and zero
+    // PinnedLocalRangeSource RwLock/HashMap/Arc contention.
+    let local_mmaps: Option<Vec<memmap2::Mmap>> = args.source.archive_dir.as_ref().and_then(|dir| {
+        let map_one = |name: &str| -> Option<memmap2::Mmap> {
+            let file = std::fs::File::open(dir.join(name)).ok()?;
+            // SAFETY: Local archive generation is verified immutable via `verify_local_unchanged()`.
+            let mmap = unsafe { memmap2::Mmap::map(&file).ok()? };
+            #[cfg(target_os = "linux")]
+            unsafe {
+                // Use MADV_RANDOM + MADV_HUGEPAGE so kernel readahead does not over-read skipped
+                // inline signatures (~42 GiB) or unrequested F2/F3 frames; cold batches use
+                // exact-slice MADV_WILLNEED lookahead below.
+                let ptr = mmap.as_ptr() as *mut libc::c_void;
+                let _ = libc::madvise(ptr, mmap.len(), libc::MADV_RANDOM);
+                let _ = libc::madvise(ptr, mmap.len(), libc::MADV_HUGEPAGE);
+            }
+            Some(mmap)
+        };
+        if let Some(so) = reader.slot_offsets_v3() {
+            if so.header.sharded_blocks() {
+                let mut maps = Vec::with_capacity(so.header.shard_count as usize);
+                for sid in 0..so.header.shard_count {
+                    maps.push(map_one(&archive_v3_blocks_shard_file_name(sid))?);
+                }
+                Some(maps)
+            } else {
+                Some(vec![map_one(blockzilla_archive_v2::ARCHIVE_V3_BLOCKS_FILE)?])
+            }
+        } else {
+            Some(vec![map_one(blockzilla_archive_v2::ARCHIVE_V2_BLOCKS_FILE)?])
+        }
+    });
+    let local_mmaps_ref = local_mmaps.as_deref();
+
+    #[cfg(target_os = "linux")]
+    let is_page_resident = |mmap: &memmap2::Mmap, offset: usize| -> bool {
+        let page_off = offset & !4095usize;
+        if page_off >= mmap.len() {
+            return true;
+        }
+        let mut vec: u8 = 0;
+        let rc = unsafe {
+            libc::mincore(
+                mmap.as_ptr().add(page_off) as *mut libc::c_void,
+                4096,
+                &mut vec as *mut u8,
+            )
+        };
+        rc == 0 && (vec & 1) != 0
+    };
+    #[cfg(target_os = "linux")]
+    let prefetch_slice = |mmap: &memmap2::Mmap, offset: usize, len: usize| {
+        if len == 0 || offset >= mmap.len() {
+            return;
+        }
+        let aligned_off = offset & !4095usize;
+        let end = offset.saturating_add(len).min(mmap.len());
+        let aligned_len = end.saturating_sub(aligned_off);
+        if aligned_len > 0 {
+            unsafe {
+                let _ = libc::madvise(
+                    mmap.as_ptr().add(aligned_off) as *mut libc::c_void,
+                    aligned_len,
+                    libc::MADV_WILLNEED,
+                );
+            }
+        }
+    };
+
+    const BATCH_BLOCKS: usize = 128;
+    #[cfg(target_os = "linux")]
+    const COLD_PREFETCH_AHEAD: usize = 8;
+
+    let next_row = AtomicUsize::new(start_row);
+    let total_txs = AtomicU64::new(0);
+    let total_ixs = AtomicU64::new(0);
+    let total_inner = AtomicU64::new(0);
+    let total_comp = AtomicU64::new(0);
+    let total_dec = AtomicU64::new(0);
+    let total_chk = AtomicU64::new(0);
+
+    let include_state = matches!(
+        decode_level,
+        FirehoseDecodeLevel::Full | FirehoseDecodeLevel::State
+    );
+    let include_trace = matches!(decode_level, FirehoseDecodeLevel::Full);
+    let block_only = matches!(decode_level, FirehoseDecodeLevel::Block);
+
+    let decompress_exact = |dec: &mut zstd::bulk::Decompressor<'static>,
+                            src: &[u8],
+                            dst: &mut Vec<u8>,
+                            slot: u64,
+                            label: &str|
+     -> Result<usize> {
+        let expected = match zstd::zstd_safe::get_frame_content_size(src) {
+            Ok(Some(n)) => usize::try_from(n)?,
+            _ => anyhow::bail!("slot {slot} {label} missing exact zstd content size"),
+        };
+        dst.clear();
+        if dst.capacity() < expected {
+            dst.reserve_exact(expected);
+        }
+        let n = dec
+            .decompress_to_buffer(src, dst)
+            .with_context(|| format!("slot {slot} decompress {label}"))?;
+        anyhow::ensure!(n == expected, "slot {slot} {label} zstd length mismatch");
+        Ok(n)
+    };
+
+    thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next_row = &next_row;
+            let total_txs = &total_txs;
+            let total_ixs = &total_ixs;
+            let total_inner = &total_inner;
+            let total_comp = &total_comp;
+            let total_dec = &total_dec;
+            let total_chk = &total_chk;
+            handles.push(scope.spawn(move || -> Result<()> {
+                let mut dec = zstd::bulk::Decompressor::new()?;
+                let mut raw_comp = Vec::new();
+                let mut f0_buf = Vec::with_capacity(64 * 1024);
+                let mut f1_buf = Vec::with_capacity(512 * 1024);
+                let mut f2_buf = Vec::with_capacity(512 * 1024);
+                let mut f3_buf = Vec::with_capacity(512 * 1024);
+                let mut f0 = ArchiveV3Frame0Header::default();
+                let mut scan_scratch = V3TxAccountScanScratch::default();
+                let mut l_txs = 0u64;
+                let mut l_ixs = 0u64;
+                let mut l_inner = 0u64;
+                let mut l_comp = 0u64;
+                let mut l_dec = 0u64;
+                let mut l_chk = 0u64;
+
+                loop {
+                    let batch_start = next_row.fetch_add(BATCH_BLOCKS, Ordering::Relaxed);
+                    if batch_start >= end_row {
+                        break;
+                    }
+                    let batch_end = batch_start.saturating_add(BATCH_BLOCKS).min(end_row);
+
+                    #[cfg(target_os = "linux")]
+                    let cold_batch = if let Some(maps) = local_mmaps_ref {
+                        if let Some(so) = reader.slot_offsets_v3() {
+                            let e0 = &so.entries[batch_start];
+                            let sid = e0.row.shard_id(&so.header).map_or(0usize, usize::from);
+                            let off = e0.row.byte_offset(&so.header) as usize;
+                            let fetch = e0.row.f0_len as usize
+                                + e0.row.f1_len as usize
+                                + if include_state { e0.row.f2_len as usize } else { 0 }
+                                + if include_trace { e0.row.f3_len as usize } else { 0 };
+                            let tail = off.saturating_add(fetch.saturating_sub(1));
+                            !is_page_resident(&maps[sid], off)
+                                || !is_page_resident(&maps[sid], tail)
+                        } else {
+                            let r0 = reader.index().rows[batch_start];
+                            let off = r0.compressed_offset as usize;
+                            let tail = off.saturating_add((r0.compressed_len as usize).saturating_sub(1));
+                            !is_page_resident(&maps[0], off)
+                                || !is_page_resident(&maps[0], tail)
+                        }
+                    } else {
+                        false
+                    };
+                    #[cfg(target_os = "linux")]
+                    if cold_batch && let Some(maps) = local_mmaps_ref {
+                        let prime_end = batch_start.saturating_add(COLD_PREFETCH_AHEAD).min(batch_end);
+                        for p_idx in batch_start..prime_end {
+                            if let Some(so) = reader.slot_offsets_v3() {
+                                let pe = &so.entries[p_idx];
+                                let sid = pe.row.shard_id(&so.header).map_or(0usize, usize::from);
+                                let fetch = pe.row.f0_len as usize
+                                    + pe.row.f1_len as usize
+                                    + if include_state { pe.row.f2_len as usize } else { 0 }
+                                    + if include_trace { pe.row.f3_len as usize } else { 0 };
+                                prefetch_slice(&maps[sid], pe.row.byte_offset(&so.header) as usize, fetch);
+                            } else {
+                                let pr = reader.index().rows[p_idx];
+                                prefetch_slice(&maps[0], pr.compressed_offset as usize, pr.compressed_len as usize);
+                            }
+                        }
+                    }
+
+                    for row_idx in batch_start..batch_end {
+                        #[cfg(target_os = "linux")]
+                        if cold_batch
+                            && let Some(maps) = local_mmaps_ref
+                            && let Some(p_idx) = row_idx.checked_add(COLD_PREFETCH_AHEAD)
+                            && p_idx < batch_end
+                        {
+                            if let Some(so) = reader.slot_offsets_v3() {
+                                let pe = &so.entries[p_idx];
+                                let sid = pe.row.shard_id(&so.header).map_or(0usize, usize::from);
+                                let fetch = pe.row.f0_len as usize
+                                    + pe.row.f1_len as usize
+                                    + if include_state { pe.row.f2_len as usize } else { 0 }
+                                    + if include_trace { pe.row.f3_len as usize } else { 0 };
+                                prefetch_slice(&maps[sid], pe.row.byte_offset(&so.header) as usize, fetch);
+                            } else {
+                                let pr = reader.index().rows[p_idx];
+                                prefetch_slice(&maps[0], pr.compressed_offset as usize, pr.compressed_len as usize);
+                            }
+                        }
+
+                        let row = reader.index().rows[row_idx];
+                        let (n0, n1, f2_len_raw, f3_len_raw, read_bytes, sig_bytes) =
+                            if let Some(so) = reader.slot_offsets_v3() {
+                                let entry = &so.entries[row_idx];
+                                let f0_l = entry.row.f0_len as usize;
+                                let f1_l = entry.row.f1_len as usize;
+                                let f2_l = entry.row.f2_len as usize;
+                                let f3_l = entry.row.f3_len as usize;
+                                let fetch = f0_l
+                                    + f1_l
+                                    + if include_state { f2_l } else { 0 }
+                                    + if include_trace { f3_l } else { 0 };
+                                let off = entry.row.byte_offset(&so.header);
+                                let raw_slice: &[u8] = if let Some(maps) = local_mmaps_ref {
+                                    let sid = entry.row.shard_id(&so.header).map_or(0usize, usize::from);
+                                    let start = off as usize;
+                                    &maps[sid][start..start + fetch]
+                                } else {
+                                    let obj = archive_v3_blocks_file_name(entry.row.shard_id(&so.header));
+                                    reader.source().read_range_into(&obj, off, fetch, &mut raw_comp)?;
+                                    &raw_comp[..fetch]
+                                };
+                                let n0 = decompress_exact(
+                                    &mut dec,
+                                    &raw_slice[..f0_l],
+                                    &mut f0_buf,
+                                    row.slot,
+                                    "F0",
+                                )?;
+                                let ctx = entry
+                                    .row
+                                    .to_frame0_context(&so.header, entry.slot, entry.parent_slot)
+                                    .map_err(|e| anyhow::anyhow!(e))?;
+                                decode_v3_frame0_into_with_context(&f0_buf[..n0], Some(ctx), &mut f0)
+                                    .map_err(|e| anyhow::anyhow!(e))?;
+                                let n1 = decompress_exact(
+                                    &mut dec,
+                                    &raw_slice[f0_l..f0_l + f1_l],
+                                    &mut f1_buf,
+                                    row.slot,
+                                    "F1",
+                                )?;
+                                let n2 = if include_state {
+                                    decompress_exact(
+                                        &mut dec,
+                                        &raw_slice[f0_l + f1_l..f0_l + f1_l + f2_l],
+                                        &mut f2_buf,
+                                        row.slot,
+                                        "F2",
+                                    )?
+                                } else {
+                                    0
+                                };
+                                let n3 = if include_trace {
+                                    decompress_exact(
+                                        &mut dec,
+                                        &raw_slice[f0_l + f1_l + f2_l..fetch],
+                                        &mut f3_buf,
+                                        row.slot,
+                                        "F3",
+                                    )?
+                                } else {
+                                    0
+                                };
+                                (
+                                    n0,
+                                    n1,
+                                    n2,
+                                    n3,
+                                    fetch as u64,
+                                    u64::from(entry.row.signature_count) * 64,
+                                )
+                            } else {
+                                let raw_slice: &[u8] = if let Some(maps) = local_mmaps_ref {
+                                    let start = row.compressed_offset as usize;
+                                    &maps[0][start..start + row.compressed_len as usize]
+                                } else {
+                                    let obj = reader.blocks_file_name_for_row(row_idx);
+                                    reader.source().read_range_into(
+                                        &obj,
+                                        row.compressed_offset,
+                                        row.compressed_len as usize,
+                                        &mut raw_comp,
+                                    )?;
+                                    &raw_comp[..row.compressed_len as usize]
+                                };
+                                let f0_l = zstd::zstd_safe::find_frame_compressed_size(raw_slice)
+                                    .map_err(|c| anyhow::anyhow!("zstd F0 err {c}"))?;
+                                let n0 = decompress_exact(
+                                    &mut dec,
+                                    &raw_slice[..f0_l],
+                                    &mut f0_buf,
+                                    row.slot,
+                                    "F0",
+                                )?;
+                                decode_v3_frame0_into(&f0_buf[..n0], &mut f0)
+                                    .map_err(|e| anyhow::anyhow!(e))?;
+                                let f1_l = f0.slot_stored_lens[0] as usize;
+                                let f2_l = f0.slot_stored_lens[1] as usize;
+                                let f3_l = f0.slot_stored_lens[2] as usize;
+                                let o1 = f0_l;
+                                let o2 = o1 + f1_l;
+                                let o3 = o2 + f2_l;
+                                let o4 = o3 + f3_l;
+                                let n1 = decompress_exact(
+                                    &mut dec,
+                                    &raw_slice[o1..o2],
+                                    &mut f1_buf,
+                                    row.slot,
+                                    "F1",
+                                )?;
+                                let n2 = if include_state {
+                                    decompress_exact(
+                                        &mut dec,
+                                        &raw_slice[o2..o3],
+                                        &mut f2_buf,
+                                        row.slot,
+                                        "F2",
+                                    )?
+                                } else {
+                                    0
+                                };
+                                let n3 = if include_trace {
+                                    decompress_exact(
+                                        &mut dec,
+                                        &raw_slice[o3..o4],
+                                        &mut f3_buf,
+                                        row.slot,
+                                        "F3",
+                                    )?
+                                } else {
+                                    0
+                                };
+                                let used_comp = (f0_l
+                                    + f1_l
+                                    + if include_state { f2_l } else { 0 }
+                                    + if include_trace { f3_l } else { 0 })
+                                    as u64;
+                                (n0, n1, n2, n3, used_comp, 0u64)
+                            };
+
+                        let counts = if block_only {
+                            count_v3_block_rows_only(&f0, &f1_buf[..n1], &mut scan_scratch)
+                        } else {
+                            count_v3_block_with_scratch(
+                                &f0,
+                                &f1_buf[..n1],
+                                include_state.then_some(&f2_buf[..f2_len_raw]),
+                                include_trace.then_some(&f3_buf[..f3_len_raw]),
+                                &mut scan_scratch,
+                            )
+                        }
+                        .map_err(|e| anyhow::anyhow!("slot {}: {e}", row.slot))?;
+
+                        l_txs += counts.transactions;
+                        l_ixs += counts.instructions;
+                        l_inner += counts.inner_instructions;
+                        l_comp += read_bytes;
+                        l_dec += (n0 + n1 + f2_len_raw + f3_len_raw) as u64 + sig_bytes;
+                        l_chk ^= counts.checksum;
+                    }
+                }
+
+                total_txs.fetch_add(l_txs, Ordering::Relaxed);
+                total_ixs.fetch_add(l_ixs, Ordering::Relaxed);
+                total_inner.fetch_add(l_inner, Ordering::Relaxed);
+                total_comp.fetch_add(l_comp, Ordering::Relaxed);
+                total_dec.fetch_add(l_dec, Ordering::Relaxed);
+                total_chk.fetch_xor(l_chk, Ordering::Relaxed);
+                Ok(())
+            }));
+        }
+        for h in handles {
+            h.join()
+                .map_err(|_| anyhow::anyhow!("local V3 summary worker panicked"))??;
+        }
+        Ok(())
+    })?;
+
+    archive.verify_local_unchanged()?;
+    let stream_secs = stream_start.elapsed().as_secs_f64().max(0.001);
+    let total_secs = started.elapsed().as_secs_f64().max(0.001);
+    let txs = total_txs.load(Ordering::Relaxed);
+    let ixs = total_ixs.load(Ordering::Relaxed);
+    let inner = total_inner.load(Ordering::Relaxed);
+    let comp = total_comp.load(Ordering::Relaxed);
+    let dec = total_dec.load(Ordering::Relaxed);
+    let chk = total_chk.load(Ordering::Relaxed);
+
+    let (b_cyan, b_green, b_yellow, reset) = if is_tty {
+        ("\x1b[1;36m", "\x1b[1;32m", "\x1b[1;33m", "\x1b[0m")
+    } else {
+        ("", "", "", "")
+    };
+    let row_fn = |plain: String, colored: Option<String>| {
+        let pad = 74usize.saturating_sub(plain.chars().count());
+        let body = colored.unwrap_or(plain);
+        println!("{b_cyan}║{reset}  {body}{}  {b_cyan}║{reset}", " ".repeat(pad));
+    };
+
+    let tps_total = txs as f64 / total_secs;
+    let tps_stream = txs as f64 / stream_secs;
+    let blk_s = row_count as f64 / stream_secs;
+    let ix_s = ixs as f64 / stream_secs;
+    let dec_gibs = (dec as f64) / (1024.0 * 1024.0 * 1024.0) / stream_secs;
+    let disk_gibs = (comp as f64) / (1024.0 * 1024.0 * 1024.0) / stream_secs;
+
+    println!();
+    println!("{b_cyan}╔══════════════════════════════════════════════════════════════════════════════╗{reset}");
+    row_fn(
+        format!(
+            "BLOCKZILLA LOCAL V3 EPOCH {} — ZERO-MATERIALIZATION DECODE COMPLETE",
+            args.source.epoch
+        ),
+        None,
+    );
+    println!("{b_cyan}╠══════════════════════════════════════════════════════════════════════════════╣{reset}");
+    let r1 = format!(
+        "TPS (decode + verify)   : {:>14} tx/s  ({} blk/s)",
+        fmt_u64(tps_stream.round() as u64),
+        fmt_u64(blk_s.round() as u64),
+    );
+    let r1c = format!(
+        "{b_green}TPS (decode + verify)   : {:>14} tx/s{reset}  ({} blk/s)",
+        fmt_u64(tps_stream.round() as u64),
+        fmt_u64(blk_s.round() as u64),
+    );
+    row_fn(r1, Some(r1c));
+    row_fn(
+        format!(
+            "TPS (cold, incl. open)  : {:>14} tx/s  ({} ix/s)",
+            fmt_u64(tps_total.round() as u64),
+            fmt_u64(ix_s.round() as u64),
+        ),
+        None,
+    );
+    let r3 = format!(
+        "Decoded Throughput      : {:>6.2} GiB/s ({:.2} GiB zstd @ {:.2} GiB/s -> {:.2} GiB)",
+        dec_gibs,
+        comp as f64 / (1024.0 * 1024.0 * 1024.0),
+        disk_gibs,
+        dec as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+    let r3c = format!(
+        "{b_yellow}Decoded Throughput      : {:>6.2} GiB/s{reset} ({:.2} GiB zstd @ {:.2} GiB/s -> {:.2} GiB)",
+        dec_gibs,
+        comp as f64 / (1024.0 * 1024.0 * 1024.0),
+        disk_gibs,
+        dec as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+    row_fn(r3, Some(r3c));
+    println!("{b_cyan}╠══════════════════════════════════════════════════════════════════════════════╣{reset}");
+    row_fn(
+        format!(
+            "Total Time              : {:>6.2}s  (stream/decode: {:.2}s · chk {:04x})",
+            total_secs,
+            stream_secs,
+            chk & 0xffff,
+        ),
+        None,
+    );
+    row_fn(
+        format!(
+            "Blocks / Transactions   : {} blks  ·  {} txs",
+            fmt_u64(row_count as u64),
+            fmt_u64(txs),
+        ),
+        None,
+    );
+    row_fn(
+        format!(
+            "Instructions (CPI)      : {} ix  ({} inner CPI)",
+            fmt_u64(ixs),
+            fmt_u64(inner),
+        ),
+        None,
+    );
+    println!("{b_cyan}╚══════════════════════════════════════════════════════════════════════════════╝{reset}");
+    Ok(())
+}
+
 pub(crate) fn run(args: StreamArgs) -> Result<()> {
     let use_direct_https = args.source.archive_dir.is_none()
         && (args.no_cache || args.output == StreamOutput::Summary);
@@ -693,6 +1261,9 @@ pub(crate) fn run(args: StreamArgs) -> Result<()> {
     let emit_jsonl = args.output == StreamOutput::Jsonl;
     let mut archive =
         open_with_read_concurrency(&args.source, usize::from(args.scan.read_concurrency))?;
+    if !emit_jsonl && archive.is_compact_hot_payload() {
+        return run_local_v3_summary_stream(&args, &archive, started);
+    }
     let request = request(&archive, &args.scan)?
         .without_instructions()
         .without_primary_signatures()

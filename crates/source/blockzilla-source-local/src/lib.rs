@@ -4,14 +4,80 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     fs::File,
+    hash::{BuildHasherDefault, Hasher},
     io,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
+
+/// Fast non-cryptographic FNV-1a hasher for internal allowlisted archive object names
+/// (avoids SipHash-1-3 overhead on every local range read).
+#[derive(Default)]
+struct FastObjectHasher(u64);
+
+impl Hasher for FastObjectHasher {
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325u64
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3u64);
+        }
+        self.0 = h;
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FastObjectMap<V> = HashMap<String, V, BuildHasherDefault<FastObjectHasher>>;
+
+/// Parse canonical `blocks-NNN.zstd` shard index in O(1) without hashing or allocation.
+#[inline(always)]
+fn parse_v3_blocks_shard_index(object: &str) -> Option<usize> {
+    let b = object.as_bytes();
+    if b.len() != 15 || !b.starts_with(b"blocks-") || !b.ends_with(b".zstd") {
+        return None;
+    }
+    let d0 = b[7].wrapping_sub(b'0');
+    let d1 = b[8].wrapping_sub(b'0');
+    let d2 = b[9].wrapping_sub(b'0');
+    if d0 < 10 && d1 < 10 && d2 < 10 {
+        Some((d0 as usize) * 100 + (d1 as usize) * 10 + (d2 as usize))
+    } else {
+        None
+    }
+}
+
+const COUNTER_STRIPES: usize = 32;
+static NEXT_THREAD_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_STRIPE: usize =
+        NEXT_THREAD_STRIPE.fetch_add(1, Ordering::Relaxed) & (COUNTER_STRIPES - 1);
+}
+
+#[inline(always)]
+fn current_counter_stripe() -> usize {
+    THREAD_STRIPE.with(|&s| s)
+}
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct CounterStripe {
+    read_calls: AtomicU64,
+    read_bytes: AtomicU64,
+}
 
 use rustix::fs::{Mode, OFlags};
 use serde::Serialize;
@@ -208,10 +274,49 @@ pub struct PinnedLocalRangeSourceStats {
     pub read_bytes: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct PinnedLocalRangeSourceCounters {
-    read_calls: AtomicU64,
-    read_bytes: AtomicU64,
+    stripes: [CounterStripe; COUNTER_STRIPES],
+}
+
+impl Default for PinnedLocalRangeSourceCounters {
+    fn default() -> Self {
+        Self {
+            stripes: std::array::from_fn(|_| CounterStripe::default()),
+        }
+    }
+}
+
+impl PinnedLocalRangeSourceCounters {
+    #[inline(always)]
+    fn record_read(&self, bytes: usize) {
+        let stripe = &self.stripes[current_counter_stripe()];
+        stripe.read_calls.fetch_add(1, Ordering::Relaxed);
+        stripe
+            .read_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> PinnedLocalRangeSourceStats {
+        let mut read_calls = 0u64;
+        let mut read_bytes = 0u64;
+        for stripe in &self.stripes {
+            read_calls += stripe.read_calls.load(Ordering::Relaxed);
+            read_bytes += stripe.read_bytes.load(Ordering::Relaxed);
+        }
+        PinnedLocalRangeSourceStats {
+            read_calls,
+            read_bytes,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AnchoredPinnedSlots {
+    /// Direct O(1) index for `blocks-NNN.zstd` shards (zero hashing on hot block/sig reads!).
+    shard_slots: Box<[Option<OnceLock<Option<PinnedFile>>>]>,
+    /// Fast FNV-hashed map for all non-shard allowlisted objects.
+    other_slots: FastObjectMap<OnceLock<Option<PinnedFile>>>,
 }
 
 /// Objects pinned by one source. All clones of the source share them.
@@ -219,11 +324,11 @@ struct PinnedLocalRangeSourceCounters {
 enum PinnedFiles {
     /// Path-rooted source: any valid object name can enter the map. A lookup
     /// takes the shared read lock. Only a first open takes the write lock.
-    Open(Arc<RwLock<HashMap<String, Option<PinnedFile>>>>),
+    Open(Arc<RwLock<FastObjectMap<Option<PinnedFile>>>>),
     /// Anchored source: the allowlist sets the keys and the map does not
     /// change after construction. Each slot is written one time, so a lookup
     /// takes no lock.
-    Anchored(Arc<HashMap<String, OnceLock<Option<PinnedFile>>>>),
+    Anchored(Arc<AnchoredPinnedSlots>),
 }
 
 fn file_cache_poisoned() -> SourceError {
@@ -255,11 +360,15 @@ impl PinnedLocalRangeSource {
     /// Largest hint that [`Self::with_read_concurrency`] keeps.
     pub const MAX_READ_CONCURRENCY: usize = 64;
 
+    /// Maximum objects admitted in one anchored local allowlist (covers 1,024 Definitive V3
+    /// 4 GiB shards + 32 metadata/index objects).
+    pub const MAX_ALLOWED_OBJECTS: usize = 1056;
+
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
             root_directory: None,
-            files: PinnedFiles::Open(Arc::new(RwLock::new(HashMap::new()))),
+            files: PinnedFiles::Open(Arc::new(RwLock::new(FastObjectMap::default()))),
             counters: Arc::new(PinnedLocalRangeSourceCounters::default()),
             read_concurrency: 1,
         }
@@ -271,18 +380,36 @@ impl PinnedLocalRangeSource {
     /// pathname cannot make one source instance mix objects from two directory
     /// generations.
     pub fn new_anchored(root: impl Into<PathBuf>, allowed_objects: &[&str]) -> SourceResult<Self> {
-        const MAX_ALLOWED_OBJECTS: usize = 64;
-        if allowed_objects.is_empty() || allowed_objects.len() > MAX_ALLOWED_OBJECTS {
+        let max_allowed = Self::MAX_ALLOWED_OBJECTS;
+        if allowed_objects.is_empty() || allowed_objects.len() > max_allowed {
             return Err(SourceError::Protocol(format!(
-                "anchored local source allowlist must contain 1..={MAX_ALLOWED_OBJECTS} objects"
+                "anchored local source allowlist must contain 1..={max_allowed} objects"
             )));
         }
-        let mut slots = HashMap::with_capacity(allowed_objects.len());
-        for object in allowed_objects {
+        let mut max_shard: Option<usize> = None;
+        for &object in allowed_objects {
             validate_object_name(object)
-                .map_err(|_| SourceError::InvalidName((*object).to_owned()))?;
-            if slots
-                .insert((*object).to_owned(), OnceLock::new())
+                .map_err(|_| SourceError::InvalidName(object.to_owned()))?;
+            if let Some(sid) = parse_v3_blocks_shard_index(object) {
+                max_shard = Some(max_shard.map_or(sid, |m| m.max(sid)));
+            }
+        }
+        let mut shard_slots: Vec<Option<OnceLock<Option<PinnedFile>>>> = match max_shard {
+            Some(m) => (0..=m).map(|_| None).collect(),
+            None => Vec::new(),
+        };
+        let mut other_slots =
+            FastObjectMap::with_capacity_and_hasher(allowed_objects.len(), Default::default());
+        for &object in allowed_objects {
+            if let Some(sid) = parse_v3_blocks_shard_index(object) {
+                if shard_slots[sid].is_some() {
+                    return Err(SourceError::Protocol(format!(
+                        "anchored local source allowlist contains duplicate object {object}"
+                    )));
+                }
+                shard_slots[sid] = Some(OnceLock::new());
+            } else if other_slots
+                .insert(object.to_owned(), OnceLock::new())
                 .is_some()
             {
                 return Err(SourceError::Protocol(format!(
@@ -314,7 +441,10 @@ impl PinnedLocalRangeSource {
         Ok(Self {
             root,
             root_directory: Some(Arc::new(directory)),
-            files: PinnedFiles::Anchored(Arc::new(slots)),
+            files: PinnedFiles::Anchored(Arc::new(AnchoredPinnedSlots {
+                shard_slots: shard_slots.into_boxed_slice(),
+                other_slots,
+            })),
             counters: Arc::new(PinnedLocalRangeSourceCounters::default()),
             read_concurrency: 1,
         })
@@ -343,10 +473,7 @@ impl PinnedLocalRangeSource {
 
     /// Return successful range-read counters shared by all source clones.
     pub fn stats(&self) -> PinnedLocalRangeSourceStats {
-        PinnedLocalRangeSourceStats {
-            read_calls: self.counters.read_calls.load(Ordering::Relaxed),
-            read_bytes: self.counters.read_bytes.load(Ordering::Relaxed),
-        }
+        self.counters.snapshot()
     }
 
     /// Clone the pinned source-directory descriptor, when this source was
@@ -411,10 +538,22 @@ impl PinnedLocalRangeSource {
                 .iter()
                 .filter_map(|(object, file)| Some((object.clone(), file.clone()?)))
                 .collect(),
-            PinnedFiles::Anchored(slots) => slots
-                .iter()
-                .filter_map(|(object, slot)| Some((object.clone(), slot.get()?.clone()?)))
-                .collect(),
+            PinnedFiles::Anchored(slots) => {
+                let mut out = Vec::new();
+                for (sid, opt_slot) in slots.shard_slots.iter().enumerate() {
+                    if let Some(slot) = opt_slot
+                        && let Some(Some(file)) = slot.get()
+                    {
+                        out.push((format!("blocks-{sid:03}.zstd"), file.clone()));
+                    }
+                }
+                for (object, slot) in &slots.other_slots {
+                    if let Some(Some(file)) = slot.get() {
+                        out.push((object.clone(), file.clone()));
+                    }
+                }
+                out
+            }
         })
     }
 
@@ -444,7 +583,12 @@ impl PinnedLocalRangeSource {
     ) -> SourceResult<Option<Cow<'_, PinnedFile>>> {
         match &self.files {
             PinnedFiles::Anchored(slots) => {
-                let slot = slots.get(object).ok_or_else(|| {
+                let slot = if let Some(sid) = parse_v3_blocks_shard_index(object) {
+                    slots.shard_slots.get(sid).and_then(|s| s.as_ref())
+                } else {
+                    slots.other_slots.get(object)
+                }
+                .ok_or_else(|| {
                     SourceError::Protocol(format!(
                         "object {object} is outside the anchored local source allowlist"
                     ))
@@ -554,7 +698,7 @@ impl RangeSource for PinnedLocalRangeSource {
     }
 
     fn read_range(&self, object: &str, offset: u64, length: usize) -> SourceResult<Vec<u8>> {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(length);
         self.read_range_into(object, offset, length, &mut bytes)?;
         Ok(bytes)
     }
@@ -566,12 +710,69 @@ impl RangeSource for PinnedLocalRangeSource {
         length: usize,
         bytes: &mut Vec<u8>,
     ) -> SourceResult<()> {
-        if bytes.len() < length {
-            bytes.resize(length, 0);
-        } else {
-            bytes.truncate(length);
+        let pinned = self
+            .pinned_file(object)?
+            .ok_or_else(|| SourceError::NotFound(object.to_owned()))?;
+        let size = pinned.identity.size;
+        let length_u64 = u64::try_from(length).map_err(|_| SourceError::OutOfBounds {
+            object: object.to_owned(),
+            offset,
+            length,
+            size,
+        })?;
+        let end = offset
+            .checked_add(length_u64)
+            .ok_or_else(|| SourceError::OutOfBounds {
+                object: object.to_owned(),
+                offset,
+                length,
+                size,
+            })?;
+        if end > size {
+            return Err(SourceError::OutOfBounds {
+                object: object.to_owned(),
+                offset,
+                length,
+                size,
+            });
         }
-        self.read_range_into_slice(object, offset, bytes)
+        bytes.clear();
+        if bytes.capacity() < length {
+            bytes.reserve(length);
+        }
+        // Read directly into uninitialized spare capacity via `rustix::io::pread` so
+        // growing or reused buffers never waste CPU/memory-bandwidth zero-filling (`memset(0)`).
+        let mut read = 0usize;
+        while read < length {
+            let spare = &mut bytes.spare_capacity_mut()[..length - read];
+            let read_offset = offset + read as u64;
+            match rustix::io::pread(pinned.file.as_ref(), spare, read_offset) {
+                Ok((init, _)) => {
+                    let count = init.len();
+                    if count == 0 {
+                        return Err(SourceError::ShortRead {
+                            object: object.to_owned(),
+                            expected: length,
+                            actual: read,
+                        });
+                    }
+                    read += count;
+                    // SAFETY: `rustix::io::pread` initialized the first `count` bytes of `spare`.
+                    unsafe {
+                        bytes.set_len(read);
+                    }
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(err) => {
+                    return Err(SourceError::Io {
+                        object: object.to_owned(),
+                        source: io::Error::from(err),
+                    });
+                }
+            }
+        }
+        self.counters.record_read(length);
+        Ok(())
     }
 
     fn read_range_into_slice(
@@ -630,10 +831,7 @@ impl RangeSource for PinnedLocalRangeSource {
             }
             read += count;
         }
-        self.counters.read_calls.fetch_add(1, Ordering::Relaxed);
-        self.counters
-            .read_bytes
-            .fetch_add(length as u64, Ordering::Relaxed);
+        self.counters.record_read(length);
         Ok(())
     }
 }
@@ -805,7 +1003,7 @@ mod tests {
                 .contains("outside the anchored local source allowlist")
         );
 
-        let names = (0..65)
+        let names = (0..(PinnedLocalRangeSource::MAX_ALLOWED_OBJECTS + 1))
             .map(|index| format!("{index}.bin"))
             .collect::<Vec<_>>();
         let names = names.iter().map(String::as_str).collect::<Vec<_>>();

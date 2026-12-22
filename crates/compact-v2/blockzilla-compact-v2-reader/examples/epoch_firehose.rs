@@ -16,8 +16,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     let epoch: u64 = args.next().as_deref().unwrap_or("800").parse()?;
     let max_blocks: Option<u32> = args.next().map(|v| v.parse()).transpose()?;
+    let custom_url: Option<String> = args.next();
 
     let mut config = FirehoseConfig::foundation_epoch(epoch);
+    if let Some(url) = custom_url {
+        config.epoch_url = url;
+    }
     config.max_blocks = max_blocks;
     config.progress_interval = Duration::from_secs(2);
 

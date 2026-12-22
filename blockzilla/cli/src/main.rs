@@ -6,6 +6,9 @@ use blockzilla_compact_v2_reader::archive::ArchiveInstructionSource;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod archive_v2;
 mod compare_sdk_rpc;
 mod first_seen_finalization;
