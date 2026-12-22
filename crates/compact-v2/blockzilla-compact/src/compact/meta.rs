@@ -1519,7 +1519,8 @@ mod protobuf_meta {
                     bytes.ends_with(&expected_tail),
                     "tail mismatch for ({commission:?}, {commission_bps:?}): {bytes:?}"
                 );
-                let decoded: CompactReward = wincode::config::deserialize_exact(&bytes, cfg).unwrap();
+                let decoded: CompactReward =
+                    wincode::config::deserialize_exact(&bytes, cfg).unwrap();
                 assert_eq!(decoded, r);
             }
 

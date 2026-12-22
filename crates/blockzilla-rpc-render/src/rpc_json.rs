@@ -10,7 +10,9 @@ use crate::{
 };
 use blockzilla_archive_v2::{
     ArchiveV2HotInstruction, ArchiveV2HotMessagePayload, ArchiveV2HotRewards,
-    wire_decode::{MessageKind, MessageScratch, MetaScratch, RefScanScratch, scan_metadata_refs_current},
+    wire_decode::{
+        MessageKind, MessageScratch, MetaScratch, RefScanScratch, scan_metadata_refs_current,
+    },
 };
 use blockzilla_compact::{
     CompactInnerInstructions, CompactMessageHeader, CompactMetaV1, CompactReward,
@@ -857,8 +859,8 @@ pub fn write_token_balances<R: RpcKeyResolver>(
 #[inline]
 pub fn ui_amount_number(amount: u64, decimals: u8) -> f64 {
     const POW10: [f64; 20] = [
-        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-        1e16, 1e17, 1e18, 1e19,
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19,
     ];
     let scale = if let Some(&p) = POW10.get(usize::from(decimals)) {
         p
@@ -1047,11 +1049,8 @@ pub fn encode_single_tx_bundle_v1<R: RpcKeyResolver>(
         meta_slice,
         metadata_pubkeys.as_slice(),
     );
-    let est = 64
-        + signatures.len()
-        + wire_message.len()
-        + meta_slice.len()
-        + metadata_pubkeys.len() * 36;
+    let est =
+        64 + signatures.len() + wire_message.len() + meta_slice.len() + metadata_pubkeys.len() * 36;
     let mut out = Vec::with_capacity(est);
     wincode::config::serialize_into(&mut out, &borrowed, wincode_leb128_config())
         .map_err(|e| format!("encode SingleTxBundleV1: {e}"))?;
@@ -1086,8 +1085,10 @@ impl<R: RpcKeyResolver> blockzilla_archive_v2::V3TxResolveLookup for RpcKeyResol
         } else {
             crate::VoteHashKind::Aux
         };
-        self.0
-            .resolve_vote_hash_ref(blockzilla_archive_v2::ArchiveV2VoteHashRef::Block(block_id), kind)
+        self.0.resolve_vote_hash_ref(
+            blockzilla_archive_v2::ArchiveV2VoteHashRef::Block(block_id),
+            kind,
+        )
     }
 }
 

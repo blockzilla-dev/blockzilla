@@ -39,7 +39,9 @@ pub(super) fn render_single_tx_wincode_bytes(
         .access
         .as_ref()
         .and_then(FetchedAccess::full)
-        .ok_or_else(|| TxRenderError::Internal("getTransaction requires full block access".into()))?;
+        .ok_or_else(|| {
+            TxRenderError::Internal("getTransaction requires full block access".into())
+        })?;
     // Zero-allocation binary-search resolver (avoids 32 KiB hash table + 112 KiB b58 cache!).
     let mut resolver = Resolver::new_lightweight(Some(full_access));
 
@@ -71,11 +73,9 @@ pub(super) fn render_single_tx_wincode_bytes(
             row.tx_index,
         )
         .map_err(TxRenderError::Internal)?;
-        msg_scratch
-            .decode_current(msg_slice)
-            .map_err(|err| {
-                TxRenderError::Internal(format!("decode message tx_index {}: {err}", row.tx_index))
-            })?;
+        msg_scratch.decode_current(msg_slice).map_err(|err| {
+            TxRenderError::Internal(format!("decode message tx_index {}: {err}", row.tx_index))
+        })?;
         check_supported_version(msg_scratch.kind, effective_max_v)?;
         let req = if msg_scratch.has_ambiguous_tower_sync {
             let message = decode_message(&fetched.block, &row, fetched.message_schema)
@@ -91,12 +91,10 @@ pub(super) fn render_single_tx_wincode_bytes(
             .map_err(TxRenderError::Internal)?
             {
                 Some(r) => r,
-                None => fill_message_scratch_wire_bytes(
-                    &msg_scratch,
-                    &mut resolver,
-                    &mut wire_scratch,
-                )
-                .map_err(TxRenderError::Internal)?,
+                None => {
+                    fill_message_scratch_wire_bytes(&msg_scratch, &mut resolver, &mut wire_scratch)
+                        .map_err(TxRenderError::Internal)?
+                }
             }
         } else {
             fill_message_scratch_wire_bytes(&msg_scratch, &mut resolver, &mut wire_scratch)
@@ -305,7 +303,9 @@ pub(super) fn render_single_tx_json_bytes(
         .access
         .as_ref()
         .and_then(FetchedAccess::full)
-        .ok_or_else(|| TxRenderError::Internal("getTransaction requires full block access".into()))?;
+        .ok_or_else(|| {
+            TxRenderError::Internal("getTransaction requires full block access".into())
+        })?;
     // Zero-allocation binary-search resolver (avoids 144 KiB table+b58 cache for 1 tx!).
     let mut resolver = Resolver::new_lightweight(Some(full_access));
 
@@ -369,7 +369,9 @@ pub(super) fn render_slot_txs_json_bytes(
         .access
         .as_ref()
         .and_then(FetchedAccess::full)
-        .ok_or_else(|| TxRenderError::Internal("getTransaction requires full block access".into()))?;
+        .ok_or_else(|| {
+            TxRenderError::Internal("getTransaction requires full block access".into())
+        })?;
     // Only allocate hash table + quoted-b58 cache when rendering >= 16 txs from the same slot.
     let mut resolver = if tx_indices.len() >= 16 {
         Resolver::new(source, Some(full_access))
@@ -456,11 +458,9 @@ fn write_single_tx_object<'a>(
             row.tx_index,
         )
         .map_err(TxRenderError::Internal)?;
-        msg_scratch
-            .decode_current(msg_slice)
-            .map_err(|err| {
-                TxRenderError::Internal(format!("decode message tx_index {}: {err}", row.tx_index))
-            })?;
+        msg_scratch.decode_current(msg_slice).map_err(|err| {
+            TxRenderError::Internal(format!("decode message tx_index {}: {err}", row.tx_index))
+        })?;
         check_supported_version(msg_scratch.kind, options.max_supported_transaction_version)?;
 
         writer.raw(b"{\"slot\":");
@@ -485,12 +485,10 @@ fn write_single_tx_object<'a>(
                     .map_err(TxRenderError::Internal)?
                     {
                         Some(req) => req,
-                        None => fill_message_scratch_wire_bytes(
-                            msg_scratch,
-                            resolver,
-                            wire_scratch,
-                        )
-                        .map_err(TxRenderError::Internal)?,
+                        None => {
+                            fill_message_scratch_wire_bytes(msg_scratch, resolver, wire_scratch)
+                                .map_err(TxRenderError::Internal)?
+                        }
                     }
                 } else {
                     fill_message_scratch_wire_bytes(msg_scratch, resolver, wire_scratch)
@@ -615,14 +613,9 @@ fn write_single_tx_object<'a>(
                 row.tx_index,
             )
             .map_err(TxRenderError::Internal)?;
-            meta_scratch
-                .decode_current(meta_slice)
-                .map_err(|err| {
-                    TxRenderError::Internal(format!(
-                        "decode metadata tx_index {}: {err}",
-                        row.tx_index
-                    ))
-                })?;
+            meta_scratch.decode_current(meta_slice).map_err(|err| {
+                TxRenderError::Internal(format!("decode metadata tx_index {}: {err}", row.tx_index))
+            })?;
             write_metadata_scratch(writer, resolver, meta_scratch, false, log_buf)
                 .map_err(TxRenderError::Internal)?;
         }
@@ -837,9 +830,10 @@ pub(super) mod tests {
         let fetched = sample_fetched_block();
 
         // Legacy tx 0 succeeds with default options (no maxSupportedTransactionVersion).
-        let legacy_json = render_single_tx_json_bytes(&source, &fetched, 0, TxRenderOptions::default())
-            .expect("legacy json")
-            .expect("present");
+        let legacy_json =
+            render_single_tx_json_bytes(&source, &fetched, 0, TxRenderOptions::default())
+                .expect("legacy json")
+                .expect("present");
         let parsed: Value = serde_json::from_slice(&legacy_json).expect("valid json");
         assert_eq!(parsed["slot"], 474_768_000);
         assert_eq!(parsed["blockTime"], 1_735_000_000);
@@ -848,7 +842,13 @@ pub(super) mod tests {
         assert_eq!(parsed["meta"]["computeUnitsConsumed"], 2100);
         // Agave getTransaction JSON emits null stackHeight on top-level instructions (C6).
         assert!(parsed["transaction"]["message"]["instructions"][0]["stackHeight"].is_null());
-        assert_eq!(parsed["transaction"]["signatures"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            parsed["transaction"]["signatures"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(
             parsed["transaction"]["message"]["accountKeys"]
                 .as_array()
@@ -974,9 +974,12 @@ pub(super) mod tests {
             .expect("decode v3 tx-local message");
         let mut v3_resolver = blockzilla_rpc_render::V3TxResolveResolver::new(ri);
         let mut v3_wire_scratch = WireScratch::default();
-        let req_sigs =
-            fill_message_scratch_wire_bytes(&v3_msg_scratch, &mut v3_resolver, &mut v3_wire_scratch)
-                .expect("reconstruct wire from BZV3TX01");
+        let req_sigs = fill_message_scratch_wire_bytes(
+            &v3_msg_scratch,
+            &mut v3_resolver,
+            &mut v3_wire_scratch,
+        )
+        .expect("reconstruct wire from BZV3TX01");
         assert_eq!(req_sigs, 1);
         assert_eq!(v3_wire_scratch.wire_message.as_slice(), &wire_bytes[65..]);
         // `?resolve=skip` omits `resolve_info` while preserving compact epoch-ID slices.

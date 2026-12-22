@@ -988,61 +988,57 @@ async fn read_foundation_hot_mode(
     };
     if current_schemas {
         let f0_started = now_ms();
-        let (hot_digest, f0_probe) = future::try_join(
-            native_hash::sha256(&compressed),
-            async {
-                let (first_raw, f0_zlen) = super::decode_one_zstd_frame_with_consumed(
+        let (hot_digest, f0_probe) = future::try_join(native_hash::sha256(&compressed), async {
+            let (first_raw, f0_zlen) = super::decode_one_zstd_frame_with_consumed(
+                &compressed,
+                MAX_DECODED_BLOCK_BYTES,
+                MAX_DECODED_BLOCK_BYTES,
+            )
+            .map_err(|e| format!("decode foundation zstd slot {slot}: {e}"))?;
+            if blockzilla_archive_v2::is_v3_frame0(&first_raw) {
+                let f0 = blockzilla_archive_v2::decode_v3_frame0(&first_raw)
+                    .map_err(|e| format!("decode V3 Frame 0 slot {slot}: {e}"))?;
+                stored::validate_v3_frame0_vs_row(&f0, &row, f0_zlen, compressed.len())?;
+                source.record_elapsed(
+                    "v3_frame0_decode",
+                    f0_started,
+                    first_raw.len() as u64,
+                    "foundation_v3_f0",
+                    None,
+                );
+                let f1_started = now_ms();
+                let (_, f1_raw, _, _) = super::decode_v3_frames_raw(
                     &compressed,
+                    &f0,
+                    first_raw.len(),
+                    f0_zlen,
                     MAX_DECODED_BLOCK_BYTES,
                     MAX_DECODED_BLOCK_BYTES,
-                )
-                .map_err(|e| format!("decode foundation zstd slot {slot}: {e}"))?;
-                if blockzilla_archive_v2::is_v3_frame0(&first_raw) {
-                    let f0 = blockzilla_archive_v2::decode_v3_frame0(&first_raw)
-                        .map_err(|e| format!("decode V3 Frame 0 slot {slot}: {e}"))?;
-                    stored::validate_v3_frame0_vs_row(&f0, &row, f0_zlen, compressed.len())?;
-                    source.record_elapsed(
-                        "v3_frame0_decode",
-                        f0_started,
-                        first_raw.len() as u64,
-                        "foundation_v3_f0",
-                        None,
-                    );
-                    let f1_started = now_ms();
-                    let (_, f1_raw, _, _) = super::decode_v3_frames_raw(
-                        &compressed,
-                        &f0,
-                        first_raw.len(),
-                        f0_zlen,
-                        MAX_DECODED_BLOCK_BYTES,
-                        MAX_DECODED_BLOCK_BYTES,
-                        None,
-                        super::V3FrameSelection::Frame1Only,
-                    )?;
-                    source.record_elapsed(
-                        "v3_frame1_decode",
-                        f1_started,
-                        f1_raw.len() as u64,
-                        "foundation_v3_f1",
-                        None,
-                    );
-                    let collect_started = now_ms();
-                    let references = crate::slot_references::collect_v3_frame0_and_frame1(
-                        &f0, &f1_raw, &row, None,
-                    )?;
-                    source.record_elapsed(
-                        "foundation_collect_ids",
-                        collect_started,
-                        0,
-                        "v3_frame0_frame1",
-                        None,
-                    );
-                    Ok(Some((f0, first_raw.len(), f0_zlen, f1_raw, references)))
-                } else {
-                    Ok(None)
-                }
-            },
-        )
+                    None,
+                    super::V3FrameSelection::Frame1Only,
+                )?;
+                source.record_elapsed(
+                    "v3_frame1_decode",
+                    f1_started,
+                    f1_raw.len() as u64,
+                    "foundation_v3_f1",
+                    None,
+                );
+                let collect_started = now_ms();
+                let references =
+                    crate::slot_references::collect_v3_frame0_and_frame1(&f0, &f1_raw, &row, None)?;
+                source.record_elapsed(
+                    "foundation_collect_ids",
+                    collect_started,
+                    0,
+                    "v3_frame0_frame1",
+                    None,
+                );
+                Ok(Some((f0, first_raw.len(), f0_zlen, f1_raw, references)))
+            } else {
+                Ok(None)
+            }
+        })
         .await?;
         let hot_sha256 = hex_lower(&hot_digest);
         if let Some((f0, f0_raw_len, f0_zlen, f1_raw, references)) = f0_probe {
@@ -1661,12 +1657,7 @@ async fn read_block_sources_mode(
             if blockzilla_archive_v2::is_v3_frame0(&first_raw) {
                 let f0 = blockzilla_archive_v2::decode_v3_frame0(&first_raw)
                     .map_err(|e| format!("decode V3 Frame 0 slot {slot}: {e}"))?;
-                stored::validate_v3_frame0_vs_row(
-                    &f0,
-                    &row,
-                    f0_zlen,
-                    row.compressed_len as usize,
-                )?;
+                stored::validate_v3_frame0_vs_row(&f0, &row, f0_zlen, row.compressed_len as usize)?;
                 if f0.parent_slot != locator.parent_slot {
                     return Err("hot block parent differs from resolution".into());
                 }
@@ -1749,7 +1740,10 @@ async fn read_block_sources_mode(
                 "prefetched_r2_v2",
                 None,
             );
-            return Ok((DecodedHotOrV3::V2(DecodedHotBlock { block, decoded_len }), signatures));
+            return Ok((
+                DecodedHotOrV3::V2(DecodedHotBlock { block, decoded_len }),
+                signatures,
+            ));
         }
         if current_schemas {
             let (first_raw, f0_zlen) = super::decode_one_zstd_frame_with_consumed(
@@ -1807,7 +1801,10 @@ async fn read_block_sources_mode(
             "prefetched_r2_v2",
             None,
         );
-        return Ok((DecodedHotOrV3::V2(DecodedHotBlock { block, decoded_len }), signatures));
+        return Ok((
+            DecodedHotOrV3::V2(DecodedHotBlock { block, decoded_len }),
+            signatures,
+        ));
     }
     let (decoded, signatures) = future::try_join(
         async {
@@ -2779,7 +2776,8 @@ pub(super) async fn binary_response_v3_checked(
         sig_counts_opt,
     )?;
 
-    let f0_zlen_u32 = u32::try_from(f0_zlen).map_err(|_| "Frame 0 length exceeds u32".to_string())?;
+    let f0_zlen_u32 =
+        u32::try_from(f0_zlen).map_err(|_| "Frame 0 length exceeds u32".to_string())?;
     let hdr = blockzilla_archive_v2::encode_v3_stored_frames_header(&f0_ctx, f0_zlen_u32);
     let mut stored_frames =
         Vec::with_capacity(blockzilla_archive_v2::V3_STORED_FRAMES_HEADER_LEN + compressed.len());
@@ -2800,8 +2798,8 @@ pub(super) async fn binary_response_v3_checked(
         "v3_stored_frames_zero_decode",
         None,
     );
-    let mut response =
-        block_bundle_response_profiled(bundle, source.profile.as_ref()).map_err(|e| e.to_string())?;
+    let mut response = block_bundle_response_profiled(bundle, source.profile.as_ref())
+        .map_err(|e| e.to_string())?;
     response
         .headers_mut()
         .set("X-Blockzilla-Resolution-Generation", &generation)

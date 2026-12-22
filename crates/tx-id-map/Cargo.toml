@@ -1,0 +1,29 @@
+[package]
+name = "tx-id-map"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Clean BZID01/BZTX02/BZAX02 dataset builders and parallel Compact V2 indexers"
+
+[dependencies]
+anyhow = { workspace = true }
+blake3 = { workspace = true }
+five8 = { workspace = true }
+libc = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+wincode = { workspace = true, features = ["derive"] }
+zstd = { workspace = true }
+tx-index = { path = "../tx-index" }
+blockzilla-archive-v2 = { path = "../compact-v2/blockzilla-archive-v2", features = ["known-program-logs"] }
+blockzilla-compact = { path = "../compact-v2/blockzilla-compact", features = ["known-program-logs"] }
+blockzilla-compact-v2-reader = { path = "../compact-v2/blockzilla-compact-v2-reader", default-features = false }
+blockzilla-primitives = { path = "../blockzilla-primitives" }
+
+[lints]
+workspace = true

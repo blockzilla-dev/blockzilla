@@ -62,10 +62,7 @@ pub fn decode_poh_v3_header(bytes: &[u8]) -> Result<ArchiveV3PohHeader> {
         "truncated PoH V3 header ({} bytes)",
         bytes.len()
     );
-    ensure!(
-        bytes[..8] == ARCHIVE_V3_POH_MAGIC,
-        "invalid PoH V3 magic"
-    );
+    ensure!(bytes[..8] == ARCHIVE_V3_POH_MAGIC, "invalid PoH V3 magic");
     let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
     ensure!(
         version == ARCHIVE_V3_POH_VERSION,
@@ -168,7 +165,9 @@ impl<W: Write + Seek> ArchiveV3PohWriter<W> {
             block_count: self.block_count,
             entry_count: self.entry_count,
         };
-        inner.seek(SeekFrom::Start(0)).context("seek PoH V3 header")?;
+        inner
+            .seek(SeekFrom::Start(0))
+            .context("seek PoH V3 header")?;
         inner
             .write_all(&encode_poh_v3_header(&header))
             .context("commit PoH V3 header")?;
@@ -642,7 +641,9 @@ impl ArchiveV3BlockhashRegistryHeader {
         if file_bytes < ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN as u64
             || !file_bytes.is_multiple_of(32)
         {
-            return Err("merged BZBHR001 blockhash_registry.bin length is not 32-byte aligned".into());
+            return Err(
+                "merged BZBHR001 blockhash_registry.bin length is not 32-byte aligned".into(),
+            );
         }
         let body_records = (file_bytes - ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN as u64) / 32;
         body_records
@@ -653,7 +654,11 @@ impl ArchiveV3BlockhashRegistryHeader {
     /// Map a signed Compact V2/V3 blockhash ID (`< 0` previous epoch tail, `>= 0` current epoch)
     /// to its 0-based 32-byte record index in the contiguous body `[tail..., epoch_blocks...]`.
     #[inline]
-    pub fn record_index_for_id(&self, id: i32, block_count: u64) -> std::result::Result<u64, String> {
+    pub fn record_index_for_id(
+        &self,
+        id: i32,
+        block_count: u64,
+    ) -> std::result::Result<u64, String> {
         if id < 0 {
             if self.epoch == 0 {
                 return Err(format!(
@@ -705,7 +710,11 @@ impl ArchiveV3BlockhashRegistryHeader {
 
     /// Exact byte offset inside `blockhash_registry.bin` for signed blockhash `id`.
     #[inline]
-    pub fn byte_offset_for_id(&self, id: i32, block_count: u64) -> std::result::Result<u64, String> {
+    pub fn byte_offset_for_id(
+        &self,
+        id: i32,
+        block_count: u64,
+    ) -> std::result::Result<u64, String> {
         self.physical_record_index_for_id(id, block_count)?
             .checked_mul(32)
             .ok_or_else(|| "merged BZBHR001 byte offset overflows".into())
@@ -717,7 +726,9 @@ impl ArchiveV3BlockhashRegistryHeader {
         if self.tail_count == 0 {
             None
         } else {
-            Some(ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN as u64 + (self.tail_count as u64 - 1) * 32)
+            Some(
+                ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN as u64 + (self.tail_count as u64 - 1) * 32,
+            )
         }
     }
 
@@ -738,9 +749,11 @@ impl ArchiveV3BlockhashRegistryHeader {
         let byte_offset = (first_body + 1)
             .checked_mul(32)
             .ok_or_else(|| "merged BZBHR001 window byte offset overflows".to_string())?;
-        let byte_len = usize::try_from(count.checked_mul(32).ok_or_else(|| {
-            "merged BZBHR001 window byte length overflows".to_string()
-        })?)
+        let byte_len = usize::try_from(
+            count
+                .checked_mul(32)
+                .ok_or_else(|| "merged BZBHR001 window byte length overflows".to_string())?,
+        )
         .map_err(|_| "merged BZBHR001 window byte length exceeds usize".to_string())?;
         Ok((byte_offset, byte_len, first_body))
     }
@@ -862,7 +875,10 @@ pub fn encode_merged_blockhash_registry_v3(
         tail_hashes.len(),
         header.tail_count
     );
-    ensure!(!epoch_hashes.is_empty(), "BZBHR001 epoch_hashes cannot be empty");
+    ensure!(
+        !epoch_hashes.is_empty(),
+        "BZBHR001 epoch_hashes cannot be empty"
+    );
     let hdr_bytes = encode_merged_blockhash_registry_header_v3(header, slots_per_epoch)?;
     let mut out = Vec::with_capacity(
         ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN + (tail_hashes.len() + epoch_hashes.len()) * 32,
@@ -937,7 +953,10 @@ pub fn encode_vote_hash_registry_header_v2(
         "BZVHR002 row_len {} must be 32 or 64",
         header.row_len
     );
-    ensure!(header.block_count > 0, "BZVHR002 block_count must be positive");
+    ensure!(
+        header.block_count > 0,
+        "BZVHR002 block_count must be positive"
+    );
     let mut out = [0u8; ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN];
     out[0..8].copy_from_slice(&ARCHIVE_V3_VOTE_HASH_REGISTRY_MAGIC);
     out[8..10].copy_from_slice(&ARCHIVE_V3_VOTE_HASH_REGISTRY_VERSION.to_le_bytes());
@@ -1024,7 +1043,9 @@ pub fn encode_vote_hash_row_v2(
     out: &mut Vec<u8>,
 ) -> std::result::Result<(), String> {
     if bank_hash == Some([0u8; 32]) || block_id_hash == Some([0u8; 32]) {
-        return Err("BZVHR002 cannot encode a present all-zero hash (collides with absent sentinel)".into());
+        return Err(
+            "BZVHR002 cannot encode a present all-zero hash (collides with absent sentinel)".into(),
+        );
     }
     match row_len {
         ARCHIVE_V3_VOTE_HASH_ROW_LEN_BANK_ONLY => {
@@ -1192,7 +1213,8 @@ pub fn is_definitive_v3_allowed_file(epoch: u64, name: &str) -> bool {
 /// - `epoch >= 1`: 14 files (14 common; predecessor tail is merged into `BZBHR001` `blockhash_registry.bin`)
 /// (Does not include `archive-v2-generation.json` itself.)
 pub fn canonical_v3_required_files(epoch: u64) -> Vec<&'static str> {
-    let mut files = Vec::with_capacity(ARCHIVE_V3_COMMON_REQUIRED_FILES.len() + usize::from(epoch == 0));
+    let mut files =
+        Vec::with_capacity(ARCHIVE_V3_COMMON_REQUIRED_FILES.len() + usize::from(epoch == 0));
     files.extend_from_slice(&ARCHIVE_V3_COMMON_REQUIRED_FILES);
     if epoch == 0 {
         files.push(ARCHIVE_V2_GENESIS_BIN_FILE);
@@ -1350,7 +1372,10 @@ mod tests {
         assert!(!e1.contains(&ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE));
         assert!(!e1.contains(&ARCHIVE_V2_GENESIS_BIN_FILE));
 
-        assert!(!is_canonical_v3_allowed_file(1, ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE));
+        assert!(!is_canonical_v3_allowed_file(
+            1,
+            ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE
+        ));
         assert!(!is_canonical_v3_allowed_file(
             1,
             "archive-v2-message-schema-current-v1.marker"
@@ -1368,12 +1393,19 @@ mod tests {
             flags: ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO,
             prev_last_slot: 100 * 432_000 - 1,
         };
-        let encoded = encode_merged_blockhash_registry_v3(&hdr, &tail, &epoch_hashes, 432_000).unwrap();
+        let encoded =
+            encode_merged_blockhash_registry_v3(&hdr, &tail, &epoch_hashes, 432_000).unwrap();
         assert!(is_merged_blockhash_registry_v3(&encoded));
         assert_eq!(encoded.len(), 32 + 5 * 32);
-        let decoded = decode_merged_blockhash_registry_header_v3(&encoded, Some(100), 432_000).unwrap();
+        let decoded =
+            decode_merged_blockhash_registry_header_v3(&encoded, Some(100), 432_000).unwrap();
         assert_eq!(decoded, hdr);
-        assert_eq!(decoded.block_count_from_file_bytes(encoded.len() as u64).unwrap(), 2);
+        assert_eq!(
+            decoded
+                .block_count_from_file_bytes(encoded.len() as u64)
+                .unwrap(),
+            2
+        );
 
         // Negative IDs (-3..-1) map to tail[0..3]; id 0 aliases tail[2]; id 1..=2 map to epoch_hashes[0..2].
         let at = |id: i32| -> [u8; 32] {
@@ -1393,7 +1425,10 @@ mod tests {
         let (off, len, first_body) = decoded.window_byte_range_for_block(0, 2, 151).unwrap();
         assert_eq!((off, len, first_body), (32, 4 * 32, 0));
         assert_eq!(&encoded[off as usize..off as usize + 32], &[0x11; 32]);
-        assert_eq!(&encoded[off as usize + 3 * 32..off as usize + 4 * 32], &[0xaa; 32]);
+        assert_eq!(
+            &encoded[off as usize + 3 * 32..off as usize + 4 * 32],
+            &[0xaa; 32]
+        );
 
         // Direct 0-based (no boundary shift, epoch 0)
         let hdr0 = ArchiveV3BlockhashRegistryHeader {
@@ -1417,9 +1452,13 @@ mod tests {
             flags: ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO,
             prev_last_slot: 0,
         };
-        let enc0_c =
-            encode_merged_blockhash_registry_v3(&hdr0_canon, &[genesis_hash], &epoch_hashes, 432_000)
-                .unwrap();
+        let enc0_c = encode_merged_blockhash_registry_v3(
+            &hdr0_canon,
+            &[genesis_hash],
+            &epoch_hashes,
+            432_000,
+        )
+        .unwrap();
         let dec0_c = decode_merged_blockhash_registry_header_v3(&enc0_c, Some(0), 432_000).unwrap();
         assert_eq!(dec0_c.expected_file_bytes(2), Some(32 + 3 * 32));
         assert_eq!(dec0_c.byte_offset_for_id(0, 2).unwrap(), 32);
@@ -1440,7 +1479,9 @@ mod tests {
             row_len: ARCHIVE_V3_VOTE_HASH_ROW_LEN_BANK_ONLY,
             build_id: [0x42; 16],
         };
-        let mut buf32 = encode_vote_hash_registry_header_v2(&hdr32).unwrap().to_vec();
+        let mut buf32 = encode_vote_hash_registry_header_v2(&hdr32)
+            .unwrap()
+            .to_vec();
         encode_vote_hash_row_v2(Some([0x11; 32]), None, 32, &mut buf32).unwrap();
         encode_vote_hash_row_v2(None, None, 32, &mut buf32).unwrap();
         assert_eq!(buf32.len() as u64, hdr32.expected_file_bytes().unwrap());
@@ -1465,7 +1506,9 @@ mod tests {
             row_len: ARCHIVE_V3_VOTE_HASH_ROW_LEN_DUAL,
             build_id: [0x77; 16],
         };
-        let mut buf64 = encode_vote_hash_registry_header_v2(&hdr64).unwrap().to_vec();
+        let mut buf64 = encode_vote_hash_registry_header_v2(&hdr64)
+            .unwrap()
+            .to_vec();
         encode_vote_hash_row_v2(Some([0xaa; 32]), Some([0xbb; 32]), 64, &mut buf64).unwrap();
         assert_eq!(buf64.len() as u64, hdr64.expected_file_bytes().unwrap());
         let dec64 = decode_vote_hash_registry_header_v2(&buf64, Some(800)).unwrap();

@@ -9,9 +9,9 @@ use blockzilla_log_parser::{
 use serde::{Deserialize, Serialize};
 use wincode::{SchemaRead, SchemaWrite};
 
+use blockzilla_primitives::{CompactPubkey, DataId, ProgramId, PubkeyResolver, StrId, StringTable};
 #[cfg(feature = "log-parser")]
 use blockzilla_primitives::{PubkeyCompactor, decode_pubkey_base58};
-use blockzilla_primitives::{CompactPubkey, DataId, ProgramId, PubkeyResolver, StrId, StringTable};
 use blockzilla_program_logs::{self as program_logs, ProgramLog, system_program};
 #[cfg(all(feature = "log-parser", feature = "registry"))]
 use blockzilla_registry::KeyIndex;
@@ -597,7 +597,9 @@ impl CompactLogStream {
                     check_str(*code)?;
                     check_str(*msg)
                 }
-                ProgramLog::AnchorErrorThrown { file, code, msg, .. } => {
+                ProgramLog::AnchorErrorThrown {
+                    file, code, msg, ..
+                } => {
                     check_str(*file)?;
                     check_str(*code)?;
                     check_str(*msg)
@@ -2436,8 +2438,11 @@ pub fn try_render_logs<R: PubkeyResolver + ?Sized>(
         }
     }
 
-    let lines = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_logs(cls, resolver)))
-        .map_err(|_| CompactLogRenderError::InvalidReference("invalid_compact_log_reference"))?;
+    let lines =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_logs(cls, resolver)))
+            .map_err(|_| {
+                CompactLogRenderError::InvalidReference("invalid_compact_log_reference")
+            })?;
     let mut total_bytes = 0usize;
     for line in &lines {
         total_bytes = total_bytes.checked_add(line.len()).ok_or(

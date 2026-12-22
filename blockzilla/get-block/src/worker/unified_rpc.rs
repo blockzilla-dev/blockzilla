@@ -404,17 +404,20 @@ pub(super) fn handle_healthz(env: &worker::Env) -> Result<Response> {
         "archiveBackend": archive_backend_label(env),
     }))
     .map_err(|e| worker::Error::RustError(e.to_string()))?;
-    bytes_response(body, 200, "application/json; charset=utf-8", "no-store", &[])
+    bytes_response(
+        body,
+        200,
+        "application/json; charset=utf-8",
+        "no-store",
+        &[],
+    )
 }
 
 /// Validate a `txid` / `message_hash` path parameter: strictly ASCII alphanumeric (`1..=128` chars),
 /// covering 64-hex (32 B), 128-hex (64 B Agave compat padding), and Base58 forms while blocking any
 /// path traversal, query injection, or control characters.
 fn validate_txid_segment(raw: &str) -> std::result::Result<&str, ApiError> {
-    if raw.is_empty()
-        || raw.len() > 128
-        || !raw.bytes().all(|b| b.is_ascii_alphanumeric())
-    {
+    if raw.is_empty() || raw.len() > 128 || !raw.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(ApiError::bad_request(
             "invalid txid: expected 64-hex, 128-hex compat-padded, or Base58 identifier",
         ));
@@ -425,9 +428,9 @@ fn validate_txid_segment(raw: &str) -> std::result::Result<&str, ApiError> {
 /// Validate a Base58 `recentBlockhash` hint (32..=44 ASCII alphanumeric characters, excluding 0/O/I/l).
 fn validate_base58_hash<'a>(raw: &'a str, field: &str) -> std::result::Result<&'a str, ApiError> {
     let valid_len = (32..=44).contains(&raw.len());
-    let valid_chars = raw.bytes().all(|b| {
-        b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l')
-    });
+    let valid_chars = raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'));
     if !valid_len || !valid_chars {
         return Err(ApiError::bad_request(format!(
             "invalid {field}: expected Base58 32-byte hash"
@@ -586,16 +589,16 @@ fn canonicalize_tx_status_query_with_hints(
                 );
             }
             "minSlot" | "min_slot" if !v.is_empty() => {
-                min_slot = Some(
-                    v.parse::<u64>()
-                        .map_err(|_| ApiError::bad_request("minSlot must be an unsigned integer"))?,
-                );
+                min_slot =
+                    Some(v.parse::<u64>().map_err(|_| {
+                        ApiError::bad_request("minSlot must be an unsigned integer")
+                    })?);
             }
             "maxSlot" | "max_slot" if !v.is_empty() => {
-                max_slot = Some(
-                    v.parse::<u64>()
-                        .map_err(|_| ApiError::bad_request("maxSlot must be an unsigned integer"))?,
-                );
+                max_slot =
+                    Some(v.parse::<u64>().map_err(|_| {
+                        ApiError::bad_request("maxSlot must be an unsigned integer")
+                    })?);
             }
             "recentBlockhash" | "recent_blockhash" if !v.is_empty() => {
                 validate_base58_hash(&v, "recentBlockhash")?;
@@ -603,10 +606,9 @@ fn canonicalize_tx_status_query_with_hints(
                 recent_blockhash = Some(v);
             }
             "recentSlot" | "recent_slot" if !v.is_empty() => {
-                recent_slot = Some(
-                    v.parse::<u64>()
-                        .map_err(|_| ApiError::bad_request("recentSlot must be an unsigned integer"))?,
-                );
+                recent_slot = Some(v.parse::<u64>().map_err(|_| {
+                    ApiError::bad_request("recentSlot must be an unsigned integer")
+                })?);
             }
             "scope" if !v.is_empty() => match v.as_str() {
                 "recent" => scope_recent = true,
@@ -732,7 +734,9 @@ pub(super) fn classify_block_subroute(path: &str) -> Option<BlockSubRoute> {
         return Some(BlockSubRoute::InvalidSlotExtension);
     }
     let Ok(slot) = slot_seg.parse::<u64>() else {
-        return Some(BlockSubRoute::InvalidLeaf(format!("invalid slot '{slot_seg}'")));
+        return Some(BlockSubRoute::InvalidLeaf(format!(
+            "invalid slot '{slot_seg}'"
+        )));
     };
     if is_v1 && tail == "txs" {
         return Some(BlockSubRoute::OriginSubpath);
@@ -753,7 +757,9 @@ pub(super) fn classify_block_subroute(path: &str) -> Option<BlockSubRoute> {
 }
 
 /// Parse single-tx locator from `/v1/tx/:slot/:txIndex[.bin|.json]` or `/v1/tx/:slot.:txIndex[.bin|.json]`.
-fn parse_v1_tx_path(path: &str) -> Option<std::result::Result<(TxLocator, Option<bool>), ApiError>> {
+fn parse_v1_tx_path(
+    path: &str,
+) -> Option<std::result::Result<(TxLocator, Option<bool>), ApiError>> {
     let rest = path.strip_prefix("/v1/tx/")?;
     if rest.is_empty() {
         return None;
@@ -933,8 +939,9 @@ fn parse_raw_tx_config(
     if raw.get().trim() == "null" {
         return Ok(TxRenderOptions::default());
     }
-    let cfg: TypedTxConfigParam<'_> = serde_json::from_str(raw.get())
-        .map_err(|_| ApiError::bad_request("config parameter must be an object or encoding string"))?;
+    let cfg: TypedTxConfigParam<'_> = serde_json::from_str(raw.get()).map_err(|_| {
+        ApiError::bad_request("config parameter must be an object or encoding string")
+    })?;
     cfg.into_options()
 }
 
@@ -1041,8 +1048,9 @@ fn classify_origin_error(status: u16, content_type: &str, body: &[u8]) -> ApiErr
         return ApiError::status_err(
             429,
             "rate_limited",
-            extract_upstream_json_error(body)
-                .unwrap_or_else(|| "Transaction index rate limit exceeded; retry shortly".to_owned()),
+            extract_upstream_json_error(body).unwrap_or_else(|| {
+                "Transaction index rate limit exceeded; retry shortly".to_owned()
+            }),
         );
     }
     let clean_msg = extract_upstream_json_error(body).unwrap_or_else(|| {
@@ -1330,10 +1338,15 @@ pub(super) fn decode_cached_block_bundle(
                 }
                 let access_blob: ArchiveV2BlockAccessBlob = wincode::config::deserialize_exact(
                     access_slice,
-                    blockzilla_primitives::bounded_wincode_leb128_config::<MAX_CACHED_BUNDLE_BYTES>(),
+                    blockzilla_primitives::bounded_wincode_leb128_config::<MAX_CACHED_BUNDLE_BYTES>(
+                    ),
                 )
                 .map_err(|e| format!("decode cached bundle access: {e}"))?;
-                (false, bundle_bytes.slice_ref(hot_slice), FullAccessData::from(access_blob))
+                (
+                    false,
+                    bundle_bytes.slice_ref(hot_slice),
+                    FullAccessData::from(access_blob),
+                )
             }
             BlockzillaGetBlockBlobEncoding::ZstdWincode => {
                 if access_enc == 3 {
@@ -1395,7 +1408,11 @@ pub(super) fn decode_cached_block_bundle(
                         None,
                         true,
                     )?;
-                    (true, bytes::Bytes::from(decompressed), FullAccessData::from(access_blob))
+                    (
+                        true,
+                        bytes::Bytes::from(decompressed),
+                        FullAccessData::from(access_blob),
+                    )
                 }
             }
             BlockzillaGetBlockBlobEncoding::V3StoredFrames => {
@@ -1576,10 +1593,7 @@ pub(super) fn encode_fetched_to_tx_slot_bundle(
 ///    the shared public `GET /v1/block/{slot}.bin` bundle cache -> **0 external HTTP fetches**!
 /// 2. Cold miss -> Foundation + S3/R2 + live Native pipeline, back-populating `tx-slot-v1` off the
 ///    critical path (`ctx.wait_until`) for normal blocks (`<= 1.5 MiB`).
-type PreprobedSlotCache = (
-    Result<Option<Response>>,
-    Result<Option<Response>>,
-);
+type PreprobedSlotCache = (Result<Option<Response>>, Result<Option<Response>>);
 
 fn profile_from_raw_query(raw_query: Option<&str>) -> Option<ProfileHandle> {
     let query = raw_query?;
@@ -1623,9 +1637,7 @@ async fn fetch_slot_for_tx_with_options(
         ctx.clone(),
     ));
 
-    let skip_slot_cache = profile
-        .as_ref()
-        .is_some_and(|p| !p.source_ranges_only());
+    let skip_slot_cache = profile.as_ref().is_some_and(|p| !p.source_ranges_only());
 
     // 0. In-isolate RAM slot bundle cache (zero Cache API RPC, zero origin fetch, 0.17 us decode).
     let tx_slot_key = tx_slot_cache_key(&generation, slot);
@@ -1731,7 +1743,11 @@ async fn fetch_slot_for_tx_with_options(
                     ));
                 }
                 Ok(foundation_first::Outcome::NativeUnavailable { status, reason }) => {
-                    return Err(ApiError::status_err(status, "foundation_unavailable", reason));
+                    return Err(ApiError::status_err(
+                        status,
+                        "foundation_unavailable",
+                        reason,
+                    ));
                 }
                 other => {
                     let err = match other {
@@ -2012,8 +2028,10 @@ async fn resolve_single_tx_wincode_native_inner(
         if let Ok(Some(mut cached)) = Cache::default().get(cache_key.clone(), false).await
             && let Ok(bytes) = cached.bytes().await
         {
-            SINGLE_TX_ISOLATE_CACHE
-                .with(|c| c.borrow_mut().insert(cache_key, bytes::Bytes::from(bytes.clone())));
+            SINGLE_TX_ISOLATE_CACHE.with(|c| {
+                c.borrow_mut()
+                    .insert(cache_key, bytes::Bytes::from(bytes.clone()))
+            });
             return Ok(ResolvedSingleTx {
                 bytes: Some(bytes),
                 cache_status: "HIT",
@@ -2024,15 +2042,9 @@ async fn resolve_single_tx_wincode_native_inner(
     }
 
     let tx_idx = [loc.tx_index()];
-    let (source, fetched, block_source) = fetch_slot_for_tx_with_options(
-        env,
-        ctx,
-        loc.slot(),
-        Some(&tx_idx),
-        preprobed,
-        profile,
-    )
-    .await?;
+    let (source, fetched, block_source) =
+        fetch_slot_for_tx_with_options(env, ctx, loc.slot(), Some(&tx_idx), preprobed, profile)
+            .await?;
     let Some(fetched) = fetched else {
         return Ok(ResolvedSingleTx {
             bytes: None,
@@ -2052,8 +2064,10 @@ async fn resolve_single_tx_wincode_native_inner(
     .map_err(ApiError::from)?;
 
     if let Some(ref bytes) = rendered {
-        SINGLE_TX_ISOLATE_CACHE
-            .with(|c| c.borrow_mut().insert(cache_key.clone(), bytes::Bytes::from(bytes.clone())));
+        SINGLE_TX_ISOLATE_CACHE.with(|c| {
+            c.borrow_mut()
+                .insert(cache_key.clone(), bytes::Bytes::from(bytes.clone()))
+        });
         if let Ok(cache_resp) = bytes_response(
             bytes.clone(),
             200,
@@ -2110,8 +2124,10 @@ async fn resolve_single_tx_native_inner(
         if let Ok(Some(mut cached)) = Cache::default().get(cache_key.clone(), false).await
             && let Ok(bytes) = cached.bytes().await
         {
-            SINGLE_TX_ISOLATE_CACHE
-                .with(|c| c.borrow_mut().insert(cache_key, bytes::Bytes::from(bytes.clone())));
+            SINGLE_TX_ISOLATE_CACHE.with(|c| {
+                c.borrow_mut()
+                    .insert(cache_key, bytes::Bytes::from(bytes.clone()))
+            });
             return Ok(ResolvedSingleTx {
                 bytes: Some(bytes),
                 cache_status: "HIT",
@@ -2122,15 +2138,9 @@ async fn resolve_single_tx_native_inner(
     }
 
     let tx_idx = [loc.tx_index()];
-    let (source, fetched, block_source) = fetch_slot_for_tx_with_options(
-        env,
-        ctx,
-        loc.slot(),
-        Some(&tx_idx),
-        preprobed,
-        profile,
-    )
-    .await?;
+    let (source, fetched, block_source) =
+        fetch_slot_for_tx_with_options(env, ctx, loc.slot(), Some(&tx_idx), preprobed, profile)
+            .await?;
     let Some(fetched) = fetched else {
         return Ok(ResolvedSingleTx {
             bytes: None,
@@ -2145,8 +2155,10 @@ async fn resolve_single_tx_native_inner(
             .map_err(ApiError::from)?;
 
     if let Some(ref bytes) = rendered {
-        SINGLE_TX_ISOLATE_CACHE
-            .with(|c| c.borrow_mut().insert(cache_key.clone(), bytes::Bytes::from(bytes.clone())));
+        SINGLE_TX_ISOLATE_CACHE.with(|c| {
+            c.borrow_mut()
+                .insert(cache_key.clone(), bytes::Bytes::from(bytes.clone()))
+        });
         if let Ok(cache_resp) = bytes_response(
             bytes.clone(),
             200,
@@ -2304,10 +2316,7 @@ impl TxStatusCheck {
     fn is_immutable(&self) -> bool {
         self.expired
             || (!self.occurrences.is_empty()
-                && self
-                    .occurrences
-                    .iter()
-                    .all(|o| o.commitment == "finalized"))
+                && self.occurrences.iter().all(|o| o.commitment == "finalized"))
     }
 }
 
@@ -2358,7 +2367,12 @@ fn tx_status_cache_key(txid: &str, canonical_qs: &str, want_wincode: bool) -> St
     }
 }
 
-fn build_tx_status_origin_url(base: &str, txid: &str, canonical_qs: &str, want_wincode: bool) -> String {
+fn build_tx_status_origin_url(
+    base: &str,
+    txid: &str,
+    canonical_qs: &str,
+    want_wincode: bool,
+) -> String {
     let ext = if want_wincode { ".bin" } else { ".json" };
     if canonical_qs.is_empty() {
         format!("{base}/v1/tx-status/{txid}{ext}")
@@ -2392,8 +2406,10 @@ async fn resolve_tx_status_cached(
     if let Ok(Some(mut cached)) = Cache::default().get(cache_key.clone(), false).await
         && let Ok(bytes) = cached.bytes().await
     {
-        TX_STATUS_ISOLATE_CACHE
-            .with(|c| c.borrow_mut().insert(cache_key, bytes::Bytes::from(bytes.clone())));
+        TX_STATUS_ISOLATE_CACHE.with(|c| {
+            c.borrow_mut()
+                .insert(cache_key, bytes::Bytes::from(bytes.clone()))
+        });
         return Ok(ResolvedTxStatus {
             bytes,
             immutable: true,
@@ -2437,7 +2453,9 @@ async fn resolve_tx_status_cached(
 
     let (resp, outcome, origin_tag) = match plan {
         TxOriginPlan::LiveOnly => {
-            let base = live_base.as_deref().ok_or_else(ApiError::index_unconfigured)?;
+            let base = live_base
+                .as_deref()
+                .ok_or_else(ApiError::index_unconfigured)?;
             let target = build_tx_status_origin_url(base, txid, canonical_qs, want_wincode);
             let token = tx_live_origin_token(env);
             let resp = send_origin_request_with_token(
@@ -2464,7 +2482,9 @@ async fn resolve_tx_status_cached(
             (resp, outcome, "archive")
         }
         TxOriginPlan::LiveThenArchive => {
-            let l_base = live_base.as_deref().ok_or_else(ApiError::index_unconfigured)?;
+            let l_base = live_base
+                .as_deref()
+                .ok_or_else(ApiError::index_unconfigured)?;
             let a_base = archive_base
                 .as_deref()
                 .ok_or_else(ApiError::index_unconfigured)?;
@@ -2498,11 +2518,8 @@ async fn resolve_tx_status_cached(
                             None,
                         )
                         .await?;
-                        let a_out = inspect_tx_status_payload(
-                            &a_resp.bytes,
-                            a_resp.status,
-                            want_wincode,
-                        )?;
+                        let a_out =
+                            inspect_tx_status_payload(&a_resp.bytes, a_resp.status, want_wincode)?;
                         (a_resp, a_out, "live+archive")
                     }
                 }
@@ -3029,18 +3046,16 @@ async fn resolve_tx_statuses_batch_dual_origin(
             TxOriginPlan::LiveThenArchive
         }
     } else {
-        let (rbh_ring_opt, live_min_slot) = if has_live
-            && has_archive
-            && !hints.scope_recent
-            && hints.has_slot_or_blockhash_hint()
-        {
-            match fetch_recent_blockhashes_cached(env, ctx).await {
-                Ok((ring, _, min_s, _)) => (Some(ring), min_s),
-                Err(_) => (None, None),
-            }
-        } else {
-            (None, None)
-        };
+        let (rbh_ring_opt, live_min_slot) =
+            if has_live && has_archive && !hints.scope_recent && hints.has_slot_or_blockhash_hint()
+            {
+                match fetch_recent_blockhashes_cached(env, ctx).await {
+                    Ok((ring, _, min_s, _)) => (Some(ring), min_s),
+                    Err(_) => (None, None),
+                }
+            } else {
+                (None, None)
+            };
         select_tx_status_origin_plan(
             has_live,
             has_archive,
@@ -3053,7 +3068,9 @@ async fn resolve_tx_statuses_batch_dual_origin(
 
     match plan {
         TxOriginPlan::LiveOnly => {
-            let base = live_base.as_deref().ok_or_else(ApiError::index_unconfigured)?;
+            let base = live_base
+                .as_deref()
+                .ok_or_else(ApiError::index_unconfigured)?;
             let tok = tx_live_origin_token(env);
             let resp = send_origin_request_with_token(
                 env,
@@ -3093,7 +3110,9 @@ async fn resolve_tx_statuses_batch_dual_origin(
             })
         }
         TxOriginPlan::LiveThenArchive => {
-            let l_base = live_base.as_deref().ok_or_else(ApiError::index_unconfigured)?;
+            let l_base = live_base
+                .as_deref()
+                .ok_or_else(ApiError::index_unconfigured)?;
             let a_base = archive_base
                 .as_deref()
                 .ok_or_else(ApiError::index_unconfigured)?;
@@ -3136,12 +3155,8 @@ async fn resolve_tx_statuses_batch_dual_origin(
                             elapsed_ms: (now_ms() - started).max(0.0) as u64,
                         });
                     }
-                    let sub_body = build_trimmed_batch_body(
-                        &orig_obj,
-                        txids_key,
-                        &orig_items,
-                        &miss_indices,
-                    )?;
+                    let sub_body =
+                        build_trimmed_batch_body(&orig_obj, txids_key, &orig_items, &miss_indices)?;
                     let a_resp = send_origin_request(
                         env,
                         &format!("{a_base}/v1/tx-statuses"),
@@ -3337,8 +3352,11 @@ fn request_accepts_zstd(req: &Request) -> bool {
         .ok()
         .flatten()
         .is_some_and(|v| {
-            v.split(',')
-                .any(|part| part.split(';').next().is_some_and(|enc| enc.trim().eq_ignore_ascii_case("zstd")))
+            v.split(',').any(|part| {
+                part.split(';')
+                    .next()
+                    .is_some_and(|enc| enc.trim().eq_ignore_ascii_case("zstd"))
+            })
         })
 }
 
@@ -3381,9 +3399,8 @@ async fn handle_address_txs_get(
 
     // Check if query is strictly bounded below finalized tip (`tip - 64`).
     let is_immutable = if let Some(bound_slot) = upper_bound_slot {
-        let tip = RECENT_BLOCKHASHES_CACHE.with(|cell| {
-            cell.borrow().as_ref().map(|c| c.ring.tip_slot)
-        });
+        let tip =
+            RECENT_BLOCKHASHES_CACHE.with(|cell| cell.borrow().as_ref().map(|c| c.ring.tip_slot));
         let tip = match tip {
             Some(t) if t > 0 => t,
             _ => fetch_recent_blockhashes_cached(env, ctx)
@@ -3449,13 +3466,8 @@ async fn handle_address_txs_get(
     let resp = send_origin_request(env, &target, Method::Get, None, Some(accept), None).await?;
 
     if let Some(key) = cache_key
-        && let Ok(cache_resp) = bytes_response(
-            resp.bytes.clone(),
-            200,
-            ct,
-            IMMUTABLE_CACHE_CONTROL,
-            &[],
-        )
+        && let Ok(cache_resp) =
+            bytes_response(resp.bytes.clone(), 200, ct, IMMUTABLE_CACHE_CONTROL, &[])
     {
         ctx.wait_until(async move {
             let _ = Cache::default().put(key, cache_resp).await;
@@ -3475,7 +3487,10 @@ async fn handle_address_txs_get(
         ct,
         cc,
         &[
-            ("X-Blockzilla-Index-Cache", if is_immutable { "MISS" } else { "BYPASS" }),
+            (
+                "X-Blockzilla-Index-Cache",
+                if is_immutable { "MISS" } else { "BYPASS" },
+            ),
             ("X-Blockzilla-Index-Ms", &ms_str),
         ],
     )
@@ -3847,7 +3862,9 @@ async fn serve_single_tx_http(
             let _ = resp.headers_mut().set("Access-Control-Allow-Origin", "*");
             let _ = resp.headers_mut().set("Access-Control-Expose-Headers", "*");
             let _ = resp.headers_mut().set("X-Blockzilla-Locator", &locator_hdr);
-            let _ = resp.headers_mut().set("X-Blockzilla-Block-Source", "RESPONSE_CACHE");
+            let _ = resp
+                .headers_mut()
+                .set("X-Blockzilla-Block-Source", "RESPONSE_CACHE");
             let _ = resp.headers_mut().set("X-Blockzilla-Block-Cache", "HIT");
             let _ = resp.headers_mut().set("X-Blockzilla-Block-Ms", &ms_str);
             return Ok(resp);
@@ -3900,7 +3917,13 @@ async fn serve_single_tx_http(
             "txIndex": loc.tx_index(),
         }))
         .map_err(|e| worker::Error::RustError(e.to_string()))?;
-        return bytes_response(body, 404, "application/json; charset=utf-8", "no-store", &[]);
+        return bytes_response(
+            body,
+            404,
+            "application/json; charset=utf-8",
+            "no-store",
+            &[],
+        );
     };
     let locator_hdr = format!("{}.{}", loc.slot(), loc.tx_index());
     let ms_str = hit.elapsed_ms.to_string();
@@ -4008,7 +4031,11 @@ pub(super) async fn handle_post(
         };
     }
 
-    let mut resp = json_error(405, "method_not_allowed", "Method not allowed for this route")?;
+    let mut resp = json_error(
+        405,
+        "method_not_allowed",
+        "Method not allowed for this route",
+    )?;
     resp.headers_mut().set("Allow", "GET, POST, OPTIONS")?;
     Ok(resp)
 }
@@ -4018,7 +4045,12 @@ async fn handle_batch_txs_post(
     env: &worker::Env,
     ctx: Rc<worker::Context>,
 ) -> std::result::Result<Response, ApiError> {
-    let ct = req.headers().get("content-type").ok().flatten().unwrap_or_default();
+    let ct = req
+        .headers()
+        .get("content-type")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let body = read_bounded_request_bytes(&mut req).await?;
 
     let (locators, options) = if ct.contains(WINCODE_CONTENT_TYPE) {
@@ -4262,14 +4294,14 @@ fn build_synthetic_get_block_request(
     }
     let mut init = RequestInit::new();
     init.with_method(Method::Get).with_headers(headers);
-    Request::new_with_init(&url, &init)
-        .map_err(|e| ApiError::internal(format!("failed to construct internal getBlock request: {e}")))
+    Request::new_with_init(&url, &init).map_err(|e| {
+        ApiError::internal(format!(
+            "failed to construct internal getBlock request: {e}"
+        ))
+    })
 }
 
-async fn response_to_block_rpc_error_bytes(
-    mut response: Response,
-    id_raw: &str,
-) -> Vec<u8> {
+async fn response_to_block_rpc_error_bytes(mut response: Response, id_raw: &str) -> Vec<u8> {
     let status = response.status_code();
     let bytes = response.bytes().await.unwrap_or_default();
     if let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(&bytes) {
@@ -4591,11 +4623,7 @@ fn rpc_success_raw_bytes(id_raw: &str, result_json: &[u8]) -> Vec<u8> {
 /// Ensure a proxied JSON-RPC response from origin is a valid JSON object (never HTML or truncated),
 /// otherwise replace with a clean `-32053` `tx_index_unavailable` JSON-RPC error object.
 fn validate_origin_json_rpc_bytes(id_raw: &str, bytes: Vec<u8>) -> Vec<u8> {
-    let is_json_obj = bytes
-        .iter()
-        .copied()
-        .find(|b| !b.is_ascii_whitespace())
-        == Some(b'{')
+    let is_json_obj = bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{')
         && serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_ok();
     if is_json_obj {
         bytes
@@ -4794,13 +4822,12 @@ async fn handle_json_rpc_item_raw(
                     "params[0] must be an array of txid strings or { txid, recentSlot?, recentBlockhash?, includeVotes? } objects",
                 );
             };
-            let body = match build_batch_tx_statuses_rpc_body(
-                first.get(),
-                params.get(1).map(|r| r.get()),
-            ) {
-                Ok(b) => b,
-                Err(err) => return err.to_rpc_error_bytes_raw(id_raw),
-            };
+            let body =
+                match build_batch_tx_statuses_rpc_body(first.get(), params.get(1).map(|r| r.get()))
+                {
+                    Ok(b) => b,
+                    Err(err) => return err.to_rpc_error_bytes_raw(id_raw),
+                };
             match resolve_tx_statuses_batch_dual_origin(env, ctx, &body).await {
                 Ok(res) if res.status == 200 => rpc_success_raw_bytes(id_raw, &res.bytes),
                 Ok(res) => {
@@ -4808,7 +4835,10 @@ async fn handle_json_rpc_item_raw(
                         .ok()
                         .and_then(|v| {
                             v.get("error")
-                                .and_then(|e| e.as_str().or_else(|| e.get("message").and_then(Value::as_str)))
+                                .and_then(|e| {
+                                    e.as_str()
+                                        .or_else(|| e.get("message").and_then(Value::as_str))
+                                })
                                 .map(str::to_owned)
                         })
                         .unwrap_or_else(|| format!("upstream status {}", res.status));
@@ -5019,7 +5049,8 @@ mod tests {
 
     #[test]
     fn classifies_nas_outages_and_html_pages_cleanly_without_leaking_html() {
-        let cf_tunnel_530 = b"<!DOCTYPE html><html><body>Error 1033 Argo Tunnel error</body></html>";
+        let cf_tunnel_530 =
+            b"<!DOCTYPE html><html><body>Error 1033 Argo Tunnel error</body></html>";
         let err = classify_origin_error(530, "text/html; charset=UTF-8", cf_tunnel_530);
         assert_eq!(err.status, 503);
         assert_eq!(err.code, "tx_index_unavailable");
@@ -5162,26 +5193,72 @@ mod tests {
     #[test]
     fn validates_zero_url_ascii_origin_and_query_helpers() {
         assert_eq!(
-            super::parse_ascii_endpoint_origin("https://Example.COM:443/v1/block/", &["", "/", "/v1/block", "/v1/block/"], false),
+            super::parse_ascii_endpoint_origin(
+                "https://Example.COM:443/v1/block/",
+                &["", "/", "/v1/block", "/v1/block/"],
+                false
+            ),
             Ok("https://example.com".to_string())
         );
         assert_eq!(
-            super::parse_ascii_endpoint_origin("https://resolver.blockzilla.dev:8443/v1/range", &["", "/", "/v1/range"], false),
+            super::parse_ascii_endpoint_origin(
+                "https://resolver.blockzilla.dev:8443/v1/range",
+                &["", "/", "/v1/range"],
+                false
+            ),
             Ok("https://resolver.blockzilla.dev:8443".to_string())
         );
         assert_eq!(
-            super::parse_ascii_endpoint_origin("http://127.0.0.1:8795/v1/range", &["", "/", "/v1/range"], true),
+            super::parse_ascii_endpoint_origin(
+                "http://127.0.0.1:8795/v1/range",
+                &["", "/", "/v1/range"],
+                true
+            ),
             Ok("http://127.0.0.1:8795".to_string())
         );
-        assert!(super::parse_ascii_endpoint_origin("http://127.0.0.1:8795/v1/range", &["/v1/range"], false).is_err());
-        assert!(super::parse_ascii_endpoint_origin("https://user:pass@example.com/v1/range", &["/v1/range"], false).is_err());
-        assert!(super::parse_ascii_endpoint_origin("https://example.com/v1/range?a=1", &["/v1/range"], false).is_err());
-        assert!(super::parse_ascii_endpoint_origin("https://example.com/other", &["/v1/range"], false).is_err());
+        assert!(
+            super::parse_ascii_endpoint_origin(
+                "http://127.0.0.1:8795/v1/range",
+                &["/v1/range"],
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            super::parse_ascii_endpoint_origin(
+                "https://user:pass@example.com/v1/range",
+                &["/v1/range"],
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            super::parse_ascii_endpoint_origin(
+                "https://example.com/v1/range?a=1",
+                &["/v1/range"],
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            super::parse_ascii_endpoint_origin("https://example.com/other", &["/v1/range"], false)
+                .is_err()
+        );
 
-        assert!(super::auth_edge_cache_key("https://archive.blockzilla.dev", &"a".repeat(64)).is_some());
-        assert!(super::auth_edge_cache_key("https://archive.blockzilla.dev:443", &"a".repeat(64)).is_none());
-        assert!(super::auth_edge_cache_key("https://Archive.blockzilla.dev", &"a".repeat(64)).is_none());
-        assert!(super::auth_edge_cache_key("https://archive.blockzilla.dev/extra", &"a".repeat(64)).is_none());
+        assert!(
+            super::auth_edge_cache_key("https://archive.blockzilla.dev", &"a".repeat(64)).is_some()
+        );
+        assert!(
+            super::auth_edge_cache_key("https://archive.blockzilla.dev:443", &"a".repeat(64))
+                .is_none()
+        );
+        assert!(
+            super::auth_edge_cache_key("https://Archive.blockzilla.dev", &"a".repeat(64)).is_none()
+        );
+        assert!(
+            super::auth_edge_cache_key("https://archive.blockzilla.dev/extra", &"a".repeat(64))
+                .is_none()
+        );
 
         let mut url = "https://resolver.blockzilla.dev/v1/range".to_string();
         super::append_query_param(&mut url, true, "key", "epoch-400/file name.bin");
@@ -5213,10 +5290,7 @@ mod tests {
 
         // O(1) suffix fast path on streamed block JSON.
         let streamed = br#"{"jsonrpc":"2.0","result":{"blockHeight":1},"id":1}"#.to_vec();
-        assert_eq!(
-            rewrite_rpc_envelope_id(streamed.clone(), "1"),
-            streamed
-        );
+        assert_eq!(rewrite_rpc_envelope_id(streamed.clone(), "1"), streamed);
         assert_eq!(
             rewrite_rpc_envelope_id(streamed.clone(), "42"),
             br#"{"jsonrpc":"2.0","result":{"blockHeight":1},"id":42}"#
@@ -5489,7 +5563,8 @@ mod tests {
         assert_eq!(miss_indices, vec![1]);
 
         let orig_items = orig_obj.get(txids_key).unwrap().as_array().unwrap();
-        let sub = build_trimmed_batch_body(&orig_obj, txids_key, orig_items, &miss_indices).unwrap();
+        let sub =
+            build_trimmed_batch_body(&orig_obj, txids_key, orig_items, &miss_indices).unwrap();
         let sub_val: Value = serde_json::from_slice(&sub).unwrap();
         assert_eq!(sub_val["txids"], json!(["bb"]));
         assert_eq!(sub_val["includeSignature"], json!(true));

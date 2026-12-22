@@ -8,9 +8,8 @@ use crate::wire::{
     AddressTxPageV1, FLAG_DESCENDING, FLAG_HAS_BLOCK_TIMES, FLAG_HAS_MORE,
     FLAG_HAS_RELATED_ACCOUNTS, FLAG_HAS_STATUS_BITMAP, GetTransactionsForAddressRequestV1,
     PdaScopeV1, Pubkey32, REQ_FLAG_DESCENDING, REQ_FLAG_INCLUDE_BLOCK_TIMES,
-    REQ_FLAG_INCLUDE_STATUS_BITMAP, RelatedAccountMeta, RelatedAccountV1, SlotTag,
-    TxAccountRefTag, TxLocator, WIRE_VERSION_V1, decode_wincode_bounded,
-    predicted_block_time_delta_secs,
+    REQ_FLAG_INCLUDE_STATUS_BITMAP, RelatedAccountMeta, RelatedAccountV1, SlotTag, TxAccountRefTag,
+    TxLocator, WIRE_VERSION_V1, decode_wincode_bounded, predicted_block_time_delta_secs,
 };
 use std::{
     cmp::Ordering,
@@ -903,9 +902,7 @@ pub fn merge_stream_slices_into_page(
                 active.push((cnt, s_idx as u32, meta));
             }
         }
-        active.sort_unstable_by(|a, b| {
-            b.0.cmp(&a.0).then_with(|| a.2.address.cmp(&b.2.address))
-        });
+        active.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.address.cmp(&b.2.address)));
 
         stream_to_acct_idx.resize(stream_count, 0);
         related_accounts.reserve(active.len());
@@ -968,77 +965,75 @@ pub fn merge_stream_slices_into_page(
     let mut bit_idx = 0usize;
     let mut idxs_scratch: Vec<u32> = Vec::with_capacity(8);
 
-    let mut push_account_ref = |tx: &MergedTx,
-                                refs: &mut Vec<u32>,
-                                multi: &mut Vec<u32>|
-     -> io::Result<()> {
-        let rs = tx.rel_start as usize;
-        let re = rs + usize::from(tx.rel_len);
-        let rels = &touched_rel_streams[rs..re];
-        if rels.is_empty() {
-            refs.push(
-                TxAccountRefTag::Single(0)
-                    .encode()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-            );
-            return Ok(());
-        }
-        if rels.len() == 1 {
-            let id = stream_to_acct_idx[rels[0] as usize];
-            let encoded = if id == 0 {
-                TxAccountRefTag::Single(0).encode()
-            } else if tx.touched_base {
-                TxAccountRefTag::WalletAndPda(id).encode()
-            } else {
-                TxAccountRefTag::Single(id).encode()
-            }
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            refs.push(encoded);
-            return Ok(());
-        }
-        idxs_scratch.clear();
-        if tx.touched_base {
-            idxs_scratch.push(0);
-        }
-        for &canon in rels {
-            let id = stream_to_acct_idx[canon as usize];
-            if id != 0 {
-                idxs_scratch.push(id);
-            }
-        }
-        idxs_scratch.sort_unstable();
-        idxs_scratch.dedup();
-        if idxs_scratch.is_empty() {
-            idxs_scratch.push(0);
-        }
-        match idxs_scratch.as_slice() {
-            [only] => refs.push(
-                TxAccountRefTag::Single(*only)
-                    .encode()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-            ),
-            [0, pda] => refs.push(
-                TxAccountRefTag::WalletAndPda(*pda)
-                    .encode()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-            ),
-            many => {
-                let count = u32::try_from(many.len()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "too many accounts in tx")
-                })?;
+    let mut push_account_ref =
+        |tx: &MergedTx, refs: &mut Vec<u32>, multi: &mut Vec<u32>| -> io::Result<()> {
+            let rs = tx.rel_start as usize;
+            let re = rs + usize::from(tx.rel_len);
+            let rels = &touched_rel_streams[rs..re];
+            if rels.is_empty() {
                 refs.push(
-                    TxAccountRefTag::Multi(count)
+                    TxAccountRefTag::Single(0)
                         .encode()
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
                 );
-                multi.push(many[0]);
-                for win in many.windows(2) {
-                    multi.push(win[1] - win[0] - 1);
+                return Ok(());
+            }
+            if rels.len() == 1 {
+                let id = stream_to_acct_idx[rels[0] as usize];
+                let encoded = if id == 0 {
+                    TxAccountRefTag::Single(0).encode()
+                } else if tx.touched_base {
+                    TxAccountRefTag::WalletAndPda(id).encode()
+                } else {
+                    TxAccountRefTag::Single(id).encode()
+                }
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                refs.push(encoded);
+                return Ok(());
+            }
+            idxs_scratch.clear();
+            if tx.touched_base {
+                idxs_scratch.push(0);
+            }
+            for &canon in rels {
+                let id = stream_to_acct_idx[canon as usize];
+                if id != 0 {
+                    idxs_scratch.push(id);
                 }
             }
-        }
-        Ok(())
-    };
+            idxs_scratch.sort_unstable();
+            idxs_scratch.dedup();
+            if idxs_scratch.is_empty() {
+                idxs_scratch.push(0);
+            }
+            match idxs_scratch.as_slice() {
+                [only] => refs.push(
+                    TxAccountRefTag::Single(*only)
+                        .encode()
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+                ),
+                [0, pda] => refs.push(
+                    TxAccountRefTag::WalletAndPda(*pda)
+                        .encode()
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+                ),
+                many => {
+                    let count = u32::try_from(many.len()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "too many accounts in tx")
+                    })?;
+                    refs.push(
+                        TxAccountRefTag::Multi(count)
+                            .encode()
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+                    );
+                    multi.push(many[0]);
+                    for win in many.windows(2) {
+                        multi.push(win[1] - win[0] - 1);
+                    }
+                }
+            }
+            Ok(())
+        };
 
     for (i, sg) in slot_spans.iter().enumerate() {
         let slot = sg.slot;
@@ -1051,8 +1046,9 @@ pub fn merge_stream_slices_into_page(
                 slot - prev_slot
             };
             slot_deltas_minus_1.push(diff - 1);
-            let diff_i64 = i64::try_from(diff)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "slot delta exceeds i64"))?;
+            let diff_i64 = i64::try_from(diff).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "slot delta exceeds i64")
+            })?;
             if descending { -diff_i64 } else { diff_i64 }
         };
         prev_slot = slot;
@@ -1069,8 +1065,9 @@ pub fn merge_stream_slices_into_page(
             if i == 0 {
                 block_time_deltas.push(bt);
             } else {
-                block_time_deltas
-                    .push((bt - prev_block_time) - predicted_block_time_delta_secs(signed_slot_delta));
+                block_time_deltas.push(
+                    (bt - prev_block_time) - predicted_block_time_delta_secs(signed_slot_delta),
+                );
             }
             prev_block_time = bt;
         }
@@ -1181,5 +1178,11 @@ pub fn merge_streams_into_page(
     include_related_accounts: bool,
     streams: Vec<OrientedAccountStream>,
 ) -> io::Result<AddressTxPageV1> {
-    merge_stream_slices_into_page(req, descending, max_slots, include_related_accounts, &streams)
+    merge_stream_slices_into_page(
+        req,
+        descending,
+        max_slots,
+        include_related_accounts,
+        &streams,
+    )
 }

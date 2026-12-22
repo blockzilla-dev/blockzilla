@@ -1,6 +1,7 @@
 //! A read-only ID broker. No block-resolution result cache is used.
 pub mod cache;
 pub mod catalog;
+pub mod chunk_archive;
 pub mod direct;
 pub mod http;
 pub mod ledger_compact;

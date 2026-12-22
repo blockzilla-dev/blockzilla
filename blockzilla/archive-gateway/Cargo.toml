@@ -14,20 +14,20 @@ blockzilla-archive-v2 = { path = "../../crates/compact-v2/blockzilla-archive-v2"
 blockzilla-compact = { path = "../../crates/compact-v2/blockzilla-compact", default-features = false, version = "0.3.0" }
 blockzilla-primitives = { path = "../../crates/blockzilla-primitives", default-features = false, version = "0.3.0" }
 blockzilla-registry = { path = "../../crates/compact-v2/blockzilla-registry", default-features = false, version = "0.3.0" }
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-stream = "0.3.6"
 axum = { version = "0.8.9", features = ["http1", "json", "tokio"] }
 blockzilla-read-sdk = { package = "blockzilla-read-sdk", path = "../../crates/reader/blockzilla-read-sdk", version = "0.3.0" }
-bytes = "1.12.1"
-clap = { version = "4.6.6", features = ["derive", "env"] }
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive", "env"] }
 hex = "0.4.3"
 http = "1.5.0"
 futures-core = "0.3.34"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
-sha2 = { version = "0.11.0", default-features = false }
+serde_json = "1.0.154"
+sha2 = { version = "0.11.3", default-features = false }
 subtle = "2.6.1"
-tokio = { version = "1.53.1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal"] }
+tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal"] }
 tokio-util = { version = "0.7.19", features = ["io"] }
 tower = { version = "0.5.3", features = ["limit", "util"] }
 tower-http = { version = "0.7.1", features = ["limit", "trace"] }
@@ -35,13 +35,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.189"
-
-[dev-dependencies]
-http-body-util = "0.1.5"
-tempfile = "3.27.0"
-wincode = { version = "=0.6.1", features = ["derive"] }
-zstd = { version = "0.14.0", default-features = false }
+libc = "0.2.191"
 
 [[bin]]
 name = "blockzilla-archive-gateway"

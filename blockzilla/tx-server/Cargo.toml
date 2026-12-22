@@ -1,0 +1,33 @@
+[package]
+name = "tx-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "HTTP/JSON-RPC server and CLI for Solana getTransaction, getTransactionStatus, getTransactionsForAddress, and BZTX02/BZAX02/BZPD01 datasets"
+
+[[bin]]
+name = "blockzilla-get-transaction"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+clap = { workspace = true }
+hex = { workspace = true }
+itoa = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio = { workspace = true }
+tx-index = { path = "../../crates/tx-index" }
+tx-id-map = { path = "../../crates/tx-id-map" }
+tx-resolver = { path = "../../crates/tx-resolver" }
+
+[dev-dependencies]
+tower = { workspace = true }
+
+[lints]
+workspace = true

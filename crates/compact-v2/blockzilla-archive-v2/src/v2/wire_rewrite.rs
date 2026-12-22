@@ -224,6 +224,17 @@ pub trait ArchiveV2WireRewriteVisitor {
         Ok(id)
     }
 
+    /// Rewrite an inline recent-blockhash nonce (e.g. when promoting a
+    /// block-local bundle into an epoch archive with a rolling blockhash window).
+    fn rewrite_recent_blockhash_nonce(
+        &mut self,
+        nonce: [u8; 32],
+    ) -> anyhow::Result<blockzilla_compact::OwnedCompactRecentBlockhash> {
+        Ok(blockzilla_compact::OwnedCompactRecentBlockhash::Nonce(
+            nonce,
+        ))
+    }
+
     /// Called once with the static `account_keys` length before rewriting static keys in a message.
     fn on_static_account_count(&mut self, _count: usize) {}
 
@@ -1478,8 +1489,9 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
     }
 
     fn recent_blockhash(&mut self) -> ArchiveV2WireRewriteResult<()> {
-        match self.enum_tag("recent blockhash variant")? {
+        match self.get::<u32>("recent blockhash variant")? {
             0 => {
+                self.put_small(&0u32, "recent blockhash id variant")?;
                 let id = self.get::<i32>("recent blockhash id")?;
                 let rewritten = self
                     .visitor
@@ -1490,8 +1502,26 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
                 Ok(())
             }
             1 => {
-                self.scalar::<[u8; 32]>("recent blockhash nonce")?;
-                Ok(())
+                let nonce = self.get::<[u8; 32]>("recent blockhash nonce")?;
+                let rewritten = self
+                    .visitor
+                    .rewrite_recent_blockhash_nonce(nonce)
+                    .map_err(ArchiveV2WireRewriteError::visitor)?;
+                match rewritten {
+                    blockzilla_compact::OwnedCompactRecentBlockhash::Id(id) => {
+                        self.put_small(&0u32, "rewritten recent blockhash id variant")?;
+                        self.put_small(&id, "rewritten recent blockhash id")?;
+                        self.visitor
+                            .recent_blockhash_id(id)
+                            .map_err(ArchiveV2WireRewriteError::visitor)?;
+                        self.stats.recent_blockhash_ids += 1;
+                        self.check_output_limit()
+                    }
+                    blockzilla_compact::OwnedCompactRecentBlockhash::Nonce(out_nonce) => {
+                        self.put_small(&1u32, "recent blockhash nonce variant")?;
+                        self.append(&out_nonce, "recent blockhash nonce")
+                    }
+                }
             }
             tag => Err(ArchiveV2WireRewriteError::invalid_value(format_args!(
                 "recent blockhash has invalid variant {tag}"
@@ -4749,6 +4779,9 @@ mod tests {
             v1.account_keys,
             vec![CompactPubkey::Id(101), CompactPubkey::Id(102)]
         );
-        assert!(matches!(v1.recent_blockhash, OwnedCompactRecentBlockhash::Id(8)));
+        assert!(matches!(
+            v1.recent_blockhash,
+            OwnedCompactRecentBlockhash::Id(8)
+        ));
     }
 }

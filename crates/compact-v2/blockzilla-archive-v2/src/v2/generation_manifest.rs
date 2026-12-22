@@ -26,8 +26,7 @@ pub const ARCHIVE_V3_REGISTRY_ORDER_USAGE_SORTED: &str = "usage-sorted";
 pub const ARCHIVE_V3_REGISTRY_ORDER_FIRST_SEEN: &str = "first-seen";
 
 pub fn is_valid_archive_v3_registry_order(order: &str) -> bool {
-    order == ARCHIVE_V3_REGISTRY_ORDER_USAGE_SORTED
-        || order == ARCHIVE_V3_REGISTRY_ORDER_FIRST_SEEN
+    order == ARCHIVE_V3_REGISTRY_ORDER_USAGE_SORTED || order == ARCHIVE_V3_REGISTRY_ORDER_FIRST_SEEN
 }
 
 pub const ARCHIVE_V2_PRE_UNKNOWN_FALLBACKS_MARKER_FILE: &str =
@@ -134,7 +133,11 @@ impl ArchiveV2GenerationManifest {
                 file.name != ARCHIVE_V2_GENERATION_MANIFEST_FILE,
                 "generation manifest cannot list itself"
             );
-            ensure!(names.insert(file.name.as_str()), "duplicate generation file {}", file.name);
+            ensure!(
+                names.insert(file.name.as_str()),
+                "duplicate generation file {}",
+                file.name
+            );
             decode_archive_v2_sha256(&file.sha256)?;
         }
         decode_archive_v2_sha256(&self.generation_digest)?;
@@ -152,8 +155,9 @@ impl ArchiveV2GenerationManifest {
     }
 
     pub fn required_file(&self, name: &str) -> Result<&ArchiveV2GenerationFile> {
-        self.file(name)
-            .ok_or_else(|| anyhow::anyhow!("generation manifest does not bind required file {name}"))
+        self.file(name).ok_or_else(|| {
+            anyhow::anyhow!("generation manifest does not bind required file {name}")
+        })
     }
 
     pub fn message_wire_profile(&self) -> Result<ArchiveV2MessageWireProfile> {
@@ -678,7 +682,10 @@ mod tests {
             let manifest = manifest(profile);
             assert_eq!(manifest.message_wire_profile().unwrap(), profile);
             let bytes = serde_json::to_vec(&manifest).unwrap();
-            assert_eq!(ArchiveV2GenerationManifest::parse(&bytes).unwrap(), manifest);
+            assert_eq!(
+                ArchiveV2GenerationManifest::parse(&bytes).unwrap(),
+                manifest
+            );
         }
     }
 
@@ -700,14 +707,16 @@ mod tests {
         missing.generation_digest = compute_archive_v2_generation_digest(&missing).unwrap();
         assert!(missing.message_wire_profile().is_err());
 
-        let mut conflicting = manifest(ArchiveV2MessageWireProfile::PostUnknownInstructionFallbacksV1);
+        let mut conflicting =
+            manifest(ArchiveV2MessageWireProfile::PostUnknownInstructionFallbacksV1);
         conflicting.files.push(marker_file(
             ArchiveV2MessageWireProfile::PreUnknownInstructionFallbacksV1,
         ));
         conflicting.generation_digest = compute_archive_v2_generation_digest(&conflicting).unwrap();
         assert!(conflicting.message_wire_profile().is_err());
 
-        let mut malformed = manifest(ArchiveV2MessageWireProfile::PostUnknownInstructionFallbacksV1);
+        let mut malformed =
+            manifest(ArchiveV2MessageWireProfile::PostUnknownInstructionFallbacksV1);
         malformed.files[0].size += 1;
         malformed.generation_digest = compute_archive_v2_generation_digest(&malformed).unwrap();
         assert!(malformed.message_wire_profile().is_err());

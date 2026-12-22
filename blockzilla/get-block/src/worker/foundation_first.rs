@@ -514,7 +514,10 @@ impl Config {
         }
         let h = response.headers();
         if h.get("X-BZ-Foundation-Protocol").ok().flatten().as_deref() != Some(PROTOCOL)
-            || h.get("X-BZ-Foundation-Generation").ok().flatten().as_deref()
+            || h.get("X-BZ-Foundation-Generation")
+                .ok()
+                .flatten()
+                .as_deref()
                 != Some(self.generation.as_str())
             || h.get("X-BZ-Foundation-Source-Prefix")
                 .ok()
@@ -621,7 +624,10 @@ impl Config {
         }
         let h = response.headers();
         if h.get("X-BZ-Foundation-Protocol").ok().flatten().as_deref() != Some(PROTOCOL)
-            || h.get("X-BZ-Foundation-Generation").ok().flatten().as_deref()
+            || h.get("X-BZ-Foundation-Generation")
+                .ok()
+                .flatten()
+                .as_deref()
                 != Some(self.generation.as_str())
             || h.get("X-BZ-Foundation-Source-Prefix")
                 .ok()
@@ -672,8 +678,9 @@ impl Config {
                 let page_start = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as u64;
                 let page_slots = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
                 let hdr_end = 32 + crate::slot_index::SLOT_INDEX_HEADER_LEN;
-                let expected_len =
-                    hdr_end.checked_add(page_slots.checked_mul(crate::slot_index::SLOT_INDEX_V3_ROW_LEN)?)?;
+                let expected_len = hdr_end.checked_add(
+                    page_slots.checked_mul(crate::slot_index::SLOT_INDEX_V3_ROW_LEN)?,
+                )?;
                 if bytes.len() != expected_len {
                     return None;
                 }
@@ -782,7 +789,10 @@ impl Config {
         );
         let h = response.headers();
         if h.get("X-BZ-Foundation-Protocol").ok().flatten().as_deref() != Some(PROTOCOL)
-            || h.get("X-BZ-Foundation-Generation").ok().flatten().as_deref()
+            || h.get("X-BZ-Foundation-Generation")
+                .ok()
+                .flatten()
+                .as_deref()
                 != Some(self.generation.as_str())
             || h.get("X-BZ-Foundation-Source-Prefix")
                 .ok()
@@ -905,7 +915,10 @@ impl Config {
         }
         let h = response.headers();
         if h.get("X-BZ-Foundation-Protocol").ok().flatten().as_deref() != Some(PROTOCOL)
-            || h.get("X-BZ-Foundation-Generation").ok().flatten().as_deref()
+            || h.get("X-BZ-Foundation-Generation")
+                .ok()
+                .flatten()
+                .as_deref()
                 != Some(self.generation.as_str())
             || h.get("X-BZ-Foundation-Source-Prefix")
                 .ok()
@@ -1188,8 +1201,7 @@ impl Config {
             || matches!(
                 metadata,
                 Metadata::Resolution { .. } | Metadata::V3Resolution { .. }
-            )
-        {
+            ) {
             resolve_diagnostics(|name| response.headers().get(name).ok().flatten())
         } else {
             None
@@ -1245,8 +1257,12 @@ impl Config {
         }
         if let Some(locator) = locator {
             if is_v3_packed {
-                let v3_res =
-                    V3SlotResolutionV1::decode_checked(&bytes, &self.prefix, &self.generation, slot)?;
+                let v3_res = V3SlotResolutionV1::decode_checked(
+                    &bytes,
+                    &self.prefix,
+                    &self.generation,
+                    slot,
+                )?;
                 if &v3_res.locator != locator {
                     return Err("Foundation V3 resolution differs from its locator header".into());
                 }
@@ -1628,12 +1644,8 @@ fn body_error(error: &str) -> std::result::Result<Outcome, String> {
 fn server_failure(status: u16, result: Option<&str>) -> Option<TransportFailure> {
     // Untagged availability errors (including Cloudflare 520..=527 / 530 origin outage codes, `I8`)
     // can use the checked R2 archive fallback. Tagged responses must pass identity checks.
-    (result.is_none()
-        && matches!(
-            status,
-            408 | 429 | 500 | 502 | 503 | 504 | 520..=527 | 530
-        ))
-    .then_some(TransportFailure::ServerStatus(status))
+    (result.is_none() && matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 520..=527 | 530))
+        .then_some(TransportFailure::ServerStatus(status))
 }
 
 fn validate_unavailable(

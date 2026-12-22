@@ -85,7 +85,9 @@ unsafe impl GlobalAlloc for CountingSystemAlloc {
             let sz = layout.size() as u64;
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
             ALLOC_BYTES.fetch_add(sz, Ordering::Relaxed);
-            let live = LIVE_BYTES.fetch_add(sz, Ordering::Relaxed).saturating_add(sz);
+            let live = LIVE_BYTES
+                .fetch_add(sz, Ordering::Relaxed)
+                .saturating_add(sz);
             bump_peak(live);
         }
         ptr
@@ -98,7 +100,9 @@ unsafe impl GlobalAlloc for CountingSystemAlloc {
             let sz = layout.size() as u64;
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
             ALLOC_BYTES.fetch_add(sz, Ordering::Relaxed);
-            let live = LIVE_BYTES.fetch_add(sz, Ordering::Relaxed).saturating_add(sz);
+            let live = LIVE_BYTES
+                .fetch_add(sz, Ordering::Relaxed)
+                .saturating_add(sz);
             bump_peak(live);
         }
         ptr

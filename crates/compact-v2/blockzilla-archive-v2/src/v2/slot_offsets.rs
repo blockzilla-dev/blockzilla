@@ -8,10 +8,10 @@
 //! - Naturally aligned little-endian integers throughout; all reserved bytes fail closed if non-zero.
 
 use crate::{
-    ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO,
-    ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN, ARCHIVE_V3_BLOCKHASH_REGISTRY_MAX_TAIL_ROWS,
-    ARCHIVE_V3_REWARD_COUNT_DEFERRED, ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN,
-    ArchiveV2HotBlockIndexRow, ArchiveV3BlockhashRegistryHeader, ArchiveV3Frame0Context,
+    ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO, ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN,
+    ARCHIVE_V3_BLOCKHASH_REGISTRY_MAX_TAIL_ROWS, ARCHIVE_V3_REWARD_COUNT_DEFERRED,
+    ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN, ArchiveV2HotBlockIndexRow,
+    ArchiveV3BlockhashRegistryHeader, ArchiveV3Frame0Context,
 };
 
 /// Canonical Definitive V3 monolithic block store filename (`[F0 v4][F1][F2][F3][raw_sigs]`).
@@ -45,22 +45,70 @@ pub fn parse_archive_v3_blocks_shard_file_name(name: &str) -> Option<u16> {
 /// Static zero-allocation names for the first 64 `4 GiB` Definitive V3 block shards
 /// (`blocks-000.zstd .. blocks-063.zstd`, covering up to 256 GiB per epoch).
 const ARCHIVE_V3_BLOCKS_SHARD_NAMES: [&str; 64] = [
-    "blocks-000.zstd", "blocks-001.zstd", "blocks-002.zstd", "blocks-003.zstd",
-    "blocks-004.zstd", "blocks-005.zstd", "blocks-006.zstd", "blocks-007.zstd",
-    "blocks-008.zstd", "blocks-009.zstd", "blocks-010.zstd", "blocks-011.zstd",
-    "blocks-012.zstd", "blocks-013.zstd", "blocks-014.zstd", "blocks-015.zstd",
-    "blocks-016.zstd", "blocks-017.zstd", "blocks-018.zstd", "blocks-019.zstd",
-    "blocks-020.zstd", "blocks-021.zstd", "blocks-022.zstd", "blocks-023.zstd",
-    "blocks-024.zstd", "blocks-025.zstd", "blocks-026.zstd", "blocks-027.zstd",
-    "blocks-028.zstd", "blocks-029.zstd", "blocks-030.zstd", "blocks-031.zstd",
-    "blocks-032.zstd", "blocks-033.zstd", "blocks-034.zstd", "blocks-035.zstd",
-    "blocks-036.zstd", "blocks-037.zstd", "blocks-038.zstd", "blocks-039.zstd",
-    "blocks-040.zstd", "blocks-041.zstd", "blocks-042.zstd", "blocks-043.zstd",
-    "blocks-044.zstd", "blocks-045.zstd", "blocks-046.zstd", "blocks-047.zstd",
-    "blocks-048.zstd", "blocks-049.zstd", "blocks-050.zstd", "blocks-051.zstd",
-    "blocks-052.zstd", "blocks-053.zstd", "blocks-054.zstd", "blocks-055.zstd",
-    "blocks-056.zstd", "blocks-057.zstd", "blocks-058.zstd", "blocks-059.zstd",
-    "blocks-060.zstd", "blocks-061.zstd", "blocks-062.zstd", "blocks-063.zstd",
+    "blocks-000.zstd",
+    "blocks-001.zstd",
+    "blocks-002.zstd",
+    "blocks-003.zstd",
+    "blocks-004.zstd",
+    "blocks-005.zstd",
+    "blocks-006.zstd",
+    "blocks-007.zstd",
+    "blocks-008.zstd",
+    "blocks-009.zstd",
+    "blocks-010.zstd",
+    "blocks-011.zstd",
+    "blocks-012.zstd",
+    "blocks-013.zstd",
+    "blocks-014.zstd",
+    "blocks-015.zstd",
+    "blocks-016.zstd",
+    "blocks-017.zstd",
+    "blocks-018.zstd",
+    "blocks-019.zstd",
+    "blocks-020.zstd",
+    "blocks-021.zstd",
+    "blocks-022.zstd",
+    "blocks-023.zstd",
+    "blocks-024.zstd",
+    "blocks-025.zstd",
+    "blocks-026.zstd",
+    "blocks-027.zstd",
+    "blocks-028.zstd",
+    "blocks-029.zstd",
+    "blocks-030.zstd",
+    "blocks-031.zstd",
+    "blocks-032.zstd",
+    "blocks-033.zstd",
+    "blocks-034.zstd",
+    "blocks-035.zstd",
+    "blocks-036.zstd",
+    "blocks-037.zstd",
+    "blocks-038.zstd",
+    "blocks-039.zstd",
+    "blocks-040.zstd",
+    "blocks-041.zstd",
+    "blocks-042.zstd",
+    "blocks-043.zstd",
+    "blocks-044.zstd",
+    "blocks-045.zstd",
+    "blocks-046.zstd",
+    "blocks-047.zstd",
+    "blocks-048.zstd",
+    "blocks-049.zstd",
+    "blocks-050.zstd",
+    "blocks-051.zstd",
+    "blocks-052.zstd",
+    "blocks-053.zstd",
+    "blocks-054.zstd",
+    "blocks-055.zstd",
+    "blocks-056.zstd",
+    "blocks-057.zstd",
+    "blocks-058.zstd",
+    "blocks-059.zstd",
+    "blocks-060.zstd",
+    "blocks-061.zstd",
+    "blocks-062.zstd",
+    "blocks-063.zstd",
 ];
 
 /// Resolve the Definitive V3 block store filename (`blocks-NNN.zstd` when sharded, else `blocks.zstd`).
@@ -132,7 +180,7 @@ pub const ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS: u8 = 1 << 0;
 pub const ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_INCOMPLETE_METADATA: u8 = 1 << 1;
 pub const ARCHIVE_V3_SLOT_OFFSETS_KNOWN_ROW_FLAGS: u8 =
     ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS
-    | ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_INCOMPLETE_METADATA;
+        | ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_INCOMPLETE_METADATA;
 
 /// Sentinel `block_time_delta` encoding `None` (`-2,147,483,648`).
 pub const ARCHIVE_V3_SLOT_OFFSETS_BLOCK_TIME_NONE: i32 = i32::MIN;
@@ -330,7 +378,10 @@ impl ArchiveV3SlotOffsetsHeader {
     pub fn validate(&self) -> Result<(), String> {
         let incompatible_flags = self.flags & !ARCHIVE_V3_SLOT_OFFSETS_ADVISORY_FLAGS_MASK;
         if incompatible_flags & !ARCHIVE_V3_SLOT_OFFSETS_KNOWN_FLAGS != 0 {
-            return Err(format!("BZSLOF3! header has unknown flags {:#x}", self.flags));
+            return Err(format!(
+                "BZSLOF3! header has unknown flags {:#x}",
+                self.flags
+            ));
         }
         if self.frame0_v4() && self.frame0_v5() {
             return Err("BZSLOF3! header cannot set both FRAME0_V4 and FRAME0_V5".into());
@@ -338,7 +389,8 @@ impl ArchiveV3SlotOffsetsHeader {
         if !self.inline_signatures() {
             return Err("BZSLOF3! requires INLINE_SIGNATURES flag".into());
         }
-        if self.slot_count == 0 || u64::from(self.slot_count) > ARCHIVE_V3_SLOT_OFFSETS_MAX_SLOT_COUNT
+        if self.slot_count == 0
+            || u64::from(self.slot_count) > ARCHIVE_V3_SLOT_OFFSETS_MAX_SLOT_COUNT
         {
             return Err("BZSLOF3! header has invalid slot_count".into());
         }
@@ -366,9 +418,7 @@ impl ArchiveV3SlotOffsetsHeader {
             }
         } else {
             if self.prev_last_slot_delta == 0 {
-                return Err(
-                    "BZSLOF3! epoch > 0 requires non-zero prev_last_slot_delta".into(),
-                );
+                return Err("BZSLOF3! epoch > 0 requires non-zero prev_last_slot_delta".into());
             }
             if u64::from(self.prev_last_slot_delta) > self.first_slot
                 || u64::from(self.prev_last_slot_delta) > ARCHIVE_V3_SLOT_OFFSETS_MAX_SLOT_COUNT
@@ -525,8 +575,10 @@ impl ArchiveV3SlotOffsetsRow {
                 ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS - 1
             ));
         }
-        Ok((u64::from(shard_id) << ARCHIVE_V3_SLOT_OFFSETS_SHARD_OFFSET_BITS)
-            | u64::from(shard_offset))
+        Ok(
+            (u64::from(shard_id) << ARCHIVE_V3_SLOT_OFFSETS_SHARD_OFFSET_BITS)
+                | u64::from(shard_offset),
+        )
     }
 
     /// Shard ID when `header.sharded_blocks()` is set (`None` for monolithic `blocks.zstd`).
@@ -680,7 +732,10 @@ pub fn encode_slot_offsets_v3_row(
         return Err("BZSLOF3! signature_count exceeds 24 bits".into());
     }
     if row.rewards_kind > ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY {
-        return Err(format!("BZSLOF3! invalid rewards_kind {}", row.rewards_kind));
+        return Err(format!(
+            "BZSLOF3! invalid rewards_kind {}",
+            row.rewards_kind
+        ));
     }
     if (row.row_flags & !ARCHIVE_V3_SLOT_OFFSETS_KNOWN_ROW_FLAGS) != 0 {
         return Err(format!("BZSLOF3! unknown row_flags {:#x}", row.row_flags));
@@ -701,9 +756,7 @@ pub fn encode_slot_offsets_v3_row(
 }
 
 #[inline]
-pub fn decode_slot_offsets_v3_row(
-    bytes: &[u8],
-) -> Result<Option<ArchiveV3SlotOffsetsRow>, String> {
+pub fn decode_slot_offsets_v3_row(bytes: &[u8]) -> Result<Option<ArchiveV3SlotOffsetsRow>, String> {
     if bytes.len() != ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN {
         return Err("BZSLOF3! row length differs".into());
     }
@@ -1099,12 +1152,30 @@ mod tests {
         assert_eq!(archive_v3_blocks_shard_file_name(0), "blocks-000.zstd");
         assert_eq!(archive_v3_blocks_shard_file_name(25), "blocks-025.zstd");
         assert_eq!(archive_v3_blocks_shard_file_name(1023), "blocks-1023.zstd");
-        assert_eq!(parse_archive_v3_blocks_shard_file_name("blocks-000.zstd"), Some(0));
-        assert_eq!(parse_archive_v3_blocks_shard_file_name("blocks-025.zstd"), Some(25));
-        assert_eq!(parse_archive_v3_blocks_shard_file_name("blocks-1023.zstd"), Some(1023));
-        assert_eq!(parse_archive_v3_blocks_shard_file_name("blocks-1024.zstd"), None);
-        assert_eq!(parse_archive_v3_blocks_shard_file_name("blocks-01.zstd"), None);
-        assert_eq!(parse_archive_v3_blocks_shard_file_name("blocks-0000.zstd"), None);
+        assert_eq!(
+            parse_archive_v3_blocks_shard_file_name("blocks-000.zstd"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_archive_v3_blocks_shard_file_name("blocks-025.zstd"),
+            Some(25)
+        );
+        assert_eq!(
+            parse_archive_v3_blocks_shard_file_name("blocks-1023.zstd"),
+            Some(1023)
+        );
+        assert_eq!(
+            parse_archive_v3_blocks_shard_file_name("blocks-1024.zstd"),
+            None
+        );
+        assert_eq!(
+            parse_archive_v3_blocks_shard_file_name("blocks-01.zstd"),
+            None
+        );
+        assert_eq!(
+            parse_archive_v3_blocks_shard_file_name("blocks-0000.zstd"),
+            None
+        );
         assert_eq!(parse_archive_v3_blocks_shard_file_name("blocks.zstd"), None);
 
         let r0 = ArchiveV3SlotOffsetsRow {

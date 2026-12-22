@@ -4,10 +4,10 @@
 //! require the old block-access blob. Integers use fixed little-endian bytes.
 use blockzilla_archive_v2::{
     ARCHIVE_V2_HOT_INDEX_HEADER_LEN, ARCHIVE_V2_HOT_INDEX_ROW_LEN,
-    ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO,
-    ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN, ARCHIVE_V3_BLOCKHASH_REGISTRY_MAX_TAIL_ROWS,
-    ARCHIVE_V3_REWARD_COUNT_DEFERRED, ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN,
-    ArchiveV2HotBlockIndexRow, ArchiveV3BlockhashRegistryHeader, ArchiveV3Frame0Context,
+    ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO, ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN,
+    ARCHIVE_V3_BLOCKHASH_REGISTRY_MAX_TAIL_ROWS, ARCHIVE_V3_REWARD_COUNT_DEFERRED,
+    ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN, ArchiveV2HotBlockIndexRow,
+    ArchiveV3BlockhashRegistryHeader, ArchiveV3Frame0Context,
 };
 
 pub const SLOT_INDEX_FILE: &str = "archive-v2-slot-offsets.v1.index";
@@ -561,7 +561,9 @@ impl SlotIndexHeaderV3 {
                 let delta = i32::try_from(diff)
                     .map_err(|_| "slot index v3 block_time delta exceeds i32 (±68 years)")?;
                 if delta == SLOT_INDEX_V3_BLOCK_TIME_NONE {
-                    return Err("slot index v3 block_time delta collides with i32::MIN sentinel".into());
+                    return Err(
+                        "slot index v3 block_time delta collides with i32::MIN sentinel".into(),
+                    );
                 }
                 Ok(delta)
             }
@@ -605,9 +607,7 @@ impl SlotIndexHeaderV3 {
                 return Err("epoch 0 slot index v3 cannot have prev_last_slot_delta".into());
             }
         } else if self.prev_last_slot_delta == 0 {
-            return Err(
-                "non-zero epoch slot index v3 must have prev_last_slot_delta > 0".into(),
-            );
+            return Err("non-zero epoch slot index v3 must have prev_last_slot_delta > 0".into());
         } else if u64::from(self.prev_last_slot_delta) > self.first_slot
             || u64::from(self.prev_last_slot_delta) > MAX_SLOT_COUNT_V3
         {
@@ -946,7 +946,11 @@ pub fn parse_header_v2(bytes: &[u8]) -> Result<SlotIndexHeaderV2, String> {
     {
         return Err("unsupported slot index v2 header".into());
     }
-    if bytes[80..112].iter().chain(&bytes[120..128]).any(|b| *b != 0) {
+    if bytes[80..112]
+        .iter()
+        .chain(&bytes[120..128])
+        .any(|b| *b != 0)
+    {
         return Err("slot index v2 header has nonzero reserved bytes".into());
     }
     let header = SlotIndexHeaderV2 {
@@ -1401,7 +1405,10 @@ mod tests {
         };
         let encoded_hdr = encode_header_v2(&h).unwrap();
         assert_eq!(parse_header_v2(&encoded_hdr).unwrap(), h);
-        assert_eq!(parse_any_header(&encoded_hdr).unwrap(), AnySlotIndexHeader::V2(h.clone()));
+        assert_eq!(
+            parse_any_header(&encoded_hdr).unwrap(),
+            AnySlotIndexHeader::V2(h.clone())
+        );
         assert_eq!(h.file_len().unwrap(), 128 + 432_000 * 48);
         assert!(h.canonical_v3() && h.compact_hot_payload());
         assert_eq!(row_offset_v2(&h, 43_200_010).unwrap(), 128 + 10 * 48);
@@ -1467,7 +1474,12 @@ mod tests {
             AnySlotIndexHeader::V3(h.clone())
         );
         assert_eq!(h.file_len().unwrap(), 128 + 1_500_000 * 32);
-        assert!(h.inline_signatures() && h.frame0_v4() && h.hash_prefix() == 1 && h.first_seen_registry());
+        assert!(
+            h.inline_signatures()
+                && h.frame0_v4()
+                && h.hash_prefix() == 1
+                && h.first_seen_registry()
+        );
         assert_eq!(h.prev_last_slot(), 484_271_999);
         assert_eq!(h.registry_bytes(), 32 * 50);
         assert_eq!(h.blockhash_registry_bytes(), 32 * (1 + 300 + 1_450_000));
@@ -1578,13 +1590,18 @@ mod tests {
         sr.compressed_offset = SlotIndexRowV3::pack_sharded_offset(24, 3_500_000_000).unwrap();
         let enc_sr = encode_row_v3(&sr).unwrap();
         // Low 4 bytes are exact LE u32 shard_offset; byte 4 is shard_id (24)!
-        assert_eq!(u32::from_le_bytes(enc_sr[0..4].try_into().unwrap()), 3_500_000_000);
+        assert_eq!(
+            u32::from_le_bytes(enc_sr[0..4].try_into().unwrap()),
+            3_500_000_000
+        );
         assert_eq!(enc_sr[4], 24);
         let dec_sr = parse_row_v3(&enc_sr).unwrap().unwrap();
         assert_eq!(dec_sr.shard_id(&dec_sh), Some(24));
         assert_eq!(dec_sr.byte_offset(&dec_sh), 3_500_000_000);
         validate_row_v3(&dec_sh, 345_700_000, &dec_sr).unwrap();
-        let hot = dec_sr.to_hot_row_for_header(&dec_sh, 345_700_000, 10).unwrap();
+        let hot = dec_sr
+            .to_hot_row_for_header(&dec_sh, 345_700_000, 10)
+            .unwrap();
         assert_eq!(hot.compressed_offset, 3_500_000_000);
     }
 }

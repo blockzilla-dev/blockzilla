@@ -87,7 +87,7 @@ wasm-bindgen-futures = { version = "0.4.78", optional = true }
 worker = { version = "0.8.5", optional = true }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"], optional = true }
 thiserror = { version = "2.0.20", optional = true }
-wincode = "=0.6.1"
+wincode = "=0.6.3"
 zstd = { version = "0.14.0", default-features = false, optional = true }
 
 [dev-dependencies]

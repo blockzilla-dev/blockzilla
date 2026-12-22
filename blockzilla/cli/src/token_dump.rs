@@ -18,9 +18,7 @@ use blockzilla_compact_v2_reader::{
     CompactV2MessageSchema, CompactV2MetadataSchema, HttpObjectPathLayout,
     OrderedParallelBlockConfig, RangeSource, S3Credentials, S3SigV4Signer, SourceError,
     archive::{ArchiveInstructionSource, BlockSink, BlockView, QueryError, QueryResult},
-    firehose::{
-        FirehoseConfig, FirehoseProjectedBlock, stream_epoch_firehose_with_filter,
-    },
+    firehose::{FirehoseConfig, FirehoseProjectedBlock, stream_epoch_firehose_with_filter},
     token_events::{
         BlockTokenOps, CountingTokenEventSink, PubkeyId, SPL_TOKEN_PROGRAM_ID,
         TOKEN_2022_PROGRAM_ID, TokenEventSink, TokenEventTracker, TokenExtractorScratch,
@@ -773,7 +771,11 @@ fn run_firehose_token_events(args: &TokenDumpArgs) -> Result<()> {
                 bind_dt.as_secs_f64() * 1_000.0,
                 matcher.spl_token_id,
                 matcher.token_2022_id,
-                if is_definitive_v3 { ", v3-f0-filter=on" } else { "" },
+                if is_definitive_v3 {
+                    ", v3-f0-filter=on"
+                } else {
+                    ""
+                },
             );
             println!();
             Ok((
@@ -1016,13 +1018,22 @@ fn run_local_token_events(args: &TokenDumpArgs) -> Result<()> {
                 .is_some());
 
     if use_local_v3_frame0_filter {
-        let f0_filter =
-            build_token_frame0_filter(&matcher, reader.is_definitive_v3(), archive.identity().epoch);
+        let f0_filter = build_token_frame0_filter(
+            &matcher,
+            reader.is_definitive_v3(),
+            archive.identity().epoch,
+        );
         let total_in_range = (end_row - start_row) as u64;
-        let matched_rows =
-            reader.filter_matching_v3_rows_parallel(start_row..end_row, &f0_filter, workers.max(1))?;
+        let matched_rows = reader.filter_matching_v3_rows_parallel(
+            start_row..end_row,
+            &f0_filter,
+            workers.max(1),
+        )?;
         skipped_blocks_by_frame0 = total_in_range.saturating_sub(matched_rows.len() as u64);
-        tracker.stats.blocks = tracker.stats.blocks.saturating_add(skipped_blocks_by_frame0);
+        tracker.stats.blocks = tracker
+            .stats
+            .blocks
+            .saturating_add(skipped_blocks_by_frame0);
 
         let worker_count = workers.clamp(1, 64).min(matched_rows.len().max(1));
         let chunk_size = (worker_count * 4).clamp(16, 256);

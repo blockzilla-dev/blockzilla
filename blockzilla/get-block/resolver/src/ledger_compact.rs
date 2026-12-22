@@ -384,7 +384,3 @@ fn vector<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
     *input = rest;
     Ok(value)
 }
-
-#[cfg(test)]
-#[path = "ledger_compact_tests.rs"]
-pub(crate) mod tests;

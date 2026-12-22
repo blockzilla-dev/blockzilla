@@ -189,7 +189,8 @@ pub async fn render_resolution_parts_json_profiled(
     let source = offline_source();
     let row: ArchiveV2HotBlockIndexRow = locator.hot.into();
     let stage = StepTimer::start();
-    let (decoded_len, block) = stored::decode_block(&source, locator.hot.slot, &row, compressed, false)?;
+    let (decoded_len, block) =
+        stored::decode_block(&source, locator.hot.slot, &row, compressed, false)?;
     if block.header.parent_slot != locator.parent_slot {
         return Err("parts block parent differs from the resolution".into());
     }

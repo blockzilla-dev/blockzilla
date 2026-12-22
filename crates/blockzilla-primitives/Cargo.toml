@@ -10,10 +10,10 @@ autobins = false
 description = "Shared key, string-table and LEB128 framing primitives"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 five8 = "1.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
-wincode = { version = "=0.6.1", features = ["derive"] }
+wincode = { version = "=0.6.3", features = ["derive"] }
 
 [lints]
 workspace = true

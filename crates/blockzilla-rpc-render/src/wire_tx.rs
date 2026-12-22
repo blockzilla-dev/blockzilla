@@ -415,9 +415,17 @@ pub fn fill_message_scratch_wire_bytes<R: RpcKeyResolver>(
         push_short_vec_len(out, msg.lookups.len(), "address-table lookups")?;
         for (lookup, key) in msg.lookups.iter().zip(&scratch.lookup_keys) {
             out.extend_from_slice(key);
-            push_short_vec_len(out, lookup.writable_indexes.len(), "writable lookup indexes")?;
+            push_short_vec_len(
+                out,
+                lookup.writable_indexes.len(),
+                "writable lookup indexes",
+            )?;
             out.extend_from_slice(lookup.writable_indexes);
-            push_short_vec_len(out, lookup.readonly_indexes.len(), "readonly lookup indexes")?;
+            push_short_vec_len(
+                out,
+                lookup.readonly_indexes.len(),
+                "readonly lookup indexes",
+            )?;
             out.extend_from_slice(lookup.readonly_indexes);
         }
     }
@@ -617,9 +625,17 @@ fn serialize_legacy_or_v0_into<R: RpcKeyResolver>(
         push_short_vec_len(out, lookups.len(), "address-table lookups")?;
         for (lookup, key) in lookups.iter().zip(lookup_keys) {
             out.extend_from_slice(key);
-            push_short_vec_len(out, lookup.writable_indexes.len(), "writable lookup indexes")?;
+            push_short_vec_len(
+                out,
+                lookup.writable_indexes.len(),
+                "writable lookup indexes",
+            )?;
             out.extend_from_slice(&lookup.writable_indexes);
-            push_short_vec_len(out, lookup.readonly_indexes.len(), "readonly lookup indexes")?;
+            push_short_vec_len(
+                out,
+                lookup.readonly_indexes.len(),
+                "readonly lookup indexes",
+            )?;
             out.extend_from_slice(&lookup.readonly_indexes);
         }
     }

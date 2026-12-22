@@ -244,7 +244,8 @@ pub fn collect_hot_bytes(
         let mut scratch = V3DecodeScratch::default();
         // Fast Ledger-only decode (skips Frame 2 & Frame 3!): Frame 0 has exact sorted
         // pubkeys/blockhashes/votes, and Frame 1 has exact per-tx signature counts.
-        let (f0, blob) = decode_v3_concat_uncompressed_with_scratch(bytes, false, false, &mut scratch)?;
+        let (f0, blob) =
+            decode_v3_concat_uncompressed_with_scratch(bytes, false, false, &mut scratch)?;
         let mut signature_counts = Vec::with_capacity(blob.tx_rows.len());
         for tx in &blob.tx_rows {
             signature_counts.push(tx.signature_count);
@@ -836,7 +837,9 @@ fn fixed_into<const N: usize, T>(
     let mut out = Vec::with_capacity(len);
     let mut cold_start = 0usize;
     if let Some(prefix) = reader.cached_prefix(name) {
-        let clamped_len = prefix.len().min(usize::try_from(object.length).unwrap_or(usize::MAX));
+        let clamped_len = prefix
+            .len()
+            .min(usize::try_from(object.length).unwrap_or(usize::MAX));
         let prefix_records = (clamped_len / N) as u64;
         if prefix_records > 0 && len > 0 {
             let mut lo = 0usize;
@@ -1194,7 +1197,9 @@ pub fn resolve_with_reader(
                 let hdr = decode_vote_hash_registry_header_v2(scratch, epoch_u32)
                     .map_err(|e| format!("invalid BZVHR002 vote_hash_registry.bin header: {e}"))?;
                 if hdr.expected_file_bytes() != Some(vote_obj.length) {
-                    return Err("BZVHR002 vote_hash_registry.bin byte length differs from header".into());
+                    return Err(
+                        "BZVHR002 vote_hash_registry.bin byte length differs from header".into(),
+                    );
                 }
                 Some(hdr)
             } else {
@@ -1356,8 +1361,7 @@ fn gather_fixed_32_from_slice(
     if !object.length.is_multiple_of(32)
         || table.len() as u64 != object.length
         || len > MAX_FAMILY_IDS
-        || (!already_strictly_ascending
-            && !(0..len.saturating_sub(1)).all(|i| ids[i] < ids[i + 1]))
+        || (!already_strictly_ascending && !(0..len.saturating_sub(1)).all(|i| ids[i] < ids[i + 1]))
         || (len > 0 && (ids[0] == 0 || u64::from(ids[len - 1]) > max_records))
     {
         return Err(format!("invalid {name} table length or ID range"));
@@ -1471,13 +1475,7 @@ pub fn resolve_from_slices_v3_flat<'a>(
         Vec::new()
     } else {
         let table = table_slice("registry.bin")?;
-        gather_fixed_32_from_slice(
-            "registry.bin",
-            &references.pubkeys,
-            true,
-            pk_object,
-            table,
-        )?
+        gather_fixed_32_from_slice("registry.bin", &references.pubkeys, true, pk_object, table)?
     };
     let pk_bytes = (references.pubkeys.len() as u64) * 32;
     let (_, blockhashes, vote_hashes, blockhash, previous_blockhash, tail_bytes) =
@@ -1734,14 +1732,18 @@ fn resolve_from_slices_generic<'a, P>(
     } else {
         let object = identity(objects, "vote_hash_registry.bin")?;
         let table = table_slice("vote_hash_registry.bin")?;
-        if table.len() >= ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN && is_vote_hash_registry_v2(table)
+        if table.len() >= ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN
+            && is_vote_hash_registry_v2(table)
         {
             let epoch_u32 = u32::try_from(references.slot / 432_000).ok();
             let hdr = decode_vote_hash_registry_header_v2(table, epoch_u32)
                 .map_err(|e| format!("invalid BZVHR002 vote_hash_registry.bin header: {e}"))?;
-            if hdr.expected_file_bytes() != Some(object.length) || table.len() as u64 != object.length
+            if hdr.expected_file_bytes() != Some(object.length)
+                || table.len() as u64 != object.length
             {
-                return Err("BZVHR002 vote_hash_registry.bin byte length differs from header".into());
+                return Err(
+                    "BZVHR002 vote_hash_registry.bin byte length differs from header".into(),
+                );
             }
             logical_bytes = logical_bytes
                 .saturating_add((references.votes.len() as u64) * u64::from(hdr.row_len));
@@ -2215,7 +2217,9 @@ mod tests {
 
     #[test]
     fn resolve_from_slices_matches_reader_for_legacy_and_v3_bzpht001_tails() {
-        use blockzilla_archive_v2::{ArchiveV3PrevBlockhashTailEntry, encode_prev_blockhash_tail_v3};
+        use blockzilla_archive_v2::{
+            ArchiveV3PrevBlockhashTailEntry, encode_prev_blockhash_tail_v3,
+        };
         let (block, hot) = fixture();
         let refs = collect(&block, &hot, 0, 0).unwrap();
 
@@ -2230,23 +2234,36 @@ mod tests {
             |name, offset, len| Ok(data[name][offset as usize..offset as usize + len].to_vec()),
         )
         .unwrap();
-        let (actual, logical_bytes) = resolve_from_slices(
-            &refs,
-            &hot,
-            &objects,
-            TailSchema::HashAndSlot40,
-            |name| Ok(data[name].as_slice()),
-        )
-        .unwrap();
+        let (actual, logical_bytes) =
+            resolve_from_slices(&refs, &hot, &objects, TailSchema::HashAndSlot40, |name| {
+                Ok(data[name].as_slice())
+            })
+            .unwrap();
         assert_eq!(actual.blockhash, expected.blockhash);
         assert_eq!(actual.previous_blockhash, expected.previous_blockhash);
         assert_eq!(
-            actual.pubkeys.iter().map(|v| (v.id, v.pubkey)).collect::<Vec<_>>(),
-            expected.pubkeys.iter().map(|v| (v.id, v.pubkey)).collect::<Vec<_>>(),
+            actual
+                .pubkeys
+                .iter()
+                .map(|v| (v.id, v.pubkey))
+                .collect::<Vec<_>>(),
+            expected
+                .pubkeys
+                .iter()
+                .map(|v| (v.id, v.pubkey))
+                .collect::<Vec<_>>(),
         );
         assert_eq!(
-            actual.blockhashes.iter().map(|v| (v.id, v.blockhash)).collect::<Vec<_>>(),
-            expected.blockhashes.iter().map(|v| (v.id, v.blockhash)).collect::<Vec<_>>(),
+            actual
+                .blockhashes
+                .iter()
+                .map(|v| (v.id, v.blockhash))
+                .collect::<Vec<_>>(),
+            expected
+                .blockhashes
+                .iter()
+                .map(|v| (v.id, v.blockhash))
+                .collect::<Vec<_>>(),
         );
         assert_eq!(
             actual
@@ -2292,12 +2309,28 @@ mod tests {
         assert_eq!(actual_v3.blockhash, expected.blockhash);
         assert_eq!(actual_v3.previous_blockhash, expected.previous_blockhash);
         assert_eq!(
-            actual_v3.pubkeys.iter().map(|v| (v.id, v.pubkey)).collect::<Vec<_>>(),
-            expected.pubkeys.iter().map(|v| (v.id, v.pubkey)).collect::<Vec<_>>(),
+            actual_v3
+                .pubkeys
+                .iter()
+                .map(|v| (v.id, v.pubkey))
+                .collect::<Vec<_>>(),
+            expected
+                .pubkeys
+                .iter()
+                .map(|v| (v.id, v.pubkey))
+                .collect::<Vec<_>>(),
         );
         assert_eq!(
-            actual_v3.blockhashes.iter().map(|v| (v.id, v.blockhash)).collect::<Vec<_>>(),
-            expected.blockhashes.iter().map(|v| (v.id, v.blockhash)).collect::<Vec<_>>(),
+            actual_v3
+                .blockhashes
+                .iter()
+                .map(|v| (v.id, v.blockhash))
+                .collect::<Vec<_>>(),
+            expected
+                .blockhashes
+                .iter()
+                .map(|v| (v.id, v.blockhash))
+                .collect::<Vec<_>>(),
         );
         assert_eq!(
             actual_v3
@@ -2487,8 +2520,8 @@ mod tests {
         };
         let (block, hot) = fixture();
         let parts = encode_v3_frames_from_hot_block(&block).unwrap();
-        let full_refs = collect_v3_frame0_and_frame1(&parts.frame0, &parts.frame1_bytes, &hot, None)
-            .unwrap();
+        let full_refs =
+            collect_v3_frame0_and_frame1(&parts.frame0, &parts.frame1_bytes, &hot, None).unwrap();
         let legacy_refs = collect(&block, &hot, MESSAGE_CURRENT, METADATA_CURRENT).unwrap();
         assert_eq!(full_refs, legacy_refs);
 
@@ -2607,8 +2640,14 @@ mod tests {
         let to_pairs = |v: &[ArchiveV2BlockAccessBlockhash]| -> Vec<(i32, [u8; 32])> {
             v.iter().map(|b| (b.id, b.blockhash)).collect()
         };
-        assert_eq!(to_pairs(&via_reader.blockhashes), to_pairs(&resolved.blockhashes));
-        assert_eq!(to_pairs(&via_slices.blockhashes), to_pairs(&resolved.blockhashes));
+        assert_eq!(
+            to_pairs(&via_reader.blockhashes),
+            to_pairs(&resolved.blockhashes)
+        );
+        assert_eq!(
+            to_pairs(&via_slices.blockhashes),
+            to_pairs(&resolved.blockhashes)
+        );
         assert_eq!(via_slices.blockhash, resolved.blockhash);
         assert_eq!(via_slices.previous_blockhash, resolved.previous_blockhash);
     }

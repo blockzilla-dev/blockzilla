@@ -26,7 +26,7 @@ ruzstd = "0.9.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 thiserror = "2.0.20"
-wincode = "=0.6.1"
+wincode = "=0.6.3"
 
 [profile.release]
 opt-level = 3

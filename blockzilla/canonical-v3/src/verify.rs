@@ -43,19 +43,18 @@ use blockzilla_compact::{
 use blockzilla_compact_v2_reader::{
     ArchiveReader as CompactArchiveReader, ArchiveSignatureConfig, BlockhashResolver,
     COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE, COMPACT_V2_MAY24_MESSAGE_SCHEMA_MARKER_FILE,
-    CompactV2MessageSchema, HashVerification,
-    MAX_ORDERED_PARALLEL_DECODE_WORKERS, MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS,
-    MmapPubkeyRegistry, OpenOptions, PinnedLocalRangeSource as CompactPinnedSource,
-    PreviousBlockhashTail, PreviousBlockhashTailSchema, PubkeySliceResolver,
-    ResolvedAddressTableLookup, SignedInstructionCandidates, SignedMessageCandidates,
-    SignedMessageStreamMode, SignedMessageStreamOutcome, SignedMessageStreamScratch,
-    SignedMessageVersion, SignedTransactionConfig, TrustedGenerationIdentity, VoteHashRegistry,
-    VoteHashResolver,
+    CompactV2MessageSchema, HashVerification, MAX_ORDERED_PARALLEL_DECODE_WORKERS,
+    MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS, MmapPubkeyRegistry, OpenOptions,
+    PinnedLocalRangeSource as CompactPinnedSource, PreviousBlockhashTail,
+    PreviousBlockhashTailSchema, PubkeySliceResolver, ResolvedAddressTableLookup,
+    SignedInstructionCandidates, SignedMessageCandidates, SignedMessageStreamMode,
+    SignedMessageStreamOutcome, SignedMessageStreamScratch, SignedMessageVersion,
+    SignedTransactionConfig, TrustedGenerationIdentity, VoteHashRegistry, VoteHashResolver,
+    advise_file_dontneed_range, advise_file_sequential,
     archive_integrity::{
         ArchiveIntegrityConfig, PohProtocolBounds, PohSidecarSchema, verify_archive_v2_integrity,
     },
-    advise_file_dontneed_range, advise_file_sequential, decode_compact_v2_message,
-    detect_previous_blockhash_tail,
+    decode_compact_v2_message, detect_previous_blockhash_tail,
     reconstruct_instruction_data_candidates, select_signed_message_candidate_ed25519,
     stream_compact_v2_signed_message, verify_archive_v2_signatures, verify_ed25519_signatures,
 };
@@ -219,7 +218,10 @@ pub fn seal_epoch(options: SealOptions) -> Result<SealReport> {
         let so_bytes = std::fs::read(options.target.join(ARCHIVE_V3_SLOT_OFFSETS_FILE))?;
         let (so_hdr, so_entries) =
             parse_slot_offsets_v3_file(&so_bytes).map_err(anyhow::Error::msg)?;
-        ensure!(!so_entries.is_empty(), "cannot seal empty Definitive V3 archive");
+        ensure!(
+            !so_entries.is_empty(),
+            "cannot seal empty Definitive V3 archive"
+        );
         let ep = options.epoch.unwrap_or(u64::from(so_hdr.epoch));
         ensure!(
             u64::from(so_hdr.epoch) == ep,
@@ -437,10 +439,9 @@ pub fn seal_epoch(options: SealOptions) -> Result<SealReport> {
     manifest.generation_digest = compute_archive_v3_generation_digest(&manifest)?;
     manifest.validate()?;
 
-    let tmp_manifest = options.target.join(format!(
-        ".{manifest_filename}.tmp.{}",
-        std::process::id()
-    ));
+    let tmp_manifest = options
+        .target
+        .join(format!(".{manifest_filename}.tmp.{}", std::process::id()));
     let manifest_json = serde_json::to_string_pretty(&manifest)?;
     {
         let mut f = File::create(&tmp_manifest)?;
@@ -497,8 +498,8 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
     let manifest_opt: Option<ArchiveV3GenerationManifest> = if manifest_path.exists() {
         let manifest_raw = std::fs::read_to_string(&manifest_path)
             .with_context(|| format!("read {manifest_filename}"))?;
-        let manifest: ArchiveV3GenerationManifest = serde_json::from_str(&manifest_raw)
-            .context("parse ArchiveV3GenerationManifest")?;
+        let manifest: ArchiveV3GenerationManifest =
+            serde_json::from_str(&manifest_raw).context("parse ArchiveV3GenerationManifest")?;
         manifest.validate()?;
         if is_definitive {
             ensure!(
@@ -546,7 +547,10 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
         let slots_per_epoch = options
             .slots_per_epoch
             .unwrap_or(u64::from(so_hdr.slot_count));
-        ensure!(u64::from(so_hdr.epoch) == epoch, "epoch mismatch vs BZSLOF3!");
+        ensure!(
+            u64::from(so_hdr.epoch) == epoch,
+            "epoch mismatch vs BZSLOF3!"
+        );
         ensure!(
             u64::from(so_hdr.slot_count) == slots_per_epoch,
             "slots_per_epoch mismatch vs BZSLOF3!"
@@ -578,7 +582,8 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
             name == ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE
                 || is_definitive_v3_allowed_file(epoch, &name)
         } else {
-            name == ARCHIVE_V2_GENERATION_MANIFEST_FILE || is_canonical_v3_allowed_file(epoch, &name)
+            name == ARCHIVE_V2_GENERATION_MANIFEST_FILE
+                || is_canonical_v3_allowed_file(epoch, &name)
         };
         ensure!(allowed, "disallowed file present in V3 dir: {name}");
         if sealed && !options.skip_perm_check {
@@ -630,7 +635,10 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
             so_hdr.vote_hash_row_len != 0,
             so_hdr.shard_count,
         ) {
-            ensure!(disk_entries.contains(&req), "missing required V3 file {req}");
+            ensure!(
+                disk_entries.contains(&req),
+                "missing required V3 file {req}"
+            );
         }
         if let Some(ref manifest) = manifest_opt {
             ensure!(
@@ -746,7 +754,10 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
     let reg_path = options.target.join(ARCHIVE_V2_PUBKEY_REGISTRY_FILE);
     let counts_path = options.target.join(ARCHIVE_V2_PUBKEY_REGISTRY_COUNTS_FILE);
     let reg_len = std::fs::metadata(&reg_path)?.len();
-    ensure!(reg_len.is_multiple_of(32), "registry.bin width not multiple of 32");
+    ensure!(
+        reg_len.is_multiple_of(32),
+        "registry.bin width not multiple of 32"
+    );
     let n_keys = reg_len / 32;
     let is_first_seen = compact_reader.is_first_seen_registry();
     let registry_order = if is_first_seen {
@@ -809,7 +820,10 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
 
     // Verify unified BZBHR001 blockhash_registry.bin (and genesis.bin on epoch 0; no prev_blockhash_tail.bin).
     ensure!(
-        !options.target.join(ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE).exists(),
+        !options
+            .target
+            .join(ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE)
+            .exists(),
         "disallowed separate prev_blockhash_tail.bin in Canonical V3 BZBHR001 epoch {epoch}"
     );
     let bh_bytes = std::fs::read(options.target.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE))?;
@@ -817,7 +831,8 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
         is_merged_blockhash_registry_v3(&bh_bytes),
         "Canonical V3 blockhash_registry.bin must use merged BZBHR001 format"
     );
-    let bh_hdr = decode_merged_blockhash_registry_header_v3(&bh_bytes, Some(epoch), slots_per_epoch)?;
+    let bh_hdr =
+        decode_merged_blockhash_registry_header_v3(&bh_bytes, Some(epoch), slots_per_epoch)?;
     ensure!(
         bh_hdr.has_boundary_id_zero(),
         "Canonical V3 BZBHR001 blockhash_registry.bin must set FLAG_BOUNDARY_ID_ZERO"
@@ -873,7 +888,11 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
             .read_record()?
             .with_context(|| format!("BZPOH001 truncated at {idx}"))?;
         ensure!(rec.block_id == row.block_id && rec.slot == row.slot);
-        let sig_sum: u64 = rec.entries.iter().map(|e| u64::from(e.signature_count)).sum();
+        let sig_sum: u64 = rec
+            .entries
+            .iter()
+            .map(|e| u64::from(e.signature_count))
+            .sum();
         ensure!(
             sig_sum == u64::from(row.signature_count),
             "BZPOH001 signature_count mismatch"
@@ -889,7 +908,10 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
             );
         }
     }
-    ensure!(poh_reader.read_record()?.is_none(), "BZPOH001 trailing records");
+    ensure!(
+        poh_reader.read_record()?.is_none(),
+        "BZPOH001 trailing records"
+    );
 
     let shred_file = BufReader::new(File::open(options.target.join(ARCHIVE_V2_SHREDDING_FILE))?);
     let mut shred_reader = ArchiveV3ShreddingReader::open(shred_file)?;
@@ -1108,8 +1130,8 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
         }
     };
 
-    let need_reg_mmap = options.ed25519_sample.is_some_and(|n| n > 0)
-        || options.compare_v2_source.is_some();
+    let need_reg_mmap =
+        options.ed25519_sample.is_some_and(|n| n > 0) || options.compare_v2_source.is_some();
     let tgt_reg_resolver = if need_reg_mmap {
         let entries = u32::try_from(n_keys).context("registry entries overflow u32")?;
         Some(MmapPubkeyRegistry::open(&reg_path, entries)?)
@@ -1165,8 +1187,12 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
                 );
             }
             // `I6`: rebuild program/account/mint sets from decoded block and assert 100% Frame 0 completeness.
-            verify_v3_frame0_filters_against_block(&f0, &b.block)
-                .map_err(|e| anyhow::anyhow!("I6 Frame 0 filter check failed at slot {}: {e}", b.index_row.slot))?;
+            verify_v3_frame0_filters_against_block(&f0, &b.block).map_err(|e| {
+                anyhow::anyhow!(
+                    "I6 Frame 0 filter check failed at slot {}: {e}",
+                    b.index_row.slot
+                )
+            })?;
         }
         Ok(b.block.tx_rows.len() as u64)
     };
@@ -1233,28 +1259,30 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
             .build()
             .context("build rayon pool for ed25519 sample")?;
         pool.install(|| -> Result<()> {
-            selected.par_iter().try_for_each(|&block_idx| -> Result<()> {
-                let b = compact_reader.read_block(block_idx)?;
-                let (sig_obj, block_sig_off, _) =
-                    compact_reader.block_signature_location(block_idx)?;
-                let mut sig_file = File::open(target_dir.join(sig_obj.as_ref()))
-                    .with_context(|| format!("open signature file {sig_obj}"))?;
-                let mut scratch = SignedMessageStreamScratch::new();
-                let mut wire_buf = Vec::with_capacity(4096);
-                verify_block_txs(
-                    &b.index_row,
-                    block_sig_off,
-                    &b.block,
-                    true,
-                    Some(reg),
-                    &bh_resolver,
-                    vote_hashes.as_ref(),
-                    Some(&mut sig_file),
-                    &mut scratch,
-                    &mut wire_buf,
-                )?;
-                Ok(())
-            })
+            selected
+                .par_iter()
+                .try_for_each(|&block_idx| -> Result<()> {
+                    let b = compact_reader.read_block(block_idx)?;
+                    let (sig_obj, block_sig_off, _) =
+                        compact_reader.block_signature_location(block_idx)?;
+                    let mut sig_file = File::open(target_dir.join(sig_obj.as_ref()))
+                        .with_context(|| format!("open signature file {sig_obj}"))?;
+                    let mut scratch = SignedMessageStreamScratch::new();
+                    let mut wire_buf = Vec::with_capacity(4096);
+                    verify_block_txs(
+                        &b.index_row,
+                        block_sig_off,
+                        &b.block,
+                        true,
+                        Some(reg),
+                        &bh_resolver,
+                        vote_hashes.as_ref(),
+                        Some(&mut sig_file),
+                        &mut scratch,
+                        &mut wire_buf,
+                    )?;
+                    Ok(())
+                })
         })?;
         ed25519_blocks_verified = selected.len() as u64;
     }
@@ -1368,7 +1396,10 @@ fn verify_bzf003_sidecar_against_blocks(
     for chunk in off_bytes.chunks_exact(8) {
         offsets.push(u64::from_le_bytes(chunk.try_into().unwrap()));
     }
-    ensure!(offsets[0] == data_start, "BZF003 f0_offsets[0] != data_start");
+    ensure!(
+        offsets[0] == data_start,
+        "BZF003 f0_offsets[0] != data_start"
+    );
     ensure!(
         offsets[so_entries.len()] == expected_len,
         "BZF003 final f0_offset != file length"
@@ -1498,7 +1529,8 @@ fn verify_poh_chain(
 ) -> Result<()> {
     let prev_reader = match prev_epoch_dir {
         Some(p) => {
-            if p.join(ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE).exists()
+            if p.join(ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE)
+                .exists()
                 || p.join(ARCHIVE_V2_GENERATION_MANIFEST_FILE).exists()
             {
                 Some(CompactArchiveReader::open(CompactPinnedSource::new(p))?)
@@ -1516,7 +1548,12 @@ fn verify_poh_chain(
     };
     let (default_tps, default_hpt) = compact_reader
         .genesis()
-        .map(|g| (g.ticks_per_slot, g.poh_params.hashes_per_tick.unwrap_or(12_500)))
+        .map(|g| {
+            (
+                g.ticks_per_slot,
+                g.poh_params.hashes_per_tick.unwrap_or(12_500),
+            )
+        })
         .or_else(|| {
             prev_reader.as_ref().and_then(|r| {
                 r.genesis().map(|g| {
@@ -1639,8 +1676,10 @@ fn verify_source_parity(
         )
     } else {
         let src_idx_path = src_dir.join(ARCHIVE_V2_BLOCK_INDEX_FILE);
-        let (ver, idx) =
-            read_archive_hot_block_index_file_with_version(File::open(&src_idx_path)?, &src_idx_path)?;
+        let (ver, idx) = read_archive_hot_block_index_file_with_version(
+            File::open(&src_idx_path)?,
+            &src_idx_path,
+        )?;
         let n = idx.rows.len();
         let sig_locs: Vec<(u16, u64)> = idx
             .rows
@@ -1666,8 +1705,12 @@ fn verify_source_parity(
 
     let src_reg_path = src_dir.join(ARCHIVE_V2_PUBKEY_REGISTRY_FILE);
     let src_reg_len = std::fs::metadata(&src_reg_path)?.len();
-    ensure!(src_reg_len.is_multiple_of(32), "source registry.bin width not multiple of 32");
-    let src_reg_entries = u32::try_from(src_reg_len / 32).context("source registry entries overflow u32")?;
+    ensure!(
+        src_reg_len.is_multiple_of(32),
+        "source registry.bin width not multiple of 32"
+    );
+    let src_reg_entries =
+        u32::try_from(src_reg_len / 32).context("source registry entries overflow u32")?;
     let src_reg = MmapPubkeyRegistry::open(&src_reg_path, src_reg_entries)?;
     let src_bh_raw = std::fs::read(src_dir.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE))?;
 
@@ -1732,14 +1775,20 @@ fn verify_source_parity(
             // Source V2 omitted `prev_blockhash_tail.bin` -> derive tail independently from `prev_epoch_dir`
             // (never borrowing target V3's tail!).
             let prev_bh_raw = std::fs::read(prev_dir.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE))
-                .with_context(|| format!("read prev epoch blockhash_registry in {}", prev_dir.display()))?;
+                .with_context(|| {
+                    format!(
+                        "read prev epoch blockhash_registry in {}",
+                        prev_dir.display()
+                    )
+                })?;
             let prev_hashes: Vec<[u8; 32]> = if is_merged_blockhash_registry_v3(&prev_bh_raw) {
                 let hdr = decode_merged_blockhash_registry_header_v3(
                     &prev_bh_raw,
                     Some(epoch - 1),
                     slots_per_epoch,
                 )?;
-                let body = &prev_bh_raw[blockzilla_archive_v2::ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN..];
+                let body =
+                    &prev_bh_raw[blockzilla_archive_v2::ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN..];
                 let start = usize::from(hdr.tail_count) * 32;
                 body[start..]
                     .chunks_exact(32)
@@ -1879,9 +1928,14 @@ fn verify_source_parity(
                     .map_err(anyhow::Error::msg)?
                     .1
                 } else {
-                    decode_v3_concat_uncompressed_with_scratch(&raw, true, true, &mut v3_dec_scratch)
-                        .map_err(anyhow::Error::msg)?
-                        .1
+                    decode_v3_concat_uncompressed_with_scratch(
+                        &raw,
+                        true,
+                        true,
+                        &mut v3_dec_scratch,
+                    )
+                    .map_err(anyhow::Error::msg)?
+                    .1
                 }
             } else if src_idx_ver == ARCHIVE_V3_HOT_INDEX_VERSION {
                 deserialize_archive_v3_hot_block_blob(&raw)?
@@ -2000,7 +2054,10 @@ impl PubkeyResolver for MmapLogResolver<'_> {
     }
 }
 
-fn resolve_opt_pubkey(k: Option<&CompactPubkey>, reg: &MmapPubkeyRegistry) -> Result<Option<[u8; 32]>> {
+fn resolve_opt_pubkey(
+    k: Option<&CompactPubkey>,
+    reg: &MmapPubkeyRegistry,
+) -> Result<Option<[u8; 32]>> {
     match k {
         Some(pk) => Ok(Some(resolve_compact_pubkey(pk, reg)?)),
         None => Ok(None),
@@ -2021,7 +2078,8 @@ fn assert_rewards_equal(
     );
     for (i, (sr, tr)) in src.iter().zip(tgt.iter()).enumerate() {
         ensure!(
-            resolve_compact_pubkey(&sr.pubkey, src_reg)? == resolve_compact_pubkey(&tr.pubkey, tgt_reg)?
+            resolve_compact_pubkey(&sr.pubkey, src_reg)?
+                == resolve_compact_pubkey(&tr.pubkey, tgt_reg)?
                 && sr.lamports == tr.lamports
                 && sr.post_balance == tr.post_balance
                 && sr.reward_type == tr.reward_type
@@ -2070,7 +2128,9 @@ fn assert_meta_non_backfilled_equal(
     src_reg: &MmapPubkeyRegistry,
     tgt_reg: &MmapPubkeyRegistry,
 ) -> Result<()> {
-    ensure!(s.fee == t.fee && s.pre_balances == t.pre_balances && s.post_balances == t.post_balances);
+    ensure!(
+        s.fee == t.fee && s.pre_balances == t.pre_balances && s.post_balances == t.post_balances
+    );
     ensure!(format!("{:?}", s.err) == format!("{:?}", t.err));
     ensure!(s.compute_units_consumed == t.compute_units_consumed && s.cost_units == t.cost_units);
     if tflags & ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED == 0 {
@@ -2099,8 +2159,18 @@ fn assert_meta_non_backfilled_equal(
     }
     if tflags & ARCHIVE_V3_TX_FLAG_TOKEN_BALANCES_REPLAY_BACKFILLED == 0 {
         // `I2`: compare full resolved token balances (account, mint, owner, program_id, amount, decimals).
-        assert_token_balances_equal(&s.pre_token_balances, &t.pre_token_balances, src_reg, tgt_reg)?;
-        assert_token_balances_equal(&s.post_token_balances, &t.post_token_balances, src_reg, tgt_reg)?;
+        assert_token_balances_equal(
+            &s.pre_token_balances,
+            &t.pre_token_balances,
+            src_reg,
+            tgt_reg,
+        )?;
+        assert_token_balances_equal(
+            &s.post_token_balances,
+            &t.post_token_balances,
+            src_reg,
+            tgt_reg,
+        )?;
     } else {
         ensure!(
             s.pre_token_balances.is_empty()

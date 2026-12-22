@@ -10,14 +10,6 @@ use memmap2::MmapOptions;
 use ph::fmph;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
 use rayon::prelude::*;
-#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    feature = "native-registry",
-    target_has_atomic = "64"
-))]
-use std::sync::atomic::AtomicU64;
 #[cfg(any(target_arch = "wasm32", not(feature = "native-registry")))]
 use std::collections::HashMap;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
@@ -26,6 +18,14 @@ use std::io::{Cursor, Seek, SeekFrom};
 use std::os::unix::fs::FileExt as _;
 #[cfg(all(all(not(target_arch = "wasm32"), feature = "native-registry"), windows))]
 use std::os::windows::fs::FileExt as _;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "native-registry",
+    target_has_atomic = "64"
+))]
+use std::sync::atomic::AtomicU64;
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::{
     fs::File,
     io::{BufReader, BufWriter, Read, Write},
@@ -590,10 +590,7 @@ impl KeyIndex {
             };
             writer.write_all(values_bytes)?;
             let tags_bytes = unsafe {
-                std::slice::from_raw_parts(
-                    tags.as_ptr().cast::<u8>(),
-                    std::mem::size_of_val(tags),
-                )
+                std::slice::from_raw_parts(tags.as_ptr().cast::<u8>(), std::mem::size_of_val(tags))
             };
             writer.write_all(tags_bytes)?;
         }
@@ -988,7 +985,8 @@ impl FileBackedKeyIndex {
             .checked_mul(32)
             .context("registry verify offset overflow")?;
         let mut actual = [0u8; 32];
-        read_exact_at(registry_file, &mut actual, offset).context("read registry.bin key for verification")?;
+        read_exact_at(registry_file, &mut actual, offset)
+            .context("read registry.bin key for verification")?;
         Ok((&actual == key).then_some(id))
     }
 
@@ -1014,7 +1012,8 @@ impl FileBackedKeyIndex {
             .context("registry tag offset overflow")?;
         if self.tag_bytes == 1 {
             let mut tag = [0u8; 1];
-            read_exact_at(&self.file, &mut tag, tag_offset).context("read registry index v3 tag")?;
+            read_exact_at(&self.file, &mut tag, tag_offset)
+                .context("read registry index v3 tag")?;
             if tag[0] != key_tag_u8(key) {
                 return Ok(None);
             }
@@ -1663,7 +1662,10 @@ fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> std::io
     Ok(())
 }
 
-#[cfg(all(all(not(target_arch = "wasm32"), feature = "native-registry"), not(any(unix, windows))))]
+#[cfg(all(
+    all(not(target_arch = "wasm32"), feature = "native-registry"),
+    not(any(unix, windows))
+))]
 fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
     let mut cloned = file.try_clone()?;
     cloned.seek(SeekFrom::Start(offset))?;
@@ -1775,8 +1777,7 @@ impl PubkeyResolver for KeyStore {
 pub fn write_registry(path: &Path, keys: &[[u8; 32]]) -> Result<()> {
     let f = File::create(path).with_context(|| format!("Failed to create {}", path.display()))?;
     let mut w = BufWriter::with_capacity(REGISTRY_IO_BUFFER_SIZE, f);
-    w.write_all(keys.as_flattened())
-        .context("write pubkeys")?;
+    w.write_all(keys.as_flattened()).context("write pubkeys")?;
     w.flush().context("flush registry")?;
     Ok(())
 }
@@ -2185,8 +2186,9 @@ mod tests {
         v2.write(&v2_path).unwrap();
         v2.write_v3(&v3_path).unwrap();
 
-        let v3_par = KeyIndex::build_from_registry_file_low_memory_v3_with_threads(&reg_path, Some(4))
-            .unwrap();
+        let v3_par =
+            KeyIndex::build_from_registry_file_low_memory_v3_with_threads(&reg_path, Some(4))
+                .unwrap();
         assert!(v3_par.is_compact_v3());
         assert_eq!(v3_par.tag_bytes(), 1);
         v3_par.write(&v3_par_path).unwrap();
@@ -2194,7 +2196,10 @@ mod tests {
         let v2_bytes = std::fs::read(&v2_path).unwrap();
         let v3_bytes = std::fs::read(&v3_path).unwrap();
         let v3_par_bytes = std::fs::read(&v3_par_path).unwrap();
-        assert_eq!(v3_bytes, v3_par_bytes, "v3 parallel build must be bit-identical");
+        assert_eq!(
+            v3_bytes, v3_par_bytes,
+            "v3 parallel build must be bit-identical"
+        );
         // 10_000 * 7 bytes = 70_000 bytes saved exactly vs v2.
         assert_eq!(v2_bytes.len() - v3_bytes.len(), keys.len() * 7);
 
@@ -2202,7 +2207,8 @@ mod tests {
         assert!(loaded.is_compact_v3());
         let file_backed = FileBackedKeyIndex::load(&v3_path).unwrap();
         assert!(file_backed.is_compact_v3());
-        let range_backed = RangeBackedKeyIndex::load(MemoryRangeSource::exact(v3_bytes.clone())).unwrap();
+        let range_backed =
+            RangeBackedKeyIndex::load(MemoryRangeSource::exact(v3_bytes.clone())).unwrap();
         assert!(range_backed.is_compact_v3());
         let compact = CompactMphfIndex::open(&MemoryRangeSource::exact(v3_bytes.clone())).unwrap();
         assert!(compact.is_compact_v3());
@@ -2218,7 +2224,10 @@ mod tests {
             let expected = Some(i as u32 + 1);
             assert_eq!(loaded.lookup(key), expected);
             assert_eq!(file_backed.lookup(key).unwrap(), expected);
-            assert_eq!(file_backed.lookup_verified(&reg_file, key).unwrap(), expected);
+            assert_eq!(
+                file_backed.lookup_verified(&reg_file, key).unwrap(),
+                expected
+            );
             assert_eq!(range_backed.lookup(key).unwrap(), expected);
             assert_eq!(compact.lookup(&mem_src, key).unwrap(), expected);
         }
@@ -2238,7 +2247,10 @@ mod tests {
                 "lookup_verified must reject 1-byte tag collision for absent key {probe}"
             );
         }
-        assert!(raw_fp > 0, "2048 absent probes should exercise at least one 1/256 tag collision");
+        assert!(
+            raw_fp > 0,
+            "2048 absent probes should exercise at least one 1/256 tag collision"
+        );
 
         drop(file_backed);
         std::fs::remove_dir_all(root).unwrap();

@@ -107,15 +107,13 @@ pub fn select_signed_message_candidate_ed25519(
     Ok(selected)
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::signed_message_wire::{
         InstructionDataCandidate, InstructionDataEncoding, SignedInstruction,
-        SignedInstructionCandidates, SignedMessage, SignedMessageVersion,
-        serialize_signed_message,
+        SignedInstructionCandidates, SignedMessage, SignedMessageVersion, serialize_signed_message,
     };
+    use super::*;
     use blockzilla_compact::CompactMessageHeader;
     use ed25519_dalek::{Signer, SigningKey};
 

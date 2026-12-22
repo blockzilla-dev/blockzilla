@@ -111,7 +111,9 @@ const LOCAL_COMPACT_V2_OBJECTS: &[&str] = &[
 /// filenames so `PinnedLocalRangeSource::new_anchored` pins every shard.
 fn discover_local_v3_block_shard_names(root: &Path) -> Vec<String> {
     use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(root.join(blockzilla_archive_v2::ARCHIVE_V3_SLOT_OFFSETS_FILE)) else {
+    let Ok(mut file) =
+        std::fs::File::open(root.join(blockzilla_archive_v2::ARCHIVE_V3_SLOT_OFFSETS_FILE))
+    else {
         return Vec::new();
     };
     let mut hdr_bytes = [0u8; blockzilla_archive_v2::ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN];
@@ -536,6 +538,13 @@ impl NetworkObjectInventory {
     }
 }
 
+/// Generic visitor over the underlying [`ArchiveReader`] of a [`CompactV2Archive`].
+pub trait CompactV2ArchiveReaderVisitor {
+    type Output;
+
+    fn visit<S: RangeSource + Sync>(self, reader: &ArchiveReader<S>) -> Self::Output;
+}
+
 impl CompactV2Archive {
     /// Read the admitted hot header and bounded hash references for one row.
     /// This does not certify full-epoch coverage. Consumers can use parent
@@ -567,11 +576,12 @@ impl CompactV2Archive {
                         blockzilla_archive_v2::ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN,
                     )?;
                     if blockzilla_archive_v2::is_merged_blockhash_registry_v3(&head) {
-                        let hdr = blockzilla_archive_v2::decode_merged_blockhash_registry_header_v3(
-                            &head,
-                            Some(epoch),
-                            reader.slots_per_epoch(),
-                        )?;
+                        let hdr =
+                            blockzilla_archive_v2::decode_merged_blockhash_registry_header_v3(
+                                &head,
+                                Some(epoch),
+                                reader.slots_per_epoch(),
+                            )?;
                         anyhow::ensure!(
                             hdr.expected_file_bytes(block_count) == Some(length),
                             "Merged BZBHR001 blockhash registry size mismatch"
@@ -947,6 +957,14 @@ impl CompactV2Archive {
                 DEFAULT_COMPACT_V2_FULL_REGISTRY_BYTES,
             ),
         })
+    }
+
+    /// Visit the underlying admitted [`ArchiveReader`] regardless of local or HTTPS transport.
+    pub fn visit_reader<V: CompactV2ArchiveReaderVisitor>(&self, visitor: V) -> V::Output {
+        match &self.source {
+            CompactV2ArchiveSource::Network(source) => visitor.visit(source.reader()),
+            CompactV2ArchiveSource::Local(source) => visitor.visit(source.reader()),
+        }
     }
 
     /// Select a nonempty block-row range, capped by the available rows.
@@ -1834,9 +1852,17 @@ fn scan_v3_filtered_transactions_inner<S: RangeSource>(
                         let msg = msg_projector
                             .project_with_instruction_data_for_programs(msg_bytes, &[], None)
                             .map_err(|e| {
-                                Error::Geometry(format!("slot {slot} tx {} msg: {e}", tx_row.tx_index))
+                                Error::Geometry(format!(
+                                    "slot {slot} tx {} msg: {e}",
+                                    tx_row.tx_index
+                                ))
                             })?;
-                        if !msg.required_signers().iter().copied().any(matches_compact_key) {
+                        if !msg
+                            .required_signers()
+                            .iter()
+                            .copied()
+                            .any(matches_compact_key)
+                        {
                             continue;
                         }
                         pending.push((
@@ -1862,7 +1888,10 @@ fn scan_v3_filtered_transactions_inner<S: RangeSource>(
                         let msg = msg_projector
                             .project_with_instruction_data_for_programs(msg_bytes, &[], None)
                             .map_err(|e| {
-                                Error::Geometry(format!("slot {slot} tx {} msg: {e}", tx_row.tx_index))
+                                Error::Geometry(format!(
+                                    "slot {slot} tx {} msg: {e}",
+                                    tx_row.tx_index
+                                ))
                             })?;
                         let meta_start = tx_row.metadata_offset as usize;
                         let meta_end = meta_start
@@ -1877,7 +1906,10 @@ fn scan_v3_filtered_transactions_inner<S: RangeSource>(
                         let meta = meta_projector
                             .project_for_activity(meta_bytes, msg.count_limits())
                             .map_err(|e| {
-                                Error::Geometry(format!("slot {slot} tx {} meta: {e}", tx_row.tx_index))
+                                Error::Geometry(format!(
+                                    "slot {slot} tx {} meta: {e}",
+                                    tx_row.tx_index
+                                ))
                             })?;
                         // `I9`: fees-only / pre-execution account-load failures have
                         // `Failed { failed_outer_instruction_index: None }`, no logs, and no CPI recording.
@@ -1903,16 +1935,17 @@ fn scan_v3_filtered_transactions_inner<S: RangeSource>(
                         let static_keys = msg.static_account_keys();
                         let writable = &meta.loaded_writable_addresses;
                         let readonly = &meta.loaded_readonly_addresses;
-                        let account_at = |idx: usize| -> Option<blockzilla_primitives::CompactPubkey> {
-                            if idx < static_keys.len() {
-                                return Some(static_keys[idx]);
-                            }
-                            let rem = idx - static_keys.len();
-                            if rem < writable.len() {
-                                return Some(writable[rem]);
-                            }
-                            readonly.get(rem - writable.len()).copied()
-                        };
+                        let account_at =
+                            |idx: usize| -> Option<blockzilla_primitives::CompactPubkey> {
+                                if idx < static_keys.len() {
+                                    return Some(static_keys[idx]);
+                                }
+                                let rem = idx - static_keys.len();
+                                if rem < writable.len() {
+                                    return Some(writable[rem]);
+                                }
+                                readonly.get(rem - writable.len()).copied()
+                            };
                         let outer_hit = msg.instructions().iter().any(|ix| {
                             account_at(usize::from(ix.program_id_index()))
                                 .is_some_and(matches_compact_key)
@@ -1933,7 +1966,12 @@ fn scan_v3_filtered_transactions_inner<S: RangeSource>(
                             CompactV2ExecutionStatus::Succeeded => ExecutionStatus::Succeeded,
                             CompactV2ExecutionStatus::Failed { .. } => ExecutionStatus::Failed,
                         };
-                        pending.push((tx_row.tx_index, tx_row.signature_count, status, cur_sig_offset));
+                        pending.push((
+                            tx_row.tx_index,
+                            tx_row.signature_count,
+                            status,
+                            cur_sig_offset,
+                        ));
                     }
                 }
             }

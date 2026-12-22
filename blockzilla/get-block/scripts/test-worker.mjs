@@ -344,6 +344,25 @@ async function main() {
         assert.equal(missing.body.result, null);
         assert.notEqual(missing.response.headers.get('X-Blockzilla-Cache'), 'HIT');
       }
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const unarchived = await getJson('/block/999999999.json');
+        assert.equal(unarchived.response.status, 404, JSON.stringify(unarchived.body));
+        assertEnvelope(unarchived.body);
+        assert.equal(unarchived.body.error.code, -32004);
+        assert.equal(unarchived.body.error.message, 'Block not available for slot 999999999');
+        assert.notEqual(unarchived.response.headers.get('X-Blockzilla-Cache'), 'HIT');
+        for (const forbidden of [ARCHIVE_PREFIX, 'BZ_ARCHIVE_BUCKET', 'R2 GET', 'S3 GET', '.index']) {
+          assert.ok(!JSON.stringify(unarchived.body).includes(forbidden));
+        }
+        const unarchivedBin = await request('/block/999999999.bin');
+        assert.equal(unarchivedBin.status, 404);
+        assert.notEqual(unarchivedBin.headers.get('X-Blockzilla-Cache'), 'HIT');
+        const unarchivedBinBody = await unarchivedBin.json();
+        assert.equal(unarchivedBinBody.error.code, 'block_unavailable');
+        for (const forbidden of [ARCHIVE_PREFIX, 'BZ_ARCHIVE_BUCKET', 'R2 GET', 'S3 GET', '.index']) {
+          assert.ok(!JSON.stringify(unarchivedBinBody).includes(forbidden));
+        }
+      }
       for (const invalidPath of ['/block/not-a-slot.json', '/block/432000.json?rewards=invalid',
         ...['json', 'base58', 'jsonParsed', 'invalid'].map(encoding => `/block/432000.json?encoding=${encoding}`)]) {
         const invalid = await getJson(invalidPath);
@@ -418,6 +437,10 @@ async function main() {
       assert.equal(invalid.response.status, 502);
       assertEnvelope(invalid.body);
       assert.ok(invalid.body.error);
+      assert.equal(invalid.body.error.message, `Failed to fetch block for slot ${FIRST_SLOT}`);
+      for (const forbidden of [ARCHIVE_PREFIX, CURRENT_MARKER, 'BZ_OTHER_BUCKET', 'BZ_ARCHIVE_BUCKET', 'R2', 'S3']) {
+        assert.ok(!JSON.stringify(invalid.body).includes(forbidden));
+      }
       assert.notEqual(invalid.response.headers.get('X-Blockzilla-Cache'), 'HIT');
     }
     await putObject(CURRENT_MARKER, currentMarker);
@@ -426,6 +449,10 @@ async function main() {
     result = await getJson(path);
     assert.equal(result.response.status, 502);
     assertEnvelope(result.body);
+    assert.equal(result.body.error.message, `Failed to fetch block for slot ${FIRST_SLOT}`);
+    for (const forbidden of [ARCHIVE_PREFIX, CURRENT_MARKER, MAY24_MARKER, 'BZ_OTHER_BUCKET', 'BZ_ARCHIVE_BUCKET', 'R2', 'S3']) {
+      assert.ok(!JSON.stringify(result.body).includes(forbidden));
+    }
     await deleteObject(CURRENT_MARKER);
     await putObject(LEGACY_METADATA_MARKER, LEGACY_METADATA_MARKER_BYTES);
     await update({ generation: 'local-test-historical-markers' });

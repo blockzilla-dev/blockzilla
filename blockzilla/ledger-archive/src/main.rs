@@ -2,7 +2,7 @@ mod check;
 mod convert;
 mod ledger;
 mod markers;
-mod notify;
+mod next;
 mod publication;
 mod publish;
 mod slot_compact;
@@ -20,7 +20,7 @@ use crate::ledger::{
 };
 
 #[derive(Parser)]
-#[command(name = "hivezilla-ledger-archive")]
+#[command(name = "ledger-archive")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -76,9 +76,6 @@ enum Command {
     /// R2_ENDPOINT or R2_S3_ENDPOINT come from the environment. A missing
     /// archive file stops the command before the first upload. An object of
     /// the same size stays in place. A different size stops the command.
-    /// One Telegram line is sent after every object is confirmed when
-    /// TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set. A Telegram failure
-    /// still exits 0.
     #[command(name = "public-epoch-to-cf")]
     PublicEpochToCf {
         /// Parent directory. The archive is read from epoch-N inside it.
@@ -89,12 +86,37 @@ enum Command {
         #[arg(long)]
         require_getblock_handoff: bool,
     },
+    /// Publish the epoch after the newest complete epoch on R2.
+    ///
+    /// `--check` does not build or upload. Exit 0 means that epoch is stored.
+    /// Exit 1 means its last slot is not rooted yet. Exit 255 means R2 or the
+    /// ledger cannot be used, or the ledger no longer stores the epoch.
+    /// `LEDGER_ARCHIVE_FIRST_EPOCH` is used only when the prefix has no
+    /// complete epoch. `--level` defaults to 3 and `--read-threads` to 32.
+    ArchiveNext {
+        ledger: PathBuf,
+        /// Parent directory. The archive is written to epoch-N inside it.
+        output: PathBuf,
+        #[arg(long)]
+        check: bool,
+        /// zstd compression level for each independent block frame.
+        #[arg(long, default_value_t = 3)]
+        level: i32,
+        /// Parallel shred reads. 1 reads one slot at a time.
+        #[arg(long, default_value_t = 32)]
+        read_threads: u8,
+    },
 }
 
 fn main() {
     if let Err(err) = run() {
+        let code = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<next::NextStop>().map(|stop| stop.code))
+            .or_else(|| slot_compact::exit_code(&err))
+            .unwrap_or(1);
         eprintln!("error: {err:#}");
-        std::process::exit(slot_compact::exit_code(&err).unwrap_or(1));
+        std::process::exit(code);
     }
 }
 
@@ -184,11 +206,17 @@ fn run() -> Result<()> {
                 anyhow::bail!("archive has no GetBlock coverage receipt");
             }
             publish::upload_epoch(&settings, epoch, &files, coverage.as_ref())?;
-            notify::notify_sent_to_cf(epoch, &output)?;
             let folder = publish::epoch_folder(&settings.prefix, epoch);
             println!("Output: s3://{}/{folder}", settings.bucket);
             Ok(())
         }
+        Command::ArchiveNext {
+            ledger,
+            output,
+            check,
+            level,
+            read_threads,
+        } => next::archive_next(&ledger, &output, check, level, read_threads),
     }
 }
 
@@ -208,7 +236,7 @@ fn print_report(inspected: &check::Inspected) {
 #[test]
 fn read_slot_compact_accepts_only_explicit_ledger_and_slot() {
     let cli = Cli::try_parse_from([
-        "hivezilla-ledger-archive",
+        "ledger-archive",
         "read-slot-compact",
         "--ledger",
         "/read-only/ledger",
@@ -225,7 +253,7 @@ fn read_slot_compact_accepts_only_explicit_ledger_and_slot() {
     ));
     assert!(
         Cli::try_parse_from([
-            "hivezilla-ledger-archive",
+            "ledger-archive",
             "read-slot-compact",
             "--slot",
             "1"
@@ -237,7 +265,7 @@ fn read_slot_compact_accepts_only_explicit_ledger_and_slot() {
 #[test]
 fn public_epoch_to_cf_accepts_the_epoch_directory() {
     let cli = Cli::try_parse_from([
-        "hivezilla-ledger-archive",
+        "ledger-archive",
         "public-epoch-to-cf",
         "/home/sol/ledger-archive-out",
         "--epoch",

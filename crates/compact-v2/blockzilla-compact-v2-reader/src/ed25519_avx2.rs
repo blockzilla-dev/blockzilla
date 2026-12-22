@@ -41,20 +41,44 @@ const SQRT_M1_LIMBS: [u64; 5] = [
 ];
 
 const P_TIMES_2_LO: [u32; 8] = [
-    67108845 << 1, 67108845 << 1, 33554431 << 1, 33554431 << 1,
-    67108845 << 1, 67108845 << 1, 33554431 << 1, 33554431 << 1,
+    67108845 << 1,
+    67108845 << 1,
+    33554431 << 1,
+    33554431 << 1,
+    67108845 << 1,
+    67108845 << 1,
+    33554431 << 1,
+    33554431 << 1,
 ];
 const P_TIMES_2_HI: [u32; 8] = [
-    67108863 << 1, 67108863 << 1, 33554431 << 1, 33554431 << 1,
-    67108863 << 1, 67108863 << 1, 33554431 << 1, 33554431 << 1,
+    67108863 << 1,
+    67108863 << 1,
+    33554431 << 1,
+    33554431 << 1,
+    67108863 << 1,
+    67108863 << 1,
+    33554431 << 1,
+    33554431 << 1,
 ];
 const P_TIMES_16_LO: [u32; 8] = [
-    67108845 << 4, 67108845 << 4, 33554431 << 4, 33554431 << 4,
-    67108845 << 4, 67108845 << 4, 33554431 << 4, 33554431 << 4,
+    67108845 << 4,
+    67108845 << 4,
+    33554431 << 4,
+    33554431 << 4,
+    67108845 << 4,
+    67108845 << 4,
+    33554431 << 4,
+    33554431 << 4,
 ];
 const P_TIMES_16_HI: [u32; 8] = [
-    67108863 << 4, 67108863 << 4, 33554431 << 4, 33554431 << 4,
-    67108863 << 4, 67108863 << 4, 33554431 << 4, 33554431 << 4,
+    67108863 << 4,
+    67108863 << 4,
+    33554431 << 4,
+    33554431 << 4,
+    67108863 << 4,
+    67108863 << 4,
+    33554431 << 4,
+    33554431 << 4,
 ];
 
 #[derive(Copy, Clone)]
@@ -329,8 +353,14 @@ impl Fe2625x4 {
         unsafe {
             let shifts = v_splat_u32([26, 26, 25, 25, 26, 26, 25, 25]);
             let masks = v_splat_u32([
-                (1 << 26) - 1, (1 << 26) - 1, (1 << 25) - 1, (1 << 25) - 1,
-                (1 << 26) - 1, (1 << 26) - 1, (1 << 25) - 1, (1 << 25) - 1,
+                (1 << 26) - 1,
+                (1 << 26) - 1,
+                (1 << 25) - 1,
+                (1 << 25) - 1,
+                (1 << 26) - 1,
+                (1 << 26) - 1,
+                (1 << 25) - 1,
+                (1 << 25) - 1,
             ]);
             let zero = _mm256_setzero_si256();
             let x19 = _mm256_set1_epi64x(19);
@@ -388,11 +418,16 @@ impl Fe2625x4 {
             }
 
             carry!(0);
-            carry!(1); carry!(4);
-            carry!(1); carry!(5);
-            carry!(2); carry!(6);
-            carry!(3); carry!(7);
-            carry!(4); carry!(8);
+            carry!(1);
+            carry!(4);
+            carry!(1);
+            carry!(5);
+            carry!(2);
+            carry!(6);
+            carry!(3);
+            carry!(7);
+            carry!(4);
+            carry!(8);
 
             let c = _mm256_srli_epi64(z[9], 25);
             z[9] = _mm256_and_si256(z[9], low25);
@@ -426,11 +461,16 @@ impl Fe2625x4 {
             let (b6, b7) = unpack_pair(self.0[3]);
             let (b8, b9) = unpack_pair(self.0[4]);
             Self::reduce64([
-                _mm256_mul_epu32(b0, consts), _mm256_mul_epu32(b1, consts),
-                _mm256_mul_epu32(b2, consts), _mm256_mul_epu32(b3, consts),
-                _mm256_mul_epu32(b4, consts), _mm256_mul_epu32(b5, consts),
-                _mm256_mul_epu32(b6, consts), _mm256_mul_epu32(b7, consts),
-                _mm256_mul_epu32(b8, consts), _mm256_mul_epu32(b9, consts),
+                _mm256_mul_epu32(b0, consts),
+                _mm256_mul_epu32(b1, consts),
+                _mm256_mul_epu32(b2, consts),
+                _mm256_mul_epu32(b3, consts),
+                _mm256_mul_epu32(b4, consts),
+                _mm256_mul_epu32(b5, consts),
+                _mm256_mul_epu32(b6, consts),
+                _mm256_mul_epu32(b7, consts),
+                _mm256_mul_epu32(b8, consts),
+                _mm256_mul_epu32(b9, consts),
             ])
         }
     }
@@ -492,16 +532,45 @@ impl Fe2625x4 {
                 }};
             }
 
-            let z0 = sum10!(x0, y0, x1_2, y9_19, x2, y8_19, x3_2, y7_19, x4, y6_19, x5_2, y5_19, x6, y4_19, x7_2, y3_19, x8, y2_19, x9_2, y1_19);
-            let z1 = sum10!(x0, y1, x1,   y0,    x2, y9_19, x3,   y8_19, x4, y7_19, x5,   y6_19, x6, y5_19, x7,   y4_19, x8, y3_19, x9,   y2_19);
-            let z2 = sum10!(x0, y2, x1_2, y1,    x2, y0,    x3_2, y9_19, x4, y8_19, x5_2, y7_19, x6, y6_19, x7_2, y5_19, x8, y4_19, x9_2, y3_19);
-            let z3 = sum10!(x0, y3, x1,   y2,    x2, y1,    x3,   y0,    x4, y9_19, x5,   y8_19, x6, y7_19, x7,   y6_19, x8, y5_19, x9,   y4_19);
-            let z4 = sum10!(x0, y4, x1_2, y3,    x2, y2,    x3_2, y1,    x4, y0,    x5_2, y9_19, x6, y8_19, x7_2, y7_19, x8, y6_19, x9_2, y5_19);
-            let z5 = sum10!(x0, y5, x1,   y4,    x2, y3,    x3,   y2,    x4, y1,    x5,   y0,    x6, y9_19, x7,   y8_19, x8, y7_19, x9,   y6_19);
-            let z6 = sum10!(x0, y6, x1_2, y5,    x2, y4,    x3_2, y3,    x4, y2,    x5_2, y1,    x6, y0,    x7_2, y9_19, x8, y8_19, x9_2, y7_19);
-            let z7 = sum10!(x0, y7, x1,   y6,    x2, y5,    x3,   y4,    x4, y3,    x5,   y2,    x6, y1,    x7,   y0,    x8, y9_19, x9,   y8_19);
-            let z8 = sum10!(x0, y8, x1_2, y7,    x2, y6,    x3_2, y5,    x4, y4,    x5_2, y3,    x6, y2,    x7_2, y1,    x8, y0,    x9_2, y9_19);
-            let z9 = sum10!(x0, y9, x1,   y8,    x2, y7,    x3,   y6,    x4, y5,    x5,   y4,    x6, y3,    x7,   y2,    x8, y1,    x9,   y0);
+            let z0 = sum10!(
+                x0, y0, x1_2, y9_19, x2, y8_19, x3_2, y7_19, x4, y6_19, x5_2, y5_19, x6, y4_19,
+                x7_2, y3_19, x8, y2_19, x9_2, y1_19
+            );
+            let z1 = sum10!(
+                x0, y1, x1, y0, x2, y9_19, x3, y8_19, x4, y7_19, x5, y6_19, x6, y5_19, x7, y4_19,
+                x8, y3_19, x9, y2_19
+            );
+            let z2 = sum10!(
+                x0, y2, x1_2, y1, x2, y0, x3_2, y9_19, x4, y8_19, x5_2, y7_19, x6, y6_19, x7_2,
+                y5_19, x8, y4_19, x9_2, y3_19
+            );
+            let z3 = sum10!(
+                x0, y3, x1, y2, x2, y1, x3, y0, x4, y9_19, x5, y8_19, x6, y7_19, x7, y6_19, x8,
+                y5_19, x9, y4_19
+            );
+            let z4 = sum10!(
+                x0, y4, x1_2, y3, x2, y2, x3_2, y1, x4, y0, x5_2, y9_19, x6, y8_19, x7_2, y7_19,
+                x8, y6_19, x9_2, y5_19
+            );
+            let z5 = sum10!(
+                x0, y5, x1, y4, x2, y3, x3, y2, x4, y1, x5, y0, x6, y9_19, x7, y8_19, x8, y7_19,
+                x9, y6_19
+            );
+            let z6 = sum10!(
+                x0, y6, x1_2, y5, x2, y4, x3_2, y3, x4, y2, x5_2, y1, x6, y0, x7_2, y9_19, x8,
+                y8_19, x9_2, y7_19
+            );
+            let z7 = sum10!(
+                x0, y7, x1, y6, x2, y5, x3, y4, x4, y3, x5, y2, x6, y1, x7, y0, x8, y9_19, x9,
+                y8_19
+            );
+            let z8 = sum10!(
+                x0, y8, x1_2, y7, x2, y6, x3_2, y5, x4, y4, x5_2, y3, x6, y2, x7_2, y1, x8, y0,
+                x9_2, y9_19
+            );
+            let z9 = sum10!(
+                x0, y9, x1, y8, x2, y7, x3, y6, x4, y5, x5, y4, x6, y3, x7, y2, x8, y1, x9, y0
+            );
 
             Self::reduce64([z0, z1, z2, z3, z4, z5, z6, z7, z8, z9])
         }
@@ -549,16 +618,67 @@ impl Fe2625x4 {
                 };
             }
 
-            let mut z0 = add!(add!(m!(x0, x0), add!(m!(x2_2, x8_19), m!(x4_2, x6_19))), shl1!(add!(add!(m!(x1_2, x9_19), m!(x3_2, x7_19)), m!(x5, x5_19))));
-            let mut z1 = add!(add!(m!(x0_2, x1), add!(m!(x3_2, x8_19), m!(x5_2, x6_19))), shl1!(add!(m!(x2, x9_19), m!(x4, x7_19))));
-            let mut z2 = add!(add!(add!(m!(x0_2, x2), m!(x1_2, x1)), add!(m!(x4_2, x8_19), m!(x6, x6_19))), shl1!(add!(m!(x3_2, x9_19), m!(x5_2, x7_19))));
-            let mut z3 = add!(add!(m!(x0_2, x3), add!(m!(x1_2, x2), m!(x5_2, x8_19))), shl1!(add!(m!(x4, x9_19), m!(x6, x7_19))));
-            let mut z4 = add!(add!(add!(m!(x0_2, x4), m!(x1_2, x3_2)), add!(m!(x2, x2), m!(x6_2, x8_19))), shl1!(add!(m!(x5_2, x9_19), m!(x7, x7_19))));
-            let mut z5 = add!(add!(add!(m!(x0_2, x5), m!(x1_2, x4)), add!(m!(x2_2, x3), m!(x7_2, x8_19))), shl1!(m!(x6, x9_19)));
-            let mut z6 = add!(add!(add!(m!(x0_2, x6), m!(x1_2, x5_2)), add!(add!(m!(x2_2, x4), m!(x3_2, x3)), m!(x8, x8_19))), shl1!(m!(x7_2, x9_19)));
-            let mut z7 = add!(add!(add!(m!(x0_2, x7), m!(x1_2, x6)), add!(m!(x2_2, x5), m!(x3_2, x4))), shl1!(m!(x8, x9_19)));
-            let mut z8 = add!(add!(add!(m!(x0_2, x8), m!(x1_2, x7_2)), add!(add!(m!(x2_2, x6), m!(x3_2, x5_2)), m!(x4, x4))), shl1!(m!(x9, x9_19)));
-            let mut z9 = add!(add!(add!(m!(x0_2, x9), m!(x1_2, x8)), add!(m!(x2_2, x7), m!(x3_2, x6))), m!(x4_2, x5));
+            let mut z0 = add!(
+                add!(m!(x0, x0), add!(m!(x2_2, x8_19), m!(x4_2, x6_19))),
+                shl1!(add!(add!(m!(x1_2, x9_19), m!(x3_2, x7_19)), m!(x5, x5_19)))
+            );
+            let mut z1 = add!(
+                add!(m!(x0_2, x1), add!(m!(x3_2, x8_19), m!(x5_2, x6_19))),
+                shl1!(add!(m!(x2, x9_19), m!(x4, x7_19)))
+            );
+            let mut z2 = add!(
+                add!(
+                    add!(m!(x0_2, x2), m!(x1_2, x1)),
+                    add!(m!(x4_2, x8_19), m!(x6, x6_19))
+                ),
+                shl1!(add!(m!(x3_2, x9_19), m!(x5_2, x7_19)))
+            );
+            let mut z3 = add!(
+                add!(m!(x0_2, x3), add!(m!(x1_2, x2), m!(x5_2, x8_19))),
+                shl1!(add!(m!(x4, x9_19), m!(x6, x7_19)))
+            );
+            let mut z4 = add!(
+                add!(
+                    add!(m!(x0_2, x4), m!(x1_2, x3_2)),
+                    add!(m!(x2, x2), m!(x6_2, x8_19))
+                ),
+                shl1!(add!(m!(x5_2, x9_19), m!(x7, x7_19)))
+            );
+            let mut z5 = add!(
+                add!(
+                    add!(m!(x0_2, x5), m!(x1_2, x4)),
+                    add!(m!(x2_2, x3), m!(x7_2, x8_19))
+                ),
+                shl1!(m!(x6, x9_19))
+            );
+            let mut z6 = add!(
+                add!(
+                    add!(m!(x0_2, x6), m!(x1_2, x5_2)),
+                    add!(add!(m!(x2_2, x4), m!(x3_2, x3)), m!(x8, x8_19))
+                ),
+                shl1!(m!(x7_2, x9_19))
+            );
+            let mut z7 = add!(
+                add!(
+                    add!(m!(x0_2, x7), m!(x1_2, x6)),
+                    add!(m!(x2_2, x5), m!(x3_2, x4))
+                ),
+                shl1!(m!(x8, x9_19))
+            );
+            let mut z8 = add!(
+                add!(
+                    add!(m!(x0_2, x8), m!(x1_2, x7_2)),
+                    add!(add!(m!(x2_2, x6), m!(x3_2, x5_2)), m!(x4, x4))
+                ),
+                shl1!(m!(x9, x9_19))
+            );
+            let mut z9 = add!(
+                add!(
+                    add!(m!(x0_2, x9), m!(x1_2, x8)),
+                    add!(m!(x2_2, x7), m!(x3_2, x6))
+                ),
+                m!(x4_2, x5)
+            );
 
             if negate_d {
                 let low_p37 = _mm256_set1_epi64x(0x3ff_ffed_u64.wrapping_shl(37) as i64);
@@ -822,10 +942,14 @@ pub unsafe fn decompress_4_non_weak_avx2(r_bytes: [&[u8; 32]; 4]) -> Option<[Avx
         let zs = z.split();
         let ts = t.split();
 
-        let p0 = Avx2ExtendedPoint(Fe2625x4::from_4_limbs(&xs[0], &ys[0], &zs[0], &ts[0])).to_cached();
-        let p1 = Avx2ExtendedPoint(Fe2625x4::from_4_limbs(&xs[1], &ys[1], &zs[1], &ts[1])).to_cached();
-        let p2 = Avx2ExtendedPoint(Fe2625x4::from_4_limbs(&xs[2], &ys[2], &zs[2], &ts[2])).to_cached();
-        let p3 = Avx2ExtendedPoint(Fe2625x4::from_4_limbs(&xs[3], &ys[3], &zs[3], &ts[3])).to_cached();
+        let p0 =
+            Avx2ExtendedPoint(Fe2625x4::from_4_limbs(&xs[0], &ys[0], &zs[0], &ts[0])).to_cached();
+        let p1 =
+            Avx2ExtendedPoint(Fe2625x4::from_4_limbs(&xs[1], &ys[1], &zs[1], &ts[1])).to_cached();
+        let p2 =
+            Avx2ExtendedPoint(Fe2625x4::from_4_limbs(&xs[2], &ys[2], &zs[2], &ts[2])).to_cached();
+        let p3 =
+            Avx2ExtendedPoint(Fe2625x4::from_4_limbs(&xs[3], &ys[3], &zs[3], &ts[3])).to_cached();
         Some([p0, p1, p2, p3])
     }
 }
@@ -975,10 +1099,7 @@ pub unsafe fn avx2_pippenger_msm(
     // Note: in `ed25519_batch`, items are laid out as `[B, A_0..A_v, R_0..R_m]`!
     // Find the first trailing short-scalar index so columns `>= short_limit_digits` iterate ONLY
     // `[B, A_0..A_v]`!
-    let first_short_idx = scalar_max_bits
-        .iter()
-        .position(|&b| b <= 128)
-        .unwrap_or(n);
+    let first_short_idx = scalar_max_bits.iter().position(|&b| b <= 128).unwrap_or(n);
     let all_trailing_short = scalar_max_bits[first_short_idx..].iter().all(|&b| b <= 128);
 
     let mut total = ident;
@@ -1183,11 +1304,21 @@ mod tests {
         }
 
         // Small-order identity point `[1, 0, ..., 0]` must be rejected.
-        let id_bytes = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert!(unsafe { decompress_4_non_weak_avx2([&r_bytes[0], &id_bytes, &r_bytes[2], &r_bytes[3]]) }.is_none());
+        let id_bytes = [
+            1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0,
+        ];
+        assert!(
+            unsafe {
+                decompress_4_non_weak_avx2([&r_bytes[0], &id_bytes, &r_bytes[2], &r_bytes[3]])
+            }
+            .is_none()
+        );
 
         // Compare `sum(s_i * R_i) - sum_ref == 0` where `sum_ref` is computed by dalek!
-        let dalek_sum = EdwardsPoint::optional_multiscalar_mul(scalars.iter(), dalek_pts.iter().copied()).unwrap();
+        let dalek_sum =
+            EdwardsPoint::optional_multiscalar_mul(scalars.iter(), dalek_pts.iter().copied())
+                .unwrap();
         let neg_dalek_sum = (-dalek_sum).compress().to_bytes();
         let neg_sum_cached = unsafe { decompress_single_non_weak_avx2(&neg_dalek_sum) }.unwrap();
 
@@ -1209,7 +1340,12 @@ mod tests {
 
         // Also test w=7 (550 points) and w=8 (2600 points) with both 64-bit and 128-bit short scalars
         // plus leading 256-bit scalars against curve25519-dalek.
-        for &(total_n, max_bits) in &[(550usize, 64u16), (550usize, 128u16), (2600usize, 64u16), (2600usize, 128u16)] {
+        for &(total_n, max_bits) in &[
+            (550usize, 64u16),
+            (550usize, 128u16),
+            (2600usize, 64u16),
+            (2600usize, 128u16),
+        ] {
             let lead_n = 12usize;
             let short_n = total_n - lead_n - 1;
             let mut msm_scalars = Vec::with_capacity(total_n);
@@ -1230,10 +1366,16 @@ mod tests {
             }
             for j in 0..short_n {
                 let sc = if max_bits == 64 {
-                    let lo = ((j as u64).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1;
+                    let lo = ((j as u64)
+                        .wrapping_add(1)
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                        | 1;
                     Scalar::from(lo)
                 } else {
-                    let lo = ((j as u128).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15_d1b5_4a32_9f1e_7b3d)) | 1;
+                    let lo = ((j as u128)
+                        .wrapping_add(1)
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15_d1b5_4a32_9f1e_7b3d))
+                        | 1;
                     Scalar::from(lo)
                 };
                 let idx = (j * 5 + 3) % cached.len();
@@ -1254,8 +1396,12 @@ mod tests {
             msm_pts.insert(0, neg_cached);
             msm_bits.insert(0, 256u16);
 
-            let res = unsafe { avx2_pippenger_msm(&msm_scalars, &msm_pts, &msm_bits, &mut scratch) };
-            assert!(unsafe { res.is_identity() }, "mismatch for total_n={total_n} max_bits={max_bits}");
+            let res =
+                unsafe { avx2_pippenger_msm(&msm_scalars, &msm_pts, &msm_bits, &mut scratch) };
+            assert!(
+                unsafe { res.is_identity() },
+                "mismatch for total_n={total_n} max_bits={max_bits}"
+            );
         }
         let _ = ED25519_BASEPOINT_POINT.is_identity();
     }

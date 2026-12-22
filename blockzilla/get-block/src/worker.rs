@@ -561,9 +561,7 @@ mod json_writer_tests {
             expected.extend_from_slice(&serde_json::to_vec(&base58_32(&key)).unwrap());
         }
         assert_eq!(writer.key_cache_entries(), 256);
-        assert!(
-            blockzilla_rpc_render::JsonByteWriter::key_cache_entry_bytes() * 256 <= 20 * 1024
-        );
+        assert!(blockzilla_rpc_render::JsonByteWriter::key_cache_entry_bytes() * 256 <= 20 * 1024);
         assert_eq!(writer.into_inner(), expected);
     }
 
@@ -1115,9 +1113,7 @@ pub(super) async fn handle_direct_block_rc(
     let archive_backend = archive_backend_label(env);
     let archive_layout = if optional_var(env, "BZ_SLOT_BUNDLE_PREFIX").is_some() {
         "bundle-v1"
-    } else if optional_var(env, "BZ_ARCHIVE_PREFIX")
-        .is_some_and(|p| p.contains("compact-v3"))
-    {
+    } else if optional_var(env, "BZ_ARCHIVE_PREFIX").is_some_and(|p| p.contains("compact-v3")) {
         "compact-v3"
     } else {
         "compact-v2"
@@ -1293,10 +1289,9 @@ async fn handle_v3_fast_route(
             } else {
                 match stored::fetch_block(&source, slot, AccessFetchMode::BlockhashOnly).await {
                     Ok(Some(fetched)) => {
-                        let access = fetched
-                            .access
-                            .as_ref()
-                            .ok_or_else(|| worker::Error::RustError("missing header access".into()))?;
+                        let access = fetched.access.as_ref().ok_or_else(|| {
+                            worker::Error::RustError("missing header access".into())
+                        })?;
                         let mut w = JsonByteWriter::with_capacity_unindexed(320);
                         w.raw(b"{\"jsonrpc\":\"2.0\",\"result\":{\"blockHeight\":");
                         w.option_u64(fetched.block.header.block_height);
@@ -1379,14 +1374,14 @@ async fn handle_v3_fast_route(
                                 )
                                 .await
                             };
-                            match sigs_res
-                            {
+                            match sigs_res {
                                 Ok(sigs_raw) => {
                                     let tx_count =
                                         r.get("txCount").and_then(Value::as_u64).unwrap_or(0)
                                             as usize;
-                                    let mut w =
-                                        JsonByteWriter::with_capacity_unindexed(tx_count * 92 + 320);
+                                    let mut w = JsonByteWriter::with_capacity_unindexed(
+                                        tx_count * 92 + 320,
+                                    );
                                     w.raw(b"{\"jsonrpc\":\"2.0\",\"result\":{\"blockHeight\":");
                                     w.option_u64(r.get("blockHeight").and_then(Value::as_u64));
                                     w.raw(b",\"blockTime\":");
@@ -1506,7 +1501,13 @@ async fn handle_v3_fast_route(
         }
         _ => unreachable!(),
     };
-    source.record_elapsed("v3_fast_route_total", started, body_bytes.len() as u64, kind, None);
+    source.record_elapsed(
+        "v3_fast_route_total",
+        started,
+        body_bytes.len() as u64,
+        kind,
+        None,
+    );
     let mut response = json_bytes_response_profiled(
         body_bytes,
         if profile.is_some() {
@@ -1682,13 +1683,7 @@ async fn handle_authenticated_direct_block(
     }
     let epoch_gen = archive_cache_generation_for_epoch(env, request.slot / SLOTS_PER_EPOCH);
     let cache_key = if profile.is_none() {
-        let mut key = canonical_block_cache_key(
-            &req,
-            request,
-            mode,
-            access_mode,
-            &epoch_gen,
-        )?;
+        let mut key = canonical_block_cache_key(&req, request, mode, access_mode, &epoch_gen)?;
         if client_binary || json_hint {
             key.push_str("&client=");
             key.push_str(&api_key_digest(
@@ -2179,7 +2174,13 @@ async fn handle_authenticated_direct_block(
                     )
                 }
                 Err(err) if is_epoch_unavailable_error(&err) => {
-                    source.record_elapsed("route_total", route_started, 0, "json_epoch_not_found", None);
+                    source.record_elapsed(
+                        "route_total",
+                        route_started,
+                        0,
+                        "json_epoch_not_found",
+                        None,
+                    );
                     (
                         json_error_profiled(
                             404,
@@ -2855,10 +2856,8 @@ fn block_bin_access_mode(req: &Request) -> BlockBinAccessMode {
                 key,
                 "access" | "includeAccess" | "resolve" | "resolveInfo" | "includeResolve"
             ) && matches!(value, "0" | "false" | "no" | "none" | "skip"))
-                || (matches!(
-                    key,
-                    "noAccess" | "skipAccess" | "noResolve" | "skipResolve"
-                ) && matches!(value, "" | "1" | "true" | "yes"))
+                || (matches!(key, "noAccess" | "skipAccess" | "noResolve" | "skipResolve")
+                    && matches!(value, "" | "1" | "true" | "yes"))
         })
     });
     if skip_access {
@@ -3909,14 +3908,9 @@ async fn render_route_block_bytes(
     mode: RouteBlockMode,
     locator: Option<&str>,
 ) -> std::result::Result<Option<Vec<u8>>, String> {
-    let Some(block) = fetch_direct_json_block(
-        source,
-        request.slot,
-        locator,
-        request.include_rewards,
-        mode,
-    )
-    .await?
+    let Some(block) =
+        fetch_direct_json_block(source, request.slot, locator, request.include_rewards, mode)
+            .await?
     else {
         return Ok(None);
     };
@@ -3956,14 +3950,9 @@ async fn render_route_block_response(
     mode: RouteBlockMode,
     locator: Option<&str>,
 ) -> std::result::Result<Option<Response>, String> {
-    let Some(block) = fetch_direct_json_block(
-        source,
-        request.slot,
-        locator,
-        request.include_rewards,
-        mode,
-    )
-    .await?
+    let Some(block) =
+        fetch_direct_json_block(source, request.slot, locator, request.include_rewards, mode)
+            .await?
     else {
         return Ok(None);
     };
@@ -4139,7 +4128,9 @@ async fn fetch_direct_json_block(
         };
         if source.stored_compact {
             match mode {
-                RouteBlockMode::Full => stored::fetch_block_direct_v3(source, slot, access_mode).await,
+                RouteBlockMode::Full => {
+                    stored::fetch_block_direct_v3(source, slot, access_mode).await
+                }
                 RouteBlockMode::Lite => {
                     stored::fetch_block_lite_direct_v3(source, slot, access_mode).await
                 }
@@ -5217,7 +5208,10 @@ extern "C" {
         record_width: u32,
         concurrency: u32,
     ) -> js_sys::Promise;
-    fn bzTryNativeZstdDecompress(input: &wasm_bindgen::JsValue, max_bytes: f64) -> wasm_bindgen::JsValue;
+    fn bzTryNativeZstdDecompress(
+        input: &wasm_bindgen::JsValue,
+        max_bytes: f64,
+    ) -> wasm_bindgen::JsValue;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -5286,7 +5280,8 @@ pub(super) fn zstd_single_frame_compressed_len(buf: &[u8]) -> Option<usize> {
         if pos + 3 > buf.len() {
             return None;
         }
-        let bh = u32::from(buf[pos]) | (u32::from(buf[pos + 1]) << 8) | (u32::from(buf[pos + 2]) << 16);
+        let bh =
+            u32::from(buf[pos]) | (u32::from(buf[pos + 1]) << 8) | (u32::from(buf[pos + 2]) << 16);
         pos += 3;
         let last_block = (bh & 1) != 0;
         let block_type = (bh >> 1) & 3;
@@ -5335,7 +5330,9 @@ fn try_decode_zstd_native(
     let out_arr: js_sys::Uint8Array = raw.dyn_into().ok()?;
     let len = out_arr.length() as usize;
     if len > max_decoded_bytes {
-        return Some(Err(format!("decoded block exceeds {max_decoded_bytes} bytes")));
+        return Some(Err(format!(
+            "decoded block exceeds {max_decoded_bytes} bytes"
+        )));
     }
     if let Some(expected) = expected_len
         && len != expected
@@ -5487,7 +5484,10 @@ pub(super) fn decode_v3_frames_raw(
     if f1_consumed != o2 - o1 {
         return Err("V3 Frame 1 has trailing compressed bytes".into());
     }
-    let f2_raw = if matches!(selection, V3FrameSelection::Frame1And2 | V3FrameSelection::All) {
+    let f2_raw = if matches!(
+        selection,
+        V3FrameSelection::Frame1And2 | V3FrameSelection::All
+    ) {
         let (f2, f2_consumed) = decode_one_zstd_frame_with_consumed(
             &compressed[o2..o3],
             max_window_bytes,
@@ -5642,8 +5642,11 @@ pub(super) fn decode_v3_zstd_4frames_reusable(
             compressed.len()
         ));
     }
-    let (f1_raw, f1_consumed) =
-        decode_one_zstd_frame_with_consumed(&compressed[o1..o2], max_window_bytes, max_decoded_bytes)?;
+    let (f1_raw, f1_consumed) = decode_one_zstd_frame_with_consumed(
+        &compressed[o1..o2],
+        max_window_bytes,
+        max_decoded_bytes,
+    )?;
     if f1_consumed != o2 - o1 {
         return Err("V3 Frame 1 has trailing compressed bytes".into());
     }
@@ -6057,9 +6060,7 @@ fn stream_resolved_pubkey_value(
                 w.raw(quoted);
             } else {
                 let bytes = resolver.access_pubkey(id).ok_or_else(|| {
-                    format!(
-                        "block access is missing pubkey id {id}; registry fallback is disabled"
-                    )
+                    format!("block access is missing pubkey id {id}; registry fallback is disabled")
                 })?;
                 w.base58_32(&bytes);
             }
@@ -6171,7 +6172,13 @@ async fn stream_get_block_lite_value_into(
                 w.raw(b"{\"transaction\":{\"signatures\":");
                 stream_transaction_signatures(w, fetched, &row, &mut signature_index)?;
                 w.raw(b",\"message\":");
-                stream_message_scratch_value(w, &mut resolver, &msg_scratch, true, &mut ix_scratch)?;
+                stream_message_scratch_value(
+                    w,
+                    &mut resolver,
+                    &msg_scratch,
+                    true,
+                    &mut ix_scratch,
+                )?;
                 w.raw(b"}}");
             }
         } else {
@@ -6626,7 +6633,15 @@ fn stream_message_scratch_value(
 ) -> std::result::Result<(), String> {
     w.raw(b"{\"accountKeys\":");
     if account_objects {
-        stream_account_key_objects_value(resolver, w, msg.header, &msg.account_keys, &[], &[], &[])?;
+        stream_account_key_objects_value(
+            resolver,
+            w,
+            msg.header,
+            &msg.account_keys,
+            &[],
+            &[],
+            &[],
+        )?;
     } else {
         stream_compact_pubkey_array_value(w, resolver, &msg.account_keys)?;
     }
@@ -8192,17 +8207,15 @@ fn reconstruct_owned_ix_data_into(
             system_instruction_bytes_into(value, out);
             Ok(())
         }
-        ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(update) => {
-            vote_update_parts_into(
-                12,
-                update.root,
-                &update.lockout_offsets,
-                update.hash,
-                update.timestamp,
-                resolver,
-                out,
-            )
-        }
+        ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(update) => vote_update_parts_into(
+            12,
+            update.root,
+            &update.lockout_offsets,
+            update.hash,
+            update.timestamp,
+            resolver,
+            out,
+        ),
         ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch {
             update,
             switch_proof_hash,
@@ -8612,8 +8625,8 @@ fn push_system_seed(out: &mut Vec<u8>, seed: &str) {
 #[inline]
 fn ui_amount_number(amount: u64, decimals: u8) -> f64 {
     const POW10: [f64; 20] = [
-        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-        1e16, 1e17, 1e18, 1e19,
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19,
     ];
     let scale = if let Some(&p) = POW10.get(usize::from(decimals)) {
         p
@@ -9237,10 +9250,7 @@ impl<'a> Resolver<'a> {
     }
 
     #[inline]
-    fn resolve_blockhash_id_bytes(
-        &mut self,
-        id: i32,
-    ) -> std::result::Result<[u8; 32], String> {
+    fn resolve_blockhash_id_bytes(&mut self, id: i32) -> std::result::Result<[u8; 32], String> {
         if let Some(bytes) = self.access_blockhash(id) {
             return Ok(bytes);
         }
@@ -9785,11 +9795,7 @@ impl WorkerSource {
                 let view = unsafe { js_sys::Uint8Array::view(bytes) };
                 bzMakeCachedResponse(view.as_ref(), BLOCK_CACHE_CONTROL, size_f)
             };
-            cache
-                .pending_puts
-                .entries
-                .borrow_mut()
-                .push((key, js_resp));
+            cache.pending_puts.entries.borrow_mut().push((key, js_resp));
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -10477,8 +10483,11 @@ impl WorkerSource {
                     .bytes()
                     .await
                     .map_err(|err| format!("read R2 GET {path} via {binding}: {err}"))?;
-                self.storage_metrics
-                    .complete_get(StorageBackend::R2, bytes.len(), bytes.len() == len);
+                self.storage_metrics.complete_get(
+                    StorageBackend::R2,
+                    bytes.len(),
+                    bytes.len() == len,
+                );
                 self.record_elapsed(
                     &profile_name,
                     started,
@@ -10541,8 +10550,11 @@ impl WorkerSource {
                     .bytes()
                     .await
                     .map_err(|err| format!("read S3 GET {path} {range}: {err}"))?;
-                self.storage_metrics
-                    .complete_get(StorageBackend::S3, bytes.len(), bytes.len() == len);
+                self.storage_metrics.complete_get(
+                    StorageBackend::S3,
+                    bytes.len(),
+                    bytes.len() == len,
+                );
                 self.record_elapsed(
                     &profile_name,
                     started,
@@ -11249,11 +11261,8 @@ pub mod bench_support {
     ) -> std::result::Result<(usize, f64, f64, [u8; 32]), String> {
         let source = client::offline_source();
         let t0 = std::time::Instant::now();
-        let (f0_raw, f0_zlen) = decode_one_zstd_frame_with_consumed(
-            compressed_v3,
-            64 * 1024 * 1024,
-            64 * 1024 * 1024,
-        )?;
+        let (f0_raw, f0_zlen) =
+            decode_one_zstd_frame_with_consumed(compressed_v3, 64 * 1024 * 1024, 64 * 1024 * 1024)?;
         let f0 = decode_v3_frame0(&f0_raw)?;
         let (decoded_len, f1_raw, f2_raw, f3_raw) = decode_v3_frames_123_raw(
             compressed_v3,
@@ -11923,7 +11932,10 @@ mod tests {
             strings,
             data: Default::default(),
         };
-        assert!(fill_logs_scratch_with_resolver(&mut resolver, &truncated_stream));
+        assert!(fill_logs_scratch_with_resolver(
+            &mut resolver,
+            &truncated_stream
+        ));
         let rendered_truncated = resolver
             .log_spans
             .iter()
@@ -11973,7 +11985,10 @@ mod tests {
             strings: system_strings,
             data: Default::default(),
         };
-        assert!(fill_logs_scratch_with_resolver(&mut resolver, &system_stream));
+        assert!(fill_logs_scratch_with_resolver(
+            &mut resolver,
+            &system_stream
+        ));
         let rendered_system = resolver
             .log_spans
             .iter()
@@ -11983,7 +11998,9 @@ mod tests {
             rendered_system,
             vec![
                 format!("Program {program_b58} invoke [1]"),
-                format!("Create Account: account Address {{ address: {account_b58}, base: None }} already in use"),
+                format!(
+                    "Create Account: account Address {{ address: {account_b58}, base: None }} already in use"
+                ),
                 format!("Transfer: `from` account {account_b58} must sign"),
                 format!("Advance nonce account: Account {account_b58} must be writeable"),
                 format!("Program log: Error harvesting from {account_b58}: InvalidInstruction"),
@@ -12024,7 +12041,10 @@ mod tests {
         // `I8`: An unresolved log pubkey must fail closed instead of silently returning `logMessages: []`.
         let err = stream_log_messages_value(&mut w3, &mut resolver, Some(&missing_stream))
             .expect_err("unresolved log pubkey must return Err");
-        assert!(err.contains("unresolved log pubkey"), "unexpected err: {err}");
+        assert!(
+            err.contains("unresolved log pubkey"),
+            "unexpected err: {err}"
+        );
         assert_eq!(w3.into_inner(), br#"{"logs":"#);
     }
 
@@ -12197,12 +12217,9 @@ mod tests {
             for (expected_z, expected_raw) in [(&c1, &p1[..]), (&c2, &p2[..]), (&c3, &p3[..])] {
                 let len = zstd_single_frame_compressed_len(&all[off..]).unwrap();
                 assert_eq!(len, expected_z.len());
-                let (dec, consumed) = decode_one_zstd_frame_with_consumed(
-                    &all[off..],
-                    1024 * 1024,
-                    1024 * 1024,
-                )
-                .unwrap();
+                let (dec, consumed) =
+                    decode_one_zstd_frame_with_consumed(&all[off..], 1024 * 1024, 1024 * 1024)
+                        .unwrap();
                 assert_eq!(consumed, expected_z.len());
                 assert_eq!(dec, expected_raw);
                 off += len;
@@ -12226,8 +12243,9 @@ mod tests {
             let err1 = decode_one_zstd_frame_with_consumed(&bad_csum, 4 * 1024 * 1024, 1024 * 1024)
                 .expect_err("corrupted zstd checksum must be rejected by ruzstd");
             assert!(err1.contains("checksum"), "unexpected err: {err1}");
-            let err2 = decode_zstd_frame_reusable(&bad_csum, 4 * 1024 * 1024, 1024 * 1024, None, true)
-                .expect_err("corrupted zstd checksum must be rejected by ruzstd reusable");
+            let err2 =
+                decode_zstd_frame_reusable(&bad_csum, 4 * 1024 * 1024, 1024 * 1024, None, true)
+                    .expect_err("corrupted zstd checksum must be rejected by ruzstd reusable");
             assert!(err2.contains("checksum"), "unexpected err: {err2}");
         }
     }

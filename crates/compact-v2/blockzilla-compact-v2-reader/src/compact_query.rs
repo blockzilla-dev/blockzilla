@@ -842,7 +842,10 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
                             inline_sig_cursor = end;
                             // SAFETY: `slice.len() == sig_cnt * 64` and `[u8; 64]` has alignment 1.
                             let typed: &[[u8; 64]] = unsafe {
-                                std::slice::from_raw_parts(slice.as_ptr().cast::<[u8; 64]>(), sig_cnt)
+                                std::slice::from_raw_parts(
+                                    slice.as_ptr().cast::<[u8; 64]>(),
+                                    sig_cnt,
+                                )
                             };
                             Some(typed)
                         } else {
@@ -1139,30 +1142,31 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
         while let Some(block) = blocks.next_block() {
             let block = block.map_err(source_error)?;
             let source_row = block.index_row;
-            let inline_sigs_slice: Option<&[[u8; SIGNATURE_BYTES]]> = if read_signatures
-                && let Some(raw_sigs) = block.inline_signatures()
-            {
-                if !raw_sigs.len().is_multiple_of(SIGNATURE_BYTES) {
-                    return Err(source_error(CompactV2InstructionSourceError::Invalid(format!(
-                        "slot {} inline signature byte length {} is not a multiple of 64",
-                        source_row.slot,
-                        raw_sigs.len()
-                    ))));
-                }
-                let _ = signature_scan
-                    .read_block_selected(&source_row, false)
-                    .map_err(source_error)?;
-                let count = raw_sigs.len() / SIGNATURE_BYTES;
-                // SAFETY: `raw_sigs.len() == count * 64` and `[u8; 64]` has alignment 1.
-                Some(unsafe {
-                    std::slice::from_raw_parts(
-                        raw_sigs.as_ptr().cast::<[u8; SIGNATURE_BYTES]>(),
-                        count,
-                    )
-                })
-            } else {
-                None
-            };
+            let inline_sigs_slice: Option<&[[u8; SIGNATURE_BYTES]]> =
+                if read_signatures && let Some(raw_sigs) = block.inline_signatures() {
+                    if !raw_sigs.len().is_multiple_of(SIGNATURE_BYTES) {
+                        return Err(source_error(CompactV2InstructionSourceError::Invalid(
+                            format!(
+                                "slot {} inline signature byte length {} is not a multiple of 64",
+                                source_row.slot,
+                                raw_sigs.len()
+                            ),
+                        )));
+                    }
+                    let _ = signature_scan
+                        .read_block_selected(&source_row, false)
+                        .map_err(source_error)?;
+                    let count = raw_sigs.len() / SIGNATURE_BYTES;
+                    // SAFETY: `raw_sigs.len() == count * 64` and `[u8; 64]` has alignment 1.
+                    Some(unsafe {
+                        std::slice::from_raw_parts(
+                            raw_sigs.as_ptr().cast::<[u8; SIGNATURE_BYTES]>(),
+                            count,
+                        )
+                    })
+                } else {
+                    None
+                };
             let signatures = if inline_sigs_slice.is_some() {
                 inline_sigs_slice
             } else {
@@ -3761,12 +3765,11 @@ impl ExactContext {
                         entries: Vec::new(),
                     }
                 } else {
-                    let binding_size = tail_size.ok_or(
-                        CompactV2InstructionSourceError::MissingSidecar {
+                    let binding_size =
+                        tail_size.ok_or(CompactV2InstructionSourceError::MissingSidecar {
                             object: ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE,
                             purpose: "ambiguous signed-message previous blockhash",
-                        },
-                    )?;
+                        })?;
                     let expected_max =
                         blockzilla_archive_v2::ARCHIVE_V3_PREV_BLOCKHASH_TAIL_HEADER_LEN
                             + PREVIOUS_BLOCKHASH_RECORDS

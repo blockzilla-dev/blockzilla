@@ -20,9 +20,9 @@ pub mod ed25519_avx2;
 pub mod ed25519_batch;
 mod error;
 mod finalized_block;
-pub mod hot_block;
 #[cfg(feature = "http")]
 pub mod firehose;
+pub mod hot_block;
 #[cfg(feature = "http")]
 mod http;
 #[cfg(feature = "http")]
@@ -55,13 +55,20 @@ pub use archive_signatures::{
     ArchiveSignatureConfig, ArchiveSignatureError, ArchiveSignatureReport, SignatureResult,
     verify_archive_v2_signatures,
 };
-pub use blake3_batch::{DomainBlake3Batcher, StageSlotSink, blake3_hash_portable, hash_8_short_blake3};
+pub use blake3_batch::{
+    DomainBlake3Batcher, StageSlotSink, blake3_hash_portable, hash_8_short_blake3,
+};
 pub use blockhash::{
     BLOCKHASH_RECORD_LEN, BlockhashResolver, BlockhashResolverError, MAX_BLOCKHASH_REGISTRY_BYTES,
     PREVIOUS_BLOCKHASH_CURRENT_RECORD_LEN, PREVIOUS_BLOCKHASH_LEGACY_RECORD_LEN,
     PREVIOUS_BLOCKHASH_TAIL_CAPACITY, PreviousBlockhash, PreviousBlockhashTail,
     PreviousBlockhashTailSchema, detect_previous_blockhash_tail, parse_blockhash_registry,
     parse_previous_blockhash_tail,
+};
+pub use blockzilla_archive_v2::{
+    V3BlockSummaryCounts, V3Frame0BlockFilter, V3TxAccountScanMode, V3TxAccountScanScratch,
+    V3TxAccountsRef, count_v3_block_rows_only, count_v3_block_with_scratch,
+    v3_frame1_needs_frame2_for_accounts, visit_v3_block_tx_accounts_with_scratch,
 };
 pub use blockzilla_primitives::CompactPubkey;
 pub use compact_query::{
@@ -87,14 +94,6 @@ pub use ed25519_batch::{
 };
 pub use error::{Error, Result, SourceError};
 pub use finalized_block::FinalizedArchiveBlock;
-pub use pubkey_registry::{
-    MmapPubkeyRegistry, PubkeySliceResolver, advise_file_dontneed_range, advise_file_sequential,
-};
-pub use signed_message_stream::{
-    SignedMessageSink, SignedMessageStreamError, SignedMessageStreamMode,
-    SignedMessageStreamOutcome, SignedMessageStreamResult, SignedMessageStreamScratch,
-    stream_compact_v2_signed_message,
-};
 #[cfg(feature = "http")]
 pub use http::{
     HttpJsonClient, HttpObjectIdentity, HttpObjectPathLayout, HttpRangeSource,
@@ -140,10 +139,8 @@ pub use metadata_schema::{
     detect_compact_v2_metadata_schema, normalize_historical_metadata_bytes,
     select_compact_v2_metadata_schema, select_unpublished_compact_v2_metadata_schema,
 };
-pub use blockzilla_archive_v2::{
-    V3BlockSummaryCounts, V3Frame0BlockFilter, V3TxAccountScanMode, V3TxAccountScanScratch,
-    V3TxAccountsRef, count_v3_block_rows_only, count_v3_block_with_scratch,
-    v3_frame1_needs_frame2_for_accounts, visit_v3_block_tx_accounts_with_scratch,
+pub use pubkey_registry::{
+    MmapPubkeyRegistry, PubkeySliceResolver, advise_file_dontneed_range, advise_file_sequential,
 };
 pub use reader::{
     ArchiveFormatVersion, ArchiveGenerationDescriptor, ArchiveReader, ArchiveReaderSourceKind,
@@ -167,10 +164,16 @@ pub use signed_message::{
     MAX_VOTE_HASH_REGISTRY_BYTES, ResolvedAddressTableLookup, SelectedSignedMessage,
     SignedInstruction, SignedInstructionCandidates, SignedMessage, SignedMessageCandidates,
     SignedMessageError, SignedMessageVersion, SignedTransactionConfig, VOTE_HASH_RECORD_LEN,
-    VoteHashKind, VoteHashRegistry, VoteHashResolver, reconstruct_instruction_data,
-    reconstruct_instruction_data_candidates, reconstruct_instruction_data_canonical,
-    select_signed_message_candidate, select_signed_message_candidate_ed25519,
-    serialize_signed_message, verify_ed25519_signatures,
+    VoteHashKind, VoteHashRegistry, VoteHashResolver, reconstruct_canonical_instruction_data_into,
+    reconstruct_instruction_data, reconstruct_instruction_data_candidates,
+    reconstruct_instruction_data_canonical, select_signed_message_candidate,
+    select_signed_message_candidate_ed25519, serialize_signed_message,
+    serialize_signed_message_into, verify_ed25519_signatures,
+};
+pub use signed_message_stream::{
+    SignedMessageSink, SignedMessageStreamError, SignedMessageStreamMode,
+    SignedMessageStreamOutcome, SignedMessageStreamResult, SignedMessageStreamScratch,
+    stream_compact_v2_signed_message,
 };
 pub use source::{
     LocalRangeSource, OverlayRangeSource, PinnedLocalObjectIdentity, PinnedLocalRangeSource,
@@ -180,7 +183,8 @@ pub use transaction_lookup::LocatedArchiveTransaction;
 
 #[cfg(feature = "http")]
 pub use archive::{
-    CompactV2Archive, CompactV2LocalDescriptor, CompactV2OpenOptions, CompactV2TransportKind,
-    CompactV2TransportReceipt, V3AccountTxHit, V3AccountTxRoles, V3AccountTxScanOptions,
-    V3FilteredTransactionScanStats, V3MatchedTransaction, V3TransactionMatchKind,
+    CompactV2Archive, CompactV2ArchiveReaderVisitor, CompactV2LocalDescriptor,
+    CompactV2OpenOptions, CompactV2TransportKind, CompactV2TransportReceipt, V3AccountTxHit,
+    V3AccountTxRoles, V3AccountTxScanOptions, V3FilteredTransactionScanStats, V3MatchedTransaction,
+    V3TransactionMatchKind,
 };

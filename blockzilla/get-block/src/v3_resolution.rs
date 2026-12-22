@@ -326,8 +326,7 @@ impl V3SlotResolutionV1 {
         {
             return Err("BZV3RES1 Frame 0 metadata differs from R2 Frame 0".into());
         }
-        let expected_pubkey_count =
-            f0.block_pubkey_ids.len() + f0.reward_only_pubkey_ids.len();
+        let expected_pubkey_count = f0.block_pubkey_ids.len() + f0.reward_only_pubkey_ids.len();
         if self.pubkeys.len() != expected_pubkey_count {
             return Err(format!(
                 "BZV3RES1 pubkey count {} differs from R2 Frame 0 {}",
@@ -495,7 +494,8 @@ impl V3SlotResolutionV1 {
             if idx > 0 && vh.block_id <= self.vote_hashes[idx - 1].block_id {
                 return Err("BZV3RES1 vote_hashes must be strictly ascending".into());
             }
-            let mask = u8::from(vh.bank_hash.is_some()) | (u8::from(vh.block_id_hash.is_some()) << 1);
+            let mask =
+                u8::from(vh.bank_hash.is_some()) | (u8::from(vh.block_id_hash.is_some()) << 1);
             if mask == 0 {
                 return Err("BZV3RES1 vote_hash entry must have at least one hash".into());
             }
@@ -611,7 +611,11 @@ impl V3SlotResolutionV1 {
                 return Err("BZV3RES1 invalid signature RLE run".into());
             }
             sig_sum = sig_sum
-                .checked_add((run_len as u32).checked_mul(u32::from(val)).ok_or("sig overflow")?)
+                .checked_add(
+                    (run_len as u32)
+                        .checked_mul(u32::from(val))
+                        .ok_or("sig overflow")?,
+                )
                 .ok_or("sig sum overflow")?;
             signature_counts.resize(signature_counts.len() + run_len, val);
         }
@@ -652,7 +656,10 @@ impl V3SlotResolutionV1 {
             if idx > 0 && id <= blockhashes[idx - 1].id {
                 return Err("BZV3RES1 blockhashes not strictly ascending".into());
             }
-            blockhashes.push(ArchiveV2BlockAccessBlockhash { id, blockhash: hash });
+            blockhashes.push(ArchiveV2BlockAccessBlockhash {
+                id,
+                blockhash: hash,
+            });
         }
 
         let vh_count = take_u32(&mut r)? as usize;
@@ -877,9 +884,15 @@ mod tests {
         assert_eq!(decoded.signature_counts, res.signature_counts);
         assert_eq!(decoded.pubkeys, res.pubkeys);
         assert_eq!(decoded.blockhashes.len(), res.blockhashes.len());
-        assert_eq!(decoded.blockhashes[0].blockhash, res.blockhashes[0].blockhash);
+        assert_eq!(
+            decoded.blockhashes[0].blockhash,
+            res.blockhashes[0].blockhash
+        );
         assert_eq!(decoded.vote_hashes.len(), res.vote_hashes.len());
-        assert_eq!(decoded.vote_hashes[0].bank_hash, res.vote_hashes[0].bank_hash);
+        assert_eq!(
+            decoded.vote_hashes[0].bank_hash,
+            res.vote_hashes[0].bank_hash
+        );
         decoded
             .verify_against_frame0(&f0, &f0.signature_counts)
             .unwrap();

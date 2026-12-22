@@ -21,47 +21,43 @@ use blockzilla_archive_v2::{
     ARCHIVE_V2_TX_FLAG_HAS_RETURN_DATA, ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES,
     ARCHIVE_V2_TX_FLAG_MESSAGE_V0, ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK,
     ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK, ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE,
-    ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO,
-    ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN, ARCHIVE_V3_BLOCKS_FILE,
-    ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE,
+    ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO, ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN,
+    ARCHIVE_V3_BLOCKS_FILE, ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE,
     ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION, ARCHIVE_V3_FRAME0_VERSION_V5,
     ARCHIVE_V3_GENERATION_FORMAT_VERSION, ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD,
     ARCHIVE_V3_HOT_INDEX_VERSION, ARCHIVE_V3_REGISTRY_ORDER_FIRST_SEEN,
     ARCHIVE_V3_REGISTRY_ORDER_USAGE_SORTED, ARCHIVE_V3_REWARD_COUNT_DEFERRED,
-    ARCHIVE_V3_SLOT_OFFSETS_FILE,
-    ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO, ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3,
-    ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD,
+    ARCHIVE_V3_SLOT_OFFSETS_FILE, ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO,
+    ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3, ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD,
     ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY, ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V5,
     ARCHIVE_V3_SLOT_OFFSETS_FLAG_HAS_REPLAY_BACKFILLED_METADATA,
     ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES, ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS,
     ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS, ARCHIVE_V3_SLOT_OFFSETS_REWARDS_EMPTY,
     ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE, ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY,
     ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS,
-    ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_INCOMPLETE_METADATA,
-    ARCHIVE_V3_SLOT_OFFSETS_SHARD_MAX_BYTES,
+    ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_INCOMPLETE_METADATA, ARCHIVE_V3_SLOT_OFFSETS_SHARD_MAX_BYTES,
     ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED, ARCHIVE_V3_TX_FLAG_LOGS_REPLAY_BACKFILLED,
     ARCHIVE_V3_TX_FLAG_METADATA_REPLAY_BACKFILLED,
-    ARCHIVE_V3_TX_FLAG_TOKEN_BALANCES_REPLAY_BACKFILLED,
-    ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN, ARCHIVE_V3_VOTE_HASH_ROW_LEN_BANK_ONLY,
-    ARCHIVE_V3_VOTE_HASH_ROW_LEN_DUAL, ARCHIVE_V3_ZSTD_LEVEL, ArchiveV2GenerationFile,
-    ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader, ArchiveV2HotBlockIndexRow,
-    ArchiveV2HotInstruction, ArchiveV2HotInstructionData, ArchiveV2HotMessagePayload,
-    ArchiveV2HotMetaRecord, ArchiveV2HotTxRow, ArchiveV2WireReferenceClass,
-    ArchiveV2WireRewriteLimits, ArchiveV2WireRewriteVisitor, ArchiveV3BlockhashRegistryHeader,
-    ArchiveV3Frame0Context, ArchiveV3GenerationManifest, ArchiveV3PohWriter,
-    ArchiveV3SeedProvenance, ArchiveV3ShreddingWriter, ArchiveV3SlotOffsetsEntry,
-    ArchiveV3SlotOffsetsHeader, ArchiveV3SlotOffsetsRow, ArchiveV3VoteHashRegistryHeader,
-    BorrowedArchiveV2HotBlockBlob, CAR_SLOT_META_FILE, FRAME0_SIDECAR_DATA, PohRecordSchema,
-    ReplayMetadataOverlayReader, ReplayMetadataOverlayRecord, ReplayOverlayProvenance,
-    V3BlockPrescan, V3DecodeScratch, V3EncodeOptions, V3EncodeScratch, V3KeyScanScratch,
-    V3KeySource, V3PubkeyIdRemap, V3PubkeyRemap, WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY,
+    ARCHIVE_V3_TX_FLAG_TOKEN_BALANCES_REPLAY_BACKFILLED, ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN,
+    ARCHIVE_V3_VOTE_HASH_ROW_LEN_BANK_ONLY, ARCHIVE_V3_VOTE_HASH_ROW_LEN_DUAL,
+    ARCHIVE_V3_ZSTD_LEVEL, ArchiveV2GenerationFile, ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader,
+    ArchiveV2HotBlockIndexRow, ArchiveV2HotInstruction, ArchiveV2HotInstructionData,
+    ArchiveV2HotMessagePayload, ArchiveV2HotMetaRecord, ArchiveV2HotTxRow,
+    ArchiveV2WireReferenceClass, ArchiveV2WireRewriteLimits, ArchiveV2WireRewriteVisitor,
+    ArchiveV3BlockhashRegistryHeader, ArchiveV3Frame0Context, ArchiveV3GenerationManifest,
+    ArchiveV3PohWriter, ArchiveV3SeedProvenance, ArchiveV3ShreddingWriter,
+    ArchiveV3SlotOffsetsEntry, ArchiveV3SlotOffsetsHeader, ArchiveV3SlotOffsetsRow,
+    ArchiveV3VoteHashRegistryHeader, BorrowedArchiveV2HotBlockBlob, CAR_SLOT_META_FILE,
+    FRAME0_SIDECAR_DATA, PohRecordSchema, ReplayMetadataOverlayReader, ReplayMetadataOverlayRecord,
+    ReplayOverlayProvenance, V3BlockPrescan, V3DecodeScratch, V3EncodeOptions, V3EncodeScratch,
+    V3KeyScanScratch, V3KeySource, V3PubkeyIdRemap, V3PubkeyRemap,
+    WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY,
     WINCODE_ARCHIVE_V3_FLAG_HAS_REPLAY_BACKFILLED_METADATA, WINCODE_ARCHIVE_V3_VERSION,
     WincodeArchiveV2Genesis, WincodeArchiveV2Header, WincodeArchiveV2PohRecord,
     WincodeArchiveV2PohRecordLegacyNoSignatureCount, WincodeArchiveV2ShreddingRecord,
     archive_v3_blocks_shard_file_name, compute_archive_v3_generation_digest,
-    decode_archive_v2_historical_source_metadata_owned,
-    decode_merged_blockhash_registry_header_v3, decode_poh_v3_header,
-    decode_prev_blockhash_tail_v3, decode_shredding_v3_header,
+    decode_archive_v2_historical_source_metadata_owned, decode_merged_blockhash_registry_header_v3,
+    decode_poh_v3_header, decode_prev_blockhash_tail_v3, decode_shredding_v3_header,
     decode_v3_concat_uncompressed_with_context_and_scratch,
     decode_v3_concat_uncompressed_with_keys_and_scratch, decode_v3_frame0,
     decode_v3_frame1_has_block_markers, decode_vote_hash_registry_header_v2,
@@ -85,13 +81,13 @@ use blockzilla_archive_v2::{
 use blockzilla_compact::{CompactMetaV1, OwnedCompactRecentBlockhash};
 use blockzilla_compact_v2_reader::{
     BlockhashResolver, COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE,
-    COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_FILE, COMPACT_V2_MAY24_MESSAGE_SCHEMA_MARKER_FILE, CompactV2MessageSchema, InstructionDataEncoding,
-    MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS, MmapPubkeyRegistry, PreviousBlockhashTail,
-    PreviousBlockhashTailSchema, ResolvedAddressTableLookup, SignedInstructionCandidates,
-    SignedMessageCandidates, SignedMessageVersion, SignedTransactionConfig, VoteHashRegistry,
-    VoteHashResolver, advise_file_dontneed_range, advise_file_sequential,
-    decode_compact_v2_message, reconstruct_instruction_data_candidates,
-    select_signed_message_candidate_ed25519,
+    COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_FILE, COMPACT_V2_MAY24_MESSAGE_SCHEMA_MARKER_FILE,
+    CompactV2MessageSchema, InstructionDataEncoding, MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS,
+    MmapPubkeyRegistry, PreviousBlockhashTail, PreviousBlockhashTailSchema,
+    ResolvedAddressTableLookup, SignedInstructionCandidates, SignedMessageCandidates,
+    SignedMessageVersion, SignedTransactionConfig, VoteHashRegistry, VoteHashResolver,
+    advise_file_dontneed_range, advise_file_sequential, decode_compact_v2_message,
+    reconstruct_instruction_data_candidates, select_signed_message_candidate_ed25519,
 };
 use blockzilla_primitives::{
     CompactPubkey,
@@ -499,7 +495,11 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             if so_hdr.sharded_blocks() {
                 row_shards.push(sid);
             }
-            sig_entries.push((sid, byte_off + u64::from(frames_len), entry.row.signature_count));
+            sig_entries.push((
+                sid,
+                byte_off + u64::from(frames_len),
+                entry.row.signature_count,
+            ));
             sig_ord += u64::from(entry.row.signature_count);
         }
         let sig_layout = SignatureSourceLayout {
@@ -632,8 +632,11 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         i32,
         Option<(Vec<[u8; 32]>, u64)>,
     ) = if src_bh_is_bzbhr001 {
-        let hdr =
-            decode_merged_blockhash_registry_header_v3(&src_bh_bytes, Some(epoch), slots_per_epoch)?;
+        let hdr = decode_merged_blockhash_registry_header_v3(
+            &src_bh_bytes,
+            Some(epoch),
+            slots_per_epoch,
+        )?;
         ensure!(
             hdr.expected_file_bytes(block_count) == Some(src_bh_bytes.len() as u64),
             "source BZBHR001 blockhash_registry.bin length {} mismatches blocks {block_count} (tail_count={})",
@@ -696,8 +699,10 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("epoch");
-    let final_stage =
-        target_parent.join(format!(".{target_name}.canonical-v3-tmp.{}", std::process::id()));
+    let final_stage = target_parent.join(format!(
+        ".{target_name}.canonical-v3-tmp.{}",
+        std::process::id()
+    ));
     if final_stage.exists() {
         std::fs::remove_dir_all(&final_stage)?;
     }
@@ -861,12 +866,8 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         options.cluster_id == "mainnet-beta" && epoch == 157 && !has_replay_overlay;
 
     // I5.6: Compute deterministic source V2 digest for manifest provenance.
-    let source_v2_digest = compute_source_v2_digest(
-        &options.source,
-        epoch,
-        &src_bh_bytes,
-        src_reg_bytes_len,
-    )?;
+    let source_v2_digest =
+        compute_source_v2_digest(&options.source, epoch, &src_bh_bytes, src_reg_bytes_len)?;
 
     // Open read-only mmap of source `registry.bin` (0 heap bytes!) for BZV3 v5 embedded-key patching (`O1`)
     // and CAR repair verification (`I3`).
@@ -1029,7 +1030,10 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                 options.hardlink_unchanged,
             )?;
         } else {
-            std::fs::write(work_stage.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE), &new_bh_raw)?;
+            std::fs::write(
+                work_stage.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE),
+                &new_bh_raw,
+            )?;
         }
         precomputed_hashes.insert(
             ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE.to_owned(),
@@ -1073,7 +1077,10 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         // ===================================================================
         registry_entries = src_registry_entries;
         out_is_first_seen = src_is_first_seen;
-        std::fs::write(work_stage.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE), &new_bh_raw)?;
+        std::fs::write(
+            work_stage.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE),
+            &new_bh_raw,
+        )?;
         precomputed_hashes.insert(
             ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE.to_owned(),
             (new_bh_len, new_bh_sha.clone()),
@@ -1140,7 +1147,10 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         // old_id -> new_id remap; 16-bucket low-RAM registry scatter + mmap MPHF.
         // ===================================================================
         out_is_first_seen = true;
-        std::fs::write(work_stage.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE), &new_bh_raw)?;
+        std::fs::write(
+            work_stage.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE),
+            &new_bh_raw,
+        )?;
         precomputed_hashes.insert(
             ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE.to_owned(),
             (new_bh_len, new_bh_sha.clone()),
@@ -1153,11 +1163,8 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                     options.seed_prev_epoch_top
                 )
             })?;
-            let (keys, prov) = load_prev_epoch_top_seed_keys(
-                prev_dir,
-                epoch - 1,
-                options.seed_prev_epoch_top,
-            )?;
+            let (keys, prov) =
+                load_prev_epoch_top_seed_keys(prev_dir, epoch - 1, options.seed_prev_epoch_top)?;
             seed_provenance = Some(prov);
             keys
         } else {
@@ -1170,8 +1177,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         } else {
             None
         };
-        let mut explicit_coords_by_slot: HashMap<u64, HashMap<u32, Option<usize>>> =
-            HashMap::new();
+        let mut explicit_coords_by_slot: HashMap<u64, HashMap<u32, Option<usize>>> = HashMap::new();
         for (&(slot, tx_idx), &ix_opt) in &explicit_coords {
             explicit_coords_by_slot
                 .entry(slot)
@@ -1250,7 +1256,10 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                             .ok()
                             .and_then(|v| v.checked_sub(1))
                             .context("genesis account pubkey ID 0 is reserved")?;
-                        ensure!(idx < src_registry.len(), "genesis pubkey ID {id} out of range");
+                        ensure!(
+                            idx < src_registry.len(),
+                            "genesis pubkey ID {id} out of range"
+                        );
                         src_id_seen[idx] = 1;
                     }
                     CompactPubkey::Raw(k) => {
@@ -1263,7 +1272,10 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                             .ok()
                             .and_then(|v| v.checked_sub(1))
                             .context("genesis owner pubkey ID 0 is reserved")?;
-                        ensure!(idx < src_registry.len(), "genesis owner ID {id} out of range");
+                        ensure!(
+                            idx < src_registry.len(),
+                            "genesis owner ID {id} out of range"
+                        );
                         src_id_seen[idx] = 1;
                     }
                     CompactPubkey::Raw(k) => {
@@ -1291,7 +1303,10 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                             .ok()
                             .and_then(|v| v.checked_sub(1))
                             .context("reward pool owner ID 0 is reserved")?;
-                        ensure!(idx < src_registry.len(), "reward pool owner ID {id} out of range");
+                        ensure!(
+                            idx < src_registry.len(),
+                            "reward pool owner ID {id} out of range"
+                        );
                         src_id_seen[idx] = 1;
                     }
                     CompactPubkey::Raw(k) => {
@@ -1367,7 +1382,10 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         )?;
         new_mphf.write_v3(&work_stage.join(ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE))?;
         drop(new_mphf);
-        std::fs::write(work_stage.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE), &new_bh_raw)?;
+        std::fs::write(
+            work_stage.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE),
+            &new_bh_raw,
+        )?;
         precomputed_hashes.insert(
             ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE.to_owned(),
             (new_bh_len, new_bh_sha.clone()),
@@ -1431,11 +1449,8 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                     options.seed_prev_epoch_top
                 )
             })?;
-            let (keys, prov) = load_prev_epoch_top_seed_keys(
-                prev_dir,
-                epoch - 1,
-                options.seed_prev_epoch_top,
-            )?;
+            let (keys, prov) =
+                load_prev_epoch_top_seed_keys(prev_dir, epoch - 1, options.seed_prev_epoch_top)?;
             seed_provenance = Some(prov);
             keys
         } else {
@@ -1576,7 +1591,10 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                                     .ok()
                                     .and_then(|v| v.checked_sub(1))
                                     .context("reward pubkey ID 0 is reserved")?;
-                                ensure!(idx < src_registry.len(), "reward pubkey ID {id} out of range");
+                                ensure!(
+                                    idx < src_registry.len(),
+                                    "reward pubkey ID {id} out of range"
+                                );
                                 src_id_seen[idx] = 1;
                             }
                             CompactPubkey::Raw(k) => {
@@ -1626,7 +1644,9 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                     tx.tx_index,
                     &src_registry,
                     &bh_resolver,
-                    vote_hash_registry.as_ref().map(|r| r as &dyn VoteHashResolver),
+                    vote_hash_registry
+                        .as_ref()
+                        .map(|r| r as &dyn VoteHashResolver),
                     sigs_file,
                     tx_sig_offset,
                     sig_len,
@@ -1652,7 +1672,11 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                     ArchiveV2WireRewriteLimits::default(),
                 )
                 .map_err(|e| {
-                    anyhow::anyhow!("count msg pubkeys slot {} tx {}: {e:?}", row.slot, tx.tx_index)
+                    anyhow::anyhow!(
+                        "count msg pubkeys slot {} tx {}: {e:?}",
+                        row.slot,
+                        tx.tx_index
+                    )
                 })?;
 
                 // Normalize + merge metadata to collect its pubkey counts.
@@ -1670,7 +1694,8 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                     treat_empty_inner_ix_as_absent,
                 )?;
                 if let Some(meta) = merged_meta_opt {
-                    let raw_meta_bytes = wincode::config::serialize(&meta, wincode_leb128_config())?;
+                    let raw_meta_bytes =
+                        wincode::config::serialize(&meta, wincode_leb128_config())?;
                     let mut count_visitor = KeyCountVisitor {
                         src_registry: &src_registry,
                         src_id_counts: &mut src_id_counts,
@@ -1764,7 +1789,10 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             cf.flush()?;
         }
         new_mphf.write_v3(&work_stage.join(ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE))?;
-        std::fs::write(work_stage.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE), &new_bh_raw)?;
+        std::fs::write(
+            work_stage.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE),
+            &new_bh_raw,
+        )?;
         precomputed_hashes.insert(
             ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE.to_owned(),
             (new_bh_len, new_bh_sha.clone()),
@@ -1772,11 +1800,8 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
 
         // Pass 2: rewrite blocks with final remapped registry IDs, compress BZV3 v4 at options.zstd_level,
         // append inline raw signatures into sharded/monolithic block files with parallel SHA-256, and stream PoH in lockstep.
-        let mut poh_rewriter = LockstepPohRewriter::open(
-            &src_poh,
-            &work_stage.join(ARCHIVE_V2_POH_FILE),
-            epoch,
-        )?;
+        let mut poh_rewriter =
+            LockstepPohRewriter::open(&src_poh, &work_stage.join(ARCHIVE_V2_POH_FILE), epoch)?;
         let mut out_blocks_writer = AsyncHashingDontNeedWriter::open(
             &work_stage,
             options.shard_max_bytes,
@@ -1892,7 +1917,8 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                 if let Some(ix_map) = detected_historical_ixs.get(&(src_row.slot, tx.tx_index)) {
                     let ixs = msg_instructions_mut(&mut msg);
                     for (ix_idx, raw_hist) in ix_map {
-                        ixs[*ix_idx].data = ArchiveV2HotInstructionData::UnknownVote(raw_hist.clone());
+                        ixs[*ix_idx].data =
+                            ArchiveV2HotInstructionData::UnknownVote(raw_hist.clone());
                     }
                 }
                 let current_msg = wincode::config::serialize(&msg, wincode_leb128_config())?;
@@ -1908,11 +1934,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                     ArchiveV2WireRewriteLimits::default(),
                 )
                 .map_err(|e| {
-                    anyhow::anyhow!(
-                        "remap msg slot {} tx {}: {e:?}",
-                        src_row.slot,
-                        tx.tx_index
-                    )
+                    anyhow::anyhow!("remap msg slot {} tx {}: {e:?}", src_row.slot, tx.tx_index)
                 })?;
 
                 let has_compact_vote = msg_instructions(&msg).iter().any(|ix| {
@@ -2042,7 +2064,12 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             if let Some(ref mut f0w) = frame0_writer {
                 f0w.write_block(&compressed_blob[..cmeta.f0_len as usize])?;
             }
-            poh_rewriter.process_block(block_idx, src_row, new_blob.tx_count, &sig_counts_scratch)?;
+            poh_rewriter.process_block(
+                block_idx,
+                src_row,
+                new_blob.tx_count,
+                &sig_counts_scratch,
+            )?;
 
             slot_records.push(SlotOffsetsBlockRecord {
                 block_id: src_row.block_id,
@@ -2182,7 +2209,9 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
 
     // Preserve replay provenance metadata if present on source V3 manifest.
     let preserved_overlay_provenance = if src_has_replay_flag && overlay_provenance.is_none() {
-        let def_manifest_path = options.source.join(ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE);
+        let def_manifest_path = options
+            .source
+            .join(ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE);
         let leg_manifest_path = options.source.join(ARCHIVE_V2_GENERATION_MANIFEST_FILE);
         let src_manifest_path = if def_manifest_path.exists() {
             Some(def_manifest_path)
@@ -2397,9 +2426,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
     // Emit external `frame0.zstd` if `--emit-frame0-dir` was requested.
     if let Some(f0w) = deferred_external_frame0_writer.take() {
         let _ = f0w.finish(build_id)?;
-    } else if emit_frame0_in_target
-        && let Some(ref f0_dir) = options.emit_frame0_dir
-    {
+    } else if emit_frame0_in_target && let Some(ref f0_dir) = options.emit_frame0_dir {
         std::fs::create_dir_all(f0_dir)
             .with_context(|| format!("create frame0 dir {}", f0_dir.display()))?;
         let tmp_ext = f0_dir.join(format!(".{FRAME0_SIDECAR_DATA}.tmp.{}", std::process::id()));
@@ -2597,9 +2624,7 @@ enum DiskWriteMsg {
 
 enum HashMsg {
     Chunk(Arc<AsyncWriteChunk>),
-    Rotate {
-        next_name: String,
-    },
+    Rotate { next_name: String },
 }
 
 #[derive(Default)]
@@ -2643,16 +2668,14 @@ impl AsyncHashingDontNeedWriter {
         let first_path = out_dir.join(&first_name);
         let mut file = File::create(&first_path)
             .with_context(|| format!("create {}", first_path.display()))?;
-        let (recycle_tx, recycle_rx) =
-            mpsc::sync_channel::<Vec<u8>>(ASYNC_WRITER_BUFFERS + 2);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(ASYNC_WRITER_BUFFERS + 2);
         for _ in 0..(ASYNC_WRITER_BUFFERS - 1) {
             let _ = recycle_tx.send(Vec::with_capacity(ASYNC_WRITER_CHUNK_BYTES));
         }
         let active_buf = Vec::with_capacity(ASYNC_WRITER_CHUNK_BYTES);
 
         let disk_first_name = first_name.clone();
-        let (disk_tx, disk_rx) =
-            mpsc::sync_channel::<DiskWriteMsg>(ASYNC_WRITER_BUFFERS + 2);
+        let (disk_tx, disk_rx) = mpsc::sync_channel::<DiskWriteMsg>(ASYNC_WRITER_BUFFERS + 2);
         let disk_handle = std::thread::Builder::new()
             .name("bz-blocks-writer".to_owned())
             .spawn(move || -> Result<Vec<(String, u64)>> {
@@ -2902,7 +2925,10 @@ impl AsyncHashingDontNeedWriter {
                 disk_files.len()
             );
             for ((dname, dlen), (hname, hsha)) in disk_files.into_iter().zip(hashes.into_iter()) {
-                ensure!(dname == hname, "blocks shard name mismatch: {dname} != {hname}");
+                ensure!(
+                    dname == hname,
+                    "blocks shard name mismatch: {dname} != {hname}"
+                );
                 sum = sum.saturating_add(dlen);
                 files.push((dname, dlen, Some(hsha)));
             }
@@ -2995,8 +3021,7 @@ impl AsyncSignaturePrefetcher {
         let cancel_bg = Arc::clone(&cancel);
         let (ready_tx, ready_rx) =
             mpsc::sync_channel::<Result<PrefetchedSigChunk>>(SIG_PREFETCH_BUFFERS);
-        let (recycle_tx, recycle_rx) =
-            mpsc::sync_channel::<Vec<u8>>(SIG_PREFETCH_BUFFERS + 2);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(SIG_PREFETCH_BUFFERS + 2);
         for _ in 0..SIG_PREFETCH_BUFFERS {
             let _ = recycle_tx.send(Vec::with_capacity(SIG_PREFETCH_CHUNK_BYTES));
         }
@@ -3093,7 +3118,11 @@ impl AsyncSignaturePrefetcher {
                             }
                         }
                         if cur_file_off.saturating_sub(last_evict) >= DONTNEED_FLUSH_BYTES {
-                            advise_file_dontneed_range(&file, last_evict, cur_file_off - last_evict);
+                            advise_file_dontneed_range(
+                                &file,
+                                last_evict,
+                                cur_file_off - last_evict,
+                            );
                             last_evict = cur_file_off;
                         }
                     }
@@ -3142,10 +3171,9 @@ impl AsyncSignaturePrefetcher {
             {
                 let _ = rtx.send(old.buf);
             }
-            let next = self
-                .ready_rx
-                .recv()
-                .map_err(|_| anyhow::anyhow!("signature prefetch channel closed before block {block_idx}"))??;
+            let next = self.ready_rx.recv().map_err(|_| {
+                anyhow::anyhow!("signature prefetch channel closed before block {block_idx}")
+            })??;
             self.current = Some(next);
         }
         let c = self.current.as_ref().expect("current chunk loaded");
@@ -3269,8 +3297,8 @@ impl Frame0V3SidecarWriter {
             self.expected_rows
         );
         let data_bytes = self.cur_offset - self.data_start;
-        let expected_len =
-            frame0_v3_expected_file_len(self.expected_rows, data_bytes).map_err(anyhow::Error::msg)?;
+        let expected_len = frame0_v3_expected_file_len(self.expected_rows, data_bytes)
+            .map_err(anyhow::Error::msg)?;
         file.seek(SeekFrom::Start(0))
             .context("seek BZF003 header start")?;
         let mut prefix_w = BufWriter::with_capacity(SIDECAR_BUF_CAPACITY, file);
@@ -3330,26 +3358,24 @@ fn write_slot_offsets_v3_file(
     vote_hash_registry_sha256_prefix: [u8; 8],
     records: &[SlotOffsetsBlockRecord],
 ) -> Result<(ArchiveV3SlotOffsetsHeader, u64, String)> {
-    ensure!(!records.is_empty(), "cannot write empty BZSLOF3! slot_offsets.bin");
+    ensure!(
+        !records.is_empty(),
+        "cannot write empty BZSLOF3! slot_offsets.bin"
+    );
     let first_slot = epoch
         .checked_mul(slots_per_epoch)
         .context("BZSLOF3! first_slot overflow")?;
     let slot_count = u32::try_from(slots_per_epoch).context("BZSLOF3! slot_count overflows u32")?;
     let epoch_u32 = u32::try_from(epoch).context("BZSLOF3! epoch overflows u32")?;
-    let block_count =
-        u32::try_from(records.len()).context("BZSLOF3! block_count overflows u32")?;
+    let block_count = u32::try_from(records.len()).context("BZSLOF3! block_count overflows u32")?;
     let registry_pubkey_count_u32 = u32::try_from(registry_pubkey_count)
         .context("BZSLOF3! registry_pubkey_count overflows u32")?;
     let prev_last_slot_delta = if epoch == 0 {
         0u32
     } else {
-        let delta = first_slot
-            .checked_sub(prev_last_slot)
-            .with_context(|| {
-                format!(
-                    "BZSLOF3! prev_last_slot {prev_last_slot} > first_slot {first_slot}"
-                )
-            })?;
+        let delta = first_slot.checked_sub(prev_last_slot).with_context(|| {
+            format!("BZSLOF3! prev_last_slot {prev_last_slot} > first_slot {first_slot}")
+        })?;
         u32::try_from(delta).context("BZSLOF3! prev_last_slot_delta overflows u32")?
     };
 
@@ -3428,8 +3454,12 @@ fn write_slot_offsets_v3_file(
     let base_block_time = match first_ts {
         None => 0i64,
         Some(ft) => {
-            let hi_ok = max_ts.checked_sub(ft).is_some_and(|d| d <= i64::from(i32::MAX));
-            let lo_ok = ft.checked_sub(min_ts).is_some_and(|d| d < i64::from(i32::MAX));
+            let hi_ok = max_ts
+                .checked_sub(ft)
+                .is_some_and(|d| d <= i64::from(i32::MAX));
+            let lo_ok = ft
+                .checked_sub(min_ts)
+                .is_some_and(|d| d < i64::from(i32::MAX));
             if hi_ok && lo_ok {
                 ft
             } else {
@@ -3555,8 +3585,7 @@ fn compact_vote_hash_registry_v2(
     if !src_path.exists() {
         return Ok((0, None));
     }
-    let raw = std::fs::read(src_path)
-        .with_context(|| format!("read {}", src_path.display()))?;
+    let raw = std::fs::read(src_path).with_context(|| format!("read {}", src_path.display()))?;
     if raw.is_empty() {
         return Ok((0, None));
     }
@@ -3567,7 +3596,8 @@ fn compact_vote_hash_registry_v2(
     let mut any_block_id = false;
 
     let epoch_u32 = u32::try_from(epoch).context("BZVHR002 epoch overflows u32")?;
-    let block_count_u32 = u32::try_from(block_count).context("BZVHR002 block_count overflows u32")?;
+    let block_count_u32 =
+        u32::try_from(block_count).context("BZVHR002 block_count overflows u32")?;
 
     if is_vote_hash_registry_v2(&raw) {
         let hdr = decode_vote_hash_registry_header_v2(&raw, Some(epoch_u32))?;
@@ -3581,8 +3611,8 @@ fn compact_vote_hash_registry_v2(
             "source BZVHR002 length {} mismatches header",
             raw.len()
         );
-        for chunk in raw[ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN..]
-            .chunks_exact(usize::from(hdr.row_len))
+        for chunk in
+            raw[ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN..].chunks_exact(usize::from(hdr.row_len))
         {
             let (bank, bid) =
                 decode_vote_hash_row_v2(chunk, hdr.row_len).map_err(anyhow::Error::msg)?;
@@ -3652,8 +3682,7 @@ fn compact_vote_hash_registry_v2(
         out.len()
     );
     let sha = hex::encode(Sha256::digest(&out));
-    std::fs::write(dst_path, &out)
-        .with_context(|| format!("write {}", dst_path.display()))?;
+    std::fs::write(dst_path, &out).with_context(|| format!("write {}", dst_path.display()))?;
     Ok((row_len as u8, Some((expected_len, sha))))
 }
 
@@ -3675,20 +3704,22 @@ pub(crate) fn hash_files_parallel(
         for _ in 0..workers {
             let next_ref = &next_idx;
             let res_ref = &results;
-            s.spawn(move || loop {
-                let idx = next_ref.fetch_add(1, Ordering::Relaxed) as usize;
-                if idx >= names.len() {
-                    break;
-                }
-                let name = &names[idx];
-                let entry = sha256_hex_file(&dir.join(name)).map(|(size, sha256)| {
-                    ArchiveV2GenerationFile {
-                        name: name.clone(),
-                        size,
-                        sha256,
+            s.spawn(move || {
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed) as usize;
+                    if idx >= names.len() {
+                        break;
                     }
-                });
-                *res_ref[idx].lock().unwrap() = Some(entry);
+                    let name = &names[idx];
+                    let entry = sha256_hex_file(&dir.join(name)).map(|(size, sha256)| {
+                        ArchiveV2GenerationFile {
+                            name: name.clone(),
+                            size,
+                            sha256,
+                        }
+                    });
+                    *res_ref[idx].lock().unwrap() = Some(entry);
+                }
             });
         }
     });
@@ -3835,8 +3866,7 @@ fn spawn_coalesced_block_reader<'scope, 'env>(
                     );
                 }
                 let next_path = &src_blocks.paths[first_shard as usize];
-                match File::open(next_path)
-                    .with_context(|| format!("open {}", next_path.display()))
+                match File::open(next_path).with_context(|| format!("open {}", next_path.display()))
                 {
                     Ok(f) => {
                         advise_file_sequential(&f);
@@ -3944,7 +3974,11 @@ fn spawn_coalesced_block_reader<'scope, 'env>(
             }
         }
         if cur_file_off > last_evicted_off {
-            advise_file_dontneed_range(&src_file, last_evicted_off, cur_file_off - last_evicted_off);
+            advise_file_dontneed_range(
+                &src_file,
+                last_evicted_off,
+                cur_file_off - last_evicted_off,
+            );
         }
         if let Some(err) = read_err {
             cancel_ref.store(true, Ordering::Relaxed);
@@ -4083,13 +4117,8 @@ fn run_early_v3_splice_pipeline(
         let (res_tx, res_rx) = mpsc::channel::<Result<SliceOut>>();
         let mut res_rx_opt = Some(res_rx);
 
-        let reader_handle = spawn_coalesced_block_reader(
-            s,
-            src_blocks.clone(),
-            all_rows,
-            work_tx,
-            cancel_ref,
-        );
+        let reader_handle =
+            spawn_coalesced_block_reader(s, src_blocks.clone(), all_rows, work_tx, cancel_ref);
 
         let mut worker_handles = Vec::with_capacity(threads);
         for _ in 0..threads {
@@ -4199,13 +4228,23 @@ fn run_early_v3_splice_pipeline(
                             }
 
                             // Decompress ONLY Frame 0 v3 and Frame 1!
-                            decompress_into_auto(&mut decomp, &src_comp[..f0_v3_zlen], 0, &mut f0_v3_raw)
-                                .with_context(|| format!("splice decompress F0 slot {}", src_row.slot))?;
+                            decompress_into_auto(
+                                &mut decomp,
+                                &src_comp[..f0_v3_zlen],
+                                0,
+                                &mut f0_v3_raw,
+                            )
+                            .with_context(|| {
+                                format!("splice decompress F0 slot {}", src_row.slot)
+                            })?;
                             decompress_into_auto(&mut decomp, &rest1[..f1_zlen], 0, &mut f1_raw)
-                                .with_context(|| format!("splice decompress F1 slot {}", src_row.slot))?;
+                                .with_context(|| {
+                                    format!("splice decompress F1 slot {}", src_row.slot)
+                                })?;
 
-                            let f0 = decode_v3_frame0(&f0_v3_raw)
-                                .map_err(|e| anyhow::anyhow!("splice decode F0 slot {}: {e}", src_row.slot))?;
+                            let f0 = decode_v3_frame0(&f0_v3_raw).map_err(|e| {
+                                anyhow::anyhow!("splice decode F0 slot {}: {e}", src_row.slot)
+                            })?;
                             ensure!(
                                 f0.slot == src_row.slot
                                     && f0.tx_count == src_row.tx_count
@@ -4217,7 +4256,8 @@ fn run_early_v3_splice_pipeline(
                                 "splice slot {} Frame 0 v3 header invariant mismatch",
                                 src_row.slot
                             );
-                            let sig_sum: u32 = f0.signature_counts.iter().map(|&s| u32::from(s)).sum();
+                            let sig_sum: u32 =
+                                f0.signature_counts.iter().map(|&s| u32::from(s)).sum();
                             ensure!(
                                 sig_sum == src_row.signature_count,
                                 "splice slot {} Frame 0 sig_sum {sig_sum} != index {}",
@@ -4256,10 +4296,8 @@ fn run_early_v3_splice_pipeline(
                             if out_slot.compressed_blob.capacity() < f0_bound + tail_zlen {
                                 out_slot.compressed_blob.reserve(f0_bound + tail_zlen);
                             }
-                            let f0_v4_zlen = comp.compress_append(
-                                &f0_v4_raw,
-                                &mut out_slot.compressed_blob,
-                            )?;
+                            let f0_v4_zlen =
+                                comp.compress_append(&f0_v4_raw, &mut out_slot.compressed_blob)?;
                             out_slot.compressed_blob.extend_from_slice(rest1);
 
                             let should_verify = effective_verify_stride > 0
@@ -4304,10 +4342,7 @@ fn run_early_v3_splice_pipeline(
                                         &mut dec_scratch,
                                     )
                                     .map_err(|e| {
-                                        anyhow::anyhow!(
-                                            "splice verify slot {}: {e}",
-                                            src_row.slot
-                                        )
+                                        anyhow::anyhow!("splice verify slot {}: {e}", src_row.slot)
                                     })?;
                                 ensure!(
                                     verify_buf.get(4) == Some(&ARCHIVE_V3_FRAME0_VERSION_V5)
@@ -4925,13 +4960,8 @@ fn run_parallel_encode_pipeline(
         let (res_tx, res_rx) = mpsc::channel::<Result<SliceOut>>();
         let mut res_rx_opt = Some(res_rx);
 
-        let reader_handle = spawn_coalesced_block_reader(
-            s,
-            src_blocks.clone(),
-            all_rows,
-            work_tx,
-            cancel_ref,
-        );
+        let reader_handle =
+            spawn_coalesced_block_reader(s, src_blocks.clone(), all_rows, work_tx, cancel_ref);
 
         let mut worker_handles = Vec::with_capacity(threads);
         for _ in 0..threads {
@@ -5114,7 +5144,8 @@ fn run_parallel_encode_pipeline(
                             {
                                 let dt = pipe_start.elapsed().as_secs_f64().max(1e-6);
                                 let blk_s = next_block_idx as f64 / dt;
-                                let in_mib_s = (src_comp_bytes_done as f64 / (1024.0 * 1024.0)) / dt;
+                                let in_mib_s =
+                                    (src_comp_bytes_done as f64 / (1024.0 * 1024.0)) / dt;
                                 let pct = 100.0 * next_block_idx as f64 / total_rows as f64;
                                 let v2_g = src_comp_bytes_done as f64 / (1024.0 * 1024.0 * 1024.0);
                                 let v3_g = out_blocks_writer.total_bytes_written() as f64
@@ -5212,13 +5243,8 @@ fn run_parallel_key_count_pass1(
     std::thread::scope(|s| -> Result<()> {
         let (work_tx, work_rx) = mpsc::sync_channel::<WorkSlice<'_>>((threads * 4).max(8));
         let work_rx = Arc::new(Mutex::new(work_rx));
-        let reader_handle = spawn_coalesced_block_reader(
-            s,
-            src_blocks.clone(),
-            all_rows,
-            work_tx,
-            &cancel,
-        );
+        let reader_handle =
+            spawn_coalesced_block_reader(s, src_blocks.clone(), all_rows, work_tx, &cancel);
 
         let shared_counts_ref = &shared_counts;
         let shared_seen_ref = &shared_seen;
@@ -5378,7 +5404,10 @@ fn run_parallel_key_count_pass1(
     })?;
 
     if !use_thread_local {
-        final_counts = shared_counts.into_iter().map(AtomicU64::into_inner).collect();
+        final_counts = shared_counts
+            .into_iter()
+            .map(AtomicU64::into_inner)
+            .collect();
         final_seen = shared_seen.into_iter().map(AtomicU8::into_inner).collect();
     }
     Ok((final_counts, final_seen, final_extra))
@@ -5395,7 +5424,10 @@ fn load_prev_epoch_top_seed_keys(
     prev_epoch: u64,
     top_n: usize,
 ) -> Result<(Vec<[u8; 32]>, ArchiveV3SeedProvenance)> {
-    ensure!(top_n > 0, "load_prev_epoch_top_seed_keys requires top_n > 0");
+    ensure!(
+        top_n > 0,
+        "load_prev_epoch_top_seed_keys requires top_n > 0"
+    );
     let reg_path = prev_dir.join(ARCHIVE_V2_PUBKEY_REGISTRY_FILE);
     ensure!(
         reg_path.exists(),
@@ -5503,8 +5535,8 @@ fn write_permuted_registry_low_memory(
         return Ok(());
     }
     let src_len = old_id_to_new_id.len();
-    let mut src_f = File::open(src_reg_path)
-        .with_context(|| format!("open {}", src_reg_path.display()))?;
+    let mut src_f =
+        File::open(src_reg_path).with_context(|| format!("open {}", src_reg_path.display()))?;
     advise_file_sequential(&src_f);
 
     if total_new <= 4_000_000 {
@@ -5517,14 +5549,20 @@ fn write_permuted_registry_low_memory(
             let nid = slot.load(Ordering::Relaxed);
             if nid != 0 {
                 let d = (nid - 1) as usize;
-                ensure!(d < total_new && filled[d] == 0, "duplicate/oob registry slot {d}");
+                ensure!(
+                    d < total_new && filled[d] == 0,
+                    "duplicate/oob registry slot {d}"
+                );
                 out_keys[d] = kbuf;
                 filled[d] = 1;
             }
         }
         for (k, nid) in extra_raw_keys {
             let d = (nid - 1) as usize;
-            ensure!(d < total_new && filled[d] == 0, "duplicate/oob extra slot {d}");
+            ensure!(
+                d < total_new && filled[d] == 0,
+                "duplicate/oob extra slot {d}"
+            );
             out_keys[d] = k;
             filled[d] = 1;
         }
@@ -5569,7 +5607,10 @@ fn write_permuted_registry_low_memory(
                 let nid = old_id_to_new_id[old_idx + i].load(Ordering::Relaxed);
                 if nid != 0 {
                     let dest = (nid - 1) as usize;
-                    ensure!(dest < total_new, "registry scatter dest {dest} >= {total_new}");
+                    ensure!(
+                        dest < total_new,
+                        "registry scatter dest {dest} >= {total_new}"
+                    );
                     let b = dest / bucket_size;
                     let buf = &mut b_bufs[b];
                     if buf.len() + 36 > BUCKET_BUF_BYTES {
@@ -5680,7 +5721,9 @@ impl Hasher for FastIntHasher {
     fn write(&mut self, bytes: &[u8]) {
         let mut h = self.0;
         for &b in bytes {
-            h = h.wrapping_mul(0x517cc1b727220a95).wrapping_add(u64::from(b));
+            h = h
+                .wrapping_mul(0x517cc1b727220a95)
+                .wrapping_add(u64::from(b));
         }
         self.0 = h;
     }
@@ -5836,7 +5879,8 @@ fn run_1pass_first_seen_pipeline(
             None
         };
 
-    let mut new_counts: Vec<u32> = Vec::with_capacity(src_registry_entries.saturating_add(seed_keys.len()));
+    let mut new_counts: Vec<u32> =
+        Vec::with_capacity(src_registry_entries.saturating_add(seed_keys.len()));
     let mut extra_raw_keys: Vec<([u8; 32], u32)> = Vec::new();
     let mut raw_to_new_id: HashMap<[u8; 32], u32> = HashMap::with_capacity(seed_keys.len() + 256);
 
@@ -5987,8 +6031,7 @@ fn run_1pass_first_seen_pipeline(
         let (work_tx, work_rx) = mpsc::sync_channel::<WorkSlice<'_>>((decomp_threads * 4).max(8));
         let work_rx = Arc::new(Mutex::new(work_rx));
 
-        let (scan_pool_tx, scan_pool_rx) =
-            mpsc::sync_channel::<ScannedSlice<'_>>(scan_pool_cap);
+        let (scan_pool_tx, scan_pool_rx) = mpsc::sync_channel::<ScannedSlice<'_>>(scan_pool_cap);
         for _ in 0..scan_pool_cap {
             let mut blocks = Vec::with_capacity(WORK_SLICE_BLOCKS);
             for _ in 0..WORK_SLICE_BLOCKS {
@@ -6023,13 +6066,8 @@ fn run_1pass_first_seen_pipeline(
         let mut res_rx_opt = Some(res_rx);
 
         // Stage 1: Coalesced sequential Reader
-        let reader_handle = spawn_coalesced_block_reader(
-            s,
-            src_blocks.clone(),
-            all_rows,
-            work_tx,
-            cancel_ref,
-        );
+        let reader_handle =
+            spawn_coalesced_block_reader(s, src_blocks.clone(), all_rows, work_tx, cancel_ref);
 
         // Stage 2: Parallel Decompress + Per-Block Ordered Key Deduplication
         let mut decomp_handles = Vec::with_capacity(decomp_threads);
@@ -6079,7 +6117,9 @@ fn run_1pass_first_seen_pipeline(
                             break;
                         }
                         if scanned.blocks.len() < ws.rows.len() {
-                            scanned.blocks.resize_with(ws.rows.len(), ScannedBlock::default);
+                            scanned
+                                .blocks
+                                .resize_with(ws.rows.len(), ScannedBlock::default);
                         }
                         scanned.slice_id = ws.slice_id;
                         scanned.used_len = ws.rows.len();
@@ -6461,12 +6501,24 @@ fn run_1pass_first_seen_pipeline(
                     }
                     if prof {
                         fs_prof_ref.s3_wait_ns.fetch_add(t_wait, Ordering::Relaxed);
-                        fs_prof_ref.s3_v3_encode_ns.fetch_add(s3_timers.v3_encode_ns, Ordering::Relaxed);
-                        fs_prof_ref.s3_zstd_f1_ns.fetch_add(s3_timers.zstd_f1_ns, Ordering::Relaxed);
-                        fs_prof_ref.s3_zstd_f2_ns.fetch_add(s3_timers.zstd_f2_ns, Ordering::Relaxed);
-                        fs_prof_ref.s3_zstd_f3_ns.fetch_add(s3_timers.zstd_f3_ns, Ordering::Relaxed);
-                        fs_prof_ref.s3_zstd_f0_ns.fetch_add(s3_timers.zstd_f0_ns, Ordering::Relaxed);
-                        fs_prof_ref.s3_verify_ns.fetch_add(s3_timers.verify_ns, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_v3_encode_ns
+                            .fetch_add(s3_timers.v3_encode_ns, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_zstd_f1_ns
+                            .fetch_add(s3_timers.zstd_f1_ns, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_zstd_f2_ns
+                            .fetch_add(s3_timers.zstd_f2_ns, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_zstd_f3_ns
+                            .fetch_add(s3_timers.zstd_f3_ns, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_zstd_f0_ns
+                            .fetch_add(s3_timers.zstd_f0_ns, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_verify_ns
+                            .fetch_add(s3_timers.verify_ns, Ordering::Relaxed);
                         fs_prof_ref.s3_send_ns.fetch_add(t_send, Ordering::Relaxed);
                     }
                     Ok(())
@@ -6575,7 +6627,8 @@ fn run_1pass_first_seen_pipeline(
                             {
                                 let dt = pipe_start.elapsed().as_secs_f64().max(1e-6);
                                 let blk_s = next_block_idx as f64 / dt;
-                                let in_mib_s = (src_comp_bytes_done as f64 / (1024.0 * 1024.0)) / dt;
+                                let in_mib_s =
+                                    (src_comp_bytes_done as f64 / (1024.0 * 1024.0)) / dt;
                                 let pct = 100.0 * next_block_idx as f64 / total_rows as f64;
                                 let v2_g = src_comp_bytes_done as f64 / (1024.0 * 1024.0 * 1024.0);
                                 let v3_g = out_blocks_writer.total_bytes_written() as f64
@@ -6603,8 +6656,12 @@ fn run_1pass_first_seen_pipeline(
             if prof {
                 fs_prof_ref.s4_wait_ns.fetch_add(tw_wait, Ordering::Relaxed);
                 fs_prof_ref.s4_sig_ns.fetch_add(tw_sig, Ordering::Relaxed);
-                fs_prof_ref.s4_write_blocks_ns.fetch_add(tw_blk, Ordering::Relaxed);
-                fs_prof_ref.s4_write_f0_ns.fetch_add(tw_f0, Ordering::Relaxed);
+                fs_prof_ref
+                    .s4_write_blocks_ns
+                    .fetch_add(tw_blk, Ordering::Relaxed);
+                fs_prof_ref
+                    .s4_write_f0_ns
+                    .fetch_add(tw_f0, Ordering::Relaxed);
                 fs_prof_ref.s4_poh_ns.fetch_add(tw_poh, Ordering::Relaxed);
                 fs_prof_ref.s4_misc_ns.fetch_add(tw_misc, Ordering::Relaxed);
             }
@@ -6648,26 +6705,56 @@ fn run_1pass_first_seen_pipeline(
         let s = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e9;
         eprintln!(
             "[bz-profile] Stage2(n={decomp_threads}) sum_cpu: wait={:.2}s decomp={:.2}s norm={:.2}s scan={:.2}s send={:.2}s (avg/thr: wait={:.1}% busy={:.1}%)",
-            s(&fs_prof.s2_wait_ns), s(&fs_prof.s2_decomp_ns), s(&fs_prof.s2_norm_ns), s(&fs_prof.s2_scan_ns), s(&fs_prof.s2_send_ns),
+            s(&fs_prof.s2_wait_ns),
+            s(&fs_prof.s2_decomp_ns),
+            s(&fs_prof.s2_norm_ns),
+            s(&fs_prof.s2_scan_ns),
+            s(&fs_prof.s2_send_ns),
             100.0 * s(&fs_prof.s2_wait_ns) / (pipe_wall_s * decomp_threads as f64).max(1e-6),
-            100.0 * (s(&fs_prof.s2_decomp_ns) + s(&fs_prof.s2_norm_ns) + s(&fs_prof.s2_scan_ns)) / (pipe_wall_s * decomp_threads as f64).max(1e-6),
+            100.0 * (s(&fs_prof.s2_decomp_ns) + s(&fs_prof.s2_norm_ns) + s(&fs_prof.s2_scan_ns))
+                / (pipe_wall_s * decomp_threads as f64).max(1e-6),
         );
         eprintln!(
             "[bz-profile] Stage2.5(n=1) cpu: wait={:.2}s assign={:.2}s send={:.2}s (busy={:.1}%)",
-            s(&fs_prof.s25_wait_ns), s(&fs_prof.s25_assign_ns), s(&fs_prof.s25_send_ns),
+            s(&fs_prof.s25_wait_ns),
+            s(&fs_prof.s25_assign_ns),
+            s(&fs_prof.s25_send_ns),
             100.0 * s(&fs_prof.s25_assign_ns) / pipe_wall_s.max(1e-6),
         );
-        let s3_busy = s(&fs_prof.s3_v3_encode_ns) + s(&fs_prof.s3_zstd_f1_ns) + s(&fs_prof.s3_zstd_f2_ns) + s(&fs_prof.s3_zstd_f3_ns) + s(&fs_prof.s3_zstd_f0_ns) + s(&fs_prof.s3_verify_ns);
+        let s3_busy = s(&fs_prof.s3_v3_encode_ns)
+            + s(&fs_prof.s3_zstd_f1_ns)
+            + s(&fs_prof.s3_zstd_f2_ns)
+            + s(&fs_prof.s3_zstd_f3_ns)
+            + s(&fs_prof.s3_zstd_f0_ns)
+            + s(&fs_prof.s3_verify_ns);
         eprintln!(
             "[bz-profile] Stage3(n={threads}) sum_cpu: wait={:.2}s v3_enc={:.2}s zstd_f0={:.2}s zstd_f1={:.2}s zstd_f2={:.2}s zstd_f3={:.2}s ver={:.2}s send={:.2}s (avg/thr: wait={:.1}% busy={:.1}%)",
-            s(&fs_prof.s3_wait_ns), s(&fs_prof.s3_v3_encode_ns), s(&fs_prof.s3_zstd_f0_ns), s(&fs_prof.s3_zstd_f1_ns), s(&fs_prof.s3_zstd_f2_ns), s(&fs_prof.s3_zstd_f3_ns), s(&fs_prof.s3_verify_ns), s(&fs_prof.s3_send_ns),
+            s(&fs_prof.s3_wait_ns),
+            s(&fs_prof.s3_v3_encode_ns),
+            s(&fs_prof.s3_zstd_f0_ns),
+            s(&fs_prof.s3_zstd_f1_ns),
+            s(&fs_prof.s3_zstd_f2_ns),
+            s(&fs_prof.s3_zstd_f3_ns),
+            s(&fs_prof.s3_verify_ns),
+            s(&fs_prof.s3_send_ns),
             100.0 * s(&fs_prof.s3_wait_ns) / (pipe_wall_s * threads as f64).max(1e-6),
             100.0 * s3_busy / (pipe_wall_s * threads as f64).max(1e-6),
         );
         eprintln!(
             "[bz-profile] Stage4(n=1) cpu: wait={:.2}s sig={:.2}s write_blk={:.2}s write_f0={:.2}s poh={:.2}s misc={:.2}s (busy={:.1}%)",
-            s(&fs_prof.s4_wait_ns), s(&fs_prof.s4_sig_ns), s(&fs_prof.s4_write_blocks_ns), s(&fs_prof.s4_write_f0_ns), s(&fs_prof.s4_poh_ns), s(&fs_prof.s4_misc_ns),
-            100.0 * (s(&fs_prof.s4_sig_ns) + s(&fs_prof.s4_write_blocks_ns) + s(&fs_prof.s4_write_f0_ns) + s(&fs_prof.s4_poh_ns) + s(&fs_prof.s4_misc_ns)) / pipe_wall_s.max(1e-6),
+            s(&fs_prof.s4_wait_ns),
+            s(&fs_prof.s4_sig_ns),
+            s(&fs_prof.s4_write_blocks_ns),
+            s(&fs_prof.s4_write_f0_ns),
+            s(&fs_prof.s4_poh_ns),
+            s(&fs_prof.s4_misc_ns),
+            100.0
+                * (s(&fs_prof.s4_sig_ns)
+                    + s(&fs_prof.s4_write_blocks_ns)
+                    + s(&fs_prof.s4_write_f0_ns)
+                    + s(&fs_prof.s4_poh_ns)
+                    + s(&fs_prof.s4_misc_ns))
+                / pipe_wall_s.max(1e-6),
         );
     }
 
@@ -6689,11 +6776,8 @@ fn run_1pass_first_seen_pipeline(
         let sidecar_handle = s.spawn(move || -> Result<(f64, f64)> {
             let t_cnt = Instant::now();
             {
-                let mut cf = DontNeedWriter::new(
-                    File::create(&counts_path)?,
-                    SIDECAR_BUF_CAPACITY,
-                    0,
-                );
+                let mut cf =
+                    DontNeedWriter::new(File::create(&counts_path)?, SIDECAR_BUF_CAPACITY, 0);
                 let mut vbuf = Vec::with_capacity(64 << 10);
                 for &c in &new_counts {
                     if c < 0x80 {
@@ -7045,8 +7129,7 @@ fn move_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
     }
     copy_file_streaming_fadvise(src, dst)
         .with_context(|| format!("promote {} -> {}", src.display(), dst.display()))?;
-    std::fs::remove_file(src)
-        .with_context(|| format!("cleanup staged {}", src.display()))?;
+    std::fs::remove_file(src).with_context(|| format!("cleanup staged {}", src.display()))?;
     Ok(())
 }
 
@@ -7419,9 +7502,7 @@ fn compress_hot_block_v3_into(
             key_source,
             dec_scratch,
         )
-        .map_err(|e| {
-            anyhow::anyhow!("inline verify V3 decode slot {}: {e}", blob.header.slot)
-        })?;
+        .map_err(|e| anyhow::anyhow!("inline verify V3 decode slot {}: {e}", blob.header.slot))?;
         ensure!(
             verify_buf.get(4) == Some(&ARCHIVE_V3_FRAME0_VERSION_V5)
                 && dec_f0.slot == blob.header.slot
@@ -7430,7 +7511,8 @@ fn compress_hot_block_v3_into(
             blob.header.slot
         );
         ensure!(
-            dec_f0.has_signature_counts() && dec_f0.signature_counts == enc_scratch.block_sig_counts,
+            dec_f0.has_signature_counts()
+                && dec_f0.signature_counts == enc_scratch.block_sig_counts,
             "inline verify V3 slot {} Frame 0 v5 signature_counts mismatch",
             blob.header.slot
         );
@@ -7531,14 +7613,26 @@ fn verify_borrowed_v2_vs_decoded_v3(
     block_id: u32,
 ) -> Result<bool> {
     ensure!(src.header.slot == dec.header.slot, "slot mismatch");
-    ensure!(src.header.parent_slot == dec.header.parent_slot, "parent_slot mismatch");
-    ensure!(dec.header.blockhash_id == block_id + 1, "blockhash_id mismatch");
+    ensure!(
+        src.header.parent_slot == dec.header.parent_slot,
+        "parent_slot mismatch"
+    );
+    ensure!(
+        dec.header.blockhash_id == block_id + 1,
+        "blockhash_id mismatch"
+    );
     ensure!(
         dec.header.previous_blockhash_id == block_id,
         "previous_blockhash_id mismatch"
     );
-    ensure!(src.header.block_time == dec.header.block_time, "block_time mismatch");
-    ensure!(src.header.block_height == dec.header.block_height, "block_height mismatch");
+    ensure!(
+        src.header.block_time == dec.header.block_time,
+        "block_time mismatch"
+    );
+    ensure!(
+        src.header.block_height == dec.header.block_height,
+        "block_height mismatch"
+    );
     match (&src.header.rewards, &dec.header.rewards) {
         (None, None) => {}
         _ => {
@@ -7547,7 +7641,11 @@ fn verify_borrowed_v2_vs_decoded_v3(
             ensure!(ra == rb, "slot {} rewards mismatch", src.header.slot);
         }
     }
-    ensure!(src.tx_count == dec.tx_count, "slot {} tx_count mismatch", src.header.slot);
+    ensure!(
+        src.tx_count == dec.tx_count,
+        "slot {} tx_count mismatch",
+        src.header.slot
+    );
     ensure!(
         src.tx_rows().len() == dec.tx_rows.len(),
         "slot {} tx_rows len mismatch",
@@ -7603,8 +7701,18 @@ fn verify_borrowed_v2_vs_decoded_v3(
         {
             return Ok(false);
         }
-        let smsg = region_slice(src.message_bytes, sr.message_offset, sr.message_len, "src msg")?;
-        let dmsg = region_slice(&dec.message_bytes, dr.message_offset, dr.message_len, "dec msg")?;
+        let smsg = region_slice(
+            src.message_bytes,
+            sr.message_offset,
+            sr.message_len,
+            "src msg",
+        )?;
+        let dmsg = region_slice(
+            &dec.message_bytes,
+            dr.message_offset,
+            dr.message_len,
+            "dec msg",
+        )?;
         if !messages_equal_with_bh_shift(smsg, dmsg, bh_shift) {
             return Ok(false);
         }
@@ -7747,19 +7855,39 @@ fn messages_equal_with_bh_shift(smsg: &[u8], dmsg: &[u8], bh_shift: i32) -> bool
 
 fn assert_hot_blobs_equal(a: &ArchiveV2HotBlockBlob, b: &ArchiveV2HotBlockBlob) -> Result<()> {
     ensure!(a.header.slot == b.header.slot, "slot mismatch");
-    ensure!(a.header.parent_slot == b.header.parent_slot, "parent_slot mismatch");
-    ensure!(a.header.blockhash_id == b.header.blockhash_id, "blockhash_id mismatch");
+    ensure!(
+        a.header.parent_slot == b.header.parent_slot,
+        "parent_slot mismatch"
+    );
+    ensure!(
+        a.header.blockhash_id == b.header.blockhash_id,
+        "blockhash_id mismatch"
+    );
     ensure!(
         a.header.previous_blockhash_id == b.header.previous_blockhash_id,
         "previous_blockhash_id mismatch"
     );
-    ensure!(a.header.block_time == b.header.block_time, "block_time mismatch");
-    ensure!(a.header.block_height == b.header.block_height, "block_height mismatch");
+    ensure!(
+        a.header.block_time == b.header.block_time,
+        "block_time mismatch"
+    );
+    ensure!(
+        a.header.block_height == b.header.block_height,
+        "block_height mismatch"
+    );
     let ra = wincode::config::serialize(&a.header.rewards, wincode_leb128_config())?;
     let rb = wincode::config::serialize(&b.header.rewards, wincode_leb128_config())?;
     ensure!(ra == rb, "slot {} rewards mismatch", a.header.slot);
-    ensure!(a.tx_count == b.tx_count, "slot {} tx_count mismatch", a.header.slot);
-    ensure!(a.tx_rows == b.tx_rows, "slot {} tx_rows mismatch", a.header.slot);
+    ensure!(
+        a.tx_count == b.tx_count,
+        "slot {} tx_count mismatch",
+        a.header.slot
+    );
+    ensure!(
+        a.tx_rows == b.tx_rows,
+        "slot {} tx_rows mismatch",
+        a.header.slot
+    );
     ensure!(
         a.message_bytes == b.message_bytes,
         "slot {} message_bytes mismatch",
@@ -7915,8 +8043,12 @@ fn resolve_boundary_and_genesis(
         let prev_so_path = prev_dir.join(ARCHIVE_V3_SLOT_OFFSETS_FILE);
         let (prev_rows, last_slot) = if prev_so_path.exists() {
             let so_bytes = std::fs::read(&prev_so_path)?;
-            let (_hdr, entries) = parse_slot_offsets_v3_file(&so_bytes).map_err(anyhow::Error::msg)?;
-            ensure!(!entries.is_empty(), "predecessor Definitive V3 epoch has 0 blocks");
+            let (_hdr, entries) =
+                parse_slot_offsets_v3_file(&so_bytes).map_err(anyhow::Error::msg)?;
+            ensure!(
+                !entries.is_empty(),
+                "predecessor Definitive V3 epoch has 0 blocks"
+            );
             (entries.len(), entries[entries.len() - 1].slot)
         } else {
             let prev_idx_path = prev_dir.join(ARCHIVE_V2_BLOCK_INDEX_FILE);
@@ -7997,7 +8129,10 @@ fn resolve_boundary_and_genesis(
                     "headerless tail without slots requires --prev-epoch-dir"
                 );
                 if let Some(p) = prev_slot {
-                    ensure!(slot > p, "source prev_blockhash_tail.bin slots not ascending");
+                    ensure!(
+                        slot > p,
+                        "source prev_blockhash_tail.bin slots not ascending"
+                    );
                 }
                 prev_slot = Some(slot);
                 last_slot = slot;
@@ -8148,9 +8283,7 @@ fn normalize_message_for_pass(
                 heap_size: cfg.heap_size,
             },
         }
-    } else if !resolved_lookups.is_empty()
-        || matches!(msg, ArchiveV2HotMessagePayload::V0(_))
-    {
+    } else if !resolved_lookups.is_empty() || matches!(msg, ArchiveV2HotMessagePayload::V0(_)) {
         SignedMessageVersion::V0 {
             address_table_lookups: &resolved_lookups,
         }
@@ -8191,7 +8324,9 @@ fn normalize_message_for_pass(
         MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS,
         &sigs,
     )
-    .with_context(|| format!("Ed25519 TowerSync auto-detect failed at slot {slot} tx {tx_index}"))?;
+    .with_context(|| {
+        format!("Ed25519 TowerSync auto-detect failed at slot {slot} tx {tx_index}")
+    })?;
 
     let mut hist_map = HashMap::new();
     for (idx, (ix, cands)) in instructions.iter().zip(per_ix_cands.iter()).enumerate() {
@@ -8240,8 +8375,8 @@ struct StreamingReplayOverlay {
 
 impl StreamingReplayOverlay {
     fn open(path: &Path, expected_epoch: u64, slots_per_epoch: u64) -> Result<Self> {
-        let file = File::open(path)
-            .with_context(|| format!("open replay overlay {}", path.display()))?;
+        let file =
+            File::open(path).with_context(|| format!("open replay overlay {}", path.display()))?;
         advise_file_sequential(&file);
         let reader = ReplayMetadataOverlayReader::open(BufReader::with_capacity(
             SIDECAR_BUF_CAPACITY,
@@ -8278,7 +8413,11 @@ impl StreamingReplayOverlay {
         Ok(())
     }
 
-    fn take_for(&mut self, slot: u64, tx_index: u32) -> Result<Option<ReplayMetadataOverlayRecord>> {
+    fn take_for(
+        &mut self,
+        slot: u64,
+        tx_index: u32,
+    ) -> Result<Option<ReplayMetadataOverlayRecord>> {
         self.refill()?;
         if let Some(ref rec) = self.peeked {
             if (rec.slot, rec.tx_index) < (slot, tx_index) {
@@ -8386,7 +8525,12 @@ fn build_merged_metadata(
 
     if !has_src_meta {
         let Some(ov) = overlay else {
-            return Ok((None, src_flags & (ARCHIVE_V2_TX_FLAG_MESSAGE_V0 | ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX), stats));
+            return Ok((
+                None,
+                src_flags
+                    & (ARCHIVE_V2_TX_FLAG_MESSAGE_V0 | ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX),
+                stats,
+            ));
         };
         stats.merged_any = true;
         stats.meta = true;
@@ -8419,8 +8563,7 @@ fn build_merged_metadata(
                 stats.token_balances = true;
             }
         }
-        if !meta.loaded_writable_addresses.is_empty()
-            || !meta.loaded_readonly_addresses.is_empty()
+        if !meta.loaded_writable_addresses.is_empty() || !meta.loaded_readonly_addresses.is_empty()
         {
             flags |= ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES;
         }
@@ -8450,17 +8593,15 @@ fn build_merged_metadata(
     if let Some(ov) = overlay {
         let inner_ix_absent = meta.inner_instructions.is_none()
             || (treat_empty_inner_ix_as_absent
-                && meta
-                    .inner_instructions
-                    .as_ref()
-                    .is_some_and(Vec::is_empty));
+                && meta.inner_instructions.as_ref().is_some_and(Vec::is_empty));
         if inner_ix_absent
             && ov.meta.inner_instructions.is_some()
             && ov.field_mask & ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED != 0
         {
             let cloned = clone_compact_meta(&ov.meta)?;
             meta.inner_instructions = cloned.inner_instructions;
-            flags |= ARCHIVE_V2_TX_FLAG_HAS_INNER_IX | ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED;
+            flags |=
+                ARCHIVE_V2_TX_FLAG_HAS_INNER_IX | ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED;
             stats.merged_any = true;
             stats.inner_ix = true;
         }
@@ -8497,7 +8638,10 @@ fn build_merged_metadata(
 
 fn clone_compact_meta(meta: &CompactMetaV1) -> Result<CompactMetaV1> {
     let bytes = wincode::config::serialize(meta, wincode_leb128_config())?;
-    Ok(wincode::config::deserialize(&bytes, wincode_leb128_config())?)
+    Ok(wincode::config::deserialize(
+        &bytes,
+        wincode_leb128_config(),
+    )?)
 }
 
 fn shift_recent_blockhash(msg: &mut ArchiveV2HotMessagePayload, shift: i32) {
@@ -8550,7 +8694,9 @@ fn resolve_src_pubkey(src_registry: &[[u8; 32]], pk: &CompactPubkey) -> Result<[
 
 fn region_slice<'a>(buf: &'a [u8], offset: u32, len: u32, label: &str) -> Result<&'a [u8]> {
     let start = usize::try_from(offset)?;
-    let end = start.checked_add(usize::try_from(len)?).context("region overflow")?;
+    let end = start
+        .checked_add(usize::try_from(len)?)
+        .context("region overflow")?;
     buf.get(start..end)
         .with_context(|| format!("{label} region {start}..{end} out of bounds {}", buf.len()))
 }
@@ -8588,9 +8734,8 @@ fn normalize_source_block_to_current_wire(
     if let Some(car_ov) = car_repair_overlay
         && car_ov.has_slot(slot)
     {
-        let _ = car_ov.apply_to_hot_block(slot, &mut blob, |pk| {
-            resolve_src_pubkey(src_reg_keys, pk)
-        })?;
+        let _ = car_ov
+            .apply_to_hot_block(slot, &mut blob, |pk| resolve_src_pubkey(src_reg_keys, pk))?;
     }
     let mut rewritten = 0u64;
     let mut new_rows = Vec::with_capacity(blob.tx_rows.len());
@@ -8818,8 +8963,8 @@ struct LockstepPohRewriter {
 
 impl LockstepPohRewriter {
     fn open(src_path: &Path, dst_path: &Path, epoch: u64) -> Result<Self> {
-        let src_f = File::open(src_path)
-            .with_context(|| format!("open PoH {}", src_path.display()))?;
+        let src_f =
+            File::open(src_path).with_context(|| format!("open PoH {}", src_path.display()))?;
         advise_file_sequential(&src_f);
         let mut reader = BufReader::with_capacity(SIDECAR_BUF_CAPACITY, src_f);
         let mut head = [0u8; 40];
@@ -8833,8 +8978,7 @@ impl LockstepPohRewriter {
             0u64
         };
         let dst_writer = DontNeedWriter::new(
-            File::create(dst_path)
-                .with_context(|| format!("create PoH {}", dst_path.display()))?,
+            File::create(dst_path).with_context(|| format!("create PoH {}", dst_path.display()))?,
             SIDECAR_BUF_CAPACITY,
             4096,
         );
@@ -8888,7 +9032,11 @@ impl LockstepPohRewriter {
             sum_tx_counts == u64::from(tx_count),
             "PoH tx_count sum {sum_tx_counts} != block tx_count {tx_count}"
         );
-        let sum_sig_counts: u64 = rec.entries.iter().map(|e| u64::from(e.signature_count)).sum();
+        let sum_sig_counts: u64 = rec
+            .entries
+            .iter()
+            .map(|e| u64::from(e.signature_count))
+            .sum();
         let needs_derive = prev_schema == PohRecordSchema::LegacyNoSignatureCount
             || self.poh_schema == PohRecordSchema::LegacyNoSignatureCount
             || (row.signature_count > 0 && sum_sig_counts == 0);
@@ -8986,14 +9134,15 @@ fn rewrite_shredding_v3(
             advise_file_dontneed_range(reader.get_ref(), src_last_evict, src_pos - src_last_evict);
             src_last_evict = src_pos;
         }
-        let rec: WincodeArchiveV2ShreddingRecord = wincode::config::deserialize(
-            &frame_buf,
-            wincode_leb128_config(),
-        )
-        .or_else(|_| {
-            wincode::config::deserialize(&frame_buf, historical_source_wincode_leb128_config())
-        })
-        .with_context(|| format!("decode shredding record {idx}"))?;
+        let rec: WincodeArchiveV2ShreddingRecord =
+            wincode::config::deserialize(&frame_buf, wincode_leb128_config())
+                .or_else(|_| {
+                    wincode::config::deserialize(
+                        &frame_buf,
+                        historical_source_wincode_leb128_config(),
+                    )
+                })
+                .with_context(|| format!("decode shredding record {idx}"))?;
         ensure!(
             rec.block_id == row.block_id && rec.slot == row.slot,
             "shredding record ({}, {}) != index ({}, {})",

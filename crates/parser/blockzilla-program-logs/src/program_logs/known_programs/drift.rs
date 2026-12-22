@@ -165,7 +165,9 @@ impl DriftLog {
             Self::NoBaseFilledOnPhoenix => out.push_str("No base filled on phoenix"),
             Self::NoPartialFill => out.push_str("no partial fill"),
             Self::ErrorRevertFillAtKeeper215 => {
-                out.push_str("Error RevertFill thrown at programs/drift/src/instructions/keeper.rs:215");
+                out.push_str(
+                    "Error RevertFill thrown at programs/drift/src/instructions/keeper.rs:215",
+                );
             }
             Self::ErrorPlaceAndTakeOrderSuccessConditionFailedAtUser2803 => {
                 out.push_str("Error Place and take order success condition failed thrown at programs/drift/src/instructions/user.rs:2803");

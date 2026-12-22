@@ -18,7 +18,9 @@ use crate::{
     ArchiveReader, BlockhashResolver, BlockhashResolverError, BorrowedDecodedBlock,
     Error as ReaderError, OrderedParallelBlockConfig, RangeSource, SourceError,
     archive_integrity::IntegrityReaderReport,
-    ed25519_batch::{Ed25519BatchItem, Ed25519BatchScratch, ValidatorPointCache, verify_ed25519_batch},
+    ed25519_batch::{
+        Ed25519BatchItem, Ed25519BatchScratch, ValidatorPointCache, verify_ed25519_batch,
+    },
     signed_message::{
         MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS, ResolvedAddressTableLookup, SignedInstruction,
         SignedInstructionCandidates, SignedMessage, SignedMessageCandidates, SignedMessageError,
@@ -191,7 +193,12 @@ pub fn verify_archive_v2_signatures<S: RangeSource>(
             discard_rewards: true,
             ..OrderedParallelBlockConfig::default()
         },
-        |_| Ok(SignatureWorker::new(signature_bytes_per_worker, registry_entries)),
+        |_| {
+            Ok(SignatureWorker::new(
+                signature_bytes_per_worker,
+                registry_entries,
+            ))
+        },
         |worker, sequence, block| {
             verify_signature_block(
                 reader,
@@ -707,12 +714,11 @@ mod tests {
 
     use blockzilla_archive_v2::{
         ARCHIVE_V2_BLOCK_INDEX_FILE, ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE, ARCHIVE_V2_BLOCKS_FILE,
-        ARCHIVE_V2_META_FILE,
-        ARCHIVE_V2_PUBKEY_REGISTRY_FILE, ARCHIVE_V2_SIGNATURES_FILE, ArchiveV2HotBlockBlob,
-        ArchiveV2HotBlockHeader, ArchiveV2HotBlockIndexRow, ArchiveV2HotInstructionData,
-        ArchiveV2HotLegacyMessage, ArchiveV2HotMetaRecord, WINCODE_ARCHIVE_V2_FLAG_LEB128,
-        WINCODE_ARCHIVE_V2_HOT_BLOCK_VERSION, WincodeArchiveV2Footer, WincodeArchiveV2Header,
-        write_archive_v2_hot_block_index,
+        ARCHIVE_V2_META_FILE, ARCHIVE_V2_PUBKEY_REGISTRY_FILE, ARCHIVE_V2_SIGNATURES_FILE,
+        ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader, ArchiveV2HotBlockIndexRow,
+        ArchiveV2HotInstructionData, ArchiveV2HotLegacyMessage, ArchiveV2HotMetaRecord,
+        WINCODE_ARCHIVE_V2_FLAG_LEB128, WINCODE_ARCHIVE_V2_HOT_BLOCK_VERSION,
+        WincodeArchiveV2Footer, WincodeArchiveV2Header, write_archive_v2_hot_block_index,
     };
     use blockzilla_primitives::{wincode_leb128_config, write_u32_varint};
     use ed25519_dalek::{Signer, SigningKey};

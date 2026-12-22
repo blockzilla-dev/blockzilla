@@ -94,7 +94,10 @@ fn find_next_json_escape(bytes: &[u8]) -> usize {
         while i + 16 <= len {
             // SAFETY: `i + 16 <= bytes.len()`; WASM `v128_load` supports unaligned loads.
             let v = unsafe { v128_load(ptr.add(i).cast::<v128>()) };
-            let needs = v128_or(v128_or(u8x16_lt(v, ctrl), u8x16_eq(v, quote)), u8x16_eq(v, slash));
+            let needs = v128_or(
+                v128_or(u8x16_lt(v, ctrl), u8x16_eq(v, quote)),
+                u8x16_eq(v, slash),
+            );
             let mask = u8x16_bitmask(needs);
             if mask != 0 {
                 return i + mask.trailing_zeros() as usize;
@@ -142,7 +145,10 @@ fn find_next_json_escape(bytes: &[u8]) -> usize {
             let ptr = bytes.as_ptr();
             while i + 16 <= len {
                 let v = vld1q_u8(ptr.add(i));
-                let needs = vorrq_u8(vorrq_u8(vcltq_u8(v, ctrl), vceqq_u8(v, quote)), vceqq_u8(v, slash));
+                let needs = vorrq_u8(
+                    vorrq_u8(vcltq_u8(v, ctrl), vceqq_u8(v, quote)),
+                    vceqq_u8(v, slash),
+                );
                 if vmaxvq_u8(needs) != 0 {
                     break;
                 }
@@ -294,7 +300,10 @@ impl JsonByteWriter {
             0
         };
         let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(next_cap));
-        self.max_capacity = self.max_capacity.max(chunk.capacity()).max(self.buf.capacity());
+        self.max_capacity = self
+            .max_capacity
+            .max(chunk.capacity())
+            .max(self.buf.capacity());
         Some(chunk)
     }
 

@@ -64,7 +64,9 @@ In `blockzilla/get-block/Cargo.toml`:
   - `blockzilla-compact`
   - `blockzilla-program-logs`
   - *(This keeps the full stored `LogEvent` wire grammar while completely excluding `prost`, `memmap2`, `blockzilla-registry`, and `blockzilla-log-parser` from the WASM binary.)*
-- Keep `ed25519-dalek` on `default-features = false, features = ["fast"]` (used for legacy Epochs 0–2 / fallback vote proof verification).
+- Keep `ruzstd` on `default-features = false, features = ["std"]` (skips unused `twox-hash` XXHash64 hashing on every decompressed byte, +4.6% faster decompression).
+- Keep `ed25519-dalek` on `default-features = false` (used only for rare legacy Epochs 0–2 / fallback vote proof `verify_strict`, which runs at identical speed without `precomputed-tables`).
+- Avoid `worker::Router` (`matchit`) and `worker::Url` (`url`/`idna`/`icu_*`) so fat LTO strips them from the WASM binary.
 - Keep `five8` (SIMD-friendly Base58) and `itoa` (fast integer formatting) — never reintroduce `bs58` or `data-encoding` in hot paths.
 
 ### Code-level invariants already built in
@@ -132,7 +134,12 @@ Before promoting the uploaded Version ID to 100%:
 
 ---
 
-## 5. Companion Native Services (`bz-2` Resolver & `get-transaction`)
+## 5. Unified Worker Routes & Companion Native Services (`bz-2` Resolver & `tx-server`)
+
+`blockzilla-get-block` is the single unified Rust/WASM Cloudflare Worker serving `archive.blockzilla.dev` (primary) plus `getblock.blockzilla.dev` and `gettransaction.blockzilla.dev` (backwards-compatible aliases):
+- `GET /block/:slot[.json|.bin|.resolution]` and `GET /v1/block/:slot[.json|.bin]` — full block (`getBlock`, native WASM SIMD128).
+- `GET /v1/block/:slot/:txIndex[.json]`, `GET /v1/tx/:slot/:txIndex`, `POST /v1/txs` — single & batched transaction fetch in both `encoding=json` and `encoding=base64` (100% native WASM, zero origin round-trips).
+- `GET /v1/tx-status/:txid`, `POST /v1/tx-statuses`, `GET /v1/address/:pubkey/txs`, `GET /v1/blockhash/:bh`, `GET /v1/signature/:sig`, `POST /` JSON-RPC 2.0 — backed by `BZ_TX_INDEX_ORIGIN_URL` (`BZ_TX_INDEX_ORIGIN_TOKEN`) with Cloudflare Cache API immutable edge caching on finalized status hits.
 
 Always compile native Linux binaries directly on the target host with `-C target-cpu=native` (enables AVX2 / AVX-512 / SHA-NI / BMI2 on the host CPU):
 
@@ -142,9 +149,9 @@ RUSTFLAGS="-C target-cpu=native" \
   cargo build --release --manifest-path blockzilla/get-block/resolver/Cargo.toml \
   --bin blockzilla-resolution-service
 
-# blockzilla-get-transaction (on NAS / index host)
+# blockzilla-get-transaction (on NAS / index host, now in this workspace at blockzilla/tx-server)
 RUSTFLAGS="-C target-cpu=native" \
-  cargo build --release --bin blockzilla-get-transaction
+  cargo build --release -p tx-server --bin blockzilla-get-transaction
 ```
 
 ---

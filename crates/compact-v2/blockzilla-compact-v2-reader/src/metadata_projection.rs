@@ -200,7 +200,13 @@ impl CompactV2MetadataProjector {
         bytes: &'de [u8],
         limits: CompactV2MetadataProjectionLimits,
     ) -> CompactV2MetadataProjectionResult<ProjectedCompactV2Metadata<'de>> {
-        self.project_impl(bytes, limits, None, None, LamportBalancePolicy::OpaqueHistorical)
+        self.project_impl(
+            bytes,
+            limits,
+            None,
+            None,
+            LamportBalancePolicy::OpaqueHistorical,
+        )
     }
 
     /// Project execution status, CPI instructions, loaded addresses, and recorded

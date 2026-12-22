@@ -628,3 +628,185 @@ fn constructor_requires_an_operator_pin_and_finite_bounds() {
     invalid.instance_id.clear();
     assert!(AccountClient::new("/private/bridge.sock", invalid, ClientOptions::default()).is_err());
 }
+
+#[tokio::test]
+async fn archive_operations_round_trip_and_check_source_and_slot_bindings() {
+    use protocol::{
+        ArchiveBlockEnvelope, LedgerStatus, SlotBlockhash, SlotChainRelation, SlotInspection,
+        SlotStateCode, SlotStates,
+    };
+
+    // 1. GetLedgerStatus
+    {
+        let (_dir, path, server) = mock(|request, socket| {
+            assert_eq!(request.operation, Operation::GetLedgerStatus);
+            write_response(
+                socket,
+                &Response::ok(
+                    &request,
+                    source(),
+                    ResponseData::GetLedgerStatus {
+                        status: LedgerStatus {
+                            lowest_slot: 100,
+                            lowest_cleanup_slot: 90,
+                            max_root: 200,
+                            highest_slot: Some(210),
+                        },
+                    },
+                ),
+            )
+            .unwrap();
+        });
+        let status = client(path).get_ledger_status().await.unwrap();
+        assert_eq!(status.lowest_slot, 100);
+        assert_eq!(status.max_root, 200);
+        server.join().unwrap();
+    }
+
+    // 2. GetSlotStates
+    {
+        let (_dir, path, server) = mock(|request, socket| {
+            assert_eq!(
+                request.operation,
+                Operation::GetSlotStates {
+                    start_slot: 10,
+                    end_slot: 12
+                }
+            );
+            write_response(
+                socket,
+                &Response::ok(
+                    &request,
+                    source(),
+                    ResponseData::GetSlotStates {
+                        states: SlotStates {
+                            start_slot: 10,
+                            end_slot: 12,
+                            states: vec![
+                                SlotStateCode::RootedFull,
+                                SlotStateCode::Absent,
+                                SlotStateCode::NonRoot,
+                            ],
+                        },
+                    },
+                ),
+            )
+            .unwrap();
+        });
+        let states = client(path).get_slot_states(10, 12).await.unwrap();
+        assert_eq!(states.states.len(), 3);
+        assert_eq!(states.states[1], SlotStateCode::Absent);
+        server.join().unwrap();
+    }
+
+    // 3. InspectSlot
+    {
+        let (_dir, path, server) = mock(|request, socket| {
+            assert_eq!(
+                request.operation,
+                Operation::InspectSlot {
+                    slot: 11,
+                    include_markers: true,
+                }
+            );
+            write_response(
+                socket,
+                &Response::ok(
+                    &request,
+                    source(),
+                    ResponseData::InspectSlot {
+                        inspection: SlotInspection {
+                            slot: 11,
+                            state: SlotStateCode::Absent,
+                            parent_slot: None,
+                            blockhash: None,
+                            chain_relation: Some(SlotChainRelation::JumpsOver { next_root: 12 }),
+                            markers_base64: Some(vec![]),
+                        },
+                    },
+                ),
+            )
+            .unwrap();
+        });
+        let inspected = client(path).inspect_slot(11, true).await.unwrap();
+        assert_eq!(
+            inspected.chain_relation,
+            Some(SlotChainRelation::JumpsOver { next_root: 12 })
+        );
+        server.join().unwrap();
+    }
+
+    // 4. GetAncestorBlockhashes
+    {
+        let (_dir, path, server) = mock(|request, socket| {
+            assert_eq!(
+                request.operation,
+                Operation::GetAncestorBlockhashes {
+                    before_slot: 100,
+                    max_count: 2
+                }
+            );
+            write_response(
+                socket,
+                &Response::ok(
+                    &request,
+                    source(),
+                    ResponseData::GetAncestorBlockhashes {
+                        ancestors: vec![
+                            SlotBlockhash {
+                                slot: 98,
+                                blockhash: hash(98),
+                            },
+                            SlotBlockhash {
+                                slot: 99,
+                                blockhash: hash(99),
+                            },
+                        ],
+                    },
+                ),
+            )
+            .unwrap();
+        });
+        let ancestors = client(path).get_ancestor_blockhashes(100, 2).await.unwrap();
+        assert_eq!(ancestors.len(), 2);
+        assert_eq!(ancestors[0].slot, 98);
+        server.join().unwrap();
+    }
+
+    // 5. GetArchiveBlock
+    {
+        let (_dir, path, server) = mock(|request, socket| {
+            assert_eq!(
+                request.operation,
+                Operation::GetArchiveBlock {
+                    slot: 55,
+                    expected_blockhash: None
+                }
+            );
+            write_response(
+                socket,
+                &Response::ok(
+                    &request,
+                    source(),
+                    ResponseData::GetArchiveBlock {
+                        block: ArchiveBlockEnvelope {
+                            slot: 55,
+                            parent_slot: 54,
+                            blockhash: hash(55),
+                            previous_blockhash: hash(54),
+                            consensus_block_id: hash(56),
+                            payload_uncompressed_len: 128,
+                            payload_sha256: "a".repeat(64),
+                            payload_zstd_base64: "AAAA".into(),
+                        },
+                    },
+                ),
+            )
+            .unwrap();
+        });
+        let block = client(path).get_archive_block(55, None).await.unwrap();
+        assert_eq!(block.slot, 55);
+        assert_eq!(block.parent_slot, 54);
+        server.join().unwrap();
+    }
+}

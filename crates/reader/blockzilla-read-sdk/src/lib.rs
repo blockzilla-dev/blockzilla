@@ -18,6 +18,7 @@ mod source;
 mod wire_profile;
 mod wire_profile_audit;
 
+pub use blockzilla_archive_v2::V3Frame0BlockFilter;
 pub use error::{Error, Result, SourceError};
 #[cfg(feature = "http")]
 pub use http::{HttpObjectPathLayout, HttpRangeSource, HttpRangeSourceOptions};
@@ -40,7 +41,6 @@ pub use metadata_wire_profile::{
 pub use publication_lock::{
     ARCHIVE_V2_PUBLICATION_LOCK_FILE, ArchiveV2PublicationLock, acquire_archive_v2_publication_lock,
 };
-pub use blockzilla_archive_v2::V3Frame0BlockFilter;
 pub use reader::{
     ArchiveReader, BatchBarrierBlockStats, BlockIterator, BorrowedBlockStream,
     BorrowedDecodedBlock, BorrowedDecodedTxRowIter, CompiledPubkeyFilter, DecodedBlock,

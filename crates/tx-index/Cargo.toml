@@ -1,0 +1,21 @@
+[package]
+name = "tx-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "2-tier prefix-anchored sorted interpolation index for Solana signatures, message hashes, blockhashes, and per-epoch address/PDA postings"
+
+[dependencies]
+blake3 = { workspace = true }
+five8 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tx-locator-wire = { path = "../tx-locator-wire" }
+
+[lints]
+workspace = true

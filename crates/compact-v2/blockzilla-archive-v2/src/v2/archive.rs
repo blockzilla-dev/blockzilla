@@ -461,7 +461,11 @@ struct HotIndexHeader {
     flags: u32,
 }
 
-fn parse_hot_index_header(header: &[u8; ARCHIVE_V2_HOT_INDEX_HEADER_LEN], actual_len: u64, label: &str) -> Result<HotIndexHeader> {
+fn parse_hot_index_header(
+    header: &[u8; ARCHIVE_V2_HOT_INDEX_HEADER_LEN],
+    actual_len: u64,
+    label: &str,
+) -> Result<HotIndexHeader> {
     anyhow::ensure!(
         &header[..8] == ARCHIVE_V2_HOT_INDEX_MAGIC,
         "{label} is not an Archive V2 hot-block index"
@@ -545,11 +549,16 @@ pub fn parse_archive_hot_block_index_bytes_with_version(
     );
     let header_bytes: &[u8; ARCHIVE_V2_HOT_INDEX_HEADER_LEN] =
         bytes[..ARCHIVE_V2_HOT_INDEX_HEADER_LEN].try_into().unwrap();
-    let header = parse_hot_index_header(header_bytes, bytes.len() as u64, "in-memory hot-block index")?;
+    let header = parse_hot_index_header(
+        header_bytes,
+        bytes.len() as u64,
+        "in-memory hot-block index",
+    )?;
     let mut rows = Vec::new();
     rows.try_reserve_exact(header.row_count)
         .context("allocate Archive V2 hot-block index rows")?;
-    for chunk in bytes[ARCHIVE_V2_HOT_INDEX_HEADER_LEN..].chunks_exact(ARCHIVE_V2_HOT_INDEX_ROW_LEN) {
+    for chunk in bytes[ARCHIVE_V2_HOT_INDEX_HEADER_LEN..].chunks_exact(ARCHIVE_V2_HOT_INDEX_ROW_LEN)
+    {
         let row_buf: &[u8; ARCHIVE_V2_HOT_INDEX_ROW_LEN] = chunk.try_into().unwrap();
         rows.push(parse_hot_index_row(row_buf));
     }

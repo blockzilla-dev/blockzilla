@@ -11,8 +11,7 @@ use std::borrow::Cow;
 use blockzilla_archive_v2::{
     ArchiveV2WireIdentityVisitor, ArchiveV2WireRewriteLimits, CURRENT_TYPED_ERRORS_MARKER_BYTES,
     CURRENT_TYPED_ERRORS_MARKER_FILE, CURRENT_TYPED_ERRORS_MARKER_SHA256,
-    CURRENT_TYPED_ERRORS_MARKER_SIZE,
-    archive_v2_historical_source_metadata_can_try_current_only,
+    CURRENT_TYPED_ERRORS_MARKER_SIZE, archive_v2_historical_source_metadata_can_try_current_only,
     normalize_archive_v2_historical_source_metadata_owned, rewrite_archive_v2_metadata_wire,
 };
 use blockzilla_compact::{
@@ -689,17 +688,19 @@ mod tests {
 
     #[test]
     fn historical_metadata_normalization_borrows_current_and_rewrites_legacy() {
-        let none_bytes = wincode::config::serialize(&legacy_metadata(None), wincode_leb128_config())
-            .unwrap();
+        let none_bytes =
+            wincode::config::serialize(&legacy_metadata(None), wincode_leb128_config()).unwrap();
         let mut scratch = Vec::new();
         let fast = normalize_historical_metadata_bytes(&none_bytes, &mut scratch).unwrap();
         assert!(matches!(fast, Cow::Borrowed(_)));
         assert_eq!(fast.as_ref(), none_bytes.as_slice());
 
         // Legacy raw error `TransactionError::AccountNotFound` (tag 2u32 LE = [2, 0, 0, 0]).
-        let legacy_err =
-            wincode::config::serialize(&legacy_metadata(Some(vec![2, 0, 0, 0])), wincode_leb128_config())
-                .unwrap();
+        let legacy_err = wincode::config::serialize(
+            &legacy_metadata(Some(vec![2, 0, 0, 0])),
+            wincode_leb128_config(),
+        )
+        .unwrap();
         let normalized = normalize_historical_metadata_bytes(&legacy_err, &mut scratch).unwrap();
         let decoded = decode_compact_v2_metadata(
             CompactV2MetadataSchema::CurrentTypedError,

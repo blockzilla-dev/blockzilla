@@ -19,7 +19,7 @@ itoa = "1.0.19"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["raw_value"] }
 tx-locator-wire = { path = "../tx-locator-wire" }
-wincode = "=0.6.1"
+wincode = "=0.6.3"
 
 [lints]
 workspace = true

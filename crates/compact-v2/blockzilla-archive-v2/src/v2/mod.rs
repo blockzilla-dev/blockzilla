@@ -954,7 +954,8 @@ pub fn serialize_archive_v3_hot_block_blob(block: &ArchiveV2HotBlockBlob) -> Wri
 /// Decode one Canonical V3 hot block using strict minimal LEB128 and mandatory consensus tail.
 pub fn deserialize_archive_v3_hot_block_blob(bytes: &[u8]) -> ReadResult<ArchiveV2HotBlockBlob> {
     let mut remaining = bytes;
-    let block = <ArchiveV2HotBlockBlob as SchemaRead<WincodeLeb128Config>>::get(remaining.by_ref())?;
+    let block =
+        <ArchiveV2HotBlockBlob as SchemaRead<WincodeLeb128Config>>::get(remaining.by_ref())?;
     if !remaining.is_empty() {
         return Err(wincode::error::trailing_bytes());
     }
@@ -997,10 +998,10 @@ pub fn deserialize_archive_v3_hot_block_blob_borrowed_without_rewards(
     bytes: &[u8],
 ) -> ReadResult<BorrowedArchiveV2HotBlockBlobWithoutRewards<'_>> {
     let mut remaining = bytes;
-    let header =
-        <ArchiveV2HotBlockHeaderWithoutRewardsPrefix as SchemaRead<'_, WincodeLeb128Config>>::get(
-            remaining.by_ref(),
-        )?;
+    let header = <ArchiveV2HotBlockHeaderWithoutRewardsPrefix as SchemaRead<
+        '_,
+        WincodeLeb128Config,
+    >>::get(remaining.by_ref())?;
 
     let rewards_field_start = remaining;
     let _rewards =
@@ -2299,7 +2300,10 @@ unsafe impl<'de, C: wincode::config::ConfigCore> SchemaRead<'de, C>
         let (commission, commission_bps) = match tag {
             0 => (None, None),
             1 => (Some(reader.take_byte()?), None),
-            2 => (None, Some(<u16 as SchemaRead<'de, C>>::get(reader.by_ref())?)),
+            2 => (
+                None,
+                Some(<u16 as SchemaRead<'de, C>>::get(reader.by_ref())?),
+            ),
             3 => {
                 let c = reader.take_byte()?;
                 let bps = <u16 as SchemaRead<'de, C>>::get(reader.by_ref())?;

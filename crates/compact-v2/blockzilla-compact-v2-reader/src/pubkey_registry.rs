@@ -102,11 +102,15 @@ impl MmapPubkeyRegistry {
         }
         // SAFETY: `base_ptr` points to immutable read-only memory of `entries * 32` bytes
         // (`byte_len == entries * 32`), and `[u8; 32]` has alignment 1.
-        unsafe { std::slice::from_raw_parts(self.base_ptr.cast::<[u8; 32]>(), self.entries as usize) }
+        unsafe {
+            std::slice::from_raw_parts(self.base_ptr.cast::<[u8; 32]>(), self.entries as usize)
+        }
     }
     fn from_backing(backing: RegistryBacking, entries: u32) -> Self {
         let (base_ptr, byte_len): (*const u8, usize) = match &backing {
-            RegistryBacking::Empty => (std::ptr::NonNull::<u8>::dangling().as_ptr() as *const u8, 0),
+            RegistryBacking::Empty => {
+                (std::ptr::NonNull::<u8>::dangling().as_ptr() as *const u8, 0)
+            }
             RegistryBacking::Mmap { mmap, .. } => (mmap.as_ptr(), mmap.len()),
             RegistryBacking::StagedMmap(s) => s.mmap.as_ref().map_or(
                 (std::ptr::NonNull::<u8>::dangling().as_ptr() as *const u8, 0),
@@ -171,7 +175,10 @@ impl MmapPubkeyRegistry {
             )));
         }
         if file_len == 0 {
-            return Ok((Self::from_backing(RegistryBacking::Empty, 0), Duration::ZERO));
+            return Ok((
+                Self::from_backing(RegistryBacking::Empty, 0),
+                Duration::ZERO,
+            ));
         }
 
         let warm_budget = compute_warm_budget_bytes();
@@ -441,7 +448,11 @@ impl PubkeySliceResolver for MmapPubkeyRegistry {
 fn create_staged_registry_file(dir: &Path) -> Result<(PathBuf, File)> {
     for _ in 0..64 {
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(".bz-registry-stage-{}-{}.bin", std::process::id(), seq));
+        let path = dir.join(format!(
+            ".bz-registry-stage-{}-{}.bin",
+            std::process::id(),
+            seq
+        ));
         match OpenOptions::new()
             .read(true)
             .write(true)
@@ -495,11 +506,7 @@ fn advise_mmap_split(mmap: &Mmap, warm_len: usize) {
     unsafe {
         // Request Transparent Huge Pages (2 MiB) so multi-GiB `registry.bin` random gathers
         // reduce dTLB misses by ~512x compared to 4 KiB pages.
-        let _ = libc::madvise(
-            mmap.as_ptr() as *mut libc::c_void,
-            len,
-            libc::MADV_HUGEPAGE,
-        );
+        let _ = libc::madvise(mmap.as_ptr() as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
     }
     let warm_end = warm_len.min(len);
     if warm_end > 0 {
@@ -588,10 +595,7 @@ mod tests {
         raw.extend_from_slice(&[0x11; 32]);
         raw.extend_from_slice(&[0x22; 32]);
 
-        let dir = std::env::temp_dir().join(format!(
-            "bz-sdk-mmap-reg-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("bz-sdk-mmap-reg-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("registry.bin");
         std::fs::write(&path, &raw).unwrap();
@@ -619,10 +623,8 @@ mod tests {
         for i in 1u8..=8 {
             raw.extend_from_slice(&[i; 32]);
         }
-        let dir = std::env::temp_dir().join(format!(
-            "bz-sdk-staged-reg-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("bz-sdk-staged-reg-test-{}", std::process::id()));
         let stage_dir = dir.join("stage");
         std::fs::create_dir_all(&dir).unwrap();
         let src_path = dir.join("registry.bin");

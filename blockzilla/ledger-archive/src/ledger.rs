@@ -154,8 +154,40 @@ pub(crate) fn epoch_output_dir(parent: &Path, epoch: u64) -> PathBuf {
     parent.join(format!("epoch-{epoch}"))
 }
 
+pub(crate) enum EpochStore {
+    Ready,
+    /// The ledger still starts at or before this epoch, but no root has reached its last slot.
+    NotRooted {
+        end_slot: u64,
+        max_root: u64,
+    },
+    /// The ledger no longer contains the first slot of this epoch.
+    MissingStart {
+        start_slot: u64,
+        lowest_slot: u64,
+    },
+}
+
 /// The epoch is stored when its first slot is still present and a root has
 /// reached its last slot. This does not prove that every root in the range is full.
+pub(crate) fn epoch_store_state(
+    start_slot: u64,
+    end_slot: u64,
+    lowest_slot: u64,
+    max_root: u64,
+) -> EpochStore {
+    if start_slot < lowest_slot {
+        EpochStore::MissingStart {
+            start_slot,
+            lowest_slot,
+        }
+    } else if end_slot > max_root {
+        EpochStore::NotRooted { end_slot, max_root }
+    } else {
+        EpochStore::Ready
+    }
+}
+
 pub(crate) fn ensure_epoch_is_stored(
     epoch: u64,
     start_slot: u64,
@@ -163,15 +195,18 @@ pub(crate) fn ensure_epoch_is_stored(
     lowest_slot: u64,
     max_root: u64,
 ) -> Result<()> {
-    if start_slot < lowest_slot {
-        bail!(
+    match epoch_store_state(start_slot, end_slot, lowest_slot, max_root) {
+        EpochStore::Ready => Ok(()),
+        EpochStore::MissingStart {
+            start_slot,
+            lowest_slot,
+        } => bail!(
             "epoch {epoch} starts at slot {start_slot} and the ledger starts at slot {lowest_slot}"
-        );
+        ),
+        EpochStore::NotRooted { end_slot, max_root } => {
+            bail!("epoch {epoch} ends at slot {end_slot} and the last root is slot {max_root}")
+        }
     }
-    if end_slot > max_root {
-        bail!("epoch {epoch} ends at slot {end_slot} and the last root is slot {max_root}");
-    }
-    Ok(())
 }
 
 pub(crate) fn ensure_no_published_archive_file(output: &Path) -> Result<()> {

@@ -67,8 +67,8 @@ impl BlockhashResolver {
                     actual: current_registry.len(),
                 })? as usize;
             let tail_count = usize::from(hdr.tail_count);
-            let body =
-                &current_registry[blockzilla_archive_v2::ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN..];
+            let body = &current_registry
+                [blockzilla_archive_v2::ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN..];
             let entries = if hdr.epoch == 0 {
                 // Epoch 0 has no previous-epoch negative blockhash IDs even when
                 // `tail_count == 1` stores `genesis_hash` for `id == 0`.

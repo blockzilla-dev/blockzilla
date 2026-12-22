@@ -225,8 +225,9 @@ impl CarRepairOverlay {
                     let byte_len = read_u32_le(&mut r)? as usize;
                     let mut buf = vec![0u8; byte_len];
                     r.read_exact(&mut buf)?;
-                    let line = String::from_utf8(buf)
-                        .with_context(|| format!("non-UTF-8 repaired log line at slot {slot} tx {tx_index}"))?;
+                    let line = String::from_utf8(buf).with_context(|| {
+                        format!("non-UTF-8 repaired log line at slot {slot} tx {tx_index}")
+                    })?;
                     log_messages.push(line);
                 }
                 txs.push(CarLogRepairEntry {
@@ -273,11 +274,8 @@ impl CarRepairOverlay {
             w.write_all(&self.epoch.to_le_bytes())?;
             w.write_all(&self.source_blocks_scanned.to_le_bytes())?;
 
-            let sorted_rewards: BTreeMap<u64, &Vec<CarRewardBpsEntry>> = self
-                .rewards_bps
-                .iter()
-                .map(|(&s, v)| (s, v))
-                .collect();
+            let sorted_rewards: BTreeMap<u64, &Vec<CarRewardBpsEntry>> =
+                self.rewards_bps.iter().map(|(&s, v)| (s, v)).collect();
             w.write_all(&u32::try_from(sorted_rewards.len())?.to_le_bytes())?;
             for (slot, entries) in sorted_rewards {
                 w.write_all(&slot.to_le_bytes())?;
@@ -292,11 +290,8 @@ impl CarRepairOverlay {
                 }
             }
 
-            let sorted_logs: BTreeMap<u64, &Vec<CarLogRepairEntry>> = self
-                .log_repairs
-                .iter()
-                .map(|(&s, v)| (s, v))
-                .collect();
+            let sorted_logs: BTreeMap<u64, &Vec<CarLogRepairEntry>> =
+                self.log_repairs.iter().map(|(&s, v)| (s, v)).collect();
             w.write_all(&u32::try_from(sorted_logs.len())?.to_le_bytes())?;
             for (slot, txs) in sorted_logs {
                 w.write_all(&slot.to_le_bytes())?;
@@ -453,10 +448,14 @@ impl CarRepairOverlay {
                     );
                     let (mut meta, _) = decode_archive_v2_historical_source_metadata_owned(slice)
                         .with_context(|| {
-                            format!("decode source metadata for CAR log repair at slot {slot} tx {tx_idx}")
-                        })?;
+                        format!(
+                            "decode source metadata for CAR log repair at slot {slot} tx {tx_idx}"
+                        )
+                    })?;
                     let existing_stream = meta.logs.as_ref().with_context(|| {
-                        format!("CAR repair overlay targets slot {slot} tx {tx_idx}, but tx has no logs")
+                        format!(
+                            "CAR repair overlay targets slot {slot} tx {tx_idx}, but tx has no logs"
+                        )
                     })?;
                     verify_repaired_logs_match_v2(
                         slot,
@@ -552,18 +551,12 @@ pub fn log_line_needs_car_repair(line: &str) -> bool {
         return true;
     }
     if let Some(rest) = line.strip_prefix("Program data: ")
-        && (rest.is_empty()
-            || rest.starts_with(' ')
-            || rest.contains("  ")
-            || rest.contains('\t'))
+        && (rest.is_empty() || rest.starts_with(' ') || rest.contains("  ") || rest.contains('\t'))
     {
         return true;
     }
     if let Some(rest) = line.strip_prefix("Program return: ")
-        && (rest.is_empty()
-            || rest.starts_with(' ')
-            || rest.contains("  ")
-            || rest.contains('\t'))
+        && (rest.is_empty() || rest.starts_with(' ') || rest.contains("  ") || rest.contains('\t'))
     {
         return true;
     }
@@ -734,7 +727,9 @@ fn decode_cbor_cid_value(dec: &mut Decoder<'_>) -> Result<CborCidValue> {
 fn decode_cbor_car_cid(dec: &mut Decoder<'_>) -> Result<[u8; CAR_CID_LEN]> {
     match decode_cbor_cid_value(dec)? {
         CborCidValue::CarCid(cid) => Ok(cid),
-        CborCidValue::InlineRaw(_) => bail!("unexpected inline raw CID where 36-byte CAR CID was required"),
+        CborCidValue::InlineRaw(_) => {
+            bail!("unexpected inline raw CID where 36-byte CAR CID was required")
+        }
     }
 }
 
@@ -884,7 +879,9 @@ pub fn extract_car_repairs(options: ExtractCarRepairsOptions) -> Result<ExtractC
             entry_len >= CAR_CID_LEN,
             "CAR section length {entry_len} < {CAR_CID_LEN}"
         );
-        reader.read_exact(&mut cid).context("read CAR section CID")?;
+        reader
+            .read_exact(&mut cid)
+            .context("read CAR section CID")?;
         let payload_len = entry_len - CAR_CID_LEN;
         let prefix_len = payload_len.min(prefix.len());
         reader
@@ -978,7 +975,9 @@ pub fn extract_car_repairs(options: ExtractCarRepairsOptions) -> Result<ExtractC
                                     &mut zstd_dec,
                                     &mut meta_reuse,
                                 )
-                                .with_context(|| format!("decode continued tx metadata at slot {slot}"))?;
+                                .with_context(|| {
+                                    format!("decode continued tx metadata at slot {slot}")
+                                })?;
                                 if reusable_meta
                                     .log_messages
                                     .iter()
@@ -1077,7 +1076,11 @@ pub fn extract_car_repairs(options: ExtractCarRepairsOptions) -> Result<ExtractC
                             if let Some((tx_slot, deferred_df)) =
                                 pending_tx_deferred_meta.remove(&tx_cid)
                             {
-                                reassemble_dataframe(&deferred_df, &dataframes, &mut frame_reassembled)?;
+                                reassemble_dataframe(
+                                    &deferred_df,
+                                    &dataframes,
+                                    &mut frame_reassembled,
+                                )?;
                                 if !frame_reassembled.is_empty() {
                                     decode_transaction_status_meta_from_frame_reusing(
                                         tx_slot,
@@ -1087,7 +1090,9 @@ pub fn extract_car_repairs(options: ExtractCarRepairsOptions) -> Result<ExtractC
                                         &mut meta_reuse,
                                     )
                                     .with_context(|| {
-                                        format!("decode deferred tx metadata at slot {slot} tx {tx_idx}")
+                                        format!(
+                                            "decode deferred tx metadata at slot {slot} tx {tx_idx}"
+                                        )
                                     })?;
                                     if reusable_meta
                                         .log_messages
@@ -1106,9 +1111,7 @@ pub fn extract_car_repairs(options: ExtractCarRepairsOptions) -> Result<ExtractC
                                     log_messages: logs,
                                 });
                             }
-                            tx_idx = tx_idx
-                                .checked_add(1)
-                                .context("block tx_index overflow")?;
+                            tx_idx = tx_idx.checked_add(1).context("block tx_index overflow")?;
                         }
                     }
                     if !block_log_repairs.is_empty() {
@@ -1291,9 +1294,7 @@ fn read_i64_le<R: Read>(r: &mut R) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blockzilla_archive_v2::{
-        ArchiveV2HotBlockHeader, ArchiveV2HotTxRow,
-    };
+    use blockzilla_archive_v2::{ArchiveV2HotBlockHeader, ArchiveV2HotTxRow};
     use blockzilla_compact::{CompactMetaV1, CompactReward};
     use blockzilla_primitives::{SYSTEM_PROGRAM_ID, encode_pubkey_base58};
     use blockzilla_solana_wire::confirmed_block::Reward;
@@ -1330,7 +1331,9 @@ mod tests {
 
     #[test]
     fn log_line_needs_car_repair_predicate_covers_all_whitespace_loss_cases() {
-        assert!(!log_line_needs_car_repair("Program 11111111111111111111111111111111 invoke [1]"));
+        assert!(!log_line_needs_car_repair(
+            "Program 11111111111111111111111111111111 invoke [1]"
+        ));
         assert!(!log_line_needs_car_repair("Program data: AQID BAUG"));
         assert!(log_line_needs_car_repair(""));
         assert!(log_line_needs_car_repair("Program log: hello "));
@@ -1602,7 +1605,11 @@ mod tests {
             }
         };
 
-        assert!(overlay.apply_to_hot_block(slot, &mut hot, resolve_pk).unwrap());
+        assert!(
+            overlay
+                .apply_to_hot_block(slot, &mut hot, resolve_pk)
+                .unwrap()
+        );
         let (rew_applied, log_applied) = overlay.ensure_all_consumed().unwrap();
         assert_eq!(rew_applied, 1);
         assert_eq!(log_applied, 1);

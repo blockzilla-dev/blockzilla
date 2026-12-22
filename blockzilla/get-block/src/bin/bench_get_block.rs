@@ -944,8 +944,10 @@ fn main() {
     v3_compressed.extend_from_slice(&f1_z);
     v3_compressed.extend_from_slice(&f2_z);
     v3_compressed.extend_from_slice(&f3_z);
-    let v3_uncompressed_len =
-        f0_raw.len() + parts.frame1_bytes.len() + parts.frame2_bytes.len() + parts.frame3_bytes.len();
+    let v3_uncompressed_len = f0_raw.len()
+        + parts.frame1_bytes.len()
+        + parts.frame2_bytes.len()
+        + parts.frame3_bytes.len();
     let v2_compressed_l3 = zstd::bulk::compress(&fixture.hot_bytes, 3).unwrap();
     let v2_compressed_l6 = zstd::bulk::compress(&fixture.hot_bytes, 6).unwrap();
 
@@ -1048,12 +1050,9 @@ fn main() {
     let mut v3_lite_ren_ms = Vec::with_capacity(20);
     let mut v3_lite_e2e_ms = Vec::with_capacity(20);
     for _ in 0..20 {
-        let (bytes, pks, d_ms, r_ms, sha) = render_v3_lite_direct_json_buffered(
-            &v3_compressed,
-            v3_row,
-            clone_access(&v3_access),
-        )
-        .unwrap();
+        let (bytes, pks, d_ms, r_ms, sha) =
+            render_v3_lite_direct_json_buffered(&v3_compressed, v3_row, clone_access(&v3_access))
+                .unwrap();
         black_box((bytes, pks, sha));
         v3_lite_dec_ms.push(d_ms);
         v3_lite_ren_ms.push(r_ms);
@@ -1097,9 +1096,7 @@ fn main() {
     let v3_f0_med = median_us(v3_f0_only_ms);
     let v3_f01_med = median_us(v3_f01_ms);
 
-    println!(
-        "## 5. Canonical Compact V3-Direct vs V2 End-to-End (100.000% SHA-256 Verified!)"
-    );
+    println!("## 5. Canonical Compact V3-Direct vs V2 End-to-End (100.000% SHA-256 Verified!)");
     println!(
         "- Compressed sizes: V2-L3 = **{:.1} KiB**, V2-L6 = {:.1} KiB, **V3-L6 = {:.1} KiB** ({:+.1}% vs V2-L3; F0={:.1} KiB, F1={:.1} KiB, F2={:.1} KiB, F3={:.1} KiB)",
         v2_compressed_l3.len() as f64 / 1024.0,

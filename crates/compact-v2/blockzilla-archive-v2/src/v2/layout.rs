@@ -176,7 +176,10 @@ pub fn epoch_dir_name(epoch: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ARCHIVE_V2_BLOCKS_FILE, ARCHIVE_V2_BLOCK_INDEX_FILE, ARCHIVE_V2_PUBKEY_REGISTRY_FILE, ARCHIVE_V2_SIGNATURES_FILE};
+    use crate::{
+        ARCHIVE_V2_BLOCK_INDEX_FILE, ARCHIVE_V2_BLOCKS_FILE, ARCHIVE_V2_PUBKEY_REGISTRY_FILE,
+        ARCHIVE_V2_SIGNATURES_FILE,
+    };
 
     #[test]
     fn serving_objects_are_edge_tier() {

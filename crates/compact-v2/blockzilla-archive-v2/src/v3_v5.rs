@@ -15,8 +15,10 @@ use blockzilla_compact::{DataArray, LogEvent};
 use blockzilla_primitives::{CompactPubkey, wincode_leb128_config};
 use wincode::SchemaRead;
 
-use crate::v2::wire_decode::{MessageScratch, MetaScratch, ScratchInnerGroup, ScratchInnerIx, ScratchIxData};
 use crate::v2::ArchiveV2ComputeBudgetInstructionData;
+use crate::v2::wire_decode::{
+    MessageScratch, MetaScratch, ScratchInnerGroup, ScratchInnerIx, ScratchIxData,
+};
 use crate::v3_compact::{ArchiveV3Frame0Header, DEFAULT_LAMPORTS_PER_SIGNATURE};
 
 pub const V5_LOG_TAG_INVOKE_PREDICTED: u32 = 64;
@@ -56,7 +58,10 @@ impl std::fmt::Debug for V3KeySource<'_> {
         match self {
             Self::Frame0Resolved(s) => write!(f, "Frame0Resolved(len={})", s.len()),
             Self::PostRemapRegistry(b) => write!(f, "PostRemapRegistry(bytes={})", b.len()),
-            Self::PreRemapWithReverse { src_registry, new_to_old } => write!(
+            Self::PreRemapWithReverse {
+                src_registry,
+                new_to_old,
+            } => write!(
                 f,
                 "PreRemapWithReverse(src_bytes={}, rev_len={})",
                 src_registry.len(),
@@ -123,10 +128,9 @@ impl<'a> V3KeySource<'a> {
                     let old_id = *new_to_old.get(nidx).ok_or_else(|| {
                         format!("new pubkey id {new_id} missing from reverse map")
                     })?;
-                    let oidx = old_id
-                        .checked_sub(1)
-                        .ok_or_else(|| format!("reverse map yielded invalid old_id 0 for {new_id}"))?
-                        as usize;
+                    let oidx = old_id.checked_sub(1).ok_or_else(|| {
+                        format!("reverse map yielded invalid old_id 0 for {new_id}")
+                    })? as usize;
                     let off = oidx
                         .checked_mul(32)
                         .ok_or_else(|| "src registry byte offset overflow".to_string())?;
@@ -310,11 +314,7 @@ impl V5TxKeyMatcher {
     }
 
     /// Populate from `all_keys` (local 1-based Frame 0 IDs) + pre-resolved `frame0_tx_keys`.
-    pub fn reset_for_tx(
-        &mut self,
-        all_keys: &[CompactPubkey],
-        frame0_tx_keys: &[[u8; 32]],
-    ) {
+    pub fn reset_for_tx(&mut self, all_keys: &[CompactPubkey], frame0_tx_keys: &[[u8; 32]]) {
         self.clear();
         if frame0_tx_keys.is_empty() || all_keys.is_empty() {
             return;
@@ -326,7 +326,9 @@ impl V5TxKeyMatcher {
         for (idx, &lpk) in all_keys[..max_k].iter().enumerate() {
             let key = match lpk {
                 CompactPubkey::Id(lid) => {
-                    let Some(&k) = lid.checked_sub(1).and_then(|i| frame0_tx_keys.get(i as usize))
+                    let Some(&k) = lid
+                        .checked_sub(1)
+                        .and_then(|i| frame0_tx_keys.get(i as usize))
                     else {
                         // Keep index alignment with `all_keys` by pushing dummy and not indexing.
                         self.keys.push([0u8; 32]);
@@ -743,14 +745,18 @@ impl V5LogState {
     ) -> (u8, Option<u32>) {
         let expected_depth = (self.call_stack.len() + 1).min(255) as u8;
         let expected_lid = if expected_depth == 1 {
-            top_prog_lids.get(self.top_idx).copied().filter(|&id| id != 0)
+            top_prog_lids
+                .get(self.top_idx)
+                .copied()
+                .filter(|&id| id != 0)
         } else if self.has_group {
             cpi_trace
                 .get(self.cpi_idx)
                 .filter(|e| {
                     e.group_index == self.cur_group
                         && e.prog_local_id != 0
-                        && e.stack_height.map_or(true, |sh| sh == u32::from(expected_depth))
+                        && e.stack_height
+                            .map_or(true, |sh| sh == u32::from(expected_depth))
                 })
                 .map(|e| e.prog_local_id)
         } else {
@@ -1162,7 +1168,8 @@ pub fn encode_v5_logs(
                         let pk = map_pk(read_cpk_track_v5(&mut r, &mut nm)?)?;
                         let depth = *r.first().ok_or("EOF reading Invoke depth")?;
                         r = &r[1..];
-                        let (exp_depth, exp_lid) = log_state.predict_invoke(top_prog_lids, cpi_trace);
+                        let (exp_depth, exp_lid) =
+                            log_state.predict_invoke(top_prog_lids, cpi_trace);
                         if let CompactPubkey::Id(lid) = pk
                             && depth == exp_depth
                             && Some(lid) == exp_lid
@@ -1185,7 +1192,8 @@ pub fn encode_v5_logs(
                         let pk = map_pk(read_cpk_track_v5(&mut r, &mut nm)?)?;
                         let used = read_u32_track_v5(&mut r, &mut nm)?;
                         let limit = read_u32_track_v5(&mut r, &mut nm)?;
-                        let (exp_prog, exp_limit, exp_used) = log_state.predict_consumed(top_ix_count);
+                        let (exp_prog, exp_limit, exp_used) =
+                            log_state.predict_consumed(top_ix_count);
                         if let CompactPubkey::Id(lid) = pk
                             && Some(lid) == exp_prog
                         {
@@ -1373,7 +1381,8 @@ pub fn decode_v5_logs_to_wincode(
                 let ev_tag = read_u32_strict(r)?;
                 match ev_tag {
                     V5_LOG_TAG_INVOKE_PREDICTED => {
-                        let (exp_depth, exp_lid) = log_state.predict_invoke(top_prog_lids, cpi_trace);
+                        let (exp_depth, exp_lid) =
+                            log_state.predict_invoke(top_prog_lids, cpi_trace);
                         let lid = exp_lid.ok_or("v5 InvokePredicted with no predicted program")?;
                         log_state.on_invoke(lid, exp_depth, top_prog_lids, cpi_trace);
                         let epk = frame0.resolve_local_id(lid)?;
@@ -1408,7 +1417,8 @@ pub fn decode_v5_logs_to_wincode(
                                 let lim = u32::try_from(i64::from(exp_limit) + delta)
                                     .map_err(|_| "v5 Consumed limit delta out of u32")?;
                                 (
-                                    exp_used.ok_or("v5 ConsumedProgUsed with no predicted used CU")?,
+                                    exp_used
+                                        .ok_or("v5 ConsumedProgUsed with no predicted used CU")?,
                                     lim,
                                 )
                             }
@@ -1632,7 +1642,8 @@ pub fn decode_v5_logs_direct<'a>(
                 let ev_tag = read_u32_strict(r)?;
                 let ev = match ev_tag {
                     V5_LOG_TAG_INVOKE_PREDICTED => {
-                        let (exp_depth, exp_lid) = log_state.predict_invoke(top_prog_lids, cpi_trace);
+                        let (exp_depth, exp_lid) =
+                            log_state.predict_invoke(top_prog_lids, cpi_trace);
                         let lid = exp_lid.ok_or("v5 InvokePredicted with no predicted program")?;
                         log_state.on_invoke(lid, exp_depth, top_prog_lids, cpi_trace);
                         LogEvent::Invoke {
@@ -1667,7 +1678,8 @@ pub fn decode_v5_logs_direct<'a>(
                                 let lim = u32::try_from(i64::from(exp_limit) + delta)
                                     .map_err(|_| "v5 Consumed limit delta out of u32")?;
                                 (
-                                    exp_used.ok_or("v5 ConsumedProgUsed with no predicted used CU")?,
+                                    exp_used
+                                        .ok_or("v5 ConsumedProgUsed with no predicted used CU")?,
                                     lim,
                                 )
                             }
@@ -1728,7 +1740,10 @@ pub fn decode_v5_logs_direct<'a>(
                             CompactPubkey::Raw(_) => 0,
                         };
                         log_state.on_invoke(lid, depth, top_prog_lids, cpi_trace);
-                        LogEvent::Invoke { program: lpk, depth }
+                        LogEvent::Invoke {
+                            program: lpk,
+                            depth,
+                        }
                     }
                     16 => {
                         let lpk = read_cpk_strict_v5(r)?;
@@ -1754,7 +1769,10 @@ pub fn decode_v5_logs_direct<'a>(
                         if let CompactPubkey::Id(lid) = lpk {
                             log_state.on_pop(lid);
                         }
-                        LogEvent::Failure { program: lpk, reason }
+                        LogEvent::Failure {
+                            program: lpk,
+                            reason,
+                        }
                     }
                     22 => {
                         let lpk = read_cpk_strict_v5(r)?;

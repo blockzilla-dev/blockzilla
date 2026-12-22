@@ -296,9 +296,7 @@ impl PinnedLocalRangeSourceCounters {
     fn record_read(&self, bytes: usize) {
         let stripe = &self.stripes[current_counter_stripe()];
         stripe.read_calls.fetch_add(1, Ordering::Relaxed);
-        stripe
-            .read_bytes
-            .fetch_add(bytes as u64, Ordering::Relaxed);
+        stripe.read_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     fn snapshot(&self) -> PinnedLocalRangeSourceStats {
@@ -1684,7 +1682,11 @@ mod tests {
             mmap_src.read_range("frame0.zstd", 17, 513).unwrap(),
             pread_src.read_range("frame0.zstd", 17, 513).unwrap()
         );
-        assert!(mmap_src.read_range("blocks-000.zstd", payload.len() as u64 - 4, 5).is_err());
+        assert!(
+            mmap_src
+                .read_range("blocks-000.zstd", payload.len() as u64 - 4, 5)
+                .is_err()
+        );
 
         // Concurrent 8-thread parity across `read_range_into` and `read_range_into_slice`.
         let expected = Arc::new(payload);

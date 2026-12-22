@@ -584,7 +584,15 @@ fn write_flamegraph_svg(
             cx += cw;
         }
     }
-    collect_rects(&root, "all".to_string(), 0, xpad, usable_w, total_f, &mut rects);
+    collect_rects(
+        &root,
+        "all".to_string(),
+        0,
+        xpad,
+        usable_w,
+        total_f,
+        &mut rects,
+    );
     let depth_cnt = max_depth(&root).max(2);
     let box_h = 16.0_f64;
     let header_h = 40.0_f64;
@@ -1326,18 +1334,20 @@ fn main() -> Result<()> {
 
     if want("render_base64") {
         let mut it_buf = pool_buf.drain(..);
-        benchmarks.push(measure_case("gb_render_base64_buffered", 2, base64_buf_ops, || {
-            let access = it_buf.next().unwrap();
-            let (len, _, sha) = render_base64_json_buffered(
-                fixture.hot_bytes.clone(),
-                fixture.hot_row,
-                access,
-            )
-            .map_err(anyhow::Error::msg)?;
-            assert_eq!(sha, ref_sha);
-            black_box(len);
-            Ok(())
-        })?);
+        benchmarks.push(measure_case(
+            "gb_render_base64_buffered",
+            2,
+            base64_buf_ops,
+            || {
+                let access = it_buf.next().unwrap();
+                let (len, _, sha) =
+                    render_base64_json_buffered(fixture.hot_bytes.clone(), fixture.hot_row, access)
+                        .map_err(anyhow::Error::msg)?;
+                assert_eq!(sha, ref_sha);
+                black_box(len);
+                Ok(())
+            },
+        )?);
 
         let mut it_stream = pool_stream.drain(..);
         benchmarks.push(measure_case(
@@ -1346,12 +1356,9 @@ fn main() -> Result<()> {
             base64_stream_ops,
             || {
                 let access = it_stream.next().unwrap();
-                let stats = render_base64_json_streamed(
-                    fixture.hot_bytes.clone(),
-                    fixture.hot_row,
-                    access,
-                )
-                .map_err(anyhow::Error::msg)?;
+                let stats =
+                    render_base64_json_streamed(fixture.hot_bytes.clone(), fixture.hot_row, access)
+                        .map_err(anyhow::Error::msg)?;
                 assert_eq!(stats.sha256, ref_sha);
                 black_box(stats);
                 Ok(())
@@ -1386,12 +1393,9 @@ fn main() -> Result<()> {
             lite_stream_ops,
             || {
                 let access = it_lite.next().unwrap();
-                let stats = render_lite_json_streamed(
-                    fixture.hot_bytes.clone(),
-                    fixture.hot_row,
-                    access,
-                )
-                .map_err(anyhow::Error::msg)?;
+                let stats =
+                    render_lite_json_streamed(fixture.hot_bytes.clone(), fixture.hot_row, access)
+                        .map_err(anyhow::Error::msg)?;
                 assert_eq!(stats.sha256, lite_sha);
                 black_box(stats);
                 Ok(())
@@ -1412,18 +1416,29 @@ fn main() -> Result<()> {
             },
         )?);
 
-        benchmarks.push(measure_case("gb_access_blob_decode", 5, 150 * scale, || {
-            let n = decode_block_access_full(&fixture.access_wire, &fixture.hot_row)
-                .map_err(anyhow::Error::msg)?;
-            black_box(n);
-            Ok(())
-        })?);
+        benchmarks.push(measure_case(
+            "gb_access_blob_decode",
+            5,
+            150 * scale,
+            || {
+                let n = decode_block_access_full(&fixture.access_wire, &fixture.hot_row)
+                    .map_err(anyhow::Error::msg)?;
+                black_box(n);
+                Ok(())
+            },
+        )?);
 
-        benchmarks.push(measure_case("gb_zstd_decode_ruzstd", 3, 25 * scale, || {
-            let n = decode_zstd_hot_block(SLOT, &fixture.hot_zstd).map_err(anyhow::Error::msg)?;
-            black_box(n);
-            Ok(())
-        })?);
+        benchmarks.push(measure_case(
+            "gb_zstd_decode_ruzstd",
+            3,
+            25 * scale,
+            || {
+                let n =
+                    decode_zstd_hot_block(SLOT, &fixture.hot_zstd).map_err(anyhow::Error::msg)?;
+                black_box(n);
+                Ok(())
+            },
+        )?);
 
         let blocks_obj = fixture
             .foundation_objects
@@ -1480,18 +1495,24 @@ fn main() -> Result<()> {
             )
             .map_err(anyhow::Error::msg)?;
 
-        benchmarks.push(measure_case("gb_slot_resolution_encode", 5, 250 * scale, || {
-            let wire = encode(&template_resolution).map_err(anyhow::Error::msg)?;
-            black_box(wire);
-            Ok(())
-        })?);
+        benchmarks.push(measure_case(
+            "gb_slot_resolution_encode",
+            5,
+            250 * scale,
+            || {
+                let wire = encode(&template_resolution).map_err(anyhow::Error::msg)?;
+                black_box(wire);
+                Ok(())
+            },
+        )?);
 
         benchmarks.push(measure_case(
             "gb_slot_resolution_decode_validate",
             5,
             250 * scale,
             || {
-                let checked = decode_checked(&fixture.resolution_wire).map_err(anyhow::Error::msg)?;
+                let checked =
+                    decode_checked(&fixture.resolution_wire).map_err(anyhow::Error::msg)?;
                 validate_resolution(&checked, &fixture.refs).map_err(anyhow::Error::msg)?;
                 black_box(checked);
                 Ok(())
@@ -1505,59 +1526,74 @@ fn main() -> Result<()> {
                 &fixture.hot_bytes,
             ))
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            let refs = collect_borrowed(&borrowed, &fixture.hot_row, 0, 0)
-                .map_err(anyhow::Error::msg)?;
+            let refs =
+                collect_borrowed(&borrowed, &fixture.hot_row, 0, 0).map_err(anyhow::Error::msg)?;
             black_box(refs);
             Ok(())
         })?);
 
         let mut scratch = Vec::with_capacity(64 * 1024);
-        benchmarks.push(measure_case("gb_resolve_with_scratch", 5, 150 * scale, || {
-            let resolved = resolve_with_scratch(
-                &fixture.refs,
-                &fixture.hot_row,
-                &fixture.foundation_objects,
-                TailSchema::HashAndSlot40,
-                &mut scratch,
-                |name, offset, len, buf| {
-                    let (_, file) = fixture
-                        .foundation_files
-                        .iter()
-                        .find(|(n, _)| n == name)
-                        .unwrap();
-                    buf.resize(len, 0);
-                    file.read_exact_at(buf, offset)
-                        .map_err(|e| format!("pread {name}: {e}"))
-                },
-            )
-            .map_err(anyhow::Error::msg)?;
-            black_box(resolved);
-            Ok(())
-        })?);
+        benchmarks.push(measure_case(
+            "gb_resolve_with_scratch",
+            5,
+            150 * scale,
+            || {
+                let resolved = resolve_with_scratch(
+                    &fixture.refs,
+                    &fixture.hot_row,
+                    &fixture.foundation_objects,
+                    TailSchema::HashAndSlot40,
+                    &mut scratch,
+                    |name, offset, len, buf| {
+                        let (_, file) = fixture
+                            .foundation_files
+                            .iter()
+                            .find(|(n, _)| n == name)
+                            .unwrap();
+                        buf.resize(len, 0);
+                        file.read_exact_at(buf, offset)
+                            .map_err(|e| format!("pread {name}: {e}"))
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
+                black_box(resolved);
+                Ok(())
+            },
+        )?);
 
         let mut sorted_ids = fixture.worker_scattered_pubkey_ids.clone();
         sorted_ids.sort_unstable();
         sorted_ids.dedup();
-        benchmarks.push(measure_case("gb_range_plan_r2_dp", 10, 500 * scale, || {
-            let plan = plan_ranges::<32>(
-                black_box(&sorted_ids),
-                120_000_000,
-                RangePlanConfig::R2_RANGE,
-            )
-            .map_err(anyhow::Error::msg)?;
-            black_box(plan);
-            Ok(())
-        })?);
+        benchmarks.push(measure_case(
+            "gb_range_plan_r2_dp",
+            10,
+            500 * scale,
+            || {
+                let plan = plan_ranges::<32>(
+                    black_box(&sorted_ids),
+                    120_000_000,
+                    RangePlanConfig::R2_RANGE,
+                )
+                .map_err(anyhow::Error::msg)?;
+                black_box(plan);
+                Ok(())
+            },
+        )?);
 
-        benchmarks.push(measure_case("gb_range_plan_s3_dp", 10, 500 * scale, || {
-            let plan = plan_registry_ranges_32_s3(
-                black_box(&fixture.worker_scattered_pubkey_ids),
-                120_000_000,
-            )
-            .map_err(anyhow::Error::msg)?;
-            black_box(plan);
-            Ok(())
-        })?);
+        benchmarks.push(measure_case(
+            "gb_range_plan_s3_dp",
+            10,
+            500 * scale,
+            || {
+                let plan = plan_registry_ranges_32_s3(
+                    black_box(&fixture.worker_scattered_pubkey_ids),
+                    120_000_000,
+                )
+                .map_err(anyhow::Error::msg)?;
+                black_box(plan);
+                Ok(())
+            },
+        )?);
     }
 
     let (stacks, total_samples, dropped_samples) = sampler.stop_and_symbolize()?;

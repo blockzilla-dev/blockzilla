@@ -9,9 +9,11 @@ compile_error!("blockzilla-account-client requires Unix domain sockets");
 
 use blockzilla_account_bridge_protocol::{self as protocol, Outcome, Request, ResponseData};
 pub use blockzilla_account_bridge_protocol::{
-    Account, AccountEntry, BankContext, BridgeError, BridgeErrorCode, ExecutionMetadata,
-    LedgerBlock, LedgerTransaction, LoadedAddresses, Operation, ProtocolLimits, ReturnData,
-    SourceIdentity,
+    Account, AccountEntry, ArchiveBlockEnvelope, ArchiveBlockPayloadV1, ArchiveEntry,
+    ArchiveShredGroup, ArchiveTransaction, BankContext, BridgeError, BridgeErrorCode,
+    ExecutionMetadata, LedgerBlock, LedgerStatus, LedgerTransaction, LoadedAddresses, Operation,
+    ProtocolLimits, ReturnData, SlotBlockhash, SlotChainRelation, SlotInspection, SlotStateCode,
+    SlotStates, SourceIdentity,
 };
 use std::{
     fmt, io,
@@ -177,6 +179,73 @@ impl AccountClient {
             .await?
         {
             ResponseData::GetBlock { block } => Ok(block),
+            _ => unreachable!("response operation was admitted"),
+        }
+    }
+    /// Query current ledger retention and root watermarks.
+    pub async fn get_ledger_status(&self) -> Result<LedgerStatus> {
+        match self.execute(Operation::GetLedgerStatus).await? {
+            ResponseData::GetLedgerStatus { status } => Ok(status),
+            _ => unreachable!("response operation was admitted"),
+        }
+    }
+    /// Query compact slot states over an inclusive window (at most 4096 slots).
+    pub async fn get_slot_states(&self, start_slot: u64, end_slot: u64) -> Result<SlotStates> {
+        match self
+            .execute(Operation::GetSlotStates {
+                start_slot,
+                end_slot,
+            })
+            .await?
+        {
+            ResponseData::GetSlotStates { states } => Ok(states),
+            _ => unreachable!("response operation was admitted"),
+        }
+    }
+    /// Inspect one slot's state, optional carrier markers, and parent-chain relation.
+    pub async fn inspect_slot(&self, slot: u64, include_markers: bool) -> Result<SlotInspection> {
+        match self
+            .execute(Operation::InspectSlot {
+                slot,
+                include_markers,
+            })
+            .await?
+        {
+            ResponseData::InspectSlot { inspection } => Ok(inspection),
+            _ => unreachable!("response operation was admitted"),
+        }
+    }
+    /// Walk up to 300 rooted ancestor blockhashes before `before_slot` (oldest first).
+    pub async fn get_ancestor_blockhashes(
+        &self,
+        before_slot: u64,
+        max_count: u32,
+    ) -> Result<Vec<SlotBlockhash>> {
+        match self
+            .execute(Operation::GetAncestorBlockhashes {
+                before_slot,
+                max_count,
+            })
+            .await?
+        {
+            ResponseData::GetAncestorBlockhashes { ancestors } => Ok(ancestors),
+            _ => unreachable!("response operation was admitted"),
+        }
+    }
+    /// Return one complete finalized block in compact zstd binary archive format.
+    pub async fn get_archive_block(
+        &self,
+        slot: u64,
+        expected_blockhash: Option<&str>,
+    ) -> Result<ArchiveBlockEnvelope> {
+        match self
+            .execute(Operation::GetArchiveBlock {
+                slot,
+                expected_blockhash: expected_blockhash.map(str::to_owned),
+            })
+            .await?
+        {
+            ResponseData::GetArchiveBlock { block } => Ok(block),
             _ => unreachable!("response operation was admitted"),
         }
     }

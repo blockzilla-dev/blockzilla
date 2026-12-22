@@ -240,10 +240,7 @@ fn decode_block_node(
     })
 }
 
-fn write_poh_and_shredding(
-    out_dir: &Path,
-    blocks: &[ExtractedBlock],
-) -> Result<(u64, u64)> {
+fn write_poh_and_shredding(out_dir: &Path, blocks: &[ExtractedBlock]) -> Result<(u64, u64)> {
     std::fs::create_dir_all(out_dir)?;
     let poh_tmp = out_dir.join(format!(".{ARCHIVE_V2_POH_FILE}.tmp.{}", std::process::id()));
     let shred_tmp = out_dir.join(format!(
@@ -253,8 +250,10 @@ fn write_poh_and_shredding(
 
     {
         let poh_file = File::create(&poh_tmp)?;
-        let mut poh_writer =
-            WincodeLeb128FramedWriter::new(BufWriter::with_capacity(SIDECAR_OUT_BUF_BYTES, poh_file));
+        let mut poh_writer = WincodeLeb128FramedWriter::new(BufWriter::with_capacity(
+            SIDECAR_OUT_BUF_BYTES,
+            poh_file,
+        ));
         let shred_file = File::create(&shred_tmp)?;
         let mut shred_writer = WincodeLeb128FramedWriter::new(BufWriter::with_capacity(
             SIDECAR_OUT_BUF_BYTES,
@@ -377,7 +376,9 @@ pub fn extract_car_poh_shredding(
             entry_len >= CAR_CID_LEN,
             "CAR section length {entry_len} < {CAR_CID_LEN}"
         );
-        reader.read_exact(&mut cid).context("read CAR section CID")?;
+        reader
+            .read_exact(&mut cid)
+            .context("read CAR section CID")?;
         let payload_len = entry_len - CAR_CID_LEN;
         let prefix_len = payload_len.min(prefix.len());
         reader
@@ -411,7 +412,11 @@ pub fn extract_car_poh_shredding(
         } else {
             let blk = decode_block_node(&payload_buf, &mut pending_entries)?;
             total_entries += blk.entries.len() as u64;
-            total_txs += blk.entries.iter().map(|e| u64::from(e.tx_count)).sum::<u64>();
+            total_txs += blk
+                .entries
+                .iter()
+                .map(|e| u64::from(e.tx_count))
+                .sum::<u64>();
             total_shredding_spans += blk.shredding.len() as u64;
             blocks.push(blk);
             if blocks.len().is_multiple_of(50_000) {
@@ -565,10 +570,19 @@ mod tests {
         let e2_cid = [0x22; 36];
         let h1 = [0x31; 32];
         let h2 = [0x32; 32];
-        for (cid, num_hashes, hash, tx_cnt) in [(&e1_cid, 12u64, &h1, 2usize), (&e2_cid, 64, &h2, 1)] {
+        for (cid, num_hashes, hash, tx_cnt) in
+            [(&e1_cid, 12u64, &h1, 2usize), (&e2_cid, 64, &h2, 1)]
+        {
             let mut p = Vec::new();
             let mut enc = Encoder::new(&mut p);
-            enc.array(4).unwrap().u64(1).unwrap().u64(num_hashes).unwrap().bytes(hash).unwrap();
+            enc.array(4)
+                .unwrap()
+                .u64(1)
+                .unwrap()
+                .u64(num_hashes)
+                .unwrap()
+                .bytes(hash)
+                .unwrap();
             enc.array(tx_cnt as u64).unwrap();
             for _ in 0..tx_cnt {
                 encode_cbor_cid(&mut enc, &[0x10; 36]);
@@ -595,7 +609,16 @@ mod tests {
         let mut sub_payload = Vec::new();
         {
             let mut enc = Encoder::new(&mut sub_payload);
-            enc.array(4).unwrap().u64(3).unwrap().u64(100).unwrap().u64(100).unwrap().array(0).unwrap();
+            enc.array(4)
+                .unwrap()
+                .u64(3)
+                .unwrap()
+                .u64(100)
+                .unwrap()
+                .u64(100)
+                .unwrap()
+                .array(0)
+                .unwrap();
         }
         append_car_section(&mut car, &[0x40; 36], &sub_payload);
 
@@ -636,7 +659,8 @@ mod tests {
         assert!(rep.verified_against_index);
 
         // Read back poh.wincode & shredding.wincode via standard archive-v2 decoders
-        let mut poh_r = WincodeLeb128FramedReader::new(File::open(out_dir.join(ARCHIVE_V2_POH_FILE)).unwrap());
+        let mut poh_r =
+            WincodeLeb128FramedReader::new(File::open(out_dir.join(ARCHIVE_V2_POH_FILE)).unwrap());
         let (_n, frame) = poh_r.read_bytes().unwrap().unwrap();
         let mut schema = PohRecordSchema::default();
         let poh_rec = deserialize_archive_v2_poh_record_with_schema(&frame, &mut schema).unwrap();
@@ -650,8 +674,9 @@ mod tests {
         assert_eq!(poh_rec.entries[1].hash, h2);
         assert_eq!(poh_rec.entries[1].tx_count, 1);
 
-        let mut shred_r =
-            WincodeLeb128FramedReader::new(File::open(out_dir.join(ARCHIVE_V2_SHREDDING_FILE)).unwrap());
+        let mut shred_r = WincodeLeb128FramedReader::new(
+            File::open(out_dir.join(ARCHIVE_V2_SHREDDING_FILE)).unwrap(),
+        );
         let (_sn, sframe) = shred_r.read_bytes().unwrap().unwrap();
         let shred_rec: WincodeArchiveV2ShreddingRecord =
             wincode::config::deserialize(&sframe, wincode_leb128_config()).unwrap();

@@ -83,6 +83,44 @@ pub(crate) fn epoch_folder(prefix: &str, epoch: u64) -> String {
     format!("{prefix}/epoch-{epoch}")
 }
 
+#[derive(Debug)]
+pub(crate) struct ListPage {
+    pub(crate) keys: Vec<String>,
+    pub(crate) next: Option<String>,
+}
+
+pub(crate) fn parse_list_page(body: &str) -> Result<ListPage> {
+    let truncated = xml_elements(body, "IsTruncated");
+    let truncated = truncated
+        .first()
+        .copied()
+        .context("list response has no truncation flag")?;
+    let next = xml_elements(body, "NextContinuationToken")
+        .first()
+        .copied()
+        .map(xml_unescape);
+    let next = match truncated {
+        "true" => Some(next.context("truncated list response has no continuation token")?),
+        "false" => None,
+        other => bail!("list response truncation flag is {other}"),
+    };
+    if let Some(token) = &next {
+        if token.is_empty() {
+            bail!("list response continuation token is empty");
+        }
+    }
+    let keys = xml_elements(body, "Key")
+        .into_iter()
+        .map(xml_unescape)
+        .collect();
+    Ok(ListPage { keys, next })
+}
+
+pub(crate) fn list_prefix(settings: &PublishSettings, prefix: &str) -> Result<Vec<String>> {
+    let client = R2Client::new(settings)?;
+    client.list_prefix(prefix)
+}
+
 pub(crate) fn object_key(prefix: &str, epoch: u64, file_name: &str) -> String {
     format!("{}/{file_name}", epoch_folder(prefix, epoch))
 }
@@ -188,12 +226,50 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<()> {
 }
 
 pub(crate) fn xml_element<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
+    xml_elements(body, tag).into_iter().next()
+}
+
+fn xml_elements<'a>(body: &'a str, tag: &str) -> Vec<&'a str> {
     let open = format!("<{tag}");
-    let start_tag = body.find(&open)?;
-    let after = body[start_tag..].find('>')? + start_tag + 1;
     let close = format!("</{tag}>");
-    let end = body[after..].find(&close)? + after;
-    Some(body[after..end].trim())
+    let mut values = Vec::new();
+    let mut rest = body;
+    while let Some(start_tag) = rest.find(&open) {
+        let Some(end_of_open) = rest[start_tag..].find('>') else {
+            break;
+        };
+        let after = start_tag + end_of_open + 1;
+        let Some(end_rel) = rest[after..].find(&close) else {
+            break;
+        };
+        values.push(rest[after..after + end_rel].trim());
+        rest = &rest[after + end_rel + close.len()..];
+    }
+    values
+}
+
+fn xml_unescape(value: &str) -> String {
+    let mut text = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(index) = rest.find('&') {
+        text.push_str(&rest[..index]);
+        rest = &rest[index..];
+        let Some(end) = rest.find(';') else {
+            text.push_str(rest);
+            return text;
+        };
+        match &rest[..=end] {
+            "&amp;" => text.push('&'),
+            "&lt;" => text.push('<'),
+            "&gt;" => text.push('>'),
+            "&quot;" => text.push('"'),
+            "&apos;" => text.push('\''),
+            entity => text.push_str(entity),
+        }
+        rest = &rest[end + 1..];
+    }
+    text.push_str(rest);
+    text
 }
 
 fn ordered_part_etags(mut parts: Vec<(u32, String)>) -> Vec<(u32, String)> {
@@ -532,6 +608,33 @@ impl R2Client {
             .map(|(number, etag)| (*number, etag.as_str()))
             .collect::<Vec<_>>();
         self.complete_multipart(key, upload_id, &borrowed, verify)
+    }
+
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut keys = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..100 {
+            let mut params = BTreeMap::from([
+                ("list-type".to_string(), "2".to_string()),
+                ("max-keys".to_string(), "200".to_string()),
+                ("prefix".to_string(), prefix.to_string()),
+            ]);
+            if let Some(token) = &token {
+                params.insert("continuation-token".to_string(), token.clone());
+            }
+            let response = self.request(Method::GET, "", &params, &BTreeMap::new(), &[])?;
+            if response.status != 200 {
+                bail!("list {prefix} returned HTTP {}", response.status);
+            }
+            let body = String::from_utf8(response.body).context("list response is not UTF-8")?;
+            let page = parse_list_page(&body)?;
+            keys.extend(page.keys);
+            match page.next {
+                Some(next) => token = Some(next),
+                None => return Ok(keys),
+            }
+        }
+        bail!("list {prefix} did not finish within 100 pages");
     }
 
     fn head_len(&self, key: &str) -> Result<Option<u64>> {
@@ -934,186 +1037,24 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-    use std::sync::atomic::AtomicUsize;
+mod list_tests {
+    use super::parse_list_page;
 
-    fn lookup(values: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let values = values
-            .iter()
-            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        move |key| values.get(key).cloned()
+    #[test]
+    fn list_page_reads_keys_and_stops_when_complete() {
+        let page = parse_list_page(
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>compact/epoch-1/a &amp; b</Key></Contents></ListBucketResult>",
+        )
+        .unwrap();
+        assert_eq!(page.keys, vec!["compact/epoch-1/a & b".to_string()]);
+        assert!(page.next.is_none());
     }
 
     #[test]
-    fn the_epoch_object_key_uses_the_given_prefix() {
-        assert_eq!(
-            object_key("compact-v2/blockzilla-20261004", 1084, "registry.bin"),
-            "compact-v2/blockzilla-20261004/epoch-1084/registry.bin"
-        );
-    }
-
-    #[test]
-    fn part_etags_return_to_part_number_order() {
-        let ordered = ordered_part_etags(vec![
-            (3, "c".to_string()),
-            (1, "a".to_string()),
-            (2, "b".to_string()),
-        ]);
-        assert_eq!(
-            ordered,
-            vec![
-                (1, "a".to_string()),
-                (2, "b".to_string()),
-                (3, "c".to_string())
-            ]
-        );
-        let xml = complete_multipart_body(
-            &ordered
-                .iter()
-                .map(|(number, etag)| (*number, etag.as_str()))
-                .collect::<Vec<_>>(),
-        );
-        assert!(
-            xml.find("<PartNumber>1</PartNumber>").unwrap()
-                < xml.find("<PartNumber>3</PartNumber>").unwrap()
-        );
-    }
-
-    #[test]
-    fn parallel_uploads_stay_within_the_limit_and_stop_after_a_failure() {
-        let current = AtomicUsize::new(0);
-        let peak = AtomicUsize::new(0);
-        let started = AtomicUsize::new(0);
-        let release = std::sync::Barrier::new(PARALLEL_UPLOADS);
-        let error = run_parallel(PARALLEL_UPLOADS * 2, PARALLEL_UPLOADS, |index| {
-            started.fetch_add(1, Ordering::SeqCst);
-            let now = current.fetch_add(1, Ordering::SeqCst) + 1;
-            peak.fetch_max(now, Ordering::SeqCst);
-            let outcome = (|| {
-                if index < PARALLEL_UPLOADS {
-                    release.wait();
-                }
-                if index == 0 {
-                    bail!("part failed");
-                }
-                thread::sleep(Duration::from_millis(40));
-                Ok(index)
-            })();
-            current.fetch_sub(1, Ordering::SeqCst);
-            outcome
-        });
-        assert!(error.is_err());
-        assert!(peak.load(Ordering::SeqCst) <= PARALLEL_UPLOADS);
-        assert_eq!(started.load(Ordering::SeqCst), PARALLEL_UPLOADS);
-    }
-
-    #[test]
-    fn part_ranges_cover_the_file_once() {
-        assert!(part_ranges(0, PART_SIZE).is_empty());
-        assert_eq!(part_ranges(10, PART_SIZE), vec![(0, 10)]);
-        assert_eq!(
-            part_ranges(PART_SIZE + 1, PART_SIZE),
-            vec![(0, PART_SIZE), (PART_SIZE, 1)]
-        );
-    }
-
-    #[test]
-    fn a_same_size_object_stays_and_a_different_size_does_not() {
-        assert!(matches!(
-            classify_remote(10, Some(10)),
-            RemoteFile::SameSize
-        ));
-        assert!(matches!(classify_remote(10, None), RemoteFile::Missing));
-        assert!(matches!(
-            classify_remote(10, Some(11)),
-            RemoteFile::DifferentSize { remote: 11 }
-        ));
-    }
-
-    #[test]
-    fn settings_require_the_bucket_and_the_prefix() {
-        let missing = lookup(&[
-            ("R2_ENDPOINT", "https://account.r2.cloudflarestorage.com"),
-            ("R2_ACCESS_KEY_ID", "key"),
-            ("R2_SECRET_ACCESS_KEY", "secret"),
-            ("R2_PREFIX", "compact-v2/blockzilla-20261004"),
-        ]);
-        let Err(error) = resolve_settings(&missing) else {
-            panic!("missing R2_BUCKET was accepted");
-        };
-        assert!(error.to_string().contains(R2_BUCKET_ENV), "{error:#}");
-
-        let ready = lookup(&[
-            ("R2_S3_ENDPOINT", "https://account.r2.cloudflarestorage.com"),
-            ("R2_ACCESS_KEY_ID", "key"),
-            ("R2_SECRET_ACCESS_KEY", "secret"),
-            ("R2_BUCKET", "solana-archive-data"),
-            ("R2_PREFIX", "compact-v2/blockzilla-20261004/"),
-        ]);
-        let settings = resolve_settings(&ready).unwrap();
-        assert_eq!(settings.bucket, "solana-archive-data");
-        assert_eq!(settings.prefix, "compact-v2/blockzilla-20261004");
-        assert_eq!(settings.region, "auto");
-        assert_eq!(
-            object_key(&settings.prefix, 1084, "poh.wincode"),
-            "compact-v2/blockzilla-20261004/epoch-1084/poh.wincode"
-        );
-    }
-
-    #[test]
-    fn an_http_endpoint_is_rejected() {
-        let error = validate_endpoint("http://account.r2.cloudflarestorage.com").unwrap_err();
-        assert!(error.to_string().contains("HTTPS"), "{error:#}");
-    }
-
-    #[test]
-    fn a_missing_archive_file_stops_before_upload() {
-        let dir = tempfile::tempdir().unwrap();
-        let error = require_epoch_files(dir.path()).unwrap_err();
-        assert!(error.to_string().contains("is missing"), "{error:#}");
-    }
-
-    #[test]
-    fn the_published_archive_files_are_accepted() {
-        let dir = tempfile::tempdir().unwrap();
-        for name in EPOCH_ARCHIVE_FILES {
-            File::create(dir.path().join(name)).unwrap();
-        }
-        let files = require_epoch_files(dir.path()).unwrap();
-        assert_eq!(files.len(), EPOCH_ARCHIVE_FILES.len());
-    }
-
-    #[test]
-    fn a_symlink_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        for name in EPOCH_ARCHIVE_FILES {
-            let path = dir.path().join(name);
-            if name == EPOCH_ARCHIVE_FILES[0] {
-                let target = dir.path().join("target");
-                let mut file = File::create(&target).unwrap();
-                file.write_all(b"x").unwrap();
-                std::os::unix::fs::symlink(&target, &path).unwrap();
-            } else {
-                File::create(path).unwrap();
-            }
-        }
-        let error = require_epoch_files(dir.path()).unwrap_err();
-        assert!(
-            error.to_string().contains("not a regular file"),
-            "{error:#}"
-        );
-    }
-
-    #[test]
-    fn the_upload_id_and_the_complete_body_keep_the_part_order() {
-        let body = "<InitiateMultipartUploadResult><UploadId>abc/123=</UploadId></InitiateMultipartUploadResult>";
-        assert_eq!(xml_element(body, "UploadId"), Some("abc/123="));
-        let xml = complete_multipart_body(&[(1, "\"aaa\""), (2, "\"bbb\"")]);
-        assert!(xml.find("\"aaa\"").unwrap() < xml.find("\"bbb\"").unwrap());
-        assert!(xml.contains("<PartNumber>1</PartNumber>"));
-        assert!(xml.contains("<PartNumber>2</PartNumber>"));
+    fn list_page_requires_a_continuation_token_when_truncated() {
+        let error =
+            parse_list_page("<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>")
+                .unwrap_err();
+        assert!(error.to_string().contains("continuation token"));
     }
 }

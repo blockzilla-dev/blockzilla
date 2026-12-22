@@ -141,7 +141,10 @@ pub fn flatten_vote_hashes_for_frame0(
         let entry = &vote_hashes[idx];
         if (vr.presence_mask & 1) != 0 {
             let bh = entry.bank_hash.ok_or_else(|| {
-                format!("BZV3RSV1 missing bank_hash for vote block_id {}", vr.block_id)
+                format!(
+                    "BZV3RSV1 missing bank_hash for vote block_id {}",
+                    vr.block_id
+                )
             })?;
             out.push(bh);
         }
@@ -334,9 +337,7 @@ pub fn decode_v3_block_resolve_info_borrowed(
     }
 
     let signature_counts = if (flags & V3_BLOCK_RESOLVE_FLAG_HAS_SIGNATURE_COUNTS) != 0 {
-        let sc_hdr_end = sig_end
-            .checked_add(4)
-            .ok_or("BZV3RSV1 offset overflow")?;
+        let sc_hdr_end = sig_end.checked_add(4).ok_or("BZV3RSV1 offset overflow")?;
         if sc_hdr_end > bytes.len() {
             return Err("BZV3RSV1 truncated signature_counts length".into());
         }
@@ -559,14 +560,18 @@ impl<'a> BorrowedV3BlockResolveInfo<'a> {
         let mut vh_cursor = 0usize;
         for vr in &f0.block_vote_refs {
             let bank_hash = if (vr.presence_mask & 1) != 0 {
-                let h = self.vote_hash_at(vh_cursor).ok_or("BZV3RSV1 vote hash underflow")?;
+                let h = self
+                    .vote_hash_at(vh_cursor)
+                    .ok_or("BZV3RSV1 vote hash underflow")?;
                 vh_cursor += 1;
                 Some(h)
             } else {
                 None
             };
             let block_id_hash = if (vr.presence_mask & 2) != 0 {
-                let h = self.vote_hash_at(vh_cursor).ok_or("BZV3RSV1 vote hash underflow")?;
+                let h = self
+                    .vote_hash_at(vh_cursor)
+                    .ok_or("BZV3RSV1 vote hash underflow")?;
                 vh_cursor += 1;
                 Some(h)
             } else {
@@ -767,7 +772,11 @@ pub fn encode_v3_tx_bundle_from_slices(
         flags &= !(V3_TX_FLAG_HAS_RESOLVE_INFO | V3_TX_FLAG_HAS_RECENT_BLOCKHASH);
     }
 
-    let total = V3_TX_BUNDLE_HEADER_LEN + signatures.len() + message_bytes.len() + metadata_bytes.len() + resolve_len;
+    let total = V3_TX_BUNDLE_HEADER_LEN
+        + signatures.len()
+        + message_bytes.len()
+        + metadata_bytes.len()
+        + resolve_len;
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&V3_TX_BUNDLE_MAGIC);
     out.push(flags);
@@ -886,7 +895,8 @@ pub fn decode_v3_tx_bundle_borrowed(bytes: &[u8]) -> Result<BorrowedV3TxBundle<'
             return Err("BZV3TX01 truncated resolve_info header".into());
         }
         let pubkey_count = u32::from_le_bytes(bytes[cur..cur + 4].try_into().unwrap()) as usize;
-        let vote_hash_count = u16::from_le_bytes(bytes[cur + 4..cur + 6].try_into().unwrap()) as usize;
+        let vote_hash_count =
+            u16::from_le_bytes(bytes[cur + 4..cur + 6].try_into().unwrap()) as usize;
         cur += 6;
         if pubkey_count > MAX_V3_TX_PUBKEYS {
             return Err("BZV3TX01 pubkey count exceeds bound".into());
@@ -1258,16 +1268,26 @@ pub fn build_v3_tx_bundle_from_current_slices<L: V3TxResolveLookup + ?Sized>(
 
     let mut visitor = TxLocalRewriteVisitor::new(lookup);
     let mut rewritten_msg = Vec::with_capacity(message_slice.len());
-    rewrite_archive_v2_hot_message_wire(message_slice, &mut rewritten_msg, &mut visitor, msg_limits)
-        .map_err(|e| format!("rewrite BZV3TX01 message: {e}"))?;
+    rewrite_archive_v2_hot_message_wire(
+        message_slice,
+        &mut rewritten_msg,
+        &mut visitor,
+        msg_limits,
+    )
+    .map_err(|e| format!("rewrite BZV3TX01 message: {e}"))?;
 
     let mut rewritten_meta = Vec::new();
     if let Some(meta) = metadata_slice
         && !meta.is_empty()
     {
         rewritten_meta.reserve(meta.len());
-        rewrite_archive_v2_current_metadata_wire(meta, &mut rewritten_meta, &mut visitor, meta_limits)
-            .map_err(|e| format!("rewrite BZV3TX01 metadata: {e}"))?;
+        rewrite_archive_v2_current_metadata_wire(
+            meta,
+            &mut rewritten_meta,
+            &mut visitor,
+            meta_limits,
+        )
+        .map_err(|e| format!("rewrite BZV3TX01 metadata: {e}"))?;
     }
 
     // Clamp static_account_count if a pathological transaction ever duplicated a static key.
@@ -1397,7 +1417,11 @@ mod tests {
         assert_eq!(access.signature_counts, vec![1, 2]);
         assert_eq!(access.signatures, sigs);
         assert_eq!(
-            access.pubkeys.iter().map(|p| (p.id, p.pubkey)).collect::<Vec<_>>(),
+            access
+                .pubkeys
+                .iter()
+                .map(|p| (p.id, p.pubkey))
+                .collect::<Vec<_>>(),
             vec![
                 (2, [2u8; 32]),
                 (5, [5u8; 32]),

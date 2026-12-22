@@ -6,28 +6,28 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use blockzilla_archive_v2::{
     ARCHIVE_V2_BLOCK_INDEX_FILE, ARCHIVE_V2_BLOCKHASH_INDEX_V3_FILE,
-    ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE, ARCHIVE_V2_BLOCKS_FILE, ARCHIVE_V2_GENERATION_MANIFEST_FILE,
-    ARCHIVE_V2_GENESIS_BIN_FILE, ARCHIVE_V2_HOT_INDEX_HEADER_LEN, ARCHIVE_V2_HOT_INDEX_MAGIC,
-    ARCHIVE_V2_HOT_INDEX_VERSION, ARCHIVE_V2_META_FILE, ARCHIVE_V2_POH_FILE,
-    ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE, ARCHIVE_V2_PUBKEY_REGISTRY_COUNTS_FILE,
-    ARCHIVE_V2_PUBKEY_REGISTRY_FILE, ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE,
-    ARCHIVE_V2_SHREDDING_FILE, ARCHIVE_V2_SKIPPED_SLOTS_FILE, ARCHIVE_V2_TX_FLAG_HAS_INNER_IX,
-    ARCHIVE_V2_TX_FLAG_HAS_LOGS, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
-    ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES, ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE,
-    ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN, ARCHIVE_V3_BLOCKS_FILE,
-    ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE,
+    ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE, ARCHIVE_V2_BLOCKS_FILE,
+    ARCHIVE_V2_GENERATION_MANIFEST_FILE, ARCHIVE_V2_GENESIS_BIN_FILE,
+    ARCHIVE_V2_HOT_INDEX_HEADER_LEN, ARCHIVE_V2_HOT_INDEX_MAGIC, ARCHIVE_V2_HOT_INDEX_VERSION,
+    ARCHIVE_V2_META_FILE, ARCHIVE_V2_POH_FILE, ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE,
+    ARCHIVE_V2_PUBKEY_REGISTRY_COUNTS_FILE, ARCHIVE_V2_PUBKEY_REGISTRY_FILE,
+    ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE, ARCHIVE_V2_SHREDDING_FILE,
+    ARCHIVE_V2_SKIPPED_SLOTS_FILE, ARCHIVE_V2_TX_FLAG_HAS_INNER_IX, ARCHIVE_V2_TX_FLAG_HAS_LOGS,
+    ARCHIVE_V2_TX_FLAG_HAS_METADATA, ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES,
+    ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE, ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN,
+    ARCHIVE_V3_BLOCKS_FILE, ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE,
     ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION,
-    ARCHIVE_V3_GENERATION_MANIFEST_SCHEMA_VERSION,
-    ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD, ARCHIVE_V3_HOT_INDEX_KNOWN_FLAGS,
-    ARCHIVE_V3_HOT_INDEX_VERSION, ARCHIVE_V3_PREV_BLOCKHASH_TAIL_HEADER_LEN,
-    ARCHIVE_V3_SLOT_OFFSETS_FILE, ARCHIVE_V3_SLOT_OFFSETS_VERSION,
-    ArchiveV2HotMetaRecord, ArchiveV3GenerationManifest, ArchiveV3SlotOffsetsEntry,
-    ArchiveV3SlotOffsetsHeader, BLOCK_TIME_GAP_FILE, CURRENT_TYPED_ERRORS_MARKER_FILE,
-    FRAME0_SIDECAR_DATA, V3DecodeScratch, WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY,
-    WINCODE_ARCHIVE_V2_VERSION, WINCODE_ARCHIVE_V3_FLAG_COMPACT_HOT_PAYLOAD,
-    WINCODE_ARCHIVE_V3_KNOWN_META_FLAGS, WINCODE_ARCHIVE_V3_VERSION,
-    archive_v3_blocks_file_name, archive_v3_blocks_shard_file_name, canonical_v3_required_files,
-    decode_frame0_v3_header, decode_merged_blockhash_registry_header_v3, decode_poh_v3_header,
+    ARCHIVE_V3_GENERATION_MANIFEST_SCHEMA_VERSION, ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD,
+    ARCHIVE_V3_HOT_INDEX_KNOWN_FLAGS, ARCHIVE_V3_HOT_INDEX_VERSION,
+    ARCHIVE_V3_PREV_BLOCKHASH_TAIL_HEADER_LEN, ARCHIVE_V3_SLOT_OFFSETS_FILE,
+    ARCHIVE_V3_SLOT_OFFSETS_VERSION, ArchiveV2HotMetaRecord, ArchiveV3GenerationManifest,
+    ArchiveV3SlotOffsetsEntry, ArchiveV3SlotOffsetsHeader, BLOCK_TIME_GAP_FILE,
+    CURRENT_TYPED_ERRORS_MARKER_FILE, FRAME0_SIDECAR_DATA, V3DecodeScratch,
+    WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY, WINCODE_ARCHIVE_V2_VERSION,
+    WINCODE_ARCHIVE_V3_FLAG_COMPACT_HOT_PAYLOAD, WINCODE_ARCHIVE_V3_KNOWN_META_FLAGS,
+    WINCODE_ARCHIVE_V3_VERSION, archive_v3_blocks_file_name, archive_v3_blocks_shard_file_name,
+    canonical_v3_required_files, decode_frame0_v3_header,
+    decode_merged_blockhash_registry_header_v3, decode_poh_v3_header,
     decode_prev_blockhash_tail_v3, decode_shredding_v3_header,
     decode_v3_concat_uncompressed_with_context_and_scratch,
     decode_v3_concat_uncompressed_with_scratch, decode_vote_hash_registry_header_v2,
@@ -40,8 +40,7 @@ use blockzilla_archive_v2::{
     read_archive_v2_hot_block_index_file, slot_offsets_v3_shard_lengths,
 };
 use blockzilla_compact_v2_reader::{
-    COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE,
-    COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_FILE,
+    COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE, COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_FILE,
     COMPACT_V2_MAY24_MESSAGE_SCHEMA_MARKER_FILE, advise_file_dontneed_range,
     advise_file_sequential,
 };
@@ -222,7 +221,8 @@ pub fn audit_epoch_dir(dir: &Path, options: AuditOptions) -> Result<EpochAuditRe
             name == ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE
                 || is_definitive_v3_allowed_file(epoch, &name)
         } else {
-            name == ARCHIVE_V2_GENERATION_MANIFEST_FILE || is_canonical_v3_allowed_file(epoch, &name)
+            name == ARCHIVE_V2_GENERATION_MANIFEST_FILE
+                || is_canonical_v3_allowed_file(epoch, &name)
         };
         if !allowed {
             stray_files.push(name.clone());
@@ -423,7 +423,8 @@ pub fn audit_epoch_dir(dir: &Path, options: AuditOptions) -> Result<EpochAuditRe
                 ) {
                     Ok(hdr)
                         if hdr.has_boundary_id_zero()
-                            && block_count.is_none_or(|b| hdr.expected_file_bytes(b) == Some(len)) =>
+                            && block_count
+                                .is_none_or(|b| hdr.expected_file_bytes(b) == Some(len)) =>
                     {
                         "bzbhr001".to_owned()
                     }
@@ -598,7 +599,10 @@ pub fn audit_epoch_dir(dir: &Path, options: AuditOptions) -> Result<EpochAuditRe
             } else {
                 if let Some(lvl) = zstd_level {
                     if v3.zstd_level != lvl {
-                        drifts.push(format!("manifest-zstd-level-mismatch:{}!={lvl}", v3.zstd_level));
+                        drifts.push(format!(
+                            "manifest-zstd-level-mismatch:{}!={lvl}",
+                            v3.zstd_level
+                        ));
                     }
                 }
                 if (registry_order == "first-seen" || registry_order == "usage-sorted")
@@ -723,7 +727,10 @@ fn audit_definitive_v3_epoch_dir(
     ) = match parsed_so {
         Ok((hdr, ents)) => {
             if u64::from(hdr.epoch) != epoch {
-                drifts.push(format!("slot-offsets-epoch-mismatch:{}!={epoch}", hdr.epoch));
+                drifts.push(format!(
+                    "slot-offsets-epoch-mismatch:{}!={epoch}",
+                    hdr.epoch
+                ));
             }
             if u64::from(hdr.slot_count) != slots_per_epoch {
                 drifts.push(format!(
@@ -793,7 +800,9 @@ fn audit_definitive_v3_epoch_dir(
     let compact_hot_payload = so_hdr_opt
         .as_ref()
         .is_some_and(ArchiveV3SlotOffsetsHeader::compact_hot_payload);
-    let has_vote_hashes = so_hdr_opt.as_ref().is_some_and(|h| h.vote_hash_row_len != 0);
+    let has_vote_hashes = so_hdr_opt
+        .as_ref()
+        .is_some_and(|h| h.vote_hash_row_len != 0);
 
     let missing_v3_files =
         definitive_v3_nas_required_files_for_shards(epoch, has_vote_hashes, shard_count)
@@ -1023,7 +1032,8 @@ fn audit_definitive_v3_epoch_dir(
         if let Ok(v3) = serde_json::from_str::<ArchiveV3GenerationManifest>(&text) {
             if let Err(err) = v3.validate() {
                 drifts.push(format!("invalid-v3-manifest:{err}"));
-            } else if v3.schema_version != ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION {
+            } else if v3.schema_version != ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION
+            {
                 drifts.push(format!(
                     "manifest-schema-version-not-3:{}",
                     v3.schema_version
@@ -1034,7 +1044,10 @@ fn audit_definitive_v3_epoch_dir(
                 if let Some(lvl) = zstd_level
                     && v3.zstd_level != lvl
                 {
-                    drifts.push(format!("manifest-zstd-level-mismatch:{}!={lvl}", v3.zstd_level));
+                    drifts.push(format!(
+                        "manifest-zstd-level-mismatch:{}!={lvl}",
+                        v3.zstd_level
+                    ));
                 }
                 if (registry_order == "first-seen" || registry_order == "usage-sorted")
                     && v3.registry_order != registry_order
@@ -1240,7 +1253,8 @@ fn scan_missing_metadata_counts_definitive_v3(
             let fl = entry.row.frames_len().unwrap_or(0) as u64;
             large_acct_blocks.push(ServingLimitBlock {
                 slot: entry.slot,
-                compressed_total_bytes: fl.saturating_add(u64::from(entry.row.signature_count) * 64),
+                compressed_total_bytes: fl
+                    .saturating_add(u64::from(entry.row.signature_count) * 64),
                 account_count: Some(acct_count),
             });
         }

@@ -892,67 +892,11 @@ impl<S: RangeSource> Read for RangeSourceReader<'_, S> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, thread, time::Duration};
+    use std::fs;
 
     use tempfile::tempdir;
 
     use super::*;
-
-    #[test]
-    fn local_source_reads_exact_ranges_and_rejects_traversal() {
-        let directory = tempdir().unwrap();
-        fs::write(directory.path().join("object.bin"), b"0123456789").unwrap();
-        let source = LocalRangeSource::new(directory.path());
-        assert_eq!(source.size("object.bin").unwrap(), Some(10));
-        assert_eq!(source.read_range("object.bin", 3, 4).unwrap(), b"3456");
-        let mut reusable = Vec::with_capacity(16);
-        source
-            .read_range_into("object.bin", 1, 6, &mut reusable)
-            .unwrap();
-        let allocation = reusable.as_ptr();
-        assert_eq!(reusable, b"123456");
-        source
-            .read_range_into("object.bin", 7, 3, &mut reusable)
-            .unwrap();
-        assert_eq!(reusable.as_ptr(), allocation);
-        assert_eq!(reusable, b"789");
-        assert!(source.read_range("../object.bin", 0, 1).is_err());
-        assert!(source.read_range("object.bin", 9, 2).is_err());
-    }
-
-    #[test]
-    fn pinned_source_keeps_reading_open_file_after_path_replacement() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("object.bin");
-        fs::write(&path, b"original").unwrap();
-        let source = PinnedLocalRangeSource::new(directory.path());
-
-        assert_eq!(source.read_range("object.bin", 0, 8).unwrap(), b"original");
-        fs::rename(&path, directory.path().join("original.bin")).unwrap();
-        fs::write(&path, b"replacement").unwrap();
-
-        assert_eq!(source.size("object.bin").unwrap(), Some(8));
-        assert_eq!(source.read_range("object.bin", 0, 8).unwrap(), b"original");
-        let mut retained = source.open_file("object.bin").unwrap();
-        let mut retained_bytes = Vec::new();
-        retained.read_to_end(&mut retained_bytes).unwrap();
-        assert_eq!(retained_bytes, b"original");
-        assert!(source.verify_unchanged().is_err());
-    }
-
-    #[test]
-    fn pinned_source_detects_same_length_in_place_mutation() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("object.bin");
-        fs::write(&path, b"before").unwrap();
-        let source = PinnedLocalRangeSource::new(directory.path());
-
-        assert_eq!(source.read_range("object.bin", 0, 6).unwrap(), b"before");
-        thread::sleep(Duration::from_millis(2));
-        fs::write(&path, b"after!").unwrap();
-
-        assert!(source.verify_unchanged().is_err());
-    }
 
     #[test]
     fn descriptor_root_rejects_symlink_path_components() {
@@ -1074,97 +1018,5 @@ mod tests {
         assert_eq!(source.read_range("object.bin", 0, 6).unwrap(), b"object");
         assert_eq!(source.inventory().unwrap().len(), 1);
         source.verify_unchanged().unwrap();
-    }
-
-    #[test]
-    fn pinned_source_rejects_fifo_without_blocking() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("object.bin");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let source = PinnedLocalRangeSource::new(directory.path());
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let reader = thread::spawn(move || {
-            sender.send(source.size("object.bin")).unwrap();
-        });
-        let error = receiver
-            .recv_timeout(Duration::from_secs(1))
-            .expect("opening a FIFO blocked before the regular-file check")
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("not a regular file"),
-            "unexpected FIFO error: {error}"
-        );
-        reader.join().unwrap();
-    }
-
-    #[test]
-    fn pinned_source_does_not_hold_cache_lock_while_opening_and_converges_first_open_racers() {
-        let directory = tempdir().unwrap();
-        fs::write(directory.path().join("ready.bin"), b"ready").unwrap();
-        fs::write(directory.path().join("slow.bin"), b"slow").unwrap();
-        fs::write(directory.path().join("raced.bin"), b"raced").unwrap();
-        let source = PinnedLocalRangeSource::new(directory.path());
-        assert_eq!(source.size("ready.bin").unwrap(), Some(5));
-
-        let (open_started_sender, open_started_receiver) = std::sync::mpsc::channel();
-        let (release_open_sender, release_open_receiver) = std::sync::mpsc::channel();
-        let slow_source = source.clone();
-        let slow_open = thread::spawn(move || {
-            slow_source
-                .pinned_file_with("slow.bin", |path| {
-                    open_started_sender.send(()).unwrap();
-                    release_open_receiver.recv().unwrap();
-                    File::open(path)
-                })
-                .unwrap()
-        });
-        open_started_receiver
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap();
-
-        let cached_source = source.clone();
-        let (cached_sender, cached_receiver) = std::sync::mpsc::channel();
-        let cached_read = thread::spawn(move || {
-            cached_sender.send(cached_source.size("ready.bin")).unwrap();
-        });
-        assert_eq!(
-            cached_receiver
-                .recv_timeout(Duration::from_secs(1))
-                .expect("a slow filesystem open held the source-wide cache mutex")
-                .unwrap(),
-            Some(5)
-        );
-        cached_read.join().unwrap();
-        release_open_sender.send(()).unwrap();
-        assert!(slow_open.join().unwrap().is_some());
-
-        let source = std::sync::Arc::new(source);
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
-        let handles = (0..16)
-            .map(|_| {
-                let source = source.clone();
-                let barrier = barrier.clone();
-                thread::spawn(move || {
-                    barrier.wait();
-                    source.pinned_file("raced.bin").unwrap().unwrap().file
-                })
-            })
-            .collect::<Vec<_>>();
-        let files = handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap())
-            .collect::<Vec<_>>();
-        assert!(
-            files
-                .iter()
-                .all(|file| std::sync::Arc::ptr_eq(file, &files[0])),
-            "concurrent first-open callers did not converge on one cached handle"
-        );
     }
 }

@@ -365,7 +365,8 @@ fn build_sharded_definitive_v3_fixture(include_frame0_sidecar: bool) -> BuiltFix
             shard.extend_from_slice(sig);
         }
 
-        let packed_off = ArchiveV3SlotOffsetsRow::pack_sharded_offset(shard_id, shard_offset).unwrap();
+        let packed_off =
+            ArchiveV3SlotOffsetsRow::pack_sharded_offset(shard_id, shard_offset).unwrap();
         let row = ArchiveV3SlotOffsetsRow {
             block_id: block_id as u32,
             compressed_offset: packed_off,
@@ -621,7 +622,9 @@ fn definitive_v3_reader_zero_overread_selective_frames_and_surgical_sigs() {
     assert_eq!(shard1_reads[1].2, 64);
 
     // 4. Selective V3FrameMode::LedgerOnly (F0+F1) and StateWithoutTrace (F0+F1+F2).
-    let b0_ledger = reader.read_block_frames(0, V3FrameMode::LedgerOnly).unwrap();
+    let b0_ledger = reader
+        .read_block_frames(0, V3FrameMode::LedgerOnly)
+        .unwrap();
     let reads = reader.source().take_reads();
     let f01_len = (fixture.row_frame_lens[0][0] + fixture.row_frame_lens[0][1]) as usize;
     assert_eq!(reads.len(), 1);
@@ -651,7 +654,11 @@ fn definitive_v3_frame0_filtering_and_archive_parity() {
     // A. Filter with `frame0.zstd` present: ZERO reads from `blocks-*.zstd`!
     let check_filters = |r: &ArchiveReader<CountingSource>, expect_sidecar: bool| {
         let cases: &[(&str, V3Frame0BlockFilter, &[usize])] = &[
-            ("WALLET_A", V3Frame0BlockFilter::for_pubkeys([1], []), &[0, 2]),
+            (
+                "WALLET_A",
+                V3Frame0BlockFilter::for_pubkeys([1], []),
+                &[0, 2],
+            ),
             ("WALLET_C", V3Frame0BlockFilter::for_pubkeys([8], []), &[2]),
             (
                 "PROG_BETA",
@@ -679,7 +686,11 @@ fn definitive_v3_frame0_filtering_and_archive_parity() {
         let unknown_f0 = unknown_compiled.to_v3_frame0_filter(r.is_definitive_v3());
         assert!(unknown_f0.impossible);
         let _ = r.source().take_reads();
-        assert!(r.filter_matching_v3_rows(0..3, &unknown_f0).unwrap().is_empty());
+        assert!(
+            r.filter_matching_v3_rows(0..3, &unknown_f0)
+                .unwrap()
+                .is_empty()
+        );
         assert!(r.source().take_reads().is_empty());
     };
     check_filters(&reader, true);
@@ -733,7 +744,10 @@ fn definitive_v3_frame0_filtering_and_archive_parity() {
                 },
             )
             .unwrap();
-        assert_eq!(actual, expected, "RequiredSigner parity failed for {wallet:?}");
+        assert_eq!(
+            actual, expected,
+            "RequiredSigner parity failed for {wallet:?}"
+        );
         if wallet == UNKNOWN_KEY {
             assert_eq!(stats.blocks_skipped_by_frame0, 3);
             assert_eq!(stats.blocks_decoded, 0);
@@ -776,7 +790,10 @@ fn definitive_v3_frame0_filtering_and_archive_parity() {
                 },
             )
             .unwrap();
-        assert_eq!(actual, expected, "InvokedProgram parity failed for {prog:?}");
+        assert_eq!(
+            actual, expected,
+            "InvokedProgram parity failed for {prog:?}"
+        );
         if prog == PROG_BETA {
             assert_eq!(stats.blocks_skipped_by_frame0, 1); // block 0 skipped!
             assert_eq!(stats.blocks_decoded, 2); // block 1 (outer) + block 2 (inner CPI + outer)
@@ -849,7 +866,8 @@ impl LocalHttpServer {
                                 if let Some(val) = lower.strip_prefix("range: bytes=") {
                                     let mut bounds = val.trim().split('-');
                                     if let (Some(a), Some(b)) = (bounds.next(), bounds.next())
-                                        && let (Ok(s), Ok(e)) = (a.parse::<usize>(), b.parse::<usize>())
+                                        && let (Ok(s), Ok(e)) =
+                                            (a.parse::<usize>(), b.parse::<usize>())
                                     {
                                         range_hdr = Some((s, e));
                                     }
@@ -993,7 +1011,10 @@ fn definitive_v3_firehose_sharded_and_frame0_skip_over_http() {
             assert_eq!(rep.instructions, report.instructions);
             assert_eq!(rep.inner_instructions, report.inner_instructions);
             assert_eq!(rep.checksum, report.checksum);
-        } else if matches!(level, FirehoseDecodeLevel::State | FirehoseDecodeLevel::Ledger) {
+        } else if matches!(
+            level,
+            FirehoseDecodeLevel::State | FirehoseDecodeLevel::Ledger
+        ) {
             assert_eq!(rep.instructions, 5); // 5 outer instructions across the 5 txs
             assert_eq!(rep.inner_instructions, 0);
         }
@@ -1145,9 +1166,8 @@ fn v3_streaming_tx_account_scanner_byte_budget_and_scan_v3_account_txs_parity() 
     assert_eq!(calls_f012.len(), 1);
     assert_eq!(
         calls_f012[0].2,
-        (fixture.row_frame_lens[1][0]
-            + fixture.row_frame_lens[1][1]
-            + fixture.row_frame_lens[1][2]) as usize,
+        (fixture.row_frame_lens[1][0] + fixture.row_frame_lens[1][1] + fixture.row_frame_lens[1][2])
+            as usize,
         "F0+F1+F2 visit must read ONLY f0_len + f1_len + f2_len (zero Frame 3 or inline sigs)"
     );
 
@@ -1191,7 +1211,10 @@ fn v3_streaming_tx_account_scanner_byte_budget_and_scan_v3_account_txs_parity() 
     assert_eq!(owner_hits[0].status, ExecutionStatus::Succeeded);
     assert!(owner_hits[0].roles.contains(V3AccountTxRoles::TOKEN_OWNER));
     assert!(!owner_hits[0].roles.contains(V3AccountTxRoles::SIGNER));
-    assert_eq!(owner_hits[0].primary_signature, Some(fixture.block_sigs[1][0]));
+    assert_eq!(
+        owner_hits[0].primary_signature,
+        Some(fixture.block_sigs[1][0])
+    );
 
     // 2b. Multi-account batch query: [WALLET_A, MINT_X, PROG_ALPHA]
     let mut multi_hits: Vec<V3AccountTxHit> = Vec::new();
@@ -1293,9 +1316,14 @@ fn v3_streaming_tx_account_scanner_byte_budget_and_scan_v3_account_txs_parity() 
 
     // 2c. Unknown key short-circuits at Frame 0 with 0 decoded blocks!
     let st_unk = archive
-        .scan_v3_account_txs(&[UNKNOWN_KEY], None, V3AccountTxScanOptions::default(), |_| {
-            panic!("unknown key must never match");
-        })
+        .scan_v3_account_txs(
+            &[UNKNOWN_KEY],
+            None,
+            V3AccountTxScanOptions::default(),
+            |_| {
+                panic!("unknown key must never match");
+            },
+        )
         .unwrap();
     assert_eq!(st_unk.blocks_skipped_by_frame0, 3);
     assert_eq!(st_unk.blocks_decoded, 0);
@@ -1308,8 +1336,8 @@ fn definitive_v3_archive_open_local_with_mmap_matches_pread() {
     let desc_mmap = CompactV2LocalDescriptor::mainnet(EPOCH, "gen-mmap").unwrap();
 
     let pread_archive = CompactV2Archive::open_local(fixture.dir.path(), desc_pread).unwrap();
-    let mmap_archive = CompactV2Archive::open_local_with_mmap(fixture.dir.path(), desc_mmap, 4)
-        .unwrap();
+    let mmap_archive =
+        CompactV2Archive::open_local_with_mmap(fixture.dir.path(), desc_mmap, 4).unwrap();
 
     let mut pread_hits = Vec::new();
     let mut mmap_hits = Vec::new();
@@ -1320,33 +1348,60 @@ fn definitive_v3_archive_open_local_with_mmap_matches_pread() {
     };
     let st_pread = pread_archive
         .scan_v3_account_txs(&[WALLET_A, MINT_X, PROG_ALPHA], None, opts, |h| {
-            pread_hits.push((h.slot, h.tx_index, h.account_slot, h.roles.bits(), h.primary_signature));
+            pread_hits.push((
+                h.slot,
+                h.tx_index,
+                h.account_slot,
+                h.roles.bits(),
+                h.primary_signature,
+            ));
             Ok(())
         })
         .unwrap();
     let st_mmap = mmap_archive
         .scan_v3_account_txs(&[WALLET_A, MINT_X, PROG_ALPHA], None, opts, |h| {
-            mmap_hits.push((h.slot, h.tx_index, h.account_slot, h.roles.bits(), h.primary_signature));
+            mmap_hits.push((
+                h.slot,
+                h.tx_index,
+                h.account_slot,
+                h.roles.bits(),
+                h.primary_signature,
+            ));
             Ok(())
         })
         .unwrap();
     assert_eq!(pread_hits, mmap_hits);
     assert_eq!(st_pread.blocks_decoded, st_mmap.blocks_decoded);
-    assert_eq!(st_pread.blocks_skipped_by_frame0, st_mmap.blocks_skipped_by_frame0);
+    assert_eq!(
+        st_pread.blocks_skipped_by_frame0,
+        st_mmap.blocks_skipped_by_frame0
+    );
 
     let mut pread_txs = Vec::new();
     let mut mmap_txs = Vec::new();
     pread_archive
-        .scan_v3_filtered_transactions(V3TransactionMatchKind::RequiredSigner, WALLET_A, None, 2, |m| {
-            pread_txs.push((m.slot, m.tx_index, m.status, m.primary_signature));
-            Ok(())
-        })
+        .scan_v3_filtered_transactions(
+            V3TransactionMatchKind::RequiredSigner,
+            WALLET_A,
+            None,
+            2,
+            |m| {
+                pread_txs.push((m.slot, m.tx_index, m.status, m.primary_signature));
+                Ok(())
+            },
+        )
         .unwrap();
     mmap_archive
-        .scan_v3_filtered_transactions(V3TransactionMatchKind::RequiredSigner, WALLET_A, None, 2, |m| {
-            mmap_txs.push((m.slot, m.tx_index, m.status, m.primary_signature));
-            Ok(())
-        })
+        .scan_v3_filtered_transactions(
+            V3TransactionMatchKind::RequiredSigner,
+            WALLET_A,
+            None,
+            2,
+            |m| {
+                mmap_txs.push((m.slot, m.tx_index, m.status, m.primary_signature));
+                Ok(())
+            },
+        )
         .unwrap();
     assert_eq!(pread_txs, mmap_txs);
     assert!(!mmap_txs.is_empty());

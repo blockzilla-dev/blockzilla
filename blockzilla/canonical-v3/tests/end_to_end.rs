@@ -21,13 +21,13 @@ use blockzilla_archive_v2::{
     ARCHIVE_V3_TX_FLAG_TOKEN_BALANCES_REPLAY_BACKFILLED, ArchiveV2HotBlockBlob,
     ArchiveV2HotBlockHeader, ArchiveV2HotBlockIndexRow, ArchiveV2HotInstruction,
     ArchiveV2HotInstructionData, ArchiveV2HotLegacyMessage, ArchiveV2HotMessagePayload,
-    ArchiveV2HotMetaRecord, ArchiveV2HotTxRow, ArchiveV2SystemInstructionData, ArchiveV2VoteHashRef,
-    ArchiveV2VoteLockoutOffset, ArchiveV2VoteStateUpdate, ArchiveV2VoteTowerSync,
-    ArchiveV3GenerationManifest, BLOCK_TIME_GAP_FILE, FRAME0_SIDECAR_DATA, FRAME0_SIDECAR_INDEX,
-    FRAME0_SIDECAR_V3_HEADER_LEN, ReplayMetadataOverlayRecord, ReplayMetadataOverlayWriter,
-    ReplayOverlayProvenance, WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY,
-    WINCODE_ARCHIVE_V2_FLAG_LEB128, WINCODE_ARCHIVE_V2_VERSION,
-    WINCODE_ARCHIVE_V3_FLAG_COMPACT_HOT_PAYLOAD,
+    ArchiveV2HotMetaRecord, ArchiveV2HotTxRow, ArchiveV2SystemInstructionData,
+    ArchiveV2VoteHashRef, ArchiveV2VoteLockoutOffset, ArchiveV2VoteStateUpdate,
+    ArchiveV2VoteTowerSync, ArchiveV3GenerationManifest, BLOCK_TIME_GAP_FILE, FRAME0_SIDECAR_DATA,
+    FRAME0_SIDECAR_INDEX, FRAME0_SIDECAR_V3_HEADER_LEN, ReplayMetadataOverlayRecord,
+    ReplayMetadataOverlayWriter, ReplayOverlayProvenance, V3EncodeOptions, V3EncodeScratch,
+    WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY, WINCODE_ARCHIVE_V2_FLAG_LEB128,
+    WINCODE_ARCHIVE_V2_VERSION, WINCODE_ARCHIVE_V3_FLAG_COMPACT_HOT_PAYLOAD,
     WINCODE_ARCHIVE_V3_FLAG_HAS_REPLAY_BACKFILLED_METADATA, WINCODE_ARCHIVE_V3_VERSION,
     WincodeArchiveV2Footer, WincodeArchiveV2Genesis, WincodeArchiveV2GenesisEpochSchedule,
     WincodeArchiveV2GenesisFeeParams, WincodeArchiveV2GenesisInflationParams,
@@ -39,8 +39,7 @@ use blockzilla_archive_v2::{
     deserialize_archive_v3_hot_block_blob, encode_v3_frames_from_hot_block_into_scratch,
     frame0_v3_data_offset, frame0_v3_expected_file_len, is_merged_blockhash_registry_v3,
     is_vote_hash_registry_v2, parse_slot_offsets_v3_file, slot_offsets_v3_shard_lengths,
-    write_archive_v2_hot_block_index, write_archive_v3_hot_block_index, V3EncodeOptions,
-    V3EncodeScratch,
+    write_archive_v2_hot_block_index, write_archive_v3_hot_block_index,
 };
 use blockzilla_canonical_v3::{
     AuditOptions, HistoricalTowerSyncCoord, RegistryOrderMode, SealOptions, UpgradeOptions,
@@ -60,9 +59,7 @@ use blockzilla_compact_v2_reader::{
     reconstruct_instruction_data_candidates, reconstruct_instruction_data_canonical,
     serialize_signed_message,
 };
-use blockzilla_primitives::{
-    CompactPubkey, WincodeLeb128FramedWriter, wincode_leb128_config,
-};
+use blockzilla_primitives::{CompactPubkey, WincodeLeb128FramedWriter, wincode_leb128_config};
 use blockzilla_read_sdk::{
     ArchiveReader as ReadSdkArchiveReader, PinnedLocalRangeSource as SdkPinnedSource,
 };
@@ -487,7 +484,9 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         message_bytes: b0_msg_bytes,
         metadata_bytes: b0_meta1.clone(),
     };
-    let b0_raw = pad_leading_varint_u64(&wincode::config::serialize(&b0_blob, wincode_leb128_config()).unwrap());
+    let b0_raw = pad_leading_varint_u64(
+        &wincode::config::serialize(&b0_blob, wincode_leb128_config()).unwrap(),
+    );
     // Assert strict V3 refuses this dirty V2 block!
     assert!(deserialize_archive_v3_hot_block_blob(&b0_raw).is_err());
 
@@ -576,7 +575,8 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
 
     // Write meta.wincode v2 with FIRST_SEEN_REGISTRY and Genesis discriminant `4`!
     {
-        let meta_file = BufWriter::new(File::create(src_epoch0.join(ARCHIVE_V2_META_FILE)).unwrap());
+        let meta_file =
+            BufWriter::new(File::create(src_epoch0.join(ARCHIVE_V2_META_FILE)).unwrap());
         let mut w = WincodeLeb128FramedWriter::new(meta_file);
         w.write(&ArchiveV2HotMetaRecord::Header(WincodeArchiveV2Header {
             version: WINCODE_ARCHIVE_V2_VERSION,
@@ -628,7 +628,8 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             builtins: vec![],
             reward_pools: vec![],
         });
-        let mut g_bytes = wincode::config::serialize(&genesis_rec, wincode_leb128_config()).unwrap();
+        let mut g_bytes =
+            wincode::config::serialize(&genesis_rec, wincode_leb128_config()).unwrap();
         assert_eq!(g_bytes[0], 1);
         g_bytes[0] = 4; // Historical discriminant 4 hack!
         write_framed_record_raw(&mut inner, &g_bytes);
@@ -663,7 +664,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         sigs.extend_from_slice(&b1_tx0_sig);
         sigs.extend_from_slice(&b1_tx1_sig);
         fs::write(src_epoch0.join(ARCHIVE_V2_SIGNATURES_FILE), &sigs).unwrap();
-        fs::write(src_epoch0.join(ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE), [0u8; 2 * 65]).unwrap();
+        fs::write(
+            src_epoch0.join(ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE),
+            [0u8; 2 * 65],
+        )
+        .unwrap();
     }
 
     // Headerless LegacyNoSignatureCount PoH + headerless shredding.
@@ -832,7 +837,13 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
                 },
             })
             .unwrap();
-        writer.finish().unwrap().into_inner().unwrap().flush().unwrap();
+        writer
+            .finish()
+            .unwrap()
+            .into_inner()
+            .unwrap()
+            .flush()
+            .unwrap();
     }
 
     // -----------------------------------------------------------------------
@@ -923,7 +934,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
                 num_readonly_signed_accounts: 0,
                 num_readonly_unsigned_accounts: 1,
             },
-            account_keys: vec![CompactPubkey::Id(1), CompactPubkey::Id(2), CompactPubkey::Id(3)],
+            account_keys: vec![
+                CompactPubkey::Id(1),
+                CompactPubkey::Id(2),
+                CompactPubkey::Id(3),
+            ],
             recent_blockhash: rbh,
             instructions: vec![ArchiveV2HotInstruction {
                 program_id_index: 2,
@@ -1053,7 +1068,8 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
     )
     .unwrap();
     {
-        let meta_file = BufWriter::new(File::create(src_epoch1.join(ARCHIVE_V2_META_FILE)).unwrap());
+        let meta_file =
+            BufWriter::new(File::create(src_epoch1.join(ARCHIVE_V2_META_FILE)).unwrap());
         let mut w = WincodeLeb128FramedWriter::new(meta_file);
         w.write(&ArchiveV2HotMetaRecord::Header(WincodeArchiveV2Header {
             version: WINCODE_ARCHIVE_V2_VERSION,
@@ -1084,14 +1100,22 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         let mut legacy_tail = Vec::new();
         legacy_tail.extend_from_slice(&b0_hash);
         legacy_tail.extend_from_slice(&b1_hash);
-        fs::write(src_epoch1.join(ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE), &legacy_tail).unwrap();
+        fs::write(
+            src_epoch1.join(ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE),
+            &legacy_tail,
+        )
+        .unwrap();
 
         let mut sigs = Vec::new();
         sigs.extend_from_slice(&e1_b0_tx0_sig);
         sigs.extend_from_slice(&e1_b0_tx1_sig);
         sigs.extend_from_slice(&e1_b1_tx0_sig);
         fs::write(src_epoch1.join(ARCHIVE_V2_SIGNATURES_FILE), &sigs).unwrap();
-        fs::write(src_epoch1.join(ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE), &e1_vote_hash_bytes).unwrap();
+        fs::write(
+            src_epoch1.join(ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE),
+            &e1_vote_hash_bytes,
+        )
+        .unwrap();
 
         // Headerless CurrentAllZeroDerived PoH (signature_count = 0)!
         let pf = BufWriter::new(File::create(src_epoch1.join(ARCHIVE_V2_POH_FILE)).unwrap());
@@ -1151,11 +1175,27 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
     assert!(!audit_v2_e0.is_canonical_v3);
     assert!(audit_v2_e0.epoch0_legacy_genesis_tag_4);
     assert!(audit_v2_e0.drifts.contains(&"zstd-level-1".to_owned()));
-    assert!(audit_v2_e0.drifts.contains(&"blockhash-registry-no-boundary-prefix".to_owned()));
+    assert!(
+        audit_v2_e0
+            .drifts
+            .contains(&"blockhash-registry-no-boundary-prefix".to_owned())
+    );
     assert!(audit_v2_e0.drifts.contains(&"poh-headerless".to_owned()));
-    assert!(audit_v2_e0.drifts.contains(&"shredding-headerless".to_owned()));
-    assert!(audit_v2_e0.drifts.contains(&"message-schema-may24".to_owned()));
-    assert!(audit_v2_e0.drifts.contains(&"stray-marker-files".to_owned()));
+    assert!(
+        audit_v2_e0
+            .drifts
+            .contains(&"shredding-headerless".to_owned())
+    );
+    assert!(
+        audit_v2_e0
+            .drifts
+            .contains(&"message-schema-may24".to_owned())
+    );
+    assert!(
+        audit_v2_e0
+            .drifts
+            .contains(&"stray-marker-files".to_owned())
+    );
 
     let audit_v2_e1 = audit_epoch_dir(
         &src_epoch1,
@@ -1216,13 +1256,24 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         ARCHIVE_V2_GENERATION_MANIFEST_FILE,
         ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE,
     ] {
-        assert!(!v3_epoch0.join(legacy).exists(), "unexpected legacy file {legacy} in epoch 0");
+        assert!(
+            !v3_epoch0.join(legacy).exists(),
+            "unexpected legacy file {legacy} in epoch 0"
+        );
     }
     assert_eq!(up_e0.shard_count, 1);
     assert!(!v3_epoch0.join(ARCHIVE_V3_BLOCKS_FILE).exists());
-    assert!(v3_epoch0.join(archive_v3_blocks_shard_file_name(0)).exists());
+    assert!(
+        v3_epoch0
+            .join(archive_v3_blocks_shard_file_name(0))
+            .exists()
+    );
     assert!(v3_epoch0.join(ARCHIVE_V3_SLOT_OFFSETS_FILE).exists());
-    assert!(v3_epoch0.join(ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE).exists());
+    assert!(
+        v3_epoch0
+            .join(ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE)
+            .exists()
+    );
 
     let up_e1 = upgrade_epoch(UpgradeOptions {
         source: src_epoch1.clone(),
@@ -1261,7 +1312,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         },
     )
     .unwrap();
-    assert!(audit_v3_e0.is_canonical_v3, "drifts: {:?}", audit_v3_e0.drifts);
+    assert!(
+        audit_v3_e0.is_canonical_v3,
+        "drifts: {:?}",
+        audit_v3_e0.drifts
+    );
     assert!(audit_v3_e0.definitive_v3);
     assert_eq!(audit_v3_e0.vote_hash_format, "omitted");
     assert!(audit_v3_e0.compact_hot_payload);
@@ -1276,7 +1331,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         },
     )
     .unwrap();
-    assert!(audit_v3_e1.is_canonical_v3, "drifts: {:?}", audit_v3_e1.drifts);
+    assert!(
+        audit_v3_e1.is_canonical_v3,
+        "drifts: {:?}",
+        audit_v3_e1.drifts
+    );
     assert!(audit_v3_e1.definitive_v3);
     assert_eq!(audit_v3_e1.vote_hash_format, "bzvhr002-64b");
     assert!(audit_v3_e1.compact_hot_payload);
@@ -1354,14 +1413,19 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         .collect();
     let pos_hi = v3_e0_reg.iter().position(|k| *k == pk_hi).unwrap();
     let pos_lo = v3_e0_reg.iter().position(|k| *k == pk_lo).unwrap();
-    assert!(pos_hi < pos_lo, "registry must be usage-sorted with pk_hi before pk_lo");
+    assert!(
+        pos_hi < pos_lo,
+        "registry must be usage-sorted with pk_hi before pk_lo"
+    );
 
     // Check that tx (2, 0) in V3 epoch 0 preserved existing logs and did NOT set bit 13!
     let e0_reader = CompactArchiveReader::open(CompactPinnedSource::new(&v3_epoch0)).unwrap();
     let e0_blocks: Vec<_> = e0_reader.blocks().map(|b| b.unwrap()).collect();
     let tx_2_0 = &e0_blocks[1].block.tx_rows[0];
     assert_eq!(tx_2_0.flags & ARCHIVE_V3_TX_FLAG_LOGS_REPLAY_BACKFILLED, 0);
-    assert!(e0_blocks[0].block.tx_rows[0].flags & ARCHIVE_V3_TX_FLAG_METADATA_REPLAY_BACKFILLED != 0);
+    assert!(
+        e0_blocks[0].block.tx_rows[0].flags & ARCHIVE_V3_TX_FLAG_METADATA_REPLAY_BACKFILLED != 0
+    );
     assert!(
         e0_blocks[0].block.tx_rows[1].flags
             & (ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED
@@ -1393,19 +1457,32 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         ArchiveV2HotMessagePayload::Legacy(m) => m.instructions,
         _ => unreachable!(),
     };
-    assert!(matches!(ix0[0].data, ArchiveV2HotInstructionData::UnknownVote(_)));
-    assert!(matches!(ix1[0].data, ArchiveV2HotInstructionData::VoteTowerSync(_)));
+    assert!(matches!(
+        ix0[0].data,
+        ArchiveV2HotInstructionData::UnknownVote(_)
+    ));
+    assert!(matches!(
+        ix1[0].data,
+        ArchiveV2HotInstructionData::VoteTowerSync(_)
+    ));
 
     // Also confirm `slot_offsets.bin` encodes slot 1 skipped (all-zero canary row) and exact timestamps!
-    let (so_hdr0, so_ents0) =
-        parse_slot_offsets_v3_file(&fs::read(v3_epoch0.join(ARCHIVE_V3_SLOT_OFFSETS_FILE)).unwrap())
-            .unwrap();
+    let (so_hdr0, so_ents0) = parse_slot_offsets_v3_file(
+        &fs::read(v3_epoch0.join(ARCHIVE_V3_SLOT_OFFSETS_FILE)).unwrap(),
+    )
+    .unwrap();
     assert_eq!(so_hdr0.block_count, 2);
     assert_eq!(so_ents0[0].slot, 0);
     assert_eq!(so_ents0[1].slot, 2);
     assert_eq!(so_ents0[1].parent_slot, 0);
-    assert_eq!(so_ents0[0].row.block_time_opt(&so_hdr0), Some(1_700_000_000));
-    assert_eq!(so_ents0[1].row.block_time_opt(&so_hdr0), Some(1_700_000_005));
+    assert_eq!(
+        so_ents0[0].row.block_time_opt(&so_hdr0),
+        Some(1_700_000_000)
+    );
+    assert_eq!(
+        so_ents0[1].row.block_time_opt(&so_hdr0),
+        Some(1_700_000_005)
+    );
 
     // -----------------------------------------------------------------------
     // 4. Eight Fail-Closed Negative Tamper Tests (Definitive V3)
@@ -1416,7 +1493,8 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             &fs::read_to_string(dir.join(ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE)).unwrap(),
         )
         .unwrap();
-        let mut by_name: HashMap<String, _> = m.files.drain(..).map(|f| (f.name.clone(), f)).collect();
+        let mut by_name: HashMap<String, _> =
+            m.files.drain(..).map(|f| (f.name.clone(), f)).collect();
         for name in by_name.keys().cloned().collect::<Vec<_>>() {
             let mut f = File::open(dir.join(&name)).unwrap();
             let mut buf = Vec::new();
@@ -1426,7 +1504,8 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             entry.sha256 = hex::encode(Sha256::digest(&buf));
         }
         m.files = by_name.into_values().collect();
-        m.files.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+        m.files
+            .sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         tweak(&mut m);
         m.generation_digest = compute_archive_v3_generation_digest(&m).unwrap();
         fs::write(
@@ -1463,7 +1542,12 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         m.zstd_level = 1;
         fs::write(&mpath, serde_json::to_string_pretty(&m).unwrap()).unwrap();
         assert!(CompactArchiveReader::open(CompactPinnedSource::new(&d)).is_err());
-        assert!(ReadSdkArchiveReader::open(SdkPinnedSource::open_directory(&d.canonicalize().unwrap()).unwrap()).is_err());
+        assert!(
+            ReadSdkArchiveReader::open(
+                SdkPinnedSource::open_directory(&d.canonicalize().unwrap()).unwrap()
+            )
+            .is_err()
+        );
     }
 
     // Tamper 3a: Separate prev_blockhash_tail.bin added to V3 BZBHR001 epoch 1 -> rejected!
@@ -1512,7 +1596,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
     {
         let d = tmp.path().join("tamper-4");
         copy_dir_writable(&v3_epoch0, &d);
-        fs::copy(src_epoch0.join(ARCHIVE_V2_POH_FILE), d.join(ARCHIVE_V2_POH_FILE)).unwrap();
+        fs::copy(
+            src_epoch0.join(ARCHIVE_V2_POH_FILE),
+            d.join(ARCHIVE_V2_POH_FILE),
+        )
+        .unwrap();
         resign_v3_manifest(&d, &|_| {});
         assert!(
             verify_epoch(VerifyOptions {
@@ -1534,13 +1622,16 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         let d = tmp.path().join("tamper-5");
         copy_dir_writable(&v3_epoch0, &d);
         resign_v3_manifest(&d, &|m| {
-            assert!(
-                WINCODE_ARCHIVE_V3_FLAG_HAS_REPLAY_BACKFILLED_METADATA != 0
-            );
+            assert!(WINCODE_ARCHIVE_V3_FLAG_HAS_REPLAY_BACKFILLED_METADATA != 0);
             m.replay_metadata_provenance = None;
         });
         assert!(CompactArchiveReader::open(CompactPinnedSource::new(&d)).is_err());
-        assert!(ReadSdkArchiveReader::open(SdkPinnedSource::open_directory(&d.canonicalize().unwrap()).unwrap()).is_err());
+        assert!(
+            ReadSdkArchiveReader::open(
+                SdkPinnedSource::open_directory(&d.canonicalize().unwrap()).unwrap()
+            )
+            .is_err()
+        );
     }
 
     // Tamper 6: Corrupt slot_offsets.bin version (`3 -> 1`) -> BOTH readers reject!
@@ -1552,7 +1643,12 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         fs::write(d.join(ARCHIVE_V3_SLOT_OFFSETS_FILE), &so_bytes).unwrap();
         resign_v3_manifest(&d, &|_| {});
         assert!(CompactArchiveReader::open(CompactPinnedSource::new(&d)).is_err());
-        assert!(ReadSdkArchiveReader::open(SdkPinnedSource::open_directory(&d.canonicalize().unwrap()).unwrap()).is_err());
+        assert!(
+            ReadSdkArchiveReader::open(
+                SdkPinnedSource::open_directory(&d.canonicalize().unwrap()).unwrap()
+            )
+            .is_err()
+        );
     }
 
     // Tamper 7: Clear slot_offsets.bin flags -> BOTH readers reject!
@@ -1564,7 +1660,12 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         fs::write(d.join(ARCHIVE_V3_SLOT_OFFSETS_FILE), &so_bytes).unwrap();
         resign_v3_manifest(&d, &|_| {});
         assert!(CompactArchiveReader::open(CompactPinnedSource::new(&d)).is_err());
-        assert!(ReadSdkArchiveReader::open(SdkPinnedSource::open_directory(&d.canonicalize().unwrap()).unwrap()).is_err());
+        assert!(
+            ReadSdkArchiveReader::open(
+                SdkPinnedSource::open_directory(&d.canonicalize().unwrap()).unwrap()
+            )
+            .is_err()
+        );
     }
 
     // Tamper 8: Claim manifest.registry_order = "first-seen" when slot_offsets.bin has usage-sorted -> BOTH readers reject!
@@ -1575,7 +1676,12 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             m.registry_order = "first-seen".to_owned();
         });
         assert!(CompactArchiveReader::open(CompactPinnedSource::new(&d)).is_err());
-        assert!(ReadSdkArchiveReader::open(SdkPinnedSource::open_directory(&d.canonicalize().unwrap()).unwrap()).is_err());
+        assert!(
+            ReadSdkArchiveReader::open(
+                SdkPinnedSource::open_directory(&d.canonicalize().unwrap()).unwrap()
+            )
+            .is_err()
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1603,14 +1709,21 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             ..UpgradeOptions::default()
         })
         .unwrap();
-        assert!(rep.fast_path_one_pass, "expected 1-pass fast path on clean V3/V2 registry");
+        assert!(
+            rep.fast_path_one_pass,
+            "expected 1-pass fast path on clean V3/V2 registry"
+        );
         assert!(rep.definitive_v3);
         assert!(rep.manifest_deferred);
         assert!(rep.compact_hot_payload);
         assert_eq!(rep.zstd_level, 6);
         assert_eq!(rep.registry_order, "usage-sorted");
         assert_eq!(rep.inline_verified_blocks, 2);
-        assert!(!v3_e1_l6.join(ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE).exists());
+        assert!(
+            !v3_e1_l6
+                .join(ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE)
+                .exists()
+        );
 
         // Sealed verify must fail closed on unsealed dir!
         assert!(
@@ -1862,7 +1975,8 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         )
         .unwrap();
         {
-            let meta_file = BufWriter::new(File::create(nas_src.join(ARCHIVE_V2_META_FILE)).unwrap());
+            let meta_file =
+                BufWriter::new(File::create(nas_src.join(ARCHIVE_V2_META_FILE)).unwrap());
             let mut w = WincodeLeb128FramedWriter::new(meta_file);
             w.write(&ArchiveV2HotMetaRecord::Header(WincodeArchiveV2Header {
                 version: WINCODE_ARCHIVE_V2_VERSION,
@@ -1895,7 +2009,10 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             ..UpgradeOptions::default()
         })
         .unwrap();
-        assert!(nas_rep.fast_path_one_pass, "NAS V2 bh_shift=1 + LEB128 counts must hit 1-pass fast path!");
+        assert!(
+            nas_rep.fast_path_one_pass,
+            "NAS V2 bh_shift=1 + LEB128 counts must hit 1-pass fast path!"
+        );
         assert_eq!(nas_rep.blockhash_shift_applied, 1);
         assert_eq!(nas_rep.inline_verified_blocks, 2);
         assert_eq!(nas_rep.registry_order, "usage-sorted");
@@ -1916,7 +2033,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         .unwrap();
         assert!(nas_ver.sealed);
         assert!(nas_ver.compact_reader_canonical_v3 && nas_ver.read_sdk_canonical_v3);
-        assert!(nas_ver.ed25519_verified && nas_ver.poh_hashes_verified && nas_ver.source_parity_verified);
+        assert!(
+            nas_ver.ed25519_verified
+                && nas_ver.poh_hashes_verified
+                && nas_ver.source_parity_verified
+        );
 
         // -----------------------------------------------------------------
         // 8A. 1-pass pipelined FirstSeen (+ Top-127 seed from prev_epoch_dir)
@@ -1940,7 +2061,10 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             ..UpgradeOptions::default()
         })
         .unwrap();
-        assert!(nas_fs_rep.fast_path_one_pass, "FirstSeen pipeline must be 1-pass!");
+        assert!(
+            nas_fs_rep.fast_path_one_pass,
+            "FirstSeen pipeline must be 1-pass!"
+        );
         assert_eq!(nas_fs_rep.registry_order, "first-seen");
         assert_eq!(nas_fs_rep.blockhash_shift_applied, 1);
         assert_eq!(nas_fs_rep.inline_verified_blocks, 2);
@@ -1962,7 +2086,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         assert!(nas_fs_ver.sealed);
         assert_eq!(nas_fs_ver.registry_order, "first-seen");
         assert!(nas_fs_ver.compact_reader_canonical_v3 && nas_fs_ver.read_sdk_canonical_v3);
-        assert!(nas_fs_ver.ed25519_verified && nas_fs_ver.poh_hashes_verified && nas_fs_ver.source_parity_verified);
+        assert!(
+            nas_fs_ver.ed25519_verified
+                && nas_fs_ver.poh_hashes_verified
+                && nas_fs_ver.source_parity_verified
+        );
 
         // -----------------------------------------------------------------
         // 8B. Optimized parallel 2-pass UsageSorted rebuild (`preserve_registry_order: false`)
@@ -2006,7 +2134,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         .unwrap();
         assert!(nas_2p_ver.sealed);
         assert_eq!(nas_2p_ver.registry_order, "usage-sorted");
-        assert!(nas_2p_ver.ed25519_verified && nas_2p_ver.poh_hashes_verified && nas_2p_ver.source_parity_verified);
+        assert!(
+            nas_2p_ver.ed25519_verified
+                && nas_2p_ver.poh_hashes_verified
+                && nas_2p_ver.source_parity_verified
+        );
 
         // -----------------------------------------------------------------
         // 8C. Epoch-0 V3 -> V3 recompression takes 1-pass fast path, AND
@@ -2026,7 +2158,10 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             ..UpgradeOptions::default()
         })
         .unwrap();
-        assert!(e0_recomp_rep.fast_path_one_pass, "V3 epoch-0 recompression must hit 1-pass!");
+        assert!(
+            e0_recomp_rep.fast_path_one_pass,
+            "V3 epoch-0 recompression must hit 1-pass!"
+        );
         let e0_recomp_ver = verify_epoch(VerifyOptions {
             target: v3_e0_recomp,
             epoch: Some(0),
@@ -2070,7 +2205,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         })
         .unwrap();
         assert_eq!(e0_fs_ver.registry_order, "first-seen");
-        assert!(e0_fs_ver.ed25519_verified && e0_fs_ver.poh_hashes_verified && e0_fs_ver.source_parity_verified);
+        assert!(
+            e0_fs_ver.ed25519_verified
+                && e0_fs_ver.poh_hashes_verified
+                && e0_fs_ver.source_parity_verified
+        );
 
         // -----------------------------------------------------------------
         // 8D. Pre-NAS Guarantees + Definitive BZF003 Single-File Frame 0:
@@ -2118,7 +2257,10 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
                         .unwrap();
                     let f0 = decode_v3_frame0_with_context(&f0_raw, Some(ctx)).unwrap();
                     assert_eq!(f0.slot, exp_slot);
-                    assert!(f0.has_signature_counts(), "emitted Frame 0 must be BZV3 v5!");
+                    assert!(
+                        f0.has_signature_counts(),
+                        "emitted Frame 0 must be BZV3 v5!"
+                    );
                 }
             };
 
@@ -2160,7 +2302,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         })
         .unwrap();
         assert_eq!(dirty_e0_ver.registry_order, "first-seen");
-        assert!(dirty_e0_ver.ed25519_verified && dirty_e0_ver.poh_hashes_verified && dirty_e0_ver.source_parity_verified);
+        assert!(
+            dirty_e0_ver.ed25519_verified
+                && dirty_e0_ver.poh_hashes_verified
+                && dirty_e0_ver.source_parity_verified
+        );
 
         let v3_e1_coord_fs = tmp.path().join("v3-e1-coord-first-seen");
         let f0_e1_coord = tmp.path().join("frame0-e1-coord");
@@ -2205,7 +2351,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             },
         )
         .unwrap();
-        assert!(e1_coord_audit.is_canonical_v3, "drifts: {:?}", e1_coord_audit.drifts);
+        assert!(
+            e1_coord_audit.is_canonical_v3,
+            "drifts: {:?}",
+            e1_coord_audit.drifts
+        );
         assert_eq!(e1_coord_audit.frame0_sidecar_format, "bzf003");
         let e1_coord_ver = verify_epoch(VerifyOptions {
             target: v3_e1_coord_fs.clone(),
@@ -2222,7 +2372,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         })
         .unwrap();
         assert_eq!(e1_coord_ver.registry_order, "first-seen");
-        assert!(e1_coord_ver.ed25519_verified && e1_coord_ver.poh_hashes_verified && e1_coord_ver.source_parity_verified);
+        assert!(
+            e1_coord_ver.ed25519_verified
+                && e1_coord_ver.poh_hashes_verified
+                && e1_coord_ver.source_parity_verified
+        );
 
         let v3_e1_auto_fs = tmp.path().join("v3-e1-autodetect-first-seen");
         let f0_e1_auto = tmp.path().join("frame0-e1-auto");
@@ -2263,7 +2417,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         })
         .unwrap();
         assert_eq!(e1_auto_ver.registry_order, "first-seen");
-        assert!(e1_auto_ver.ed25519_verified && e1_auto_ver.poh_hashes_verified && e1_auto_ver.source_parity_verified);
+        assert!(
+            e1_auto_ver.ed25519_verified
+                && e1_auto_ver.poh_hashes_verified
+                && e1_auto_ver.source_parity_verified
+        );
 
         // -----------------------------------------------------------------
         // 9. Zero-Recompression Early-V3 -> Definitive-V3 Splice Bit-for-Bit Parity Test!
@@ -2303,7 +2461,8 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         assert_eq!(so_hdr_c.shard_count, 1);
         let def_blocks =
             fs::read(v3_e1_coord_fs.join(archive_v3_blocks_shard_file_name(0))).unwrap();
-        let coord_reader = CompactArchiveReader::open(CompactPinnedSource::new(&v3_e1_coord_fs)).unwrap();
+        let coord_reader =
+            CompactArchiveReader::open(CompactPinnedSource::new(&v3_e1_coord_fs)).unwrap();
         let mut early_blocks = Vec::new();
         let mut early_sigs = Vec::new();
         let mut early_rows = Vec::new();
@@ -2447,7 +2606,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             },
         )
         .unwrap();
-        assert!(splice_audit.is_canonical_v3, "drifts: {:?}", splice_audit.drifts);
+        assert!(
+            splice_audit.is_canonical_v3,
+            "drifts: {:?}",
+            splice_audit.drifts
+        );
         assert!(splice_audit.definitive_v3);
         assert_eq!(splice_audit.frame0_sidecar_format, "bzf003");
         assert_eq!(splice_audit.vote_hash_format, "bzvhr002-64b");
@@ -2468,7 +2631,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         assert!(splice_ver.sealed && splice_ver.definitive_v3);
         assert_eq!(splice_ver.shard_count, 1);
         assert!(splice_ver.compact_reader_canonical_v3 && splice_ver.read_sdk_canonical_v3);
-        assert!(splice_ver.ed25519_verified && splice_ver.poh_hashes_verified && splice_ver.source_parity_verified);
+        assert!(
+            splice_ver.ed25519_verified
+                && splice_ver.poh_hashes_verified
+                && splice_ver.source_parity_verified
+        );
 
         // Verify bit 26 (`has_alpenglow_markers`) is set on block 0 (has markers) and clear on block 1,
         // and that clearing bit 26 on a block with markers is caught immediately by `verify_epoch`!
@@ -2494,7 +2661,8 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         let mut so_bytes = fs::read(&so_path).unwrap();
         let b0_off = (sp_so_ents[0].slot - sp_so_hdr.first_slot) as usize * 32 + 128;
         // Clear bit 26 (`has_alpenglow_markers`) in `sig_count_and_flags` (bytes 28..32 of the 32B row).
-        let mut sig_and_flags = u32::from_le_bytes(so_bytes[b0_off + 28..b0_off + 32].try_into().unwrap());
+        let mut sig_and_flags =
+            u32::from_le_bytes(so_bytes[b0_off + 28..b0_off + 32].try_into().unwrap());
         assert_ne!(sig_and_flags & (1u32 << 26), 0);
         sig_and_flags &= !(1u32 << 26);
         so_bytes[b0_off + 28..b0_off + 32].copy_from_slice(&sig_and_flags.to_le_bytes());
@@ -2562,7 +2730,10 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         )
         .unwrap();
         assert!(s2_hdr.sharded_blocks());
-        assert_ne!(s2_hdr.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS, 0);
+        assert_ne!(
+            s2_hdr.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS,
+            0
+        );
         assert_eq!(s2_hdr.shard_count, 2);
         assert_eq!(s2_ents[0].row.shard_id(&s2_hdr).unwrap(), 0);
         assert_eq!(s2_ents[0].row.byte_offset(&s2_hdr), 0);
@@ -2570,8 +2741,18 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         assert_eq!(s2_ents[1].row.byte_offset(&s2_hdr), 0);
         let s2_lens = slot_offsets_v3_shard_lengths(&s2_hdr, &s2_ents).unwrap();
         assert_eq!(s2_lens.len(), 2);
-        assert_eq!(fs::metadata(sharded_direct.join("blocks-000.zstd")).unwrap().len(), s2_lens[0]);
-        assert_eq!(fs::metadata(sharded_direct.join("blocks-001.zstd")).unwrap().len(), s2_lens[1]);
+        assert_eq!(
+            fs::metadata(sharded_direct.join("blocks-000.zstd"))
+                .unwrap()
+                .len(),
+            s2_lens[0]
+        );
+        assert_eq!(
+            fs::metadata(sharded_direct.join("blocks-001.zstd"))
+                .unwrap()
+                .len(),
+            s2_lens[1]
+        );
         assert_eq!(s2_lens[0] + s2_lens[1], s2_hdr.blocks_bytes);
 
         let s2_audit = audit_epoch_dir(
@@ -2585,7 +2766,14 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         .unwrap();
         assert!(s2_audit.is_canonical_v3, "drifts: {:?}", s2_audit.drifts);
         assert_eq!(s2_audit.shard_count, 2);
-        assert_eq!(s2_audit.missing_metadata_counts.as_ref().unwrap().total_blocks, 2);
+        assert_eq!(
+            s2_audit
+                .missing_metadata_counts
+                .as_ref()
+                .unwrap()
+                .total_blocks,
+            2
+        );
 
         let s2_ver = verify_epoch(VerifyOptions {
             target: sharded_direct.clone(),
@@ -2604,7 +2792,9 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         assert!(s2_ver.sealed && s2_ver.definitive_v3);
         assert_eq!(s2_ver.shard_count, 2);
         assert!(s2_ver.compact_reader_canonical_v3 && s2_ver.read_sdk_canonical_v3);
-        assert!(s2_ver.ed25519_verified && s2_ver.poh_hashes_verified && s2_ver.source_parity_verified);
+        assert!(
+            s2_ver.ed25519_verified && s2_ver.poh_hashes_verified && s2_ver.source_parity_verified
+        );
 
         // Path 0 Early-V3 -> 2-shard Splice must match direct V2 -> 2-shard bit-for-bit!
         let splice_2s_rep = upgrade_epoch(UpgradeOptions {
@@ -2655,7 +2845,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         .unwrap();
         assert!(mono_rep.fast_path_one_pass);
         assert_eq!(mono_rep.shard_count, 0);
-        assert!(monolithic_from_sharded.join(ARCHIVE_V3_BLOCKS_FILE).exists());
+        assert!(
+            monolithic_from_sharded
+                .join(ARCHIVE_V3_BLOCKS_FILE)
+                .exists()
+        );
         assert!(!monolithic_from_sharded.join("blocks-000.zstd").exists());
         let mono_ver = verify_epoch(VerifyOptions {
             target: monolithic_from_sharded.clone(),
@@ -2672,7 +2866,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         .unwrap();
         assert_eq!(mono_ver.shard_count, 0);
         assert!(mono_ver.compact_reader_canonical_v3 && mono_ver.read_sdk_canonical_v3);
-        assert!(mono_ver.ed25519_verified && mono_ver.poh_hashes_verified && mono_ver.source_parity_verified);
+        assert!(
+            mono_ver.ed25519_verified
+                && mono_ver.poh_hashes_verified
+                && mono_ver.source_parity_verified
+        );
 
         // Defer manifest on 2-shard source -> 2-shard target, then `seal_epoch` + verify!
         let def_2s_rep = upgrade_epoch(UpgradeOptions {
@@ -2763,7 +2961,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             )
             .unwrap();
             assert!(!a.is_canonical_v3);
-            assert!(a.drifts.iter().any(|x| x.contains("mixed-monolithic-and-sharded")));
+            assert!(
+                a.drifts
+                    .iter()
+                    .any(|x| x.contains("mixed-monolithic-and-sharded"))
+            );
             assert!(
                 verify_epoch(VerifyOptions {
                     target: d,

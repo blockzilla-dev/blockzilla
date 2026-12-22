@@ -32,9 +32,10 @@ use blockzilla_archive_v2::{
     BorrowedArchiveV2HotBlockBlobWithoutRewards, V3BlockSummaryCounts, V3DecodeScratch,
     V3Frame0BlockFilter, V3KeySource, V3TxAccountScanScratch, archive_v3_blocks_file_name,
     archive_v3_blocks_shard_file_name, count_v3_block_rows_only, count_v3_block_with_scratch,
-    decode_v3_concat_uncompressed_with_keys_and_scratch, decode_v3_concat_uncompressed_with_scratch,
-    decode_v3_frame0_into, decode_v3_frame0_into_with_context,
-    decode_v3_frame0_prefix_with_context, decode_v3_frames_to_hot_block_with_keys_and_scratch,
+    decode_v3_concat_uncompressed_with_keys_and_scratch,
+    decode_v3_concat_uncompressed_with_scratch, decode_v3_frame0_into,
+    decode_v3_frame0_into_with_context, decode_v3_frame0_prefix_with_context,
+    decode_v3_frames_to_hot_block_with_keys_and_scratch,
     decode_v3_frames_to_hot_block_with_scratch,
     deserialize_archive_v2_hot_block_blob_borrowed_current_without_rewards, is_v3_frame0_v5,
     parse_slot_offsets_v3_file, slot_offsets_v3_shard_lengths,
@@ -46,7 +47,9 @@ use crate::{
     DefinitiveV3SlotIndex, HttpObjectPathLayout, HttpRangeSource, HttpRangeSourceOptions,
     HttpRequestSigner, OpenOptions, RangeSource, SourceError,
     count_projection::{CountMetadata, count_transaction},
-    manifest::{BLOCK_INDEX_FILE, BLOCKS_FILE, REGISTRY_FILE, V3_BLOCKS_FILE, V3_SLOT_OFFSETS_FILE},
+    manifest::{
+        BLOCK_INDEX_FILE, BLOCKS_FILE, REGISTRY_FILE, V3_BLOCKS_FILE, V3_SLOT_OFFSETS_FILE,
+    },
     reader::parse_and_validate_index,
 };
 
@@ -499,11 +502,7 @@ fn download_object_parallel(
                             let mut out = Vec::with_capacity(take);
                             let res = http_b
                                 .read_range_into_cancellable(
-                                    &name_b,
-                                    cur_offset,
-                                    take,
-                                    &mut out,
-                                    &cb,
+                                    &name_b, cur_offset, take, &mut out, &cb,
                                 )
                                 .map(|()| out);
                             if res.is_ok() && !w_b.swap(true, Ordering::AcqRel) {
@@ -561,7 +560,8 @@ fn build_plans(
     sub_batch_bytes: usize,
     segment_bytes: usize,
 ) -> (Vec<SubBatchPlan>, Vec<SegmentPlan>) {
-    let shard_of = |idx: usize| -> Option<u16> { shard_ids.and_then(|s| s.get(idx).copied().flatten()) };
+    let shard_of =
+        |idx: usize| -> Option<u16> { shard_ids.and_then(|s| s.get(idx).copied().flatten()) };
     let mut subs = Vec::new();
     let mut start = 0usize;
     while start < rows.len() {
@@ -682,7 +682,15 @@ impl CoordinatorState {
         &mut self,
         now: Instant,
         ordered_frontier_sub: usize,
-    ) -> Option<(usize, usize, usize, Arc<AtomicUsize>, u64, Arc<AtomicBool>, bool)> {
+    ) -> Option<(
+        usize,
+        usize,
+        usize,
+        Arc<AtomicUsize>,
+        u64,
+        Arc<AtomicBool>,
+        bool,
+    )> {
         if self.error.is_some() || self.completed_subs >= self.total_subs {
             return None;
         }
@@ -875,7 +883,15 @@ impl CoordinatorState {
         &mut self,
         now: Instant,
         ordered_frontier_sub: usize,
-    ) -> Option<(usize, usize, usize, Arc<AtomicUsize>, u64, Arc<AtomicBool>, bool)> {
+    ) -> Option<(
+        usize,
+        usize,
+        usize,
+        Arc<AtomicUsize>,
+        u64,
+        Arc<AtomicBool>,
+        bool,
+    )> {
         if self.error.is_some() || self.completed_subs >= self.total_subs {
             return None;
         }
@@ -1624,9 +1640,9 @@ where
                         BLOCK_INDEX_FILE,
                         index_id.length as usize,
                     )?;
-                    let blk = h_blk
-                        .join()
-                        .map_err(|_| SourceError::Protocol("blocks HEAD worker panicked".into()))??;
+                    let blk = h_blk.join().map_err(|_| {
+                        SourceError::Protocol("blocks HEAD worker panicked".into())
+                    })??;
                     Ok((raw, blk))
                 })?;
                 let (index, _total_signatures, _format_version) = parse_and_validate_index(
