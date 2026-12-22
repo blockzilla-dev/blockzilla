@@ -154,7 +154,7 @@ pub const MAX_ORDERED_PARALLEL_DECODE_WORKERS: usize = 128;
 pub const MAX_ORDERED_PARALLEL_COMPRESSED_BUFFERS: usize = 16;
 pub const MAX_ORDERED_PARALLEL_BLOCKS_PER_BATCH: usize = 65_536;
 /// Hard bound for caller-owned transaction projections retained in one batch.
-pub const MAX_ORDERED_PARALLEL_TRANSACTIONS_PER_BATCH: u64 = 65_536;
+pub const MAX_ORDERED_PARALLEL_TRANSACTIONS_PER_BATCH: u64 = 131_072;
 pub const MAX_ORDERED_PARALLEL_UNCOMPRESSED_BATCH_BYTES: usize = 1024 * 1024 * 1024;
 pub const MAX_ORDERED_PARALLEL_RETAINED_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024 * 1024;
 /// Largest [`NetworkInputConfig::workers`] value.
