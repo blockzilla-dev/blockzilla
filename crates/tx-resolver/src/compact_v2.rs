@@ -297,6 +297,18 @@ impl LocalCompactV2Resolver {
                 cache.entries.insert(ep, (Arc::clone(&opened), ts));
                 return Ok(Some(opened));
             }
+            // `I8`: Fail closed with an explicit error instead of silently returning `Ok(None)`
+            // (`result: null`) if the epoch folder contains Definitive V3 files (`slot_offsets.bin`
+            // / `blocks.zstd` / `blocks-000.zstd`) that this V2-only resolver cannot read yet.
+            if dir.join("slot_offsets.bin").exists()
+                || dir.join("blocks.zstd").exists()
+                || dir.join("blocks-000.zstd").exists()
+            {
+                anyhow::bail!(
+                    "epoch-{ep} at {} uses Definitive V3 layout (slot_offsets.bin / blocks*.zstd), which this V2-only tx-resolver does not support; keep V3 epochs in a separate directory until tx-resolver is upgraded",
+                    dir.display()
+                );
+            }
         }
         if let Some(chunk_dir) = self.shred_chunk_dir_for_slot(slot) {
             return Ok(Some(open_epoch_archive(ep, &chunk_dir, true)?));

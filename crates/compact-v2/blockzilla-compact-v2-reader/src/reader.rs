@@ -11025,8 +11025,8 @@ mod tests {
         let fixture = Fixture::build();
         let archive = ArchiveReader::open(fixture.source()).unwrap();
         let mut rows = archive.index().rows.clone();
-        rows[0].tx_count = 40_000;
-        rows[1].tx_count = 40_000;
+        rows[0].tx_count = 70_000;
+        rows[1].tx_count = 70_000;
 
         let plans = ordered_parallel_batch_plans(
             &rows,
@@ -11038,8 +11038,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plans.len(), 2);
-        assert_eq!(plans[0].transaction_count, 40_000);
-        assert_eq!(plans[1].transaction_count, 40_000);
+        assert_eq!(plans[0].transaction_count, 70_000);
+        assert_eq!(plans[1].transaction_count, 70_000);
 
         rows[0].tx_count = u32::try_from(MAX_ORDERED_PARALLEL_TRANSACTIONS_PER_BATCH + 1).unwrap();
         let error = ordered_parallel_batch_plans(

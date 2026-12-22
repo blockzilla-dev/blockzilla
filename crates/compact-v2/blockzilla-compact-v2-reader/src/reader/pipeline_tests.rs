@@ -552,8 +552,8 @@ mod incremental_pipeline_regressions {
     }
 
     #[test]
-    fn ordered_incremental_transaction_limit_stops_a_fourth_forty_thousand_tx_block() {
-        let fixture = transaction_window_fixture(6, 40_000);
+    fn ordered_incremental_transaction_limit_stops_a_fourth_eighty_thousand_tx_block() {
+        let fixture = transaction_window_fixture(6, 80_000);
         let archive = ArchiveReader::open(fixture.source()).unwrap();
         let block_bytes = u64::from(archive.index().rows[0].uncompressed_len);
         assert!(
@@ -574,8 +574,8 @@ mod incremental_pipeline_regressions {
             3,
         );
 
-        assert_eq!(stats.max_in_flight_transactions, 120_000);
-        assert!(stats.max_in_flight_transactions <= 131_072);
+        assert_eq!(stats.max_in_flight_transactions, 240_000);
+        assert!(stats.max_in_flight_transactions <= MAX_ORDERED_PARALLEL_TRANSACTIONS_PER_BATCH * 2);
         assert_eq!(
             stats.max_in_flight_declared_uncompressed_bytes,
             block_bytes * 3
