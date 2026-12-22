@@ -35,7 +35,8 @@ use tx_index::{
     parse_tx_locator, relation_kind_name,
 };
 use tx_resolver::{
-    ChainedResolver, GetTransactionOptions, ResolvedTransaction, TransactionEncoding,
+    CandidateSearch, ChainedResolver, GetTransactionOptions, ResolvedTransaction,
+    TransactionEncoding,
 };
 
 pub const MAX_BATCH_SIZE: usize = 1_000;
@@ -2660,30 +2661,36 @@ async fn resolve_transaction(
 ) -> Result<Option<ResolvedTransaction>, ApiError> {
     opts.hash_algo = state.message_hash_algo;
     let (_, cands) = locate_candidates(state, id).await?;
+    let mut search = CandidateSearch::default();
     for cand in cands {
         let slot = u64::from(cand.slot);
-        let hit = match id {
-            TxId::Signature(sig) => state
-                .resolver
-                .resolve_by_signature(slot, cand.tx_index, &sig, opts)
-                .await
-                .map_err(|e| ApiError::internal(e.to_string()))?,
-            TxId::MessageHash(mh) => state
-                .resolver
-                .resolve_by_message_hash_with_sig_ordinal(
-                    slot,
-                    cand.tx_index,
-                    cand.sig_ordinal,
-                    &mh,
-                    opts,
-                )
-                .await
-                .map_err(|e| ApiError::internal(e.to_string()))?,
+        let result = match id {
+            TxId::Signature(sig) => {
+                state
+                    .resolver
+                    .resolve_by_signature(slot, cand.tx_index, &sig, opts)
+                    .await
+            }
+            TxId::MessageHash(mh) => {
+                state
+                    .resolver
+                    .resolve_by_message_hash_with_sig_ordinal(
+                        slot,
+                        cand.tx_index,
+                        cand.sig_ordinal,
+                        &mh,
+                        opts,
+                    )
+                    .await
+            }
         };
-        if let Some(tx) = hit {
+        if let Some(tx) = search.hit(result) {
             return Ok(Some(tx));
         }
     }
+    search
+        .finish()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(None)
 }
 
@@ -2990,18 +2997,18 @@ async fn resolve_signatures_for_hash(
         }
     }
 
+    let mut search = CandidateSearch::default();
     for cand in cands {
         let opts = GetTransactionOptions {
             encoding: TransactionEncoding::Base64,
             max_supported_transaction_version: Some(1),
             hash_algo: state.message_hash_algo,
         };
-        if let Some(tx) = state
+        let result = state
             .resolver
             .resolve_by_message_hash(u64::from(cand.slot), cand.tx_index, hash, opts)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?
-        {
+            .await;
+        if let Some(tx) = search.hit(result) {
             return Ok(vec![(
                 FullTxLocation {
                     slot: cand.slot,
@@ -3012,6 +3019,9 @@ async fn resolve_signatures_for_hash(
             )]);
         }
     }
+    search
+        .finish()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Vec::new())
 }
 
@@ -3113,22 +3123,26 @@ async fn resolve_hash_for_signature(
         }
     }
 
+    let mut search = CandidateSearch::default();
     for cand in cands {
         let opts = GetTransactionOptions {
             encoding: TransactionEncoding::Base64,
             max_supported_transaction_version: Some(1),
             hash_algo: state.message_hash_algo,
         };
-        if let Some(tx) = state
+        let result = state
             .resolver
             .resolve_by_signature(u64::from(cand.slot), cand.tx_index, sig, opts)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?
+            .await;
+        if let Some(tx) = search.hit(result)
             && let Some(mh) = tx.message_hash
         {
             return Ok(Some((mh, cand)));
         }
     }
+    search
+        .finish()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(None)
 }
 
@@ -3413,6 +3427,95 @@ mod tests {
             serde_json::from_slice(&to_bytes(resp5.into_body(), 1024 * 1024).await.unwrap())
                 .unwrap();
         assert!(body5["result"].is_null());
+    }
+
+    /// An index compares only a part of the key, so it can give a wrong candidate. The search must
+    /// not stop when this candidate is in an epoch that the server cannot read.
+    #[tokio::test]
+    async fn a_candidate_in_a_v3_epoch_does_not_hide_the_compact_v2_transaction() {
+        const V3_EPOCH: u32 = 800;
+        let v3_slot = V3_EPOCH * tx_index::SLOTS_PER_EPOCH as u32;
+        let dir = TempDir::new();
+        let archive = dir.0.join("archive");
+        let v3_dir = archive.join(format!("epoch-{V3_EPOCH}"));
+        fs::create_dir_all(&v3_dir).unwrap();
+        fs::write(v3_dir.join("slot_offsets.bin"), b"v3").unwrap();
+
+        let mut local = LocalCompactV2Resolver::new();
+        local.set_archive_root(&archive, 1);
+        let fixture = StdPath::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../bench/sample-block/fixtures/block.compact-v2.zst");
+        let slot = local.add_single_block_zst(&fixture).unwrap();
+        let opts = GetTransactionOptions::default();
+        let tx = local
+            .resolve_by_locator(TxLocator::try_new(slot, 0).unwrap(), opts)
+            .unwrap()
+            .unwrap();
+        let (sig, hash, slot) = (tx.signature, tx.message_hash.unwrap(), slot as u32);
+        let only_in_v3 = [9; 64];
+
+        let mut sig_index =
+            SortedTxIndex::create(dir.0.join("sig-idx"), TxIndexConfig::for_signatures(8)).unwrap();
+        sig_index
+            .insert_batch(&[
+                IndexEntry::from_signature(&sig, v3_slot, 0),
+                IndexEntry::from_signature(&sig, slot, 0),
+                IndexEntry::from_signature(&only_in_v3, v3_slot, 1),
+            ])
+            .unwrap();
+        let mut msg_index =
+            SortedTxIndex::create(dir.0.join("msg-idx"), TxIndexConfig::for_message_hashes(8))
+                .unwrap();
+        msg_index
+            .insert_batch(&[
+                IndexEntry::from_message_hash(&hash, v3_slot, 0),
+                IndexEntry::from_message_hash(&hash, slot, 0),
+            ])
+            .unwrap();
+        let state = AppState {
+            sig_index: Some(Arc::new(RwLock::new(sig_index))),
+            msg_index: Some(Arc::new(RwLock::new(msg_index))),
+            full_msg_index: None,
+            sig_archive: None,
+            live_tail: None,
+            address_index: None,
+            blockhash_index: None,
+            recent_blockhashes: None,
+            id_maps: Arc::new(IdMapCatalog::new()),
+            resolver: Arc::new(ChainedResolver::new(local, None)),
+            message_hash_algo: MessageHashAlgo::Blake3,
+            read_only: true,
+            auth_token: None,
+        };
+
+        for id in [TxId::Signature(sig), TxId::MessageHash(hash)] {
+            let (_, candidates) = locate_candidates(&state, id).await.unwrap();
+            let slots: Vec<_> = candidates.iter().map(|c| c.slot).collect();
+            assert_eq!(slots, [v3_slot, slot]);
+            let found = resolve_transaction(&state, id, opts)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((found.slot, found.signature), (u64::from(slot), sig));
+        }
+        let signatures = resolve_signatures_for_hash(&state, &hash).await.unwrap();
+        assert_eq!(signatures.len(), 1);
+        assert_eq!((signatures[0].0.slot, signatures[0].1), (slot, sig));
+        let (found, candidate) = resolve_hash_for_signature(&state, &sig)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((found, candidate.slot), (hash, slot));
+
+        // Without a hit, the answer is the error and not "no such transaction".
+        let error = resolve_transaction(&state, TxId::Signature(only_in_v3), opts)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("Definitive V3 layout"), "{error:?}");
+        let error = resolve_hash_for_signature(&state, &only_in_v3)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("Definitive V3 layout"), "{error:?}");
     }
 
     #[tokio::test]

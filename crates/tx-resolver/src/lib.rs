@@ -24,6 +24,28 @@ pub use wire::{
 use anyhow::Result;
 use tx_index::{MessageHash32, Pubkey32, Signature64, TxLocator};
 
+/// A search over the candidates of an index. An index can give a wrong candidate, so an error of
+/// one candidate does not stop the search. It is the result only if no candidate is a hit.
+#[derive(Default)]
+pub struct CandidateSearch {
+    first_error: Option<anyhow::Error>,
+}
+
+impl CandidateSearch {
+    /// Returns the hit of one candidate, or keeps its error.
+    pub fn hit<T>(&mut self, result: Result<Option<T>>) -> Option<T> {
+        result.unwrap_or_else(|error| {
+            self.first_error.get_or_insert(error);
+            None
+        })
+    }
+
+    /// Ends a search without a hit.
+    pub fn finish(self) -> Result<()> {
+        self.first_error.map_or(Ok(()), Err)
+    }
+}
+
 /// Chained transaction resolver: tries local zero-hop Compact V2 first, then falls back to remote `getBlock`.
 #[derive(Default)]
 pub struct ChainedResolver {
@@ -36,6 +58,12 @@ impl ChainedResolver {
         Self { local, remote }
     }
 
+    /// Without a remote source, the local source gets each slot. Thus an epoch that it cannot read
+    /// (`I8`: Definitive V3 files) is an error and not a missing transaction.
+    fn asks_local(&self, slot: u64) -> bool {
+        self.remote.is_none() || self.local.covers_slot(slot)
+    }
+
     pub async fn resolve_by_signature(
         &self,
         slot: u64,
@@ -43,7 +71,7 @@ impl ChainedResolver {
         expected_sig: &Signature64,
         opts: GetTransactionOptions,
     ) -> Result<Option<ResolvedTransaction>> {
-        if self.local.covers_slot(slot)
+        if self.asks_local(slot)
             && let Some(res) =
                 self.local
                     .resolve_by_signature(slot, tx_index, expected_sig, opts)?
@@ -77,7 +105,7 @@ impl ChainedResolver {
         expected_msg_hash: &MessageHash32,
         opts: GetTransactionOptions,
     ) -> Result<Option<ResolvedTransaction>> {
-        if self.local.covers_slot(slot)
+        if self.asks_local(slot)
             && let Some(res) = self.local.resolve_by_message_hash_with_sig_ordinal(
                 slot,
                 tx_index,
@@ -102,7 +130,7 @@ impl ChainedResolver {
         slot: u64,
         sig_ordinal: u32,
     ) -> Result<Option<u32>> {
-        if self.local.covers_slot(slot) {
+        if self.asks_local(slot) {
             return self
                 .local
                 .resolve_tx_index_by_sig_ordinal(slot, sig_ordinal);
@@ -116,7 +144,7 @@ impl ChainedResolver {
         locator: TxLocator,
         opts: GetTransactionOptions,
     ) -> Result<Option<ResolvedTransaction>> {
-        if self.local.covers_slot(locator.slot())
+        if self.asks_local(locator.slot())
             && let Some(res) = self.local.resolve_by_locator(locator, opts)?
         {
             return Ok(Some(res));
@@ -133,7 +161,7 @@ impl ChainedResolver {
         locator: TxLocator,
         opts: GetTransactionOptions,
     ) -> Result<Option<Vec<u8>>> {
-        if self.local.covers_slot(locator.slot())
+        if self.asks_local(locator.slot())
             && let Some(bytes) = self.local.resolve_by_locator_json_bytes(locator, opts)?
         {
             return Ok(Some(bytes));
@@ -240,7 +268,7 @@ impl ChainedResolver {
         let mut remote_positions = Vec::new();
 
         for (pos, &loc) in locators.iter().enumerate() {
-            if self.local.covers_slot(loc.slot()) {
+            if self.asks_local(loc.slot()) {
                 local_locs.push(loc);
                 local_positions.push(pos);
             } else if self.remote.is_some() {
@@ -280,7 +308,7 @@ impl ChainedResolver {
         account: &Pubkey32,
         opts: GetTransactionOptions,
     ) -> Result<Vec<ResolvedTransaction>> {
-        if self.local.covers_slot(slot) {
+        if self.asks_local(slot) {
             return self.local.resolve_slot_for_account(slot, account, opts);
         }
         if let Some(remote) = &self.remote {
@@ -294,9 +322,195 @@ impl ChainedResolver {
 mod tests {
     use super::*;
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    use blockzilla_compact_v2_reader::manifest::BLOCKS_FILE;
     use serde_json::json;
     use std::path::Path;
     use tx_index::parse_signature;
+
+    const EPOCH: u64 = 1_000;
+    const SLOT: u64 = EPOCH * tx_index::SLOTS_PER_EPOCH + 7;
+
+    fn first_tx() -> TxLocator {
+        TxLocator::try_new(SLOT, 0).unwrap()
+    }
+
+    /// An archive root with one epoch folder that has only one file of the Definitive V3 layout.
+    fn v3_only_archive(epoch: u64, file: &str) -> (tempfile::TempDir, LocalCompactV2Resolver) {
+        let root = tempfile::tempdir().unwrap();
+        let epoch_dir = root.path().join(format!("epoch-{epoch}"));
+        std::fs::create_dir(&epoch_dir).unwrap();
+        std::fs::write(epoch_dir.join(file), b"v3").unwrap();
+        let mut local = LocalCompactV2Resolver::new();
+        local.set_archive_root(root.path(), 1);
+        (root, local)
+    }
+
+    /// Calls each lookup function for one transaction. The value is `true` for a hit.
+    async fn lookups(
+        chained: &ChainedResolver,
+        locator: TxLocator,
+    ) -> [(&'static str, Result<bool>); 8] {
+        let (slot, opts) = (locator.slot(), GetTransactionOptions::default());
+        let index = u16::try_from(locator.tx_index()).unwrap();
+        [
+            (
+                "resolve_by_signature",
+                chained
+                    .resolve_by_signature(slot, index, &[7; 64], opts)
+                    .await
+                    .map(|found| found.is_some()),
+            ),
+            (
+                "resolve_by_message_hash",
+                chained
+                    .resolve_by_message_hash(slot, index, &[7; 32], opts)
+                    .await
+                    .map(|found| found.is_some()),
+            ),
+            (
+                "resolve_tx_index_by_sig_ordinal",
+                chained
+                    .resolve_tx_index_by_sig_ordinal(slot, 0)
+                    .map(|found| found.is_some()),
+            ),
+            (
+                "resolve_by_locator",
+                chained
+                    .resolve_by_locator(locator, opts)
+                    .await
+                    .map(|found| found.is_some()),
+            ),
+            (
+                "resolve_by_locator_json_bytes",
+                chained
+                    .resolve_by_locator_json_bytes(locator, opts)
+                    .await
+                    .map(|found| found.is_some()),
+            ),
+            (
+                "resolve_batch_by_locators_json_bytes",
+                chained
+                    .resolve_batch_by_locators_json_bytes(&[locator], opts)
+                    .await
+                    .map(|batch| batch.found_count() != 0),
+            ),
+            (
+                "resolve_batch_by_locators",
+                chained
+                    .resolve_batch_by_locators(&[locator], opts)
+                    .await
+                    .map(|batch| batch.iter().any(|(_, found)| found.is_some())),
+            ),
+            (
+                "resolve_slot_for_account",
+                chained
+                    .resolve_slot_for_account(slot, &[7; 32], opts)
+                    .await
+                    .map(|found| !found.is_empty()),
+            ),
+        ]
+    }
+
+    /// `Ok(None)` becomes `result: null`, and a client reads this as "no such transaction".
+    #[tokio::test]
+    async fn an_epoch_with_only_v3_files_is_an_error_and_not_a_missing_transaction() {
+        for file in ["slot_offsets.bin", "blocks.zstd", "blocks-000.zstd"] {
+            for has_live_chunk in [false, true] {
+                let (root, mut local) = v3_only_archive(EPOCH, file);
+                if has_live_chunk {
+                    let span = u64::from(tx_index::SHRED_CHUNK_SLOTS);
+                    let first = SLOT / span * span;
+                    let chunk = root.path().join(format!(
+                        "live/epoch-{EPOCH}/chunk-{first:012}-{:012}",
+                        first + span - 1
+                    ));
+                    std::fs::create_dir_all(&chunk).unwrap();
+                    std::fs::write(chunk.join(BLOCKS_FILE), b"").unwrap();
+                    local.set_shred_root(root.path().join("live"));
+                    assert!(local.covers_slot(SLOT));
+                }
+                let local_path = root.path().to_string_lossy().into_owned();
+                let silent: Vec<_> = lookups(&ChainedResolver::new(local, None), first_tx())
+                    .await
+                    .into_iter()
+                    .filter(|(_, result)| {
+                        // The transaction server sends this text to its clients.
+                        !result.as_ref().is_err_and(|error| {
+                            let text = error.to_string();
+                            text.contains("Definitive V3 layout") && !text.contains(&local_path)
+                        })
+                    })
+                    .map(|(name, result)| format!("{name}: {result:?}"))
+                    .collect();
+                assert!(silent.is_empty(), "{file} {has_live_chunk}: {silent:#?}");
+            }
+        }
+    }
+
+    /// The V3 folder of an epoch says nothing about a block that is available as Compact V2.
+    #[tokio::test]
+    async fn an_absent_index_of_a_compact_v2_block_is_a_missing_transaction() {
+        let (_root, mut local) = v3_only_archive(822, "slot_offsets.bin");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../bench/sample-block/fixtures/block.compact-v2.zst");
+        let slot = local.add_single_block_zst(fixture).unwrap();
+        assert_eq!(slot / tx_index::SLOTS_PER_EPOCH, 822);
+        let absent = TxLocator::try_new(slot, 60_000).unwrap();
+        for (name, result) in lookups(&ChainedResolver::new(local, None), absent).await {
+            // This function reads only epoch folders.
+            if name != "resolve_tx_index_by_sig_ordinal" {
+                assert!(matches!(result, Ok(false)), "{name}: {result:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_absent_epoch_is_a_missing_transaction() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = LocalCompactV2Resolver::new();
+        local.set_archive_root(root.path(), 1);
+        let found = ChainedResolver::new(local, None)
+            .resolve_by_locator(first_tx(), GetTransactionOptions::default())
+            .await
+            .unwrap();
+        assert!(found.is_none());
+    }
+
+    /// The local V3 files must not hide a remote source that can answer.
+    #[tokio::test]
+    async fn the_remote_source_answers_for_an_epoch_with_only_v3_files() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let len = stream.read(&mut request).unwrap();
+            let body = r#"{"jsonrpc":"2.0","result":null,"id":1}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            String::from_utf8_lossy(&request[..len]).into_owned()
+        });
+
+        let (_root, local) = v3_only_archive(EPOCH, "slot_offsets.bin");
+        let remote =
+            RemoteGetBlockResolver::new(url, None, RemoteGetBlockMode::BlockzillaHttp).unwrap();
+        let found = ChainedResolver::new(local, Some(remote))
+            .resolve_by_locator(first_tx(), GetTransactionOptions::default())
+            .await
+            .unwrap();
+        assert!(found.is_none());
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with(&format!("GET /block/{SLOT}.json")),
+            "{request}"
+        );
+    }
 
     #[test]
     fn wire_roundtrip_legacy_and_v1_extracts_sig_and_message_hash() {

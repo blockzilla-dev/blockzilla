@@ -27,6 +27,7 @@ blockzilla-primitives = { path = "../blockzilla-primitives" }
 [dev-dependencies]
 bs58 = "0.5.1"
 hex = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true
