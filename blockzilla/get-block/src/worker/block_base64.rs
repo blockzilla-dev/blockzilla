@@ -34,9 +34,8 @@ pub(super) async fn stream_full_value_into(
     let full_access = access
         .full()
         .ok_or("Base64 getBlock requires full block access")?;
-    if let Some(v3) = fetched.v3_frames.as_ref()
-        && full_access.pubkey_count() == v3.frame0.block_pubkey_ids.len()
-    {
+    // The V2 fields of a block with V3 frames are an empty stub. Do not render them.
+    if let Some(v3) = fetched.v3_frames.as_ref() {
         return stream_full_v3_direct_into(
             source,
             fetched,
@@ -1257,8 +1256,10 @@ fn write_transaction_base64(
 mod tests {
     use super::*;
     use blockzilla_archive_v2::{
-        ARCHIVE_V2_TX_FLAG_HAS_ERROR, ArchiveV2HotBlockHeader, ArchiveV2HotInstruction,
-        ArchiveV2HotLegacyMessage, ArchiveV2HotV0Message, ArchiveV2HotV1Message,
+        ARCHIVE_V2_TX_FLAG_HAS_ERROR, ARCHIVE_V2_TX_FLAG_HAS_INNER_IX, ArchiveV2HotBlockHeader,
+        ArchiveV2HotInstruction, ArchiveV2HotLegacyMessage, ArchiveV2HotRewards,
+        ArchiveV2HotV0Message, ArchiveV2HotV1Message, V3EncodeOptions, V3EncodeScratch,
+        V3KeySource, encode_v3_frames_from_hot_block_into_scratch,
     };
     use blockzilla_compact::{CompactInnerInstruction, CompactMessageHeader};
     use futures_util::FutureExt;
@@ -1294,7 +1295,7 @@ mod tests {
             num_readonly_signed_accounts: 0,
             num_readonly_unsigned_accounts: 1,
         };
-        let keys = vec![CompactPubkey::Id(1), CompactPubkey::Id(2)];
+        let keys = vec![CompactPubkey::Id(1), CompactPubkey::Id(30)];
         let hash = OwnedCompactRecentBlockhash::Id(0);
         let instructions = vec![ArchiveV2HotInstruction {
             program_id_index: 1,
@@ -1420,7 +1421,7 @@ mod tests {
                             pubkey: [41; 32],
                         },
                         ArchiveV2BlockAccessPubkey {
-                            id: 2,
+                            id: 30,
                             pubkey: [42; 32],
                         },
                     ],
@@ -1433,6 +1434,131 @@ mod tests {
             ))),
             message_schema: MessageSchema::Current,
             metadata_schema: MetadataSchema::Current,
+        }
+    }
+
+    /// Keys 1 and 30 are in the transaction. Only a block reward has key 20.
+    const KEYS: [(u32, [u8; 32]); 3] = [(1, [41; 32]), (20, [60; 32]), (30, [42; 32])];
+
+    fn full_access(fetched: &mut FetchedHotBlock) -> &mut FullAccessData {
+        match fetched.access.as_mut() {
+            Some(FetchedAccess::Full(access)) => access,
+            _ => panic!("the test block has full access data"),
+        }
+    }
+
+    fn set_pubkeys(fetched: &mut FetchedHotBlock, keys: &[(u32, [u8; 32])]) {
+        full_access(fetched).pubkeys = keys
+            .iter()
+            .map(|&(id, pubkey)| ArchiveV2BlockAccessPubkey { id, pubkey })
+            .collect();
+    }
+
+    fn fetched_with_rewards() -> FetchedHotBlock {
+        let mut fetched = fetched(255);
+        let reward = |id, lamports| CompactReward {
+            pubkey: CompactPubkey::Id(id),
+            lamports,
+            post_balance: 7_000_000,
+            reward_type: 1,
+            commission: None,
+            commission_bps: None,
+        };
+        let mut blob = fetched.block.into_owned();
+        blob.header.rewards = Some(ArchiveV2HotRewards {
+            num_partitions: Some(3),
+            decoded: vec![reward(1, 2_500), reward(20, 900)],
+        });
+        // Version 5 stores an account key in the instruction data as an index.
+        let config = wincode_leb128_config();
+        let mut metadata: CompactMetaV1 =
+            wincode::config::deserialize(&blob.metadata_bytes, config).unwrap();
+        metadata.inner_instructions.as_mut().unwrap()[0].instructions[0].data = vec![42; 40];
+        blob.metadata_bytes = wincode::config::serialize(&metadata, config).unwrap();
+        blob.tx_rows[0].metadata_len = blob.metadata_bytes.len() as u32;
+        fetched.block = HotBlockData::from(blob);
+        set_pubkeys(&mut fetched, &KEYS);
+        fetched
+    }
+
+    /// The same block as the V3 archive paths return it: version 5 frames and an empty V2 stub.
+    fn into_v3(mut fetched: FetchedHotBlock) -> FetchedHotBlock {
+        let mut registry = vec![0; 30 * 32];
+        for (id, key) in KEYS {
+            let start = (id as usize - 1) * 32;
+            registry[start..start + 32].copy_from_slice(&key);
+        }
+        let mut blob = fetched.block.into_owned();
+        blob.tx_rows[0].flags |= ARCHIVE_V2_TX_FLAG_HAS_INNER_IX;
+        let mut scratch = V3EncodeScratch::default();
+        encode_v3_frames_from_hot_block_into_scratch(
+            &blob,
+            V3EncodeOptions {
+                emit_v5: true,
+                key_source: Some(V3KeySource::PostRemapRegistry(&registry)),
+                ..Default::default()
+            },
+            &mut scratch,
+        )
+        .unwrap();
+        fetched.block = resolution::v3_stub_block(&scratch.frame0);
+        fetched.v3_frames = Some(V3DecodedFrames {
+            frame0: scratch.frame0,
+            frame1_raw: scratch.frame1_bytes,
+            frame2_raw: Some(scratch.frame2_bytes),
+            frame3_raw: Some(scratch.frame3_bytes),
+        });
+        fetched.tower_sync_canonical = true;
+        fetched
+    }
+
+    fn rendered(fetched: &FetchedHotBlock, rewards: bool) -> Value {
+        let mut writer = JsonByteWriter::with_capacity(4096);
+        stream_full_value_into(
+            &source(),
+            fetched,
+            GetBlockConfig {
+                transaction_details: TransactionDetails::Full,
+                rewards,
+            },
+            &mut writer,
+        )
+        .now_or_never()
+        .expect("local renderer completes without I/O")
+        .unwrap();
+        serde_json::from_slice(&writer.into_inner()).unwrap()
+    }
+
+    #[test]
+    fn a_version_5_block_renders_like_its_v2_source_for_each_key_list() {
+        for rewards in [true, false] {
+            let expected = rendered(&fetched_with_rewards(), rewards);
+            assert_eq!(expected["transactions"].as_array().unwrap().len(), 1);
+            assert_eq!(expected.get("rewards").is_some(), rewards);
+
+            // The archive files give one list with the IDs of the necessary accounts.
+            let mut stored = into_v3(fetched_with_rewards());
+            let frame0 = &stored.v3_frames.as_ref().unwrap().frame0;
+            assert_eq!(frame0.block_pubkey_ids, [1, 30]);
+            assert_eq!(frame0.reward_only_pubkey_ids, [20]);
+            if !rewards {
+                set_pubkeys(&mut stored, &[KEYS[0], KEYS[2]]);
+            }
+            assert_eq!(rendered(&stored, rewards), expected, "archive keys");
+
+            // The resolver always gives the keys of all accounts, in ID order.
+            let access = full_access(&mut stored);
+            access.pubkeys.clear();
+            access.v3_packed_pubkeys = KEYS.map(|(_, key)| key).to_vec();
+            assert_eq!(rendered(&stored, rewards), expected, "resolver keys");
+        }
+
+        // A block without rewards has only one key list.
+        for rewards in [true, false] {
+            assert_eq!(
+                rendered(&into_v3(fetched(255)), rewards),
+                rendered(&fetched(255), rewards)
+            );
         }
     }
 

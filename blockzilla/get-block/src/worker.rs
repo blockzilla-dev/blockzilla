@@ -8682,18 +8682,15 @@ pub(super) fn full_access_lookup_pubkey_for_frame0(
     id: u32,
 ) -> Option<[u8; 32]> {
     if !access.v3_packed_pubkeys.is_empty() {
-        if f0.reward_only_pubkey_ids.is_empty() {
-            return f0
-                .block_pubkey_ids
-                .binary_search(&id)
-                .ok()
-                .and_then(|idx| access.v3_packed_pubkeys.get(idx).copied());
+        // The packed keys are in `f0.all_pubkey_ids_sorted()` order. The two ID lists are sorted
+        // and have no common ID, so the position is the sum of the positions in both lists.
+        let tx = f0.block_pubkey_ids.binary_search(&id);
+        let reward_only = f0.reward_only_pubkey_ids.binary_search(&id);
+        if tx.is_err() && reward_only.is_err() {
+            return None;
         }
-        let all = f0.all_pubkey_ids_sorted();
-        return all
-            .binary_search(&id)
-            .ok()
-            .and_then(|idx| access.v3_packed_pubkeys.get(idx).copied());
+        let idx = tx.unwrap_or_else(|i| i) + reward_only.unwrap_or_else(|i| i);
+        return access.v3_packed_pubkeys.get(idx).copied();
     }
     access
         .pubkeys

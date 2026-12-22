@@ -675,7 +675,7 @@ enum FoundationFetchedHot {
     },
 }
 
-fn v3_stub_block(f0: &blockzilla_archive_v2::ArchiveV3Frame0Header) -> HotBlockData {
+pub(super) fn v3_stub_block(f0: &blockzilla_archive_v2::ArchiveV3Frame0Header) -> HotBlockData {
     HotBlockData::from(ArchiveV2HotBlockBlob {
         header: blockzilla_archive_v2::ArchiveV2HotBlockHeader {
             slot: f0.slot,
