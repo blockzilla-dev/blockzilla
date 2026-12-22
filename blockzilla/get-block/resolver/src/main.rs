@@ -43,11 +43,11 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:8766")]
     listen: SocketAddr,
     /// Optional second bind address strictly on a private WireGuard / RFC1918 interface
-    /// (e.g. `10.77.0.1:18964`) for zero-cloudflared direct VPN proxy ingress.
+    /// (e.g. `10.0.0.1:8766`) for zero-cloudflared direct VPN proxy ingress.
     #[arg(long)]
     wg_listen: Option<SocketAddr>,
     /// Optional public bind address strictly protected by mutual TLS (e.g. Cloudflare
-    /// Authenticated Origin Pulls on `213.239.141.61:2096`). Refuses to start unless
+    /// Authenticated Origin Pulls on `203.0.113.10:443`). Refuses to start unless
     /// `--wg-tls-cert`, `--wg-tls-key`, and `--wg-tls-client-ca` are ALL set.
     #[arg(long)]
     public_tls_listen: Option<SocketAddr>,
