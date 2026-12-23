@@ -40,10 +40,10 @@ use tx_index::{
     solana_message_hash,
 };
 use tx_resolver::{
-    ChainedResolver, GetTransactionOptions, LocalCompactV2Resolver, RemoteGetBlockMode,
-    RemoteGetBlockResolver, TransactionEncoding, build_blockhash_index_from_archive,
-    read_epoch_blockhashes, read_latest_recent_blockhashes, scan_compact_v2_epoch_signatures,
-    scan_single_block_zst_signatures,
+    CandidateSearch, ChainedResolver, GetTransactionOptions, LocalCompactV2Resolver,
+    RemoteGetBlockMode, RemoteGetBlockResolver, TransactionEncoding,
+    build_blockhash_index_from_archive, read_epoch_blockhashes, read_latest_recent_blockhashes,
+    scan_compact_v2_epoch_signatures, scan_single_block_zst_signatures,
 };
 use tx_server::{AppState, router};
 
@@ -1129,6 +1129,7 @@ async fn main() -> Result<()> {
                 max_supported_transaction_version,
                 hash_algo: requested_algo.unwrap_or(MessageHashAlgo::Blake3),
             };
+            let mut search = CandidateSearch::default();
             let result = match parsed {
                 TxId::Signature(sig) => {
                     let sig_path = sig_index
@@ -1138,10 +1139,10 @@ async fn main() -> Result<()> {
                     let cands = sig_idx.locate_signature_candidates(&sig)?;
                     let mut found = None;
                     for c in cands {
-                        if let Some(tx) = resolver
+                        let result = resolver
                             .resolve_by_signature(u64::from(c.slot), c.tx_index, &sig, opts)
-                            .await?
-                        {
+                            .await;
+                        if let Some(tx) = search.hit(result) {
                             found = Some(tx.to_solana_rpc_value());
                             break;
                         }
@@ -1162,7 +1163,7 @@ async fn main() -> Result<()> {
                         }
                         opts.hash_algo = idx_algo;
                         for c in reader.locate_exact(&mh)? {
-                            if let Some(tx) = resolver
+                            let result = resolver
                                 .resolve_by_message_hash_with_sig_ordinal(
                                     u64::from(c.slot),
                                     c.tx_index,
@@ -1170,8 +1171,8 @@ async fn main() -> Result<()> {
                                     &mh,
                                     opts,
                                 )
-                                .await?
-                            {
+                                .await;
+                            if let Some(tx) = search.hit(result) {
                                 found = Some(tx.to_solana_rpc_value());
                                 break;
                             }
@@ -1182,10 +1183,10 @@ async fn main() -> Result<()> {
                         )?;
                         let idx = SortedTxIndex::open(idx_path, false)?;
                         for c in idx.locate_message_hash_candidates(&mh)? {
-                            if let Some(tx) = resolver
+                            let result = resolver
                                 .resolve_by_message_hash(u64::from(c.slot), c.tx_index, &mh, opts)
-                                .await?
-                            {
+                                .await;
+                            if let Some(tx) = search.hit(result) {
                                 found = Some(tx.to_solana_rpc_value());
                                 break;
                             }
@@ -1194,6 +1195,9 @@ async fn main() -> Result<()> {
                     found
                 }
             };
+            if result.is_none() {
+                search.finish()?;
+            }
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::GetSignature {
@@ -2319,7 +2323,7 @@ fn finalize_epoch_report(
         pf.flush()?;
     }
     eprintln!(
-        "epoch={} algo={} blks={} txs={} ({:.0} tx/s, {:.1} ms, commit={:.0} ms) rss={:.1}MiB v1={} ts={} hist_ts={} ed_fb={}",
+        "epoch={} algo={} blks={} txs={} ({:.0} tx/s, {:.1} ms, commit={:.0} ms) rss={:.1}MiB v1={} ed_ver={} ed_fb={}",
         report.epoch,
         report.hash_algo,
         report.blocks,
@@ -2329,8 +2333,7 @@ fn finalize_epoch_report(
         report.stage_commit_ms,
         report.peak_rss_mib,
         report.v1_transactions,
-        report.ambiguous_tower_syncs,
-        report.historical_tower_syncs,
+        report.ed25519_verified,
         report.ed25519_batches_fallback
     );
     reports.push(report);

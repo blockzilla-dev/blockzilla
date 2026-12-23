@@ -33,13 +33,16 @@ pub(crate) struct StorageSnapshot {
     pub(crate) foundation_lookup_http_requests: u64,
     pub(crate) foundation_resolve_http_requests: u64,
     pub(crate) foundation_recent_http_requests: u64,
+    pub(crate) registry_prefix_hits: u64,
+    pub(crate) registry_cold_ids: u64,
+    pub(crate) registry_prefix_ram_hits: u64,
 }
 
 impl StorageSnapshot {
     /// Attempts include missing objects and failed calls. Success means a
     /// found HEAD or an exact complete range body. Bytes are body bytes read
     /// by this Worker, including a complete body with an incorrect length.
-    pub(crate) fn headers(self) -> [(&'static str, u64); 22] {
+    pub(crate) fn headers(self) -> [(&'static str, u64); 25] {
         [
             (
                 "X-Blockzilla-R2-Reads",
@@ -83,6 +86,15 @@ impl StorageSnapshot {
             (
                 "X-Blockzilla-Foundation-Recent-HTTP-Requests",
                 self.foundation_recent_http_requests,
+            ),
+            (
+                "X-Blockzilla-Registry-Prefix-Hits",
+                self.registry_prefix_hits,
+            ),
+            ("X-Blockzilla-Registry-Cold-Ids", self.registry_cold_ids),
+            (
+                "X-Blockzilla-Registry-Prefix-RAM-Hits",
+                self.registry_prefix_ram_hits,
             ),
         ]
     }
@@ -143,6 +155,15 @@ impl StorageMetrics {
         });
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn record_r2_get_batch(&self, attempts: u64, successes: u64, bytes: u64) {
+        self.update(|value| {
+            value.r2_gets = value.r2_gets.saturating_add(attempts);
+            value.r2_get_successes = value.r2_get_successes.saturating_add(successes);
+            value.r2_bytes = value.r2_bytes.saturating_add(bytes);
+        });
+    }
+
     pub(crate) fn attempt_head(&self, backend: StorageBackend) {
         self.update(|value| match backend {
             StorageBackend::R2 => value.r2_heads = value.r2_heads.saturating_add(1),
@@ -187,5 +208,22 @@ impl StorageMetrics {
 
     pub(crate) fn edge_hit(&self) {
         self.update(|value| value.archive_edge_hits = value.archive_edge_hits.saturating_add(1));
+    }
+
+    pub(crate) fn record_registry_prefix(
+        &self,
+        prefix_hits: usize,
+        cold_ids: usize,
+        ram_hit: bool,
+    ) {
+        self.update(|value| {
+            value.registry_prefix_hits = value
+                .registry_prefix_hits
+                .saturating_add(prefix_hits as u64);
+            value.registry_cold_ids = value.registry_cold_ids.saturating_add(cold_ids as u64);
+            if ram_hit {
+                value.registry_prefix_ram_hits = value.registry_prefix_ram_hits.saturating_add(1);
+            }
+        });
     }
 }

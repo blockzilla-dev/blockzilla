@@ -1,13 +1,10 @@
 //! Variable-length Bitcoin Base58 for Solana `UiCompiledInstruction.data`.
-//! Fixed 32/64-byte values use `five8` in the parent module.
 
 const RADIX: u64 = 656_356_768; // 58^5
 const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const STACK_LIMB_CAPACITY: usize = 20;
 
-/// Stream variable-length Base58 bytes into `write`. Inputs up to 64 non-zero bytes
-/// stay completely on the stack with zero heap allocations.
-pub(super) fn encode_into(bytes: &[u8], mut write: impl FnMut(&[u8])) {
+pub(crate) fn encode_into(bytes: &[u8], mut write: impl FnMut(&[u8])) {
     let zeros = bytes.iter().take_while(|byte| **byte == 0).count();
     let mut rem_zeros = zeros;
     const ONES: [u8; 64] = [b'1'; 64];

@@ -37,7 +37,17 @@ impl PendingLocatorV1 {
     }
 
     pub fn validate(&self, prefix: &str, generation: &str, slot: u64) -> Result<(), String> {
-        self.validate_source_geometry(prefix, generation, slot)?;
+        self.validate_with_options(prefix, generation, slot, false)
+    }
+
+    pub fn validate_with_options(
+        &self,
+        prefix: &str,
+        generation: &str,
+        slot: u64,
+        inline_signatures: bool,
+    ) -> Result<(), String> {
+        self.validate_source_geometry_with_options(prefix, generation, slot, inline_signatures)?;
         let row = &self.hot;
         if row.compressed_len > 48 * 1024 * 1024
             || row.uncompressed_len > 64 * 1024 * 1024
@@ -55,6 +65,16 @@ impl PendingLocatorV1 {
         prefix: &str,
         generation: &str,
         slot: u64,
+    ) -> Result<(), String> {
+        self.validate_source_geometry_with_options(prefix, generation, slot, false)
+    }
+
+    pub fn validate_source_geometry_with_options(
+        &self,
+        prefix: &str,
+        generation: &str,
+        slot: u64,
+        inline_signatures: bool,
     ) -> Result<(), String> {
         if self.version != 1
             || self.source_prefix != prefix
@@ -86,14 +106,24 @@ impl PendingLocatorV1 {
         self.signatures.validate()?;
         let row = &self.hot;
         if self.blocks.length == 0
-            || !self.signatures.length.is_multiple_of(64)
             || row.compressed_len == 0
-            || row.uncompressed_len == 0
+            || (!inline_signatures && row.uncompressed_len == 0)
             || u64::from(row.block_id) > slot % 432_000
             || row
                 .compressed_offset
                 .checked_add(u64::from(row.compressed_len))
                 .is_none_or(|end| end > self.blocks.length)
+        {
+            return Err("pending locator exceeds source or block bounds".into());
+        }
+        if inline_signatures {
+            let sig_bytes = u64::from(row.signature_count)
+                .checked_mul(64)
+                .ok_or("pending locator signature length overflows")?;
+            if self.signatures.length != 0 || sig_bytes > u64::from(row.compressed_len) {
+                return Err("pending locator inline signatures exceed bounds".into());
+            }
+        } else if !self.signatures.length.is_multiple_of(64)
             || row
                 .first_signature_ordinal
                 .checked_add(u64::from(row.signature_count))

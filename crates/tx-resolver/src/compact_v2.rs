@@ -18,11 +18,9 @@ use blockzilla_compact_v2_reader::{
     detect_compact_v2_message_schema, detect_compact_v2_metadata_schema,
     manifest::{BLOCKS_FILE, GENESIS_BIN_FILE, SIGNATURES_FILE},
     signed_message::{
-        MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS, ResolvedAddressTableLookup, SignedInstruction,
-        SignedInstructionCandidates, SignedMessage, SignedMessageCandidates, SignedMessageVersion,
+        ResolvedAddressTableLookup, SignedInstruction, SignedMessage, SignedMessageVersion,
         SignedTransactionConfig, VoteHashRegistry, VoteHashResolver,
-        reconstruct_instruction_data_candidates, select_signed_message_candidate_ed25519,
-        serialize_signed_message,
+        reconstruct_instruction_data_canonical, serialize_signed_message,
     },
 };
 use blockzilla_primitives::{CompactPubkey, PubkeyResolver, wincode_leb128_config};
@@ -296,6 +294,18 @@ impl LocalCompactV2Resolver {
                 }
                 cache.entries.insert(ep, (Arc::clone(&opened), ts));
                 return Ok(Some(opened));
+            }
+            // `I8`: Fail closed with an explicit error instead of silently returning `Ok(None)`
+            // (`result: null`) if the epoch folder contains Definitive V3 files (`slot_offsets.bin`
+            // / `blocks.zstd` / `blocks-000.zstd`) that this V2-only resolver cannot read yet.
+            // The transaction server sends this text to its clients, so it has no local path.
+            if dir.join("slot_offsets.bin").exists()
+                || dir.join("blocks.zstd").exists()
+                || dir.join("blocks-000.zstd").exists()
+            {
+                anyhow::bail!(
+                    "epoch-{ep} uses Definitive V3 layout (slot_offsets.bin / blocks*.zstd), which this V2-only tx-resolver does not support; keep V3 epochs in a separate directory until tx-resolver is upgraded"
+                );
             }
         }
         if let Some(chunk_dir) = self.shred_chunk_dir_for_slot(slot) {
@@ -1132,70 +1142,27 @@ fn resolve_epoch_block_tx_at(
         SignedMessageVersion::Legacy
     };
 
-    let mut ix_candidates = Vec::with_capacity(instructions.len());
-    let mut is_ambiguous = false;
+    let mut ix_data = Vec::with_capacity(instructions.len());
     for ix in instructions {
-        let cands = reconstruct_instruction_data_candidates(&ix.data, vote_dyn)?;
-        if cands.len() > 1 {
-            is_ambiguous = true;
-        }
-        ix_candidates.push(cands);
+        ix_data.push(reconstruct_instruction_data_canonical(&ix.data, vote_dyn)?);
     }
 
-    // Borrow `Cow<'_, [u8]>` directly in the 99.9999% unambiguous path — zero `.into_owned()` copy!
-    let ambiguous_ix_data: Vec<Vec<u8>>;
-    let wire_msg: Vec<u8>;
-    let signed_ix: Vec<SignedInstruction<'_>>;
-    if !is_ambiguous {
-        let mut six = Vec::with_capacity(instructions.len());
-        for (ix, cands) in instructions.iter().zip(&ix_candidates) {
-            six.push(SignedInstruction {
-                program_id_index: ix.program_id_index,
-                accounts: &ix.accounts,
-                data: &cands[0].bytes,
-            });
-        }
-        wire_msg = serialize_signed_message(&SignedMessage {
-            version,
-            header,
-            static_account_keys: &static_keys,
-            recent_blockhash: blockhash,
-            instructions: &six,
-        })?;
-        signed_ix = six;
-    } else {
-        let cand_refs: Vec<SignedInstructionCandidates<'_>> = instructions
-            .iter()
-            .zip(&ix_candidates)
-            .map(|(ix, cands)| SignedInstructionCandidates {
-                program_id_index: ix.program_id_index,
-                accounts: &ix.accounts,
-                data_candidates: cands,
-            })
-            .collect();
-        let selected = select_signed_message_candidate_ed25519(
-            &SignedMessageCandidates {
-                version,
-                header,
-                static_account_keys: &static_keys,
-                recent_blockhash: blockhash,
-                instructions: &cand_refs,
-            },
-            MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS,
-            tx_sigs,
-        )?;
-        ambiguous_ix_data = selected.instruction_data;
-        wire_msg = selected.signed_message;
-        signed_ix = instructions
-            .iter()
-            .zip(&ambiguous_ix_data)
-            .map(|(ix, d)| SignedInstruction {
-                program_id_index: ix.program_id_index,
-                accounts: &ix.accounts,
-                data: d,
-            })
-            .collect();
-    }
+    let signed_ix: Vec<SignedInstruction<'_>> = instructions
+        .iter()
+        .zip(&ix_data)
+        .map(|(ix, data)| SignedInstruction {
+            program_id_index: ix.program_id_index,
+            accounts: &ix.accounts,
+            data: data.as_ref(),
+        })
+        .collect();
+    let wire_msg = serialize_signed_message(&SignedMessage {
+        version,
+        header,
+        static_account_keys: &static_keys,
+        recent_blockhash: blockhash,
+        instructions: &signed_ix,
+    })?;
 
     let msg_hash = opts.hash_algo.hash_message(&wire_msg);
     if let Some(exp_msg) = expected_msg_hash
@@ -1386,72 +1353,30 @@ fn resolve_epoch_block_tx_at_json_bytes(
         SignedMessageVersion::Legacy
     };
 
-    let mut ix_candidates = Vec::with_capacity(instructions.len());
-    let mut is_ambiguous = false;
+    let mut ix_data = Vec::with_capacity(instructions.len());
     for ix in instructions {
-        let cands = reconstruct_instruction_data_candidates(&ix.data, vote_dyn)?;
-        if cands.len() > 1 {
-            is_ambiguous = true;
-        }
-        ix_candidates.push(cands);
+        ix_data.push(reconstruct_instruction_data_canonical(&ix.data, vote_dyn)?);
     }
 
-    let ambiguous_ix_data: Vec<Vec<u8>>;
-    let wire_msg: Vec<u8>;
-    let signed_ix: Vec<SignedInstruction<'_>>;
-    if !is_ambiguous {
-        let mut six = Vec::with_capacity(instructions.len());
-        for (ix, cands) in instructions.iter().zip(&ix_candidates) {
-            six.push(SignedInstruction {
-                program_id_index: ix.program_id_index,
-                accounts: &ix.accounts,
-                data: &cands[0].bytes,
-            });
-        }
-        wire_msg = match opts.encoding {
-            TransactionEncoding::Base64 => serialize_signed_message(&SignedMessage {
-                version,
-                header,
-                static_account_keys: &scratch.static_keys,
-                recent_blockhash: blockhash,
-                instructions: &six,
-            })?,
-            TransactionEncoding::Json => Vec::new(),
-        };
-        signed_ix = six;
-    } else {
-        let cand_refs: Vec<SignedInstructionCandidates<'_>> = instructions
-            .iter()
-            .zip(&ix_candidates)
-            .map(|(ix, cands)| SignedInstructionCandidates {
-                program_id_index: ix.program_id_index,
-                accounts: &ix.accounts,
-                data_candidates: cands,
-            })
-            .collect();
-        let selected = select_signed_message_candidate_ed25519(
-            &SignedMessageCandidates {
-                version,
-                header,
-                static_account_keys: &scratch.static_keys,
-                recent_blockhash: blockhash,
-                instructions: &cand_refs,
-            },
-            MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS,
-            tx_sigs,
-        )?;
-        ambiguous_ix_data = selected.instruction_data;
-        wire_msg = selected.signed_message;
-        signed_ix = instructions
-            .iter()
-            .zip(&ambiguous_ix_data)
-            .map(|(ix, d)| SignedInstruction {
-                program_id_index: ix.program_id_index,
-                accounts: &ix.accounts,
-                data: d,
-            })
-            .collect();
-    }
+    let signed_ix: Vec<SignedInstruction<'_>> = instructions
+        .iter()
+        .zip(&ix_data)
+        .map(|(ix, data)| SignedInstruction {
+            program_id_index: ix.program_id_index,
+            accounts: &ix.accounts,
+            data: data.as_ref(),
+        })
+        .collect();
+    let wire_msg = match opts.encoding {
+        TransactionEncoding::Base64 => serialize_signed_message(&SignedMessage {
+            version,
+            header,
+            static_account_keys: &scratch.static_keys,
+            recent_blockhash: blockhash,
+            instructions: &signed_ix,
+        })?,
+        TransactionEncoding::Json => Vec::new(),
+    };
 
     let meta = if row.metadata_len > 0 {
         let ms = row.metadata_offset as usize;

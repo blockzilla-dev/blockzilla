@@ -1,0 +1,36 @@
+[package]
+name = "blockzilla-get-block-client-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+# Client-side WASM decoder intentionally omits `ed25519-dalek` and `worker`.
+# Canonical V3 (`docs/canonical-archive-v3-spec.md`) guarantees unambiguous
+# canonical `VoteTowerSync*` wire bytes without Ed25519 signature oracles.
+blockzilla-archive-v2 = { path = "../../../../crates/compact-v2/blockzilla-archive-v2", default-features = false, features = ["known-program-logs"] }
+blockzilla-compact = { path = "../../../../crates/compact-v2/blockzilla-compact", default-features = false, features = ["known-program-logs"] }
+blockzilla-primitives = { path = "../../../../crates/blockzilla-primitives", default-features = false }
+blockzilla-program-logs = { path = "../../../../crates/parser/blockzilla-program-logs", default-features = false, features = ["known-program-logs"] }
+base64 = "0.23.1"
+five8 = "1.0.0"
+itoa = "1.0.19"
+ruzstd = "0.9.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+thiserror = "2.0.20"
+wincode = "=0.6.3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

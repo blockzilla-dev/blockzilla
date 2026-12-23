@@ -282,7 +282,38 @@ fn main() -> Result<()> {
     };
     let reader = open_archive(&Path::new(path).canonicalize()?)?;
     let filter = reader.compile_pubkey_filter(PROGRAMS.map(|(key, _)| key))?;
-    let mut cursor = reader.block_cursor(start.parse()?..end.parse()?)?;
+    let row_range: std::ops::Range<usize> = start.parse()?..end.parse()?;
+    if reader.is_compact_hot_payload() {
+        let f0_filter = filter.to_v3_frame0_program_filter(reader.is_definitive_v3());
+        let total = row_range.len();
+        let matched_rows = reader.filter_matching_v3_rows(row_range, &f0_filter)?;
+        eprintln!(
+            "V3 Frame-0 prefilter: {} / {} blocks matched SPL Token / Token-2022 ({} skipped)",
+            matched_rows.len(),
+            total,
+            total.saturating_sub(matched_rows.len())
+        );
+        for row in matched_rows {
+            let mut cursor = reader.block_cursor(row..row + 1)?;
+            while cursor
+                .next_block_with_discovery(
+                    |block| discover(&reader, &filter, block),
+                    |block, facts| {
+                        reader.source().verify_unchanged()?;
+                        println!(
+                            "{}",
+                            json!({"row": block.row, "slot": block.block.header().slot,
+                                "transactions": block.block.tx_count(), "mint_discovery": facts})
+                        );
+                        Ok(())
+                    },
+                )?
+                .is_some()
+            {}
+        }
+        return Ok(());
+    }
+    let mut cursor = reader.block_cursor(row_range)?;
     while cursor
         .next_block_with_discovery(
             |block| discover(&reader, &filter, block),

@@ -71,6 +71,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo check --locked --workspace --lib --bins
       - run: cargo test --locked --lib -p blockzilla-primitives -p blockzilla-registry -p blockzilla-compact -p blockzilla-archive-v2 -p blockzilla-solana-wire
+      - run: cargo test --locked --lib -p blockzilla-compact-v2-reader --features ed25519
       - run: cargo test --locked -p blockzilla-compact-v2-reader --test compact_v2_public_api --features http
 
   stream:
@@ -115,3 +116,4 @@ jobs:
       - run: rustup toolchain install 1.98.1 --profile minimal --target wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked -p blockzilla-get-block --no-default-features --features worker --target wasm32-unknown-unknown --lib
+      - run: cargo test --locked -p blockzilla-get-block --features worker --lib

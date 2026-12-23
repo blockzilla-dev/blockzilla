@@ -16,8 +16,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     let epoch: u64 = args.next().as_deref().unwrap_or("800").parse()?;
     let max_blocks: Option<u32> = args.next().map(|v| v.parse()).transpose()?;
+    let custom_url: Option<String> = args.next();
 
     let mut config = FirehoseConfig::foundation_epoch(epoch);
+    if let Some(url) = custom_url {
+        config.epoch_url = url;
+    }
     config.max_blocks = max_blocks;
     config.progress_interval = Duration::from_secs(2);
 
@@ -55,7 +59,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 inner_instructions: summary.inner_instructions,
                 decoded_bytes: summary.decoded_bytes,
                 checksum: summary.checksum,
-                value: borrowed.block.header.parent_slot,
+                value: borrowed.block.header().parent_slot,
             })
         },
         // Runs in strict global ascending slot order on the consumer thread.

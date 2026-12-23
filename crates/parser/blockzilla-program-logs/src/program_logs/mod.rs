@@ -56,6 +56,139 @@ pub enum ProgramLog {
     Known(known_programs::KnownProgramLog),
 }
 
+impl ProgramLog {
+    /// Exhaustively visit every `StrId` referenced by this `ProgramLog` (including all nested
+    /// program-specific log variants) so callers can validate `StringTable` bounds before rendering
+    /// and fail closed without panicking (`X1`).
+    pub fn try_visit_str_ids<E>(
+        &self,
+        visit: &mut impl FnMut(StrId) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Empty | Self::Token(_) | Self::Ata(_) | Self::TransferHook(_) => Ok(()),
+            #[cfg(feature = "known-program-logs")]
+            Self::Known(_) => Ok(()),
+            Self::Token2022(l) => match l {
+                token_2022::Token2022Log::Error(_)
+                | token_2022::Token2022Log::Static(_)
+                | token_2022::Token2022Log::CalculatedFee { .. }
+                | token_2022::Token2022Log::AccountNeedsResizePlusBytesDebug { .. }
+                | token_2022::Token2022Log::AccountNeedsResizePlusBytesDebug2 { .. } => Ok(()),
+                token_2022::Token2022Log::ErrorHarvestingFrom { error, .. }
+                | token_2022::Token2022Log::ErrorHarvestingFrom2 { error, .. }
+                | token_2022::Token2022Log::ErrorHarvestingFrom3 { error, .. }
+                | token_2022::Token2022Log::ErrorHarvestingFrom4 { error, .. } => visit(*error),
+            },
+            Self::AddressLookupTable(l) => match l {
+                address_lookup_table::AddressLookupTableLog::Error(_)
+                | address_lookup_table::AddressLookupTableLog::Instruction(_) => Ok(()),
+                address_lookup_table::AddressLookupTableLog::NotARecentSlot {
+                    untrusted_recent_slot: s,
+                }
+                | address_lookup_table::AddressLookupTableLog::TableAddressMustMatchDerivedAddress {
+                    derived_table_key: s,
+                }
+                | address_lookup_table::AddressLookupTableLog::TableCannotBeClosedUntilFullyDeactivatedInBlocks {
+                    remaining_blocks: s,
+                } => visit(*s),
+                address_lookup_table::AddressLookupTableLog::ExtendedLookupTableLengthWouldExceedMaxCapacity {
+                    new_table_addresses_len,
+                    lookup_table_max_addresses,
+                } => {
+                    visit(*new_table_addresses_len)?;
+                    visit(*lookup_table_max_addresses)
+                }
+            },
+            Self::LoaderV3(l) => match l {
+                loader_v3::LoaderV3Log::Static(_) => Ok(()),
+                loader_v3::LoaderV3Log::WriteOverflow {
+                    buffer_data_len,
+                    end_offset,
+                } => {
+                    visit(*buffer_data_len)?;
+                    visit(*end_offset)
+                }
+                loader_v3::LoaderV3Log::ExtendedProgramDataLengthExceedsMax {
+                    new_len,
+                    max_permitted_data_length,
+                } => {
+                    visit(*new_len)?;
+                    visit(*max_permitted_data_length)
+                }
+                loader_v3::LoaderV3Log::DeployedProgram { program_key: s }
+                | loader_v3::LoaderV3Log::DeployedProgramPlain { program_key: s }
+                | loader_v3::LoaderV3Log::UpgradedProgram { program_key: s }
+                | loader_v3::LoaderV3Log::UpgradedProgramPlain { program_key: s }
+                | loader_v3::LoaderV3Log::NewAuthorityDebug { new_authority: s }
+                | loader_v3::LoaderV3Log::NewAuthorityDebugPlain { new_authority: s }
+                | loader_v3::LoaderV3Log::NewAuthorityDebug2 { new_authority: s }
+                | loader_v3::LoaderV3Log::ClosedUninitialized { key: s }
+                | loader_v3::LoaderV3Log::ClosedBuffer { key: s }
+                | loader_v3::LoaderV3Log::ClosedProgram { key: s }
+                | loader_v3::LoaderV3Log::ExtendedProgramDataAccountBy {
+                    additional_bytes: s,
+                } => visit(*s),
+            },
+            Self::LoaderV4(l) => match l {
+                loader_v4::LoaderV4Log::Static(_) => Ok(()),
+                loader_v4::LoaderV4Log::InsufficientLamportsRequired { required_lamports } => {
+                    visit(*required_lamports)
+                }
+            },
+            Self::Memo(l) => match l {
+                memo::MemoLog::SignedByDebug { address: s }
+                | memo::MemoLog::InvalidUtf8FromByte { valid_up_to: s } => visit(*s),
+                memo::MemoLog::MemoLenAndDebug { len, memo } => {
+                    visit(*len)?;
+                    visit(*memo)
+                }
+            },
+            Self::Record(l) => match l {
+                record::RecordLog::ReallocatingPlusBytesDebug { bytes } => visit(*bytes),
+            },
+            Self::AccountCompression(l) => match l {
+                account_compression::AccountCompressionLog::CanopyLengthMismatch {
+                    canopy_bytes_len,
+                    node_size,
+                } => {
+                    visit(*canopy_bytes_len)?;
+                    visit(*node_size)
+                }
+                account_compression::AccountCompressionLog::FailedToLoadTypeSizeMismatch {
+                    type_name,
+                    data_len,
+                    expected_size,
+                } => {
+                    visit(*type_name)?;
+                    visit(*data_len)?;
+                    visit(*expected_size)
+                }
+            },
+            Self::Stake(l) => match l {
+                stake::StakeProgramLog::Static(_) => Ok(()),
+                stake::StakeProgramLog::Error { msg } => visit(*msg),
+            },
+            Self::ZkElgamalProof(l) => match l {
+                zk_elgamal_proof::ZkElgamalProofLog::Static(_) => Ok(()),
+                zk_elgamal_proof::ZkElgamalProofLog::ProofVerificationFailed { err } => visit(*err),
+            },
+            Self::AnchorInstruction { name } => visit(*name),
+            Self::AnchorErrorOccurred { code, msg, .. } => {
+                visit(*code)?;
+                visit(*msg)
+            }
+            Self::AnchorErrorThrown {
+                file, code, msg, ..
+            } => {
+                visit(*file)?;
+                visit(*code)?;
+                visit(*msg)
+            }
+            Self::Unknown(id) => visit(*id),
+        }
+    }
+}
+
 #[inline]
 pub fn parse_program_log_no_id<C: PubkeyCompactor>(
     payload: &str,

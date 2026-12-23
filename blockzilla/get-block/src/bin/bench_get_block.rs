@@ -23,104 +23,17 @@ use blockzilla_get_block::{
     },
     slot_resolution::{LocatorV1, NamedSourceObject, SourceObjectIdentity, decode_checked, encode},
     worker::bench_support::{
-        decode_hot_block_zero_copy, decode_tx_slot_bundle, encode_tx_slot_bundle,
-        plan_registry_ranges_32, plan_registry_ranges_32_s3, prepare_fetched_block,
+        decode_hot_block_zero_copy, plan_registry_ranges_32, plan_registry_ranges_32_s3,
         render_base64_json_buffered, render_base64_json_streamed,
-        render_base64_json_streamed_after_collect, render_single_tx_json, render_single_tx_wincode,
-        render_slot_txs_batch,
+        render_base64_json_streamed_after_collect, render_lite_json_streamed,
+        render_v3_direct_json_buffered, render_v3_lite_direct_json_buffered,
     },
 };
 use blockzilla_primitives::{CompactPubkey, wincode_leb128_config};
 use bytes::Bytes;
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    fs::File,
-    hint::black_box,
-    io::Write,
-    os::unix::fs::FileExt,
-    path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    time::Instant,
+    fs::File, hint::black_box, io::Write, os::unix::fs::FileExt, path::PathBuf, time::Instant,
 };
-use tx_locator_wire::{
-    COMMITMENT_FINALIZED, GetTransactionStatusResponseV1, MSG_STATUS_FOUND, MessageOccurrenceV1,
-    RECENT_BLOCKHASH_WINDOW, RecentBlockhashesV1, SingleTxBundleV1, TX_ERR_UNKNOWN, TxLocator,
-    WIRE_VERSION_V1,
-};
-
-struct CountingAlloc;
-
-static TRACKING: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
-static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
-static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() && TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-            let live = LIVE_BYTES.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
-            PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if TRACKING.load(Ordering::Relaxed) {
-            let _ = LIVE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(layout.size()))
-            });
-        }
-        unsafe { System.dealloc(ptr, layout) };
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() && TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
-            let live = if new_size >= layout.size() {
-                LIVE_BYTES.fetch_add(new_size - layout.size(), Ordering::Relaxed)
-                    + (new_size - layout.size())
-            } else {
-                LIVE_BYTES
-                    .fetch_sub(layout.size() - new_size, Ordering::Relaxed)
-                    .saturating_sub(layout.size() - new_size)
-            };
-            PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
-        }
-        new_ptr
-    }
-}
-
-#[global_allocator]
-static GLOBAL: CountingAlloc = CountingAlloc;
-
-#[derive(Debug, Clone, Copy)]
-struct AllocStats {
-    allocs: usize,
-    total_bytes: usize,
-    peak_bytes: usize,
-}
-
-fn measure_allocs<T>(f: impl FnOnce() -> T) -> (T, AllocStats) {
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    ALLOC_BYTES.store(0, Ordering::SeqCst);
-    LIVE_BYTES.store(0, Ordering::SeqCst);
-    PEAK_BYTES.store(0, Ordering::SeqCst);
-    TRACKING.store(true, Ordering::SeqCst);
-    let out = f();
-    TRACKING.store(false, Ordering::SeqCst);
-    let stats = AllocStats {
-        allocs: ALLOC_COUNT.load(Ordering::SeqCst),
-        total_bytes: ALLOC_BYTES.load(Ordering::SeqCst),
-        peak_bytes: PEAK_BYTES.load(Ordering::SeqCst),
-    };
-    (out, stats)
-}
 
 const SLOT: u64 = 438_782_541;
 const PARENT_SLOT: u64 = 438_782_540;
@@ -462,6 +375,7 @@ fn build_fixture() -> Fixture {
                     post_balance: 500_012_450_000,
                     reward_type: 1,
                     commission: None,
+                    commission_bps: None,
                 }],
             }),
         },
@@ -1016,374 +930,222 @@ fn main() {
         (c_zc + r_med + e_med) / 1000.0
     );
 
-    // 5. Unified Archival RPC: Single-Tx `.bin`/JSON/Base64, Shared Slot Cache, `tx-status`, `recentBlockhash`, JSON-RPC Parse + Allocation Audit.
-    let prepared = prepare_fetched_block(
+    // 5. Canonical Compact V3 vs V2 End-to-End (Zstd + Decode + Render + Selective Frame Skip)
+    let mut parts =
+        blockzilla_archive_v2::encode_v3_frames_from_v2_blob(&fixture.hot_bytes).unwrap();
+    let f1_z = zstd::bulk::compress(&parts.frame1_bytes, 6).unwrap();
+    let f2_z = zstd::bulk::compress(&parts.frame2_bytes, 6).unwrap();
+    let f3_z = zstd::bulk::compress(&parts.frame3_bytes, 6).unwrap();
+    parts.frame0.slot_stored_lens = [f1_z.len() as u32, f2_z.len() as u32, f3_z.len() as u32];
+    let f0_raw = parts.frame0.encode().unwrap();
+    let f0_z = zstd::bulk::compress(&f0_raw, 6).unwrap();
+    let mut v3_compressed = Vec::with_capacity(f0_z.len() + f1_z.len() + f2_z.len() + f3_z.len());
+    v3_compressed.extend_from_slice(&f0_z);
+    v3_compressed.extend_from_slice(&f1_z);
+    v3_compressed.extend_from_slice(&f2_z);
+    v3_compressed.extend_from_slice(&f3_z);
+    let v3_uncompressed_len = f0_raw.len()
+        + parts.frame1_bytes.len()
+        + parts.frame2_bytes.len()
+        + parts.frame3_bytes.len();
+    let v2_compressed_l3 = zstd::bulk::compress(&fixture.hot_bytes, 3).unwrap();
+    let v2_compressed_l6 = zstd::bulk::compress(&fixture.hot_bytes, 6).unwrap();
+
+    let mut v3_row = fixture.hot_row;
+    v3_row.compressed_len = v3_compressed.len() as u32;
+    v3_row.uncompressed_len = v3_uncompressed_len as u32;
+
+    // Build access blob whose pubkeys align 1:1 with Frame 0 block_pubkey_ids (exact Worker R2 order).
+    let mut v3_access = clone_access(&fixture.access);
+    let pk_map: std::collections::HashMap<u32, [u8; 32]> = fixture
+        .access
+        .pubkeys
+        .iter()
+        .map(|p| (p.id, p.pubkey))
+        .collect();
+    v3_access.pubkeys = parts
+        .frame0
+        .block_pubkey_ids
+        .iter()
+        .map(|&id| ArchiveV2BlockAccessPubkey {
+            id,
+            pubkey: *pk_map.get(&id).expect("fixture pubkey"),
+        })
+        .collect();
+
+    // 100.000% byte-for-byte SHA-256 parity gate between V2 and V3-Direct!
+    let (v3_json_bytes, _, _, v3_sha) =
+        render_v3_direct_json_buffered(&v3_compressed, v3_row, clone_access(&v3_access)).unwrap();
+    assert_eq!(
+        buf_bytes, v3_json_bytes,
+        "V3-Direct JSON byte length must equal V2"
+    );
+    assert_eq!(
+        buf_sha, v3_sha,
+        "V3-Direct JSON SHA-256 MUST equal V2 byte-for-byte!"
+    );
+
+    // Verify 100.000% byte-for-byte SHA-256 parity between V2 Lite and V3-Lite-Direct!
+    let v2_lite_stats = render_lite_json_streamed(
         fixture.hot_bytes.clone(),
         fixture.hot_row,
         clone_access(&fixture.access),
     )
     .unwrap();
-    // Pick a rich V0 DeFi swap transaction (tx_idx = 3 is V0 with LUTs, ComputeBudget, token balances, inner ixs, logs).
-    let sample_tx_idx = 3u32;
+    let (v3_lite_bytes, v3_lite_pks, _, _, v3_lite_sha) =
+        render_v3_lite_direct_json_buffered(&v3_compressed, v3_row, clone_access(&v3_access))
+            .unwrap();
+    assert_eq!(
+        v2_lite_stats.total_bytes, v3_lite_bytes,
+        "V3-Lite-Direct JSON byte length must equal V2 Lite"
+    );
+    assert_eq!(
+        v2_lite_stats.sha256, v3_lite_sha,
+        "V3-Lite-Direct JSON SHA-256 MUST equal V2 Lite byte-for-byte!"
+    );
 
-    let (bin_tx, bin_alloc) =
-        measure_allocs(|| render_single_tx_wincode(&prepared, sample_tx_idx).unwrap());
-    let (json_tx, json_alloc) =
-        measure_allocs(|| render_single_tx_json(&prepared, sample_tx_idx, false).unwrap());
-    let (b64_tx, b64_alloc) =
-        measure_allocs(|| render_single_tx_json(&prepared, sample_tx_idx, true).unwrap());
-    let _ = SingleTxBundleV1::from_wincode_bytes(&bin_tx).unwrap();
+    // Verify Frame-1-only sig-count extraction parity!
+    let sig_counts_v3 =
+        blockzilla_archive_v2::extract_v3_frame1_sig_counts(&parts.frame0, &parts.frame1_bytes)
+            .unwrap();
+    assert_eq!(
+        sig_counts_v3, fixture.access.signature_counts,
+        "V3 Frame-1-only sig counts must equal V2"
+    );
 
-    let mut bin_samples = Vec::with_capacity(500);
-    let mut json_samples = Vec::with_capacity(500);
-    let mut b64_samples = Vec::with_capacity(500);
-    for _ in 0..500 {
+    // Benchmark V2 (ruzstd + decode + render) vs V3-Direct (4-frame ruzstd + direct cursor + O(1) render)
+    // vs V3-Frame0-only (/v3/header) vs V3-Frame0+1 (/v3/signatures / /block.bin).
+    let mut v2_e2e_ms = Vec::with_capacity(20);
+    let mut v2_zstd_ms = Vec::with_capacity(20);
+    for _ in 0..20 {
         let t0 = Instant::now();
-        black_box(render_single_tx_wincode(&prepared, sample_tx_idx).unwrap());
-        bin_samples.push(t0.elapsed().as_secs_f64() * 1e6);
-
-        let t0 = Instant::now();
-        black_box(render_single_tx_json(&prepared, sample_tx_idx, false).unwrap());
-        json_samples.push(t0.elapsed().as_secs_f64() * 1e6);
-
-        let t0 = Instant::now();
-        black_box(render_single_tx_json(&prepared, sample_tx_idx, true).unwrap());
-        b64_samples.push(t0.elapsed().as_secs_f64() * 1e6);
-    }
-
-    // 100-tx same-slot batch render
-    let batch_100: Vec<u32> = (0..100).map(|i| (i * 15) as u32).collect();
-    let (batch_bytes, batch_alloc) =
-        measure_allocs(|| render_slot_txs_batch(&prepared, &batch_100, false).unwrap());
-    let mut batch_samples = Vec::with_capacity(50);
-    for _ in 0..50 {
-        let t0 = Instant::now();
-        black_box(render_slot_txs_batch(&prepared, &batch_100, false).unwrap());
-        batch_samples.push(t0.elapsed().as_secs_f64() * 1e6);
-    }
-
-    // Shared tx-slot uncompressed zero-copy bundle encode/decode
-    let (slot_bundle, enc_bundle_alloc) =
-        measure_allocs(|| encode_tx_slot_bundle(&prepared).unwrap());
-    let slot_bundle_bytes = Bytes::from(slot_bundle);
-    let (_, dec_bundle_alloc) =
-        measure_allocs(|| decode_tx_slot_bundle(SLOT, slot_bundle_bytes.clone()).unwrap());
-    let mut dec_bundle_samples = Vec::with_capacity(200);
-    for _ in 0..200 {
-        let b = slot_bundle_bytes.clone();
-        let t0 = Instant::now();
-        black_box(decode_tx_slot_bundle(SLOT, b).unwrap());
-        dec_bundle_samples.push(t0.elapsed().as_secs_f64() * 1e6);
-    }
-
-    // RecentBlockhashesV1 (300 entries, ~12 KiB) check_blockhash (active & expired) + GetTransactionStatusResponseV1 Wincode vs JSON
-    let ring_entries: Vec<(u64, [u8; 32])> = (0..RECENT_BLOCKHASH_WINDOW as u64)
-        .map(|i| (SLOT - 300 + i, det_bytes_32(99_000 + i)))
-        .collect();
-    let active_bh = ring_entries[290].1;
-    let expired_bh = det_bytes_32(1);
-    let ring = RecentBlockhashesV1::new(SLOT - 1, ring_entries);
-    let ring_wincode = ring.to_wincode_bytes().unwrap();
-
-    let mut ring_hit_ns = Vec::with_capacity(1000);
-    let mut ring_miss_ns = Vec::with_capacity(1000);
-    for _ in 0..1000 {
-        let t0 = Instant::now();
-        for _ in 0..100 {
-            black_box(ring.check_blockhash(black_box(&active_bh)));
-        }
-        ring_hit_ns.push(t0.elapsed().as_secs_f64() * 1e9 / 100.0);
-
-        let t0 = Instant::now();
-        for _ in 0..100 {
-            black_box(ring.check_blockhash(black_box(&expired_bh)));
-        }
-        ring_miss_ns.push(t0.elapsed().as_secs_f64() * 1e9 / 100.0);
-    }
-
-    let status_resp = GetTransactionStatusResponseV1 {
-        version: WIRE_VERSION_V1,
-        status: MSG_STATUS_FOUND,
-        context_slot: SLOT,
-        occurrences: vec![MessageOccurrenceV1 {
-            locator: TxLocator::try_new(SLOT, sample_tx_idx).unwrap().raw(),
-            commitment: COMMITMENT_FINALIZED,
-            err_flag: TX_ERR_UNKNOWN,
-            signature: Some(det_bytes_64(42)),
-        }],
-    };
-    let status_wincode = status_resp.to_wincode_bytes().unwrap();
-    let (_, status_dec_alloc) = measure_allocs(|| {
-        GetTransactionStatusResponseV1::from_wincode_bytes(&status_wincode).unwrap()
-    });
-
-    // JSON-RPC POST parse comparison: untyped serde_json::Value vs lightweight typed struct
-    let rpc_sample = br#"{"jsonrpc":"2.0","id":1,"method":"getTransaction","params":["438782541.3",{"encoding":"json","maxSupportedTransactionVersion":2}]}"#;
-    #[derive(serde::Deserialize)]
-    struct TypedRpcReq<'a> {
-        #[serde(borrow)]
-        method: &'a str,
-        #[serde(default)]
-        id: Option<&'a serde_json::value::RawValue>,
-        #[serde(default)]
-        params: Option<&'a serde_json::value::RawValue>,
-    }
-    let (_, val_parse_alloc) = measure_allocs(|| {
-        let v: serde_json::Value = serde_json::from_slice(rpc_sample).unwrap();
-        black_box(v)
-    });
-    let (_, typed_parse_alloc) = measure_allocs(|| {
-        let r: TypedRpcReq<'_> = serde_json::from_slice(rpc_sample).unwrap();
-        black_box((r.method, r.id.map(|v| v.get()), r.params.map(|v| v.get())))
-    });
-    let mut val_parse_samples = Vec::with_capacity(1000);
-    let mut typed_parse_samples = Vec::with_capacity(1000);
-    for _ in 0..1000 {
-        let t0 = Instant::now();
-        let v: serde_json::Value = serde_json::from_slice(black_box(rpc_sample)).unwrap();
-        black_box(v);
-        val_parse_samples.push(t0.elapsed().as_secs_f64() * 1e6);
-
-        let t0 = Instant::now();
-        let r: TypedRpcReq<'_> = serde_json::from_slice(black_box(rpc_sample)).unwrap();
-        black_box(r.method);
-        typed_parse_samples.push(t0.elapsed().as_secs_f64() * 1e6);
-    }
-
-    println!(
-        "## 5. Unified Archival RPC Hot Paths & Heap Allocation Audit (V0 DeFi tx_index={sample_tx_idx})"
-    );
-    println!(
-        "| Operation | Payload Size | Median Time | Heap Allocs | Total Alloc Bytes | Peak Live Bytes |"
-    );
-    println!("|---|---:|---:|---:|---:|---:|");
-    println!(
-        "| `SingleTxBundleV1` (`.bin` first-class Wincode) | **{} B** | **{:.2} µs** | {} | {} B | {} B |",
-        bin_tx.len(),
-        median_us(bin_samples),
-        bin_alloc.allocs,
-        bin_alloc.total_bytes,
-        bin_alloc.peak_bytes,
-    );
-    println!(
-        "| `tx_render` JSON (`?encoding=json`) | {} B | {:.2} µs | {} | {} B | {} B |",
-        json_tx.len(),
-        median_us(json_samples),
-        json_alloc.allocs,
-        json_alloc.total_bytes,
-        json_alloc.peak_bytes,
-    );
-    println!(
-        "| `tx_render` Base64 (`?encoding=base64`) | {} B | {:.2} µs | {} | {} B | {} B |",
-        b64_tx.len(),
-        median_us(b64_samples),
-        b64_alloc.allocs,
-        b64_alloc.total_bytes,
-        b64_alloc.peak_bytes,
-    );
-    println!(
-        "| `tx_render` 100-tx same-slot batch (JSON) | {:.1} KiB | **{:.2} µs** | {} | {:.1} KiB | {:.1} KiB |",
-        batch_bytes as f64 / 1024.0,
-        median_us(batch_samples),
-        batch_alloc.allocs,
-        batch_alloc.total_bytes as f64 / 1024.0,
-        batch_alloc.peak_bytes as f64 / 1024.0,
-    );
-    println!(
-        "| `tx-slot-v1` uncompressed bundle encode (cold fill) | {:.1} KiB | — | {} | {:.1} KiB | {:.1} KiB |",
-        slot_bundle_bytes.len() as f64 / 1024.0,
-        enc_bundle_alloc.allocs,
-        enc_bundle_alloc.total_bytes as f64 / 1024.0,
-        enc_bundle_alloc.peak_bytes as f64 / 1024.0,
-    );
-    println!(
-        "| `tx-slot-v1` uncompressed bundle decode (warm hit) | {:.1} KiB | **{:.2} µs** | {} | {:.1} KiB | {:.1} KiB |",
-        slot_bundle_bytes.len() as f64 / 1024.0,
-        median_us(dec_bundle_samples),
-        dec_bundle_alloc.allocs,
-        dec_bundle_alloc.total_bytes as f64 / 1024.0,
-        dec_bundle_alloc.peak_bytes as f64 / 1024.0,
-    );
-    println!(
-        "| `RecentBlockhashesV1` (300 blocks) active HIT | {} B | **{:.1} ns** | 0 | 0 B | 0 B |",
-        ring_wincode.len(),
-        median_us(ring_hit_ns),
-    );
-    println!(
-        "| `RecentBlockhashesV1` (300 blocks) expired MISS | {} B | **{:.1} ns** | 0 | 0 B | 0 B |",
-        ring_wincode.len(),
-        median_us(ring_miss_ns),
-    );
-    println!(
-        "| `GetTransactionStatusResponseV1` Wincode decode | {} B | — | {} | {} B | {} B |",
-        status_wincode.len(),
-        status_dec_alloc.allocs,
-        status_dec_alloc.total_bytes,
-        status_dec_alloc.peak_bytes,
-    );
-    println!(
-        "| JSON-RPC `POST /` parse: `serde_json::Value` (current) | {} B | {:.2} µs | {} | {} B | {} B |",
-        rpc_sample.len(),
-        median_us(val_parse_samples),
-        val_parse_alloc.allocs,
-        val_parse_alloc.total_bytes,
-        val_parse_alloc.peak_bytes,
-    );
-    println!(
-        "| JSON-RPC `POST /` parse: zero-copy `TypedRpcReq<&RawValue>` | {} B | **{:.2} µs** | **{}** | **{} B** | **{} B** |\n",
-        rpc_sample.len(),
-        median_us(typed_parse_samples),
-        typed_parse_alloc.allocs,
-        typed_parse_alloc.total_bytes,
-        typed_parse_alloc.peak_bytes,
-    );
-
-    // 6. Dependency Microbenchmarks: ruzstd vs libzstd, ed25519-dalek verify_strict, five8, base64.
-    let mut zstd_enc = zstd::bulk::Compressor::new(3).unwrap();
-    zstd_enc.include_checksum(true).unwrap();
-    let compressed_hot_cksum = zstd_enc.compress(&fixture.hot_bytes).unwrap();
-    let mut zstd_enc_no_cksum = zstd::bulk::Compressor::new(3).unwrap();
-    zstd_enc_no_cksum.include_checksum(false).unwrap();
-    let compressed_hot_plain = zstd_enc_no_cksum.compress(&fixture.hot_bytes).unwrap();
-
-    let mut frame_dec = ruzstd::decoding::FrameDecoder::new();
-    let mut ruzstd_out = Vec::with_capacity(fixture.hot_bytes.len());
-    // Warm up reusable ringbuffer once.
-    {
-        use std::io::Read;
-        let mut dec = ruzstd::decoding::StreamingDecoder::new_with_decoder(
-            compressed_hot_cksum.as_slice(),
-            &mut frame_dec,
+        let mut dec = ruzstd::decoding::StreamingDecoder::new(&v2_compressed_l3[..]).unwrap();
+        let mut raw = Vec::with_capacity(fixture.hot_bytes.len());
+        std::io::Read::read_to_end(&mut dec, &mut raw).unwrap();
+        v2_zstd_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        let res = render_base64_json_buffered(
+            Bytes::from(raw),
+            fixture.hot_row,
+            clone_access(&fixture.access),
         )
         .unwrap();
-        ruzstd_out.clear();
-        dec.read_to_end(&mut ruzstd_out).unwrap();
-        assert_eq!(ruzstd_out.as_slice(), fixture.hot_bytes.as_ref());
+        black_box(res);
+        v2_e2e_ms.push(t0.elapsed().as_secs_f64() * 1e3);
     }
-    let mut ruzstd_cksum_samples = Vec::with_capacity(40);
-    let mut ruzstd_plain_samples = Vec::with_capacity(40);
-    let mut libzstd_samples = Vec::with_capacity(40);
+
+    let mut v3_dec_ms = Vec::with_capacity(20);
+    let mut v3_ren_ms = Vec::with_capacity(20);
+    let mut v3_e2e_ms = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let (bytes, d_ms, r_ms, sha) =
+            render_v3_direct_json_buffered(&v3_compressed, v3_row, clone_access(&v3_access))
+                .unwrap();
+        black_box((bytes, sha));
+        v3_dec_ms.push(d_ms);
+        v3_ren_ms.push(r_ms);
+        v3_e2e_ms.push(d_ms + r_ms);
+    }
+
+    let mut v3_lite_dec_ms = Vec::with_capacity(20);
+    let mut v3_lite_ren_ms = Vec::with_capacity(20);
+    let mut v3_lite_e2e_ms = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let (bytes, pks, d_ms, r_ms, sha) =
+            render_v3_lite_direct_json_buffered(&v3_compressed, v3_row, clone_access(&v3_access))
+                .unwrap();
+        black_box((bytes, pks, sha));
+        v3_lite_dec_ms.push(d_ms);
+        v3_lite_ren_ms.push(r_ms);
+        v3_lite_e2e_ms.push(d_ms + r_ms);
+    }
+
+    let mut v3_f0_only_ms = Vec::with_capacity(40);
     for _ in 0..40 {
-        use std::io::Read;
         let t0 = Instant::now();
-        let mut dec = ruzstd::decoding::StreamingDecoder::new_with_decoder(
-            black_box(compressed_hot_cksum.as_slice()),
-            &mut frame_dec,
-        )
-        .unwrap();
-        ruzstd_out.clear();
-        dec.read_to_end(&mut ruzstd_out).unwrap();
-        black_box(ruzstd_out.len());
-        ruzstd_cksum_samples.push(t0.elapsed().as_secs_f64() * 1e6);
-
-        let t0 = Instant::now();
-        let mut dec = ruzstd::decoding::StreamingDecoder::new_with_decoder(
-            black_box(compressed_hot_plain.as_slice()),
-            &mut frame_dec,
-        )
-        .unwrap();
-        ruzstd_out.clear();
-        dec.read_to_end(&mut ruzstd_out).unwrap();
-        black_box(ruzstd_out.len());
-        ruzstd_plain_samples.push(t0.elapsed().as_secs_f64() * 1e6);
-
-        let t0 = Instant::now();
-        let dec = zstd::bulk::decompress(
-            black_box(&compressed_hot_cksum),
-            fixture.hot_bytes.len() + 64,
-        )
-        .unwrap();
-        black_box(dec.len());
-        libzstd_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+        let mut dec = ruzstd::decoding::StreamingDecoder::new(&f0_z[..]).unwrap();
+        let mut raw = Vec::with_capacity(f0_raw.len());
+        std::io::Read::read_to_end(&mut dec, &mut raw).unwrap();
+        let f0 = blockzilla_archive_v2::decode_v3_frame0(&raw).unwrap();
+        black_box(f0);
+        v3_f0_only_ms.push(t0.elapsed().as_secs_f64() * 1e3);
     }
 
-    // RFC 8032 Section 7.1 Test Vector 3.
-    let ed_pk_bytes: [u8; 32] = [
-        0xfc, 0x51, 0xcd, 0x8e, 0x62, 0x18, 0xa1, 0xa3, 0x8d, 0xa4, 0x7e, 0xd0, 0x02, 0x30, 0xf0,
-        0x58, 0x08, 0x16, 0xed, 0x13, 0xba, 0x33, 0x03, 0xac, 0x5d, 0xeb, 0x91, 0x15, 0x48, 0x90,
-        0x80, 0x25,
-    ];
-    let ed_sig_bytes: [u8; 64] = [
-        0x62, 0x91, 0xd6, 0x57, 0xde, 0xec, 0x24, 0x02, 0x48, 0x27, 0xe6, 0x9c, 0x3a, 0xbe, 0x01,
-        0xa3, 0x0c, 0xe5, 0x48, 0xa2, 0x84, 0x74, 0x3a, 0x44, 0x5e, 0x36, 0x80, 0xd7, 0xdb, 0x5a,
-        0xc3, 0xac, 0x18, 0xff, 0x9b, 0x53, 0x8d, 0x16, 0xf2, 0x90, 0xae, 0x67, 0xf7, 0x60, 0x98,
-        0x4d, 0xc6, 0x59, 0x4a, 0x7c, 0x15, 0xe9, 0x71, 0x6e, 0xd2, 0x8d, 0xc0, 0x27, 0xbe, 0xce,
-        0xea, 0x1e, 0xc4, 0x0a,
-    ];
-    let ed_msg = [0xafu8, 0x82u8];
-    let vk = ed25519_dalek::VerifyingKey::from_bytes(&ed_pk_bytes).unwrap();
-    let ed_sig = ed25519_dalek::Signature::from_bytes(&ed_sig_bytes);
-    vk.verify_strict(&ed_msg, &ed_sig).unwrap();
-    let mut ed_samples = Vec::with_capacity(200);
-    for _ in 0..200 {
+    let mut v3_f01_ms = Vec::with_capacity(40);
+    for _ in 0..40 {
         let t0 = Instant::now();
-        let vk = ed25519_dalek::VerifyingKey::from_bytes(black_box(&ed_pk_bytes)).unwrap();
-        let sig = ed25519_dalek::Signature::from_bytes(black_box(&ed_sig_bytes));
-        vk.verify_strict(black_box(&ed_msg), &sig).unwrap();
-        ed_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+        let mut d0 = ruzstd::decoding::StreamingDecoder::new(&f0_z[..]).unwrap();
+        let mut r0 = Vec::with_capacity(f0_raw.len());
+        std::io::Read::read_to_end(&mut d0, &mut r0).unwrap();
+        let f0 = blockzilla_archive_v2::decode_v3_frame0(&r0).unwrap();
+        let mut d1 = ruzstd::decoding::StreamingDecoder::new(&f1_z[..]).unwrap();
+        let mut r1 = Vec::with_capacity(parts.frame1_bytes.len());
+        std::io::Read::read_to_end(&mut d1, &mut r1).unwrap();
+        let sc = blockzilla_archive_v2::extract_v3_frame1_sig_counts(&f0, &r1).unwrap();
+        black_box(sc);
+        v3_f01_ms.push(t0.elapsed().as_secs_f64() * 1e3);
     }
 
-    let mut b64_crate_samples = Vec::with_capacity(200);
-    let b64_input = &fixture.hot_bytes[..64 * 1024];
-    let mut b64_buf = String::with_capacity(b64_input.len() * 4 / 3 + 4);
-    for _ in 0..200 {
-        use base64::Engine;
-        let t0 = Instant::now();
-        b64_buf.clear();
-        base64::engine::general_purpose::STANDARD.encode_string(black_box(b64_input), &mut b64_buf);
-        black_box(b64_buf.len());
-        b64_crate_samples.push(t0.elapsed().as_secs_f64() * 1e6);
-    }
+    let v2_z_med = median_us(v2_zstd_ms);
+    let v2_e2e_med = median_us(v2_e2e_ms);
+    let v3_d_med = median_us(v3_dec_ms);
+    let v3_r_med = median_us(v3_ren_ms);
+    let v3_e2e_med = median_us(v3_e2e_ms);
+    let v3_lite_d_med = median_us(v3_lite_dec_ms);
+    let v3_lite_r_med = median_us(v3_lite_ren_ms);
+    let v3_lite_e2e_med = median_us(v3_lite_e2e_ms);
+    let v3_f0_med = median_us(v3_f0_only_ms);
+    let v3_f01_med = median_us(v3_f01_ms);
 
-    let mut five8_samples = Vec::with_capacity(1000);
-    let mut five8_buf = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
-    for _ in 0..1000 {
-        let t0 = Instant::now();
-        let n = five8::encode_32(black_box(&ed_pk_bytes), &mut five8_buf);
-        black_box(n);
-        five8_samples.push(t0.elapsed().as_secs_f64() * 1e9);
-    }
-
-    let ruzstd_cksum_us = median_us(ruzstd_cksum_samples);
-    let ruzstd_plain_us = median_us(ruzstd_plain_samples);
-    let libzstd_us = median_us(libzstd_samples);
-    let hot_mib = fixture.hot_bytes.len() as f64 / (1024.0 * 1024.0);
-    println!("## 6. Dependency Microbenchmarks");
-    println!("| Crate / Operation | Input Size | Median | Throughput |");
-    println!("|---|---:|---:|---:|");
+    println!("## 5. Canonical Compact V3-Direct vs V2 End-to-End (100.000% SHA-256 Verified!)");
     println!(
-        "| `ruzstd` reusable `FrameDecoder` (checksummed frame) | {:.1} KiB -> {:.1} KiB | **{:.1} µs** | **{:.1} MiB/s** |",
-        compressed_hot_cksum.len() as f64 / 1024.0,
-        fixture.hot_bytes.len() as f64 / 1024.0,
-        ruzstd_cksum_us,
-        hot_mib / (ruzstd_cksum_us / 1e6),
+        "- Compressed sizes: V2-L3 = **{:.1} KiB**, V2-L6 = {:.1} KiB, **V3-L6 = {:.1} KiB** ({:+.1}% vs V2-L3; F0={:.1} KiB, F1={:.1} KiB, F2={:.1} KiB, F3={:.1} KiB)",
+        v2_compressed_l3.len() as f64 / 1024.0,
+        v2_compressed_l6.len() as f64 / 1024.0,
+        v3_compressed.len() as f64 / 1024.0,
+        ((v3_compressed.len() as f64 / v2_compressed_l3.len() as f64) - 1.0) * 100.0,
+        f0_z.len() as f64 / 1024.0,
+        f1_z.len() as f64 / 1024.0,
+        f2_z.len() as f64 / 1024.0,
+        f3_z.len() as f64 / 1024.0,
     );
     println!(
-        "| `ruzstd` reusable `FrameDecoder` (no-checksum frame) | {:.1} KiB -> {:.1} KiB | **{:.1} µs** | **{:.1} MiB/s** |",
-        compressed_hot_plain.len() as f64 / 1024.0,
-        fixture.hot_bytes.len() as f64 / 1024.0,
-        ruzstd_plain_us,
-        hot_mib / (ruzstd_plain_us / 1e6),
+        "- V3-Lite Frame-1 pubkey pruning: **{} / {}** pubkeys fetched ({:+.1}% vs full block)",
+        v3_lite_pks,
+        parts.frame0.block_pubkey_ids.len(),
+        ((v3_lite_pks as f64 / parts.frame0.block_pubkey_ids.len() as f64) - 1.0) * 100.0
+    );
+    println!("| Path | Zstd/Decode | Render | Total CPU | Speedup vs V2 |");
+    println!("|---|---:|---:|---:|---:|");
+    println!(
+        "| V2 Full `getBlock` (ruzstd L3 + zero-copy + hash resolver) | {:.2} ms | {:.2} ms | {:.2} ms | 1.00x |",
+        v2_z_med,
+        v2_e2e_med - v2_z_med,
+        v2_e2e_med
     );
     println!(
-        "| `zstd` (native C libzstd reference) | {:.1} KiB -> {:.1} KiB | {:.1} µs | {:.1} MiB/s |",
-        compressed_hot_cksum.len() as f64 / 1024.0,
-        fixture.hot_bytes.len() as f64 / 1024.0,
-        libzstd_us,
-        hot_mib / (libzstd_us / 1e6),
+        "| **V3-Direct Full `getBlock` (ruzstd L6 4-frame + direct cursor + O(1) resolver)** | **{:.2} ms** | **{:.2} ms** | **{:.2} ms** | **{:.2}x** |",
+        v3_d_med,
+        v3_r_med,
+        v3_e2e_med,
+        v2_e2e_med / v3_e2e_med
     );
     println!(
-        "| `ed25519-dalek` `verify_strict` (RFC 8032 TV3) | 32 B pk + 64 B sig | **{:.2} µs** | — |",
-        median_us(ed_samples),
-    );
-    let b64_crate_us = median_us(b64_crate_samples);
-    println!(
-        "| `base64` crate `STANDARD.encode_string` | 64.0 KiB | {:.2} µs | {:.1} MiB/s |",
-        b64_crate_us,
-        (64.0 / 1024.0) / (b64_crate_us / 1e6),
+        "| **V3-Lite Direct `/block-lite` (Frame 0+1 only, sparse O(1) resolver, 0 Frame 3)** | **{:.2} ms** | **{:.2} ms** | **{:.2} ms** | **{:.2}x** |",
+        v3_lite_d_med,
+        v3_lite_r_med,
+        v3_lite_e2e_med,
+        v2_e2e_med / v3_lite_e2e_med
     );
     println!(
-        "| `five8::encode_32` | 32 B pubkey | **{:.1} ns** | — |\n",
-        median_us(five8_samples),
+        "| **V3 Frame-0+1 (`/v3/signatures`, `/block/:slot.bin`)** | **{:.2} ms** | — | **{:.2} ms** | **{:.1}x** |",
+        v3_f01_med,
+        v3_f01_med,
+        v2_z_med / v3_f01_med
+    );
+    println!(
+        "| **V3 Frame-0 Only (`/v3/header`, `/v3/frame0`, 0%-FP addr filter)** | **{:.3} ms** | — | **{:.3} ms** | **{:.1}x** |",
+        v3_f0_med,
+        v3_f0_med,
+        v2_z_med / v3_f0_med
     );
 }

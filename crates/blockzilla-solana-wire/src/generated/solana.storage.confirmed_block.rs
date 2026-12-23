@@ -193,6 +193,8 @@ pub struct Reward {
     pub reward_type: i32,
     #[prost(string, tag = "5")]
     pub commission: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub commission_bps: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Rewards {
@@ -224,6 +226,8 @@ pub enum RewardType {
     Rent = 2,
     Staking = 3,
     Voting = 4,
+    DeactivatedStake = 5,
+    VatDebit = 6,
 }
 impl RewardType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -237,6 +241,8 @@ impl RewardType {
             Self::Rent => "Rent",
             Self::Staking => "Staking",
             Self::Voting => "Voting",
+            Self::DeactivatedStake => "DeactivatedStake",
+            Self::VatDebit => "VatDebit",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -247,6 +253,8 @@ impl RewardType {
             "Rent" => Some(Self::Rent),
             "Staking" => Some(Self::Staking),
             "Voting" => Some(Self::Voting),
+            "DeactivatedStake" => Some(Self::DeactivatedStake),
+            "VatDebit" => Some(Self::VatDebit),
             _ => None,
         }
     }

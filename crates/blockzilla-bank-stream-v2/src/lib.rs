@@ -82,12 +82,19 @@ pub fn parse_cursor(s: &str) -> Result<(&str, u64, &str)> {
 pub fn cursor(session: &str, sequence: u64, sha: &str) -> String {
     format!("{session}:p{sequence}:{sha}")
 }
+pub fn encode_hash(bytes: &[u8; 32]) -> String {
+    let mut out = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+    let len = five8::encode_32(bytes, &mut out) as usize;
+    std::str::from_utf8(&out[..len])
+        .expect("Base58 is ASCII")
+        .to_owned()
+}
 pub fn hash(s: &str) -> Result<[u8; 32]> {
-    let bytes: [u8; 32] = bs58::decode(s)
-        .into_vec()?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid_hash"))?;
-    ensure!(bs58::encode(bytes).into_string() == s, "noncanonical_hash");
+    let mut bytes = [0u8; 32];
+    five8::decode_32(s, &mut bytes).map_err(|_| anyhow::anyhow!("invalid_hash"))?;
+    let mut out = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+    let len = five8::encode_32(&bytes, &mut out) as usize;
+    ensure!(&out[..len] == s.as_bytes(), "noncanonical_hash");
     Ok(bytes)
 }
 pub fn clock_check(timestamp: u64, now: u64) -> Result<()> {

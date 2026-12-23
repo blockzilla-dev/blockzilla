@@ -2,7 +2,7 @@
   "name": "blockzilla-get-block",
   "private": true,
   "scripts": {
-    "build": "worker-build --release . --no-default-features --features worker",
+    "build": "worker-build --release . --no-default-features --features worker && node scripts/strip-wasm-custom.mjs build/index_bg.wasm",
     "dev": "wrangler dev --config wrangler.example.toml",
     "test:worker": "node scripts/test-worker.mjs",
     "test:auth-cache": "node scripts/test-auth-edge-cache.mjs",

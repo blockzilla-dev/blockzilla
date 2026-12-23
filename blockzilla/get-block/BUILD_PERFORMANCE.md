@@ -26,7 +26,7 @@ RUSTFLAGS="-C target-feature=+simd128" \
 | :--- | :--- |
 | `RUSTFLAGS="-C target-feature=+simd128"` | Enables **WASM SIMD128** (supported universally in Cloudflare Workers V8). Activates the 12B→16B `v128` Base64 encoder in `src/worker/fast_base64.rs` and unlocks LLVM auto-vectorization in JSON escaping, `five8` Base58, and `ruzstd`. **Do not omit this** — Rust does not enable `simd128` by default on `wasm32-unknown-unknown`. |
 | `worker-build --release` (`>= 0.8.3`) | Compiles with the workspace `[profile.release]` (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`), runs `wasm-bindgen`, optimizes the `.wasm` with Binaryen `wasm-opt`, and bundles `build/index.js` + `build/index_bg.wasm` with `esbuild`. |
-| `--no-default-features --features worker` | Excludes CLI-only dependencies (`clap`, `anyhow`, native C `zstd`) while enabling the exact Worker runtime (`worker`, `ruzstd`, `base64`, `ed25519-dalek` with `features = ["fast"]`, `five8`, `itoa`). |
+| `--no-default-features --features worker` | Excludes CLI-only dependencies (`clap`, `anyhow`, native C `zstd`) while enabling the exact Worker runtime (`worker`, `ruzstd`, `base64`, `five8`, `itoa`). (`ed25519-dalek` is no longer linked into the Worker after patching the two historical TowerSync votes in V2 epochs `935` and `947`.) |
 
 ### Expected output
 
@@ -65,7 +65,7 @@ In `blockzilla/get-block/Cargo.toml`:
   - `blockzilla-program-logs`
   - *(This keeps the full stored `LogEvent` wire grammar while completely excluding `prost`, `memmap2`, `blockzilla-registry`, and `blockzilla-log-parser` from the WASM binary.)*
 - Keep `ruzstd` on `default-features = false, features = ["std"]` (skips unused `twox-hash` XXHash64 hashing on every decompressed byte, +4.6% faster decompression).
-- Keep `ed25519-dalek` on `default-features = false` (used only for rare legacy Epochs 0–2 / fallback vote proof `verify_strict`, which runs at identical speed without `precomputed-tables`).
+- Do NOT reintroduce `ed25519-dalek` or `curve25519-dalek` into `blockzilla-get-block`: all mainnet V2 (`0..=1121`) and Definitive V3 epochs store `VoteTowerSync*` strictly in canonical wire form (the two historical non-canonical mainnet votes in epochs `935` and `947` were patched verbatim to `UnknownVote`), so the Worker renders exact wire bytes with zero signature verification.
 - Avoid `worker::Router` (`matchit`) and `worker::Url` (`url`/`idna`/`icu_*`) so fat LTO strips them from the WASM binary.
 - Keep `five8` (SIMD-friendly Base58) and `itoa` (fast integer formatting) — never reintroduce `bs58` or `data-encoding` in hot paths.
 

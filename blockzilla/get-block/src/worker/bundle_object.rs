@@ -438,7 +438,7 @@ fn decode_checked_bundle(
     if frame.hot.len() != row.compressed_len as usize {
         return Err("bundle hot length differs from source provenance".into());
     }
-    let (decoded_len, block) = stored::decode_block(source, slot, &row, frame.hot)?;
+    let (decoded_len, block) = stored::decode_block(source, slot, &row, frame.hot, false)?;
     if block.header.parent_slot != identity.parent_slot {
         return Err("bundle parent differs from source provenance".into());
     }
@@ -497,6 +497,8 @@ fn decode_checked_bundle(
         row,
         decoded_len,
         block,
+        v3_frames: None,
+        v6_frames: None,
         access: Some(FetchedAccess::Full(access)),
         message_schema: if identity.message_schema == 0 {
             MessageSchema::Current

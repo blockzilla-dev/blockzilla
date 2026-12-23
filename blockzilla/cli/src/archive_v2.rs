@@ -2061,7 +2061,7 @@ fn load_or_build_registry_key_index(
     if resume && crate::file_nonempty(registry_index_path) {
         let started = Instant::now();
         match KeyIndex::load(registry_index_path) {
-            Ok(index) if index.len() == expected_keys => {
+            Ok(index) if index.len() == expected_keys && !index.is_compact_v3() => {
                 info!(
                     "Loaded Archive V2 registry MPHF index in {:.2}s: keys={} path={}",
                     started.elapsed().as_secs_f64(),
@@ -3062,10 +3062,7 @@ fn parse_hot_vote_instruction_data(
         return Ok(parsed);
     }
 
-    match try_parse_historical_tower_sync_instruction_data(data, slot_to_block_id, vote_hashes) {
-        Ok(Some(parsed)) => Ok(parsed),
-        Ok(None) | Err(_) => Ok(ArchiveV2HotInstructionData::UnknownVote(data.to_vec())),
-    }
+    Ok(ArchiveV2HotInstructionData::UnknownVote(data.to_vec()))
 }
 
 struct CompactVoteStateUpdateWire {
@@ -3191,100 +3188,6 @@ fn try_parse_compact_vote_instruction_data(
         _ => return Ok(None),
     };
     Ok(Some(parsed))
-}
-
-fn try_parse_historical_tower_sync_instruction_data(
-    data: &[u8],
-    slot_to_block_id: &GxHashMap<u64, u32>,
-    vote_hashes: &mut VoteHashRegistryBuilder,
-) -> Result<Option<ArchiveV2HotInstructionData>> {
-    if data.len() < 4 {
-        return Ok(None);
-    }
-    let mut cursor = VoteInstructionCursor::new(data);
-    let variant = cursor.read_u32_le()?;
-    let parsed = match variant {
-        14 => {
-            let tower = read_historical_tower_sync(&mut cursor)?;
-            cursor.ensure_eof()?;
-            ArchiveV2HotInstructionData::VoteTowerSync(compact_historical_tower_sync(
-                tower,
-                slot_to_block_id,
-                vote_hashes,
-            )?)
-        }
-        15 => {
-            let tower = read_historical_tower_sync(&mut cursor)?;
-            let switch_proof_hash = cursor.read_pubkey()?;
-            cursor.ensure_eof()?;
-            ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
-                tower: compact_historical_tower_sync(tower, slot_to_block_id, vote_hashes)?,
-                switch_proof_hash: vote_hashes.ref_aux_hash(switch_proof_hash),
-            }
-        }
-        _ => return Ok(None),
-    };
-    Ok(Some(parsed))
-}
-
-struct HistoricalTowerSync {
-    root: Option<u64>,
-    lockouts: Vec<(u64, u8)>,
-    hash: [u8; 32],
-    timestamp: Option<i64>,
-    block_id: [u8; 32],
-}
-
-fn read_historical_tower_sync(
-    cursor: &mut VoteInstructionCursor<'_>,
-) -> Result<HistoricalTowerSync> {
-    let lockout_len = cursor.read_u64_le()?;
-    anyhow::ensure!(
-        lockout_len <= 31,
-        "historical tower sync lockout history length {} exceeds MAX_LOCKOUT_HISTORY",
-        lockout_len
-    );
-    let mut lockouts = Vec::with_capacity(lockout_len as usize);
-    for _ in 0..lockout_len {
-        let slot = cursor.read_u64_le()?;
-        let confirmation_count = cursor.read_u32_le()?;
-        let confirmation_count = u8::try_from(confirmation_count)
-            .context("historical vote confirmation count exceeds u8::MAX")?;
-        lockouts.push((slot, confirmation_count));
-    }
-    let root = cursor.read_option_u64_le()?;
-    let hash = cursor.read_pubkey()?;
-    let timestamp = cursor.read_option_i64_le()?;
-    let block_id = cursor.read_pubkey()?;
-
-    Ok(HistoricalTowerSync {
-        root,
-        lockouts,
-        hash,
-        timestamp,
-        block_id,
-    })
-}
-
-fn compact_historical_tower_sync(
-    tower: HistoricalTowerSync,
-    slot_to_block_id: &GxHashMap<u64, u32>,
-    vote_hashes: &mut VoteHashRegistryBuilder,
-) -> Result<ArchiveV2VoteTowerSync> {
-    let (update, last_slot) = archive_vote_state_update_from_parts(
-        tower.root,
-        tower.lockouts.into_iter().map(Ok),
-        tower.hash,
-        tower.timestamp,
-        slot_to_block_id,
-        vote_hashes,
-    )?;
-    let block_id_hash =
-        vote_hashes.ref_block_id_hash(last_slot, tower.block_id, slot_to_block_id)?;
-    Ok(ArchiveV2VoteTowerSync {
-        update,
-        block_id_hash,
-    })
 }
 
 fn hex_prefix(data: &[u8], max_len: usize) -> String {
@@ -3525,49 +3428,6 @@ fn try_parse_hot_system_instruction_data_inner(
     Ok(Some(parsed))
 }
 
-fn archive_vote_state_update_from_parts<I>(
-    root: Option<u64>,
-    lockouts: I,
-    hash: [u8; 32],
-    timestamp: Option<i64>,
-    slot_to_block_id: &GxHashMap<u64, u32>,
-    vote_hashes: &mut VoteHashRegistryBuilder,
-) -> Result<(ArchiveV2VoteStateUpdate, Option<u64>)>
-where
-    I: IntoIterator<Item = Result<(u64, u8)>>,
-{
-    let lockouts = lockouts.into_iter().collect::<Result<Vec<_>>>()?;
-    anyhow::ensure!(
-        lockouts.len() <= 31,
-        "vote lockout history length {} exceeds MAX_LOCKOUT_HISTORY",
-        lockouts.len()
-    );
-    let mut lockout_offsets = Vec::with_capacity(lockouts.len());
-    let mut slot = root.unwrap_or_default();
-    let mut last_slot = None;
-    for (next_slot, confirmation_count) in lockouts {
-        let offset = next_slot
-            .checked_sub(slot)
-            .context("vote lockout slots are not monotonic")?;
-        slot = next_slot;
-        lockout_offsets.push(ArchiveV2VoteLockoutOffset {
-            offset,
-            confirmation_count,
-        });
-        last_slot = Some(slot);
-    }
-    let hash = vote_hashes.ref_bank_hash(last_slot, hash, slot_to_block_id)?;
-    Ok((
-        ArchiveV2VoteStateUpdate {
-            root,
-            lockout_offsets,
-            hash,
-            timestamp,
-        },
-        last_slot,
-    ))
-}
-
 struct VoteInstructionCursor<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -3644,14 +3504,6 @@ impl<'a> VoteInstructionCursor<'a> {
     fn read_i64_le(&mut self) -> Result<i64> {
         let bytes = self.read_array::<8>()?;
         Ok(i64::from_le_bytes(bytes))
-    }
-
-    fn read_option_u64_le(&mut self) -> Result<Option<u64>> {
-        match self.read_option_tag()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.read_u64_le()?)),
-            tag => anyhow::bail!("invalid bincode Option<u64> tag {tag}"),
-        }
     }
 
     fn read_option_i64_le(&mut self) -> Result<Option<i64>> {
@@ -4285,6 +4137,7 @@ fn optimize_no_registry_reward(
         post_balance: reward.post_balance,
         reward_type: reward.reward_type,
         commission: reward.commission,
+        commission_bps: reward.commission_bps,
     })
 }
 
@@ -4618,4 +4471,168 @@ pub(crate) fn load_blockhash_registry_plain(path: &Path) -> Result<Vec<[u8; 32]>
         hashes.push(hash);
     }
     Ok(hashes)
+}
+
+#[cfg(test)]
+mod vote_parser_tests {
+    use super::*;
+    use blockzilla_compact_v2_reader::signed_message::reconstruct_instruction_data_candidates;
+
+    fn round_trip_compact(expected: ArchiveV2HotInstructionData) {
+        let candidates = reconstruct_instruction_data_candidates(&expected, None).unwrap();
+        assert_eq!(candidates.len(), 1);
+        let bytes = candidates[0].bytes.as_ref();
+        let slot_to_block_id = GxHashMap::with_hasher(GxBuildHasher::default());
+        let mut vote_hashes = VoteHashRegistryBuilder::default();
+        let parsed =
+            parse_hot_vote_instruction_data(bytes, &slot_to_block_id, &mut vote_hashes).unwrap();
+        assert_eq!(
+            wincode::serialize(&parsed).unwrap(),
+            wincode::serialize(&expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn parses_all_four_compact_vote_variants_matching_reconstructor() {
+        let update_with_root = ArchiveV2VoteStateUpdate {
+            root: Some(1_000),
+            lockout_offsets: vec![
+                ArchiveV2VoteLockoutOffset {
+                    offset: 1,
+                    confirmation_count: 3,
+                },
+                ArchiveV2VoteLockoutOffset {
+                    offset: 300,
+                    confirmation_count: 2,
+                },
+                ArchiveV2VoteLockoutOffset {
+                    offset: 100_000,
+                    confirmation_count: 1,
+                },
+            ],
+            hash: ArchiveV2VoteHashRef::Raw([0x11; 32]),
+            timestamp: Some(1_700_000_000),
+        };
+        let update_no_root = ArchiveV2VoteStateUpdate {
+            root: None,
+            lockout_offsets: vec![ArchiveV2VoteLockoutOffset {
+                offset: 42,
+                confirmation_count: 1,
+            }],
+            hash: ArchiveV2VoteHashRef::Raw([0x22; 32]),
+            timestamp: None,
+        };
+        round_trip_compact(ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(
+            update_with_root.clone(),
+        ));
+        round_trip_compact(ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(
+            update_no_root.clone(),
+        ));
+        round_trip_compact(
+            ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch {
+                update: update_with_root.clone(),
+                switch_proof_hash: ArchiveV2VoteHashRef::Raw([0x33; 32]),
+            },
+        );
+        round_trip_compact(ArchiveV2HotInstructionData::VoteTowerSync(
+            ArchiveV2VoteTowerSync {
+                update: update_with_root.clone(),
+                block_id_hash: ArchiveV2VoteHashRef::Raw([0x44; 32]),
+            },
+        ));
+        round_trip_compact(ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
+            tower: ArchiveV2VoteTowerSync {
+                update: update_no_root,
+                block_id_hash: ArchiveV2VoteHashRef::Raw([0x55; 32]),
+            },
+            switch_proof_hash: ArchiveV2VoteHashRef::Raw([0x66; 32]),
+        });
+    }
+
+    #[test]
+    fn preserves_historical_tower_sync_and_rejects_trailing_or_noncanonical_bytes() {
+        let expected = ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
+            tower: ArchiveV2VoteTowerSync {
+                update: ArchiveV2VoteStateUpdate {
+                    root: Some(500),
+                    lockout_offsets: vec![ArchiveV2VoteLockoutOffset {
+                        offset: 7,
+                        confirmation_count: 2,
+                    }],
+                    hash: ArchiveV2VoteHashRef::Raw([0x77; 32]),
+                    timestamp: Some(12345),
+                },
+                block_id_hash: ArchiveV2VoteHashRef::Raw([0x88; 32]),
+            },
+            switch_proof_hash: ArchiveV2VoteHashRef::Raw([0x99; 32]),
+        };
+        let candidates = reconstruct_instruction_data_candidates(&expected, None).unwrap();
+        assert_eq!(candidates.len(), 1);
+        // Synthesize a legacy bincode historical TowerSyncSwitch payload (u64 vec len,
+        // (u64 slot, u32 conf) lockouts, Option<u64> root, bank hash, Option<i64> ts,
+        // block_id hash, switch_proof hash) and confirm the parser keeps it verbatim as UnknownVote.
+        let mut historical = Vec::new();
+        historical.extend_from_slice(&15u32.to_le_bytes());
+        historical.extend_from_slice(&1u64.to_le_bytes());
+        historical.extend_from_slice(&507u64.to_le_bytes());
+        historical.extend_from_slice(&2u32.to_le_bytes());
+        historical.push(1);
+        historical.extend_from_slice(&500u64.to_le_bytes());
+        historical.extend_from_slice(&[0x77; 32]);
+        historical.push(1);
+        historical.extend_from_slice(&12345i64.to_le_bytes());
+        historical.extend_from_slice(&[0x88; 32]);
+        historical.extend_from_slice(&[0x99; 32]);
+        let slot_to_block_id = GxHashMap::with_hasher(GxBuildHasher::default());
+        let mut vote_hashes = VoteHashRegistryBuilder::default();
+        let parsed =
+            parse_hot_vote_instruction_data(&historical, &slot_to_block_id, &mut vote_hashes)
+                .unwrap();
+        assert!(matches!(
+            parsed,
+            ArchiveV2HotInstructionData::UnknownVote(ref raw) if raw == &historical
+        ));
+        assert_eq!(vote_hashes.bank_hash_raw, 0);
+        assert_eq!(vote_hashes.block_id_raw, 0);
+        assert!(vote_hashes.rows.is_empty());
+
+        // Trailing byte must preserve raw bytes as UnknownVote without mutating vote_hashes.
+        let mut with_trailing = candidates[0].bytes.to_vec();
+        with_trailing.push(0x00);
+        let mut untouched_hashes = VoteHashRegistryBuilder::default();
+        let parsed = parse_hot_vote_instruction_data(
+            &with_trailing,
+            &slot_to_block_id,
+            &mut untouched_hashes,
+        )
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            ArchiveV2HotInstructionData::UnknownVote(ref raw) if raw == &with_trailing
+        ));
+        assert_eq!(untouched_hashes.bank_hash_raw, 0);
+        assert_eq!(untouched_hashes.block_id_raw, 0);
+        assert!(untouched_hashes.rows.is_empty());
+
+        // Non-canonical varint (trailing 0x00 continuation byte) must fall back to UnknownVote.
+        let mut non_canonical = Vec::new();
+        non_canonical.extend_from_slice(&12u32.to_le_bytes());
+        non_canonical.extend_from_slice(&u64::MAX.to_le_bytes());
+        non_canonical.push(1); // 1 lockout
+        non_canonical.extend_from_slice(&[0x80, 0x00]); // non-canonical varint 0
+        non_canonical.push(1); // confirmation_count
+        non_canonical.extend_from_slice(&[0xaa; 32]);
+        non_canonical.push(0); // timestamp = None
+        let parsed = parse_hot_vote_instruction_data(
+            &non_canonical,
+            &slot_to_block_id,
+            &mut untouched_hashes,
+        )
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            ArchiveV2HotInstructionData::UnknownVote(ref raw) if raw == &non_canonical
+        ));
+        assert_eq!(untouched_hashes.bank_hash_raw, 0);
+    }
 }

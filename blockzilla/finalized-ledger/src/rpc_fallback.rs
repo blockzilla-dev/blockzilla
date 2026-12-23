@@ -288,6 +288,8 @@ struct RpcReward {
     reward_type: Option<String>,
     #[serde(default)]
     commission: Option<u8>,
+    #[serde(default)]
+    commission_bps: Option<u16>,
 }
 
 fn convert_rpc_block(slot: u64, block: RpcConfirmedBlock) -> Result<ArchiveBlockPayloadV1> {
@@ -383,6 +385,8 @@ fn convert_reward(r: RpcReward) -> Reward {
         Some("rent") => RewardType::Rent as i32,
         Some("staking") => RewardType::Staking as i32,
         Some("voting") => RewardType::Voting as i32,
+        Some("deactivatedstake") => RewardType::DeactivatedStake as i32,
+        Some("vatdebit") => RewardType::VatDebit as i32,
         _ => RewardType::Unspecified as i32,
     };
     Reward {
@@ -391,6 +395,7 @@ fn convert_reward(r: RpcReward) -> Reward {
         post_balance: r.post_balance,
         reward_type,
         commission: r.commission.map(|c| c.to_string()).unwrap_or_default(),
+        commission_bps: r.commission_bps.map(|c| c.to_string()).unwrap_or_default(),
     }
 }
 
@@ -715,4 +720,65 @@ fn parse_rpc_instruction_error(value: &Value) -> Result<InstructionError> {
         return Ok(InstructionError::BorshIoError(msg.to_owned()));
     }
     bail!("unsupported RPC InstructionError object: {value}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reward_keeps_each_known_type() {
+        // The validator writes these names (`solana_reward_info::RewardType`).
+        for (name, expected) in [
+            ("Fee", RewardType::Fee),
+            ("Rent", RewardType::Rent),
+            ("Staking", RewardType::Staking),
+            ("Voting", RewardType::Voting),
+            ("DeactivatedStake", RewardType::DeactivatedStake),
+            ("VATDebit", RewardType::VatDebit),
+        ] {
+            let reward = convert_reward(
+                serde_json::from_value(json!({
+                    "pubkey": "Vote111111111111111111111111111111111111111",
+                    "lamports": -5,
+                    "postBalance": 7,
+                    "rewardType": name,
+                }))
+                .unwrap(),
+            );
+            assert_eq!(reward.reward_type, expected as i32, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_reward_keeps_both_commission_units() {
+        let mut row = json!({
+            "pubkey": "Vote111111111111111111111111111111111111111",
+            "lamports": 2_500,
+            "postBalance": 7_000_000,
+            "rewardType": "Voting",
+            "commission": 7,
+        });
+        let expected = Reward {
+            pubkey: "Vote111111111111111111111111111111111111111".into(),
+            lamports: 2_500,
+            post_balance: 7_000_000,
+            reward_type: RewardType::Voting as i32,
+            commission: "7".into(),
+            commission_bps: String::new(),
+        };
+        assert_eq!(
+            convert_reward(serde_json::from_value(row.clone()).unwrap()),
+            expected
+        );
+
+        row["commissionBps"] = json!(725);
+        assert_eq!(
+            convert_reward(serde_json::from_value(row).unwrap()),
+            Reward {
+                commission_bps: "725".into(),
+                ..expected
+            }
+        );
+    }
 }

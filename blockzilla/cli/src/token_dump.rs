@@ -1,70 +1,51 @@
-//! High-throughput parallel token-balance JSON Lines exporter.
-//!
-//! Preserves exact byte-for-byte JSON Lines parity with `TokenSink` while
-//! moving token-balance projection, dictionary-cached `five8` base58 encoding,
-//! and JSON formatting onto the parallel decode workers. Transactions without
-//! `ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES` still enforce completeness flags and
-//! signature-offset accounting without walking unrelated log or CPI planes.
+//! Zero-copy streaming token event dumper (SQLite / summary) and JSONL balance export.
 
 use std::{
-    collections::{HashMap, HashSet},
-    fs::File,
-    io::{self, BufWriter, Write},
-    ops::Range,
+    cell::RefCell,
+    io::{self, BufWriter, IsTerminal, Write},
+    num::NonZeroU32,
     path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
+        Arc,
+        atomic::{AtomicUsize, Ordering},
     },
-    thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow};
-use blockzilla_archive_v2::{
-    ARCHIVE_V2_PUBKEY_REGISTRY_FILE, ARCHIVE_V2_SIGNATURES_FILE, ARCHIVE_V2_TX_FLAG_HAS_ERROR,
-    ARCHIVE_V2_TX_FLAG_HAS_INNER_IX, ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES,
-    ARCHIVE_V2_TX_FLAG_HAS_METADATA, ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES,
-    ARCHIVE_V2_TX_FLAG_MESSAGE_V0, ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK,
-    ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK,
-};
-use blockzilla_compact::CompactTokenBalance;
+use anyhow::{Context, Result, bail};
+use blockzilla_archive_v2::{FRAME0_SIDECAR_DATA, V3Frame0BlockFilter};
 use blockzilla_compact_v2_reader::{
-    ArchiveReader, ArchiveReaderSourceKind, BorrowedDecodedBlock, CompactPubkey,
-    CompactV2MessageProjector, CompactV2MetadataProjectionLimits, CompactV2MetadataProjector,
-    MAX_ORDERED_PARALLEL_COMPRESSED_BUFFERS, NetworkInputConfig, OrderedParallelBlockConfig,
-    OrderedParallelBlockStats, ProjectedCompactV2MessageVersion, ProjectedCompactV2TokenBalances,
-    RangeSource,
-    archive::{ArchiveInstructionSource, CompactV2ArchiveReaderVisitor, ScanRequest},
+    CompactV2MessageSchema, CompactV2MetadataSchema, HttpObjectPathLayout,
+    OrderedParallelBlockConfig, RangeSource, S3Credentials, S3SigV4Signer, SourceError,
+    archive::{ArchiveInstructionSource, BlockSink, BlockView, QueryError, QueryResult},
+    firehose::{FirehoseConfig, FirehoseProjectedBlock, stream_epoch_firehose_with_filter},
+    token_events::{
+        BlockTokenOps, CountingTokenEventSink, PubkeyId, SPL_TOKEN_PROGRAM_ID,
+        TOKEN_2022_PROGRAM_ID, TokenEventSink, TokenEventTracker, TokenExtractorScratch,
+        TokenProgramMatcher, TokenTrackerStats, TokenTrackingMode, extract_block_token_ops,
+        resolve_registry_ids_batched,
+    },
 };
-use blockzilla_model::TokenBalanceSide;
-use blockzilla_primitives::PubkeyResolver;
-use clap::Args;
+use blockzilla_model::{ExecutionStatus, TokenBalanceCoverage, TokenBalanceSide};
+use clap::{Args, ValueEnum};
 use sha2::{Digest, Sha256};
 
-use crate::stream::{self, ArchiveSourceArgs, ScanArgs};
+use crate::{
+    stream::{self, ArchiveSourceArgs, ScanArgs, fmt_tps, fmt_u64, progress_bar},
+    token_sqlite::{SqliteFinalizeStats, SqliteIndexMode, SqliteTokenSink},
+};
 
-const SIGNATURE_BYTES: usize = 64;
-const OUTPUT_BUFFER_BYTES: usize = 4 << 20;
-const SMALL_STREAM_FLUSH_LIMIT: u64 = 64;
-const KEY_B58_CACHE_SLOTS: usize = 4_096;
-const QUOTED_B58_32_MAX_LEN: usize = five8::BASE58_ENCODED_32_MAX_LEN + 2;
-const QUOTED_B58_64_MAX_LEN: usize = five8::BASE58_ENCODED_64_MAX_LEN + 2;
-const REGISTRY_KEYS_PER_PAGE: usize = 2_048;
-const REGISTRY_RECENT_PAGES: usize = 16;
-const REGISTRY_SHARED_SLOTS: usize = 1_024;
-const REGISTRY_READ_CHUNK_BYTES: usize = 8 << 20;
-const DENSE_REGISTRY_MIN_TRANSACTIONS: u64 = 250_000;
-const DENSE_REGISTRY_MINT_MIN_TRANSACTIONS: u64 = 2_000_000;
-const MAX_DENSE_REGISTRY_BYTES: u64 = 1024 * 1024 * 1024;
-const SIGNATURE_WINDOW_BYTES_NETWORK: usize = 4 << 20;
-const SIGNATURE_WINDOW_BYTES_LOCAL: usize = 4 << 20;
-const MAX_CACHED_SIGNATURE_WINDOWS: usize = 24;
-const SIGNATURE_PREFETCH_WORKERS_NETWORK: usize = 8;
-const SIGNATURE_PREFETCH_WORKERS_LOCAL: usize = 4;
-const MAX_RECYCLED_BUFFERS_PER_WORKER: usize = 16;
-const MAX_RECYCLED_BUFFER_CAPACITY: usize = 4 << 20;
+/// Output mode for `blockzilla token-dump`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum TokenDumpOutput {
+    /// Build a normalized SQLite database of mint creations, token account
+    /// creations/closes, transfers, mints, and burns (requires `--sqlite`).
+    Sqlite,
+    /// Stream and track token events with zero disk I/O and print a throughput summary.
+    Summary,
+    /// Legacy JSON Lines export of recorded pre/post token balances to stdout.
+    Jsonl,
+}
 
 #[derive(Args, Debug)]
 pub(crate) struct TokenDumpArgs {
@@ -72,18 +53,44 @@ pub(crate) struct TokenDumpArgs {
     pub source: ArchiveSourceArgs,
     #[command(flatten)]
     pub scan: ScanArgs,
-    /// Select one base58 mint. Unknown mint identities remain visible as null.
-    #[arg(long, value_parser = parse_mint)]
-    pub mint: Option<[u8; 32]>,
-    /// Optional output file path. Omit to write JSON Lines to stdout.
+    /// Output mode (`sqlite` when `--sqlite` is set; otherwise `jsonl` or `summary`).
+    #[arg(long, value_enum)]
+    pub output: Option<TokenDumpOutput>,
+    /// Output SQLite database file. Implies `--output sqlite`.
     #[arg(long)]
-    pub output: Option<PathBuf>,
-    /// Format and validate every row without writing output bytes.
-    #[arg(long, conflicts_with = "output")]
-    pub benchmark_only: bool,
-    /// Print detailed throughput and I/O statistics to stderr on completion.
+    pub sqlite: Option<PathBuf>,
+    /// Replace an existing `--sqlite` file.
+    #[arg(long, requires = "sqlite")]
+    pub overwrite: bool,
+    /// Secondary SQLite indexes to build after bulk insert (`full`, `minimal`, or `none`).
+    #[arg(long, value_enum, default_value_t = SqliteIndexMode::Full, requires = "sqlite")]
+    pub index_mode: SqliteIndexMode,
+    /// Skip building secondary SQLite indexes after bulk insert (alias for `--index-mode none`).
+    #[arg(long, requires = "sqlite")]
+    pub no_indexes: bool,
+    /// Skip deferred `registry.bin` resolution into the SQLite `pubkeys` table.
     #[arg(long)]
-    pub stats: bool,
+    pub no_resolve_pubkeys: bool,
+    /// Select one or more base58 mints. When omitted in `sqlite`/`summary` mode,
+    /// tracks mints and token accounts as they are created in the epoch.
+    #[arg(long = "mint", value_parser = parse_mint)]
+    pub mints: Vec<[u8; 32]>,
+    /// Track all mints and token accounts observed, even pre-existing ones.
+    #[arg(long, conflicts_with = "mints")]
+    pub all_mints: bool,
+    /// With `--mint`, track only accounts initialized in the scanned range
+    /// (disable pre/post token-balance account seeding).
+    #[arg(long, requires = "mints")]
+    pub created_only: bool,
+    /// Target compressed HTTP range segment size in MiB (direct HTTPS streaming).
+    #[arg(long, default_value_t = 96, value_parser = clap::value_parser!(u16).range(32..=1024))]
+    pub segment_mb: u16,
+    /// Incremental frame-aligned sub-batch size in MiB (direct HTTPS streaming).
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(1..=64))]
+    pub sub_batch_mb: u16,
+    /// Disable ANSI live progress bars and print plain progress lines.
+    #[arg(long)]
+    pub plain: bool,
 }
 
 fn parse_mint(value: &str) -> Result<[u8; 32], String> {
@@ -95,1527 +102,1518 @@ fn parse_mint(value: &str) -> Result<[u8; 32], String> {
     Ok(mint)
 }
 
-#[derive(Clone, Copy)]
-struct MintSelector {
-    raw: [u8; 32],
-    registry_id: Option<u32>,
-    quoted_b58: [u8; QUOTED_B58_32_MAX_LEN],
-    quoted_len: u8,
-}
-
-#[inline]
-fn encode_quoted_32(raw: &[u8; 32], out: &mut [u8; QUOTED_B58_32_MAX_LEN]) -> usize {
-    out[0] = b'"';
-    let dst: &mut [u8; five8::BASE58_ENCODED_32_MAX_LEN] = (&mut out
-        [1..1 + five8::BASE58_ENCODED_32_MAX_LEN])
-        .try_into()
-        .expect("exact 44-byte slice");
-    let len = usize::from(five8::encode_32(raw, dst));
-    out[1 + len] = b'"';
-    len + 2
-}
-
-#[inline]
-fn encode_quoted_64(raw: &[u8; 64], out: &mut [u8; QUOTED_B58_64_MAX_LEN]) -> usize {
-    out[0] = b'"';
-    let dst: &mut [u8; five8::BASE58_ENCODED_64_MAX_LEN] = (&mut out
-        [1..1 + five8::BASE58_ENCODED_64_MAX_LEN])
-        .try_into()
-        .expect("exact 88-byte slice");
-    let len = usize::from(five8::encode_64(raw, dst));
-    out[1 + len] = b'"';
-    len + 2
-}
-
-impl MintSelector {
-    fn new(raw: [u8; 32], registry_id: Option<u32>) -> Self {
-        let mut quoted_b58 = [0u8; QUOTED_B58_32_MAX_LEN];
-        let total_len = encode_quoted_32(&raw, &mut quoted_b58);
-        Self {
-            raw,
-            registry_id,
-            quoted_b58,
-            quoted_len: total_len as u8,
-        }
-    }
-
-    #[inline]
-    fn matches(&self, mint: Option<CompactPubkey>) -> bool {
-        match mint {
-            // Rows with an unknown (`null`) mint stay in `--mint` output.
-            None => true,
-            Some(CompactPubkey::Id(id)) => self.registry_id == Some(id),
-            Some(CompactPubkey::Raw(bytes)) => bytes == self.raw,
-        }
-    }
-
-    #[inline]
-    fn quoted_bytes(&self) -> &[u8] {
-        &self.quoted_b58[..usize::from(self.quoted_len)]
-    }
-}
-
-#[derive(Clone, Copy)]
-struct KeyB58Slot {
-    id: u32,
-    len: u8,
-    quoted: [u8; QUOTED_B58_32_MAX_LEN],
-}
-
-impl Default for KeyB58Slot {
-    fn default() -> Self {
-        Self {
-            id: 0,
-            len: 0,
-            quoted: [0u8; QUOTED_B58_32_MAX_LEN],
-        }
-    }
-}
-
-struct KeyB58Cache {
-    slots: Box<[KeyB58Slot; KEY_B58_CACHE_SLOTS]>,
-}
-
-impl KeyB58Cache {
-    fn new() -> Self {
-        let vec = vec![KeyB58Slot::default(); KEY_B58_CACHE_SLOTS];
-        let slots = vec
-            .into_boxed_slice()
-            .try_into()
-            .unwrap_or_else(|_| unreachable!("exact KEY_B58_CACHE_SLOTS length"));
-        Self { slots }
-    }
-
-    #[inline]
-    fn write_quoted_key(
-        &mut self,
-        out: &mut Vec<u8>,
-        resolver: &dyn PubkeyResolver,
-        key: Option<CompactPubkey>,
-    ) -> Result<()> {
-        let Some(key) = key else {
-            out.extend_from_slice(b"null");
-            return Ok(());
-        };
-        match key {
-            CompactPubkey::Id(id) => {
-                let idx = (id as usize).wrapping_mul(0x9E37_79B9) & (KEY_B58_CACHE_SLOTS - 1);
-                let slot = &mut self.slots[idx];
-                if slot.id == id && slot.len != 0 {
-                    out.extend_from_slice(&slot.quoted[..usize::from(slot.len)]);
-                    return Ok(());
-                }
-                let raw = resolver
-                    .resolve_pubkey(id)
-                    .ok_or_else(|| anyhow!("pubkey registry ID {id} is out of bounds"))?;
-                let mut quoted = [0u8; QUOTED_B58_32_MAX_LEN];
-                let total_len = encode_quoted_32(&raw, &mut quoted);
-                *slot = KeyB58Slot {
-                    id,
-                    len: total_len as u8,
-                    quoted,
-                };
-                out.extend_from_slice(&quoted[..total_len]);
-                Ok(())
+impl TokenDumpArgs {
+    fn effective_output(&self) -> Result<TokenDumpOutput> {
+        match (self.output, &self.sqlite) {
+            (Some(TokenDumpOutput::Sqlite), None) => {
+                bail!("--output sqlite requires --sqlite <PATH>")
             }
-            CompactPubkey::Raw(raw) => {
-                let mut quoted = [0u8; QUOTED_B58_32_MAX_LEN];
-                let total_len = encode_quoted_32(&raw, &mut quoted);
-                out.extend_from_slice(&quoted[..total_len]);
-                Ok(())
+            (Some(TokenDumpOutput::Jsonl | TokenDumpOutput::Summary), Some(_)) => {
+                bail!("--sqlite cannot be combined with --output jsonl or --output summary")
             }
+            (Some(mode), _) => Ok(mode),
+            (None, Some(_)) => Ok(TokenDumpOutput::Sqlite),
+            (None, None) => Ok(TokenDumpOutput::Jsonl),
         }
     }
-}
 
-struct DensePubkeyTable {
-    bytes: Vec<u8>,
-    entries: u32,
-}
-
-impl DensePubkeyTable {
-    fn try_load_parallel<S: RangeSource + Sync>(
-        reader: &ArchiveReader<S>,
-        workers: usize,
-    ) -> Result<Option<Arc<Self>>> {
-        let size = reader.required_file_size(ARCHIVE_V2_PUBKEY_REGISTRY_FILE)?;
-        if size > MAX_DENSE_REGISTRY_BYTES {
-            return Ok(None);
-        }
-        let size_usize = usize::try_from(size).context("registry.bin exceeds address space")?;
-        anyhow::ensure!(
-            size_usize % 32 == 0,
-            "registry.bin size {size_usize} is not a multiple of 32"
-        );
-        let mut bytes = vec![0u8; size_usize];
-        if size_usize > 0 {
-            let total_chunks = size_usize.div_ceil(REGISTRY_READ_CHUNK_BYTES);
-            let pool_size = workers.clamp(1, 8).min(total_chunks);
-            let chunks: Mutex<std::iter::Enumerate<std::slice::ChunksMut<'_, u8>>> =
-                Mutex::new(bytes.chunks_mut(REGISTRY_READ_CHUNK_BYTES).enumerate());
-            thread::scope(|scope| -> Result<()> {
-                let mut handles = Vec::with_capacity(pool_size);
-                for _ in 0..pool_size {
-                    handles.push(scope.spawn(|| -> Result<()> {
-                        loop {
-                            let next = {
-                                let mut guard = chunks.lock().expect("registry chunk mutex");
-                                guard.next()
-                            };
-                            let Some((chunk_idx, dst)) = next else {
-                                return Ok(());
-                            };
-                            let offset = (chunk_idx * REGISTRY_READ_CHUNK_BYTES) as u64;
-                            reader.source().read_range_into_slice(
-                                ARCHIVE_V2_PUBKEY_REGISTRY_FILE,
-                                offset,
-                                dst,
-                            )?;
-                        }
-                    }));
-                }
-                for handle in handles {
-                    handle
-                        .join()
-                        .map_err(|_| anyhow!("registry reader worker panicked"))??;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(Some(Arc::new(Self {
-            bytes,
-            entries: reader.registry_entries(),
-        })))
-    }
-}
-
-impl PubkeyResolver for DensePubkeyTable {
-    #[inline]
-    fn resolve_pubkey(&self, id: u32) -> Option<[u8; 32]> {
-        if id == 0 || id > self.entries {
-            return None;
-        }
-        let start = ((id - 1) as usize) * 32;
-        self.bytes
-            .get(start..start + 32)
-            .map(|slice| slice.try_into().expect("32-byte slice"))
-    }
-}
-
-struct RegistryPage {
-    number: usize,
-    bytes: Vec<u8>,
-}
-
-struct SharedRegistryPageTable {
-    entries: u32,
-    slots: Box<[Mutex<Option<Arc<RegistryPage>>>]>,
-}
-
-impl SharedRegistryPageTable {
-    fn new(entries: u32) -> Arc<Self> {
-        let total_pages = (entries as usize).div_ceil(REGISTRY_KEYS_PER_PAGE).max(1);
-        let slot_count = total_pages.min(REGISTRY_SHARED_SLOTS);
-        let slots = (0..slot_count).map(|_| Mutex::new(None)).collect();
-        Arc::new(Self { entries, slots })
-    }
-
-    fn load_page<S: RangeSource>(
-        &self,
-        reader: &ArchiveReader<S>,
-        number: usize,
-    ) -> Option<Arc<RegistryPage>> {
-        let mut slot = self.slots[number % self.slots.len()].lock().ok()?;
-        if let Some(existing) = slot.as_ref().filter(|page| page.number == number) {
-            return Some(Arc::clone(existing));
-        }
-        let first_key = number * REGISTRY_KEYS_PER_PAGE;
-        let total_entries = self.entries as usize;
-        if first_key >= total_entries {
-            return None;
-        }
-        let key_count = (total_entries - first_key).min(REGISTRY_KEYS_PER_PAGE);
-        let mut bytes = vec![0u8; key_count * 32];
-        let offset = (first_key * 32) as u64;
-        let never = AtomicBool::new(false);
-        reader
-            .source()
-            .read_range_into_slice_cancellable(
-                ARCHIVE_V2_PUBKEY_REGISTRY_FILE,
-                offset,
-                &mut bytes,
-                &never,
-            )
-            .ok()?;
-        let page = Arc::new(RegistryPage { number, bytes });
-        *slot = Some(Arc::clone(&page));
-        Some(page)
-    }
-}
-
-struct SparseWorkerResolver<'a, S: RangeSource> {
-    reader: &'a ArchiveReader<S>,
-    shared: Arc<SharedRegistryPageTable>,
-    recent: std::cell::RefCell<[Option<Arc<RegistryPage>>; REGISTRY_RECENT_PAGES]>,
-}
-
-impl<'a, S: RangeSource> SparseWorkerResolver<'a, S> {
-    fn new(reader: &'a ArchiveReader<S>, shared: Arc<SharedRegistryPageTable>) -> Self {
-        Self {
-            reader,
-            shared,
-            recent: std::cell::RefCell::new(Default::default()),
-        }
-    }
-}
-
-impl<S: RangeSource> PubkeyResolver for SparseWorkerResolver<'_, S> {
-    #[inline]
-    fn resolve_pubkey(&self, id: u32) -> Option<[u8; 32]> {
-        if id == 0 || id > self.shared.entries {
-            return None;
-        }
-        let key_idx = (id - 1) as usize;
-        let page_num = key_idx / REGISTRY_KEYS_PER_PAGE;
-        let in_page_offset = (key_idx % REGISTRY_KEYS_PER_PAGE) * 32;
-        let slot_idx = page_num % REGISTRY_RECENT_PAGES;
-        {
-            let recent = self.recent.borrow();
-            if let Some(page) = recent[slot_idx].as_ref().filter(|p| p.number == page_num) {
-                return page
-                    .bytes
-                    .get(in_page_offset..in_page_offset + 32)
-                    .map(|s| s.try_into().expect("32-byte slice"));
-            }
-        }
-        let page = self.shared.load_page(self.reader, page_num)?;
-        let out: [u8; 32] = page
-            .bytes
-            .get(in_page_offset..in_page_offset + 32)?
-            .try_into()
-            .expect("32-byte slice");
-        self.recent.borrow_mut()[slot_idx] = Some(page);
-        Some(out)
-    }
-}
-
-fn is_network_reader<S: RangeSource>(reader: &ArchiveReader<S>) -> bool {
-    !matches!(
-        reader.source_kind(),
-        ArchiveReaderSourceKind::OperatorTrusted
-    )
-}
-
-fn read_range_hedged<S: RangeSource>(
-    source: &S,
-    is_network: bool,
-    object: &str,
-    offset: u64,
-    length: usize,
-) -> std::result::Result<Vec<u8>, blockzilla_compact_v2_reader::SourceError> {
-    if !is_network || length == 0 {
-        let mut out = Vec::with_capacity(length);
-        source.read_range_into(object, offset, length, &mut out)?;
-        return Ok(out);
-    }
-    let hedge_delay = Duration::from_millis(if length <= (1 << 20) { 900 } else { 1_800 });
-    let cancels = [
-        AtomicBool::new(false),
-        AtomicBool::new(false),
-        AtomicBool::new(false),
-    ];
-    let winner = AtomicBool::new(false);
-    let cancels_ref = &cancels;
-    let winner_ref = &winner;
-
-    thread::scope(|scope| {
-        let (tx, rx) = mpsc::sync_channel::<
-            std::result::Result<Vec<u8>, blockzilla_compact_v2_reader::SourceError>,
-        >(3);
-        let spawn_attempt = |idx: usize| {
-            let tx_i = tx.clone();
-            scope.spawn(move || {
-                let mut buf = Vec::with_capacity(length);
-                let res = source
-                    .read_range_into_cancellable(
-                        object,
-                        offset,
-                        length,
-                        &mut buf,
-                        &cancels_ref[idx],
-                    )
-                    .map(|()| buf);
-                if res.is_ok() && !winner_ref.swap(true, Ordering::AcqRel) {
-                    for (j, flag) in cancels_ref.iter().enumerate() {
-                        if j != idx {
-                            flag.store(true, Ordering::Release);
-                        }
-                    }
-                }
-                let _ = tx_i.send(res);
-            });
-        };
-
-        spawn_attempt(0);
-        let mut spawned = 1usize;
-        let mut last_err = None;
-        loop {
-            let recv_res = if spawned < 3 {
-                rx.recv_timeout(hedge_delay)
-            } else {
-                rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-            };
-            match recv_res {
-                Ok(Ok(bytes)) => {
-                    for flag in cancels_ref {
-                        flag.store(true, Ordering::Release);
-                    }
-                    return Ok(bytes);
-                }
-                Ok(Err(err)) => {
-                    last_err = Some(err);
-                    if spawned < 3 {
-                        spawn_attempt(spawned);
-                        spawned += 1;
-                        if spawned == 3 {
-                            drop(tx);
-                            break;
-                        }
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    spawn_attempt(spawned);
-                    spawned += 1;
-                    if spawned == 3 {
-                        drop(tx);
-                        break;
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        while let Ok(res) = rx.recv() {
-            match res {
-                Ok(bytes) => {
-                    for flag in cancels_ref {
-                        flag.store(true, Ordering::Release);
-                    }
-                    return Ok(bytes);
-                }
-                Err(err) => last_err = Some(err),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| {
-            blockzilla_compact_v2_reader::SourceError::Protocol(format!(
-                "hedged range read failed for {object}"
-            ))
-        }))
-    })
-}
-
-struct SignatureWindowCache<'a, S: RangeSource> {
-    source: &'a S,
-    is_network: bool,
-    window_bytes: usize,
-    base_offset: u64,
-    end_offset: u64,
-    total_windows: u64,
-    next_prefetch_window: AtomicU64,
-    eager_prefetch: AtomicBool,
-    consecutive_hits: AtomicU64,
-    stopped: AtomicBool,
-    state: Mutex<SignatureCacheState>,
-    ready: Condvar,
-}
-
-#[derive(Default)]
-struct SignatureCacheState {
-    windows: HashMap<u64, Arc<Vec<u8>>>,
-    inflight: HashSet<u64>,
-    consumed_window: u64,
-}
-
-impl<'a, S: RangeSource> SignatureWindowCache<'a, S> {
-    fn new(
-        source: &'a S,
-        is_network: bool,
-        eager_prefetch: bool,
-        base_offset: u64,
-        end_offset: u64,
-    ) -> Self {
-        let window_bytes = if is_network {
-            SIGNATURE_WINDOW_BYTES_NETWORK
+    fn tracking_mode(&self) -> TokenTrackingMode {
+        if self.all_mints {
+            TokenTrackingMode::AllMints
+        } else if !self.mints.is_empty() {
+            TokenTrackingMode::TargetMints
         } else {
-            SIGNATURE_WINDOW_BYTES_LOCAL
-        };
-        let span = end_offset.saturating_sub(base_offset);
-        let total_windows = span.div_ceil(window_bytes as u64);
-        Self {
-            source,
-            is_network,
-            window_bytes,
-            base_offset,
-            end_offset,
-            total_windows,
-            next_prefetch_window: AtomicU64::new(0),
-            eager_prefetch: AtomicBool::new(eager_prefetch),
-            consecutive_hits: AtomicU64::new(0),
-            stopped: AtomicBool::new(false),
-            state: Mutex::new(SignatureCacheState::default()),
-            ready: Condvar::new(),
+            TokenTrackingMode::CreatedMints
         }
     }
 
-    fn window_bounds(&self, window_index: u64) -> (u64, usize) {
-        let start = self
-            .base_offset
-            .saturating_add(window_index.saturating_mul(self.window_bytes as u64));
-        let end = start
-            .saturating_add(self.window_bytes as u64)
-            .min(self.end_offset);
-        let len = usize::try_from(end.saturating_sub(start)).expect("bounded window");
-        (start, len)
+    fn seed_from_balances(&self) -> bool {
+        !self.mints.is_empty() && !self.created_only
     }
 
-    fn prefetch_loop(&self) {
-        let max_ahead = (MAX_CACHED_SIGNATURE_WINDOWS as u64)
-            .saturating_sub(2)
-            .max(1);
-        loop {
-            if self.stopped.load(Ordering::Relaxed) {
-                return;
-            }
-            if !self.eager_prefetch.load(Ordering::Acquire) {
-                let mut guard = self.state.lock().expect("signature cache mutex");
-                while !self.stopped.load(Ordering::Relaxed)
-                    && !self.eager_prefetch.load(Ordering::Acquire)
-                {
-                    guard = self.ready.wait(guard).expect("signature cache condvar");
-                }
-                if self.stopped.load(Ordering::Relaxed) {
-                    return;
-                }
-            }
-            let window_index = self.next_prefetch_window.fetch_add(1, Ordering::Relaxed);
-            if window_index >= self.total_windows {
-                return;
-            }
-            {
-                let mut guard = self.state.lock().expect("signature cache mutex");
-                while !self.stopped.load(Ordering::Relaxed)
-                    && window_index >= guard.consumed_window.saturating_add(max_ahead)
-                {
-                    guard = self.ready.wait(guard).expect("signature cache condvar");
-                }
-                if self.stopped.load(Ordering::Relaxed) {
-                    return;
-                }
-            }
-            let (window_start, window_len) = self.window_bounds(window_index);
-            if window_len == 0 {
-                return;
-            }
-            if self
-                .get_or_load_window(window_index, window_start, window_len)
-                .is_err()
-            {
-                return;
-            }
-        }
-    }
-
-    fn release_windows_before(&self, consumed_byte_offset: u64) {
-        if consumed_byte_offset <= self.base_offset {
-            return;
-        }
-        let consumed_window =
-            (consumed_byte_offset - self.base_offset) / (self.window_bytes as u64);
-        let mut guard = self.state.lock().expect("signature cache mutex");
-        if consumed_window > guard.consumed_window {
-            let prev = guard.consumed_window;
-            guard.consumed_window = consumed_window;
-            for idx in prev..consumed_window {
-                guard.windows.remove(&idx);
-            }
-            self.ready.notify_all();
-        }
-    }
-
-    fn stop(&self) {
-        self.stopped.store(true, Ordering::Relaxed);
-        let _guard = self.state.lock().expect("signature cache mutex");
-        self.ready.notify_all();
-    }
-
-    fn read_signature_at(
-        &self,
-        signature_ordinal: u64,
-    ) -> std::result::Result<[u8; SIGNATURE_BYTES], blockzilla_compact_v2_reader::SourceError> {
-        let offset = signature_ordinal * (SIGNATURE_BYTES as u64);
-        // For sparse single-mint queries on local files before eager prefetch kicks in,
-        // read the 64-byte signature directly without pulling a 4 MiB window.
-        if !self.is_network && !self.eager_prefetch.load(Ordering::Relaxed) {
-            let hits = self.consecutive_hits.fetch_add(1, Ordering::Relaxed) + 1;
-            if hits >= 64 {
-                let win = (offset - self.base_offset) / (self.window_bytes as u64);
-                self.next_prefetch_window.fetch_max(win, Ordering::Relaxed);
-                self.eager_prefetch.store(true, Ordering::Release);
-                self.ready.notify_all();
-            } else {
-                let mut sig = [0u8; SIGNATURE_BYTES];
-                self.source
-                    .read_range_into_slice(ARCHIVE_V2_SIGNATURES_FILE, offset, &mut sig)?;
-                return Ok(sig);
-            }
-        } else if self.is_network && !self.eager_prefetch.load(Ordering::Relaxed) {
-            let hits = self.consecutive_hits.fetch_add(1, Ordering::Relaxed) + 1;
-            if hits >= 8 {
-                let win = (offset - self.base_offset) / (self.window_bytes as u64);
-                self.next_prefetch_window.fetch_max(win, Ordering::Relaxed);
-                self.eager_prefetch.store(true, Ordering::Release);
-                self.ready.notify_all();
-            }
-        }
-
-        let mut sig = [0u8; SIGNATURE_BYTES];
-        let mut cursor = offset;
-        let target_end = offset + (SIGNATURE_BYTES as u64);
-        let mut written = 0usize;
-        while cursor < target_end {
-            let window_index = (cursor - self.base_offset) / (self.window_bytes as u64);
-            let (window_start, window_len) = self.window_bounds(window_index);
-            let window = self.get_or_load_window(window_index, window_start, window_len)?;
-            let slice_start = usize::try_from(cursor - window_start).expect("within window");
-            let take = (target_end - cursor).min((window.len() - slice_start) as u64) as usize;
-            sig[written..written + take].copy_from_slice(&window[slice_start..slice_start + take]);
-            written += take;
-            cursor += take as u64;
-        }
-        Ok(sig)
-    }
-
-    fn get_or_load_window(
-        &self,
-        window_index: u64,
-        window_start: u64,
-        window_len: usize,
-    ) -> std::result::Result<Arc<Vec<u8>>, blockzilla_compact_v2_reader::SourceError> {
-        {
-            let mut guard = self.state.lock().expect("signature cache mutex");
-            loop {
-                if let Some(existing) = guard.windows.get(&window_index) {
-                    return Ok(Arc::clone(existing));
-                }
-                if !guard.inflight.contains(&window_index) {
-                    guard.inflight.insert(window_index);
-                    break;
-                }
-                guard = self.ready.wait(guard).expect("signature cache condvar");
-            }
-        }
-
-        struct InflightGuard<'a, 'b, S: RangeSource> {
-            cache: &'a SignatureWindowCache<'b, S>,
-            window_index: u64,
-            armed: bool,
-        }
-        impl<S: RangeSource> Drop for InflightGuard<'_, '_, S> {
-            fn drop(&mut self) {
-                if self.armed {
-                    if let Ok(mut guard) = self.cache.state.lock() {
-                        guard.inflight.remove(&self.window_index);
-                    }
-                    self.cache.ready.notify_all();
-                }
-            }
-        }
-        let mut inflight_guard = InflightGuard {
-            cache: self,
-            window_index,
-            armed: true,
-        };
-
-        let read_res = read_range_hedged(
-            self.source,
-            self.is_network,
-            ARCHIVE_V2_SIGNATURES_FILE,
-            window_start,
-            window_len,
-        );
-        let mut guard = self.state.lock().expect("signature cache mutex");
-        guard.inflight.remove(&window_index);
-        inflight_guard.armed = false;
-        match read_res {
-            Ok(bytes) => {
-                let arc = Arc::new(bytes);
-                if window_index >= guard.consumed_window {
-                    if guard.windows.len() >= MAX_CACHED_SIGNATURE_WINDOWS * 2
-                        && let Some(&oldest) = guard
-                            .windows
-                            .keys()
-                            .filter(|&&k| k < guard.consumed_window)
-                            .min()
-                    {
-                        guard.windows.remove(&oldest);
-                    }
-                    guard.windows.insert(window_index, Arc::clone(&arc));
-                }
-                self.ready.notify_all();
-                Ok(arc)
-            }
-            Err(err) => {
-                self.ready.notify_all();
-                Err(err)
-            }
+    fn effective_index_mode(&self) -> SqliteIndexMode {
+        if self.no_indexes {
+            SqliteIndexMode::None
+        } else {
+            self.index_mode
         }
     }
 }
 
-#[derive(Debug)]
-struct PipelineError(anyhow::Error);
+/// Output buffer for standard output. The sink flushes once per accepted
+/// block, so each block appears as a whole without one write call per row.
+const OUTPUT_BUFFER_BYTES: usize = 1 << 20;
 
-impl From<blockzilla_compact_v2_reader::Error> for PipelineError {
-    fn from(err: blockzilla_compact_v2_reader::Error) -> Self {
-        Self(anyhow::Error::from(err))
-    }
-}
-
-impl From<anyhow::Error> for PipelineError {
-    fn from(err: anyhow::Error) -> Self {
-        Self(err)
-    }
-}
-
-impl From<io::Error> for PipelineError {
-    fn from(err: io::Error) -> Self {
-        Self(anyhow::Error::from(err))
-    }
-}
-
-struct ProjectedTokenBlock {
-    block_ordinal: u32,
-    slot: u64,
-    tx_count: u64,
-    row_count: u64,
-    jsonl_bytes: Vec<u8>,
-    recycle: Arc<Mutex<Vec<Vec<u8>>>>,
-}
-
-struct WorkerState<'a, S: RangeSource> {
-    sparse_resolver: SparseWorkerResolver<'a, S>,
-    key_b58_cache: KeyB58Cache,
-    token_balances: ProjectedCompactV2TokenBalances,
-    block_prefix: Vec<u8>,
-    tx_prefix: Vec<u8>,
+struct TokenSink<W> {
+    output: W,
+    /// `"source_id":"<id>",` as JSON, written in front of every row.
+    source_prefix: Vec<u8>,
     numbers: itoa::Buffer,
-    recycle: Arc<Mutex<Vec<Vec<u8>>>>,
+    rows: u64,
+    blocks: u64,
+    last_report: Instant,
 }
 
-#[inline]
-fn push_int(out: &mut Vec<u8>, numbers: &mut itoa::Buffer, value: impl itoa::Integer) {
-    out.extend_from_slice(numbers.format(value).as_bytes());
-}
-
-#[inline]
-fn lane_slice(lane: &[u8], offset: u32, len: u32) -> Result<&[u8]> {
-    let start = offset as usize;
-    let end = start
-        .checked_add(len as usize)
-        .ok_or_else(|| anyhow!("transaction lane slice overflow"))?;
-    lane.get(start..end).ok_or_else(|| {
-        anyhow!(
-            "transaction lane slice {start}..{end} exceeds {}",
-            lane.len()
-        )
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn project_token_block<'a, S: RangeSource>(
-    reader: &'a ArchiveReader<S>,
-    dense_registry: Option<&DensePubkeyTable>,
-    sig_cache: &SignatureWindowCache<'a, S>,
-    source_prefix: &[u8],
-    mint_selector: Option<&MintSelector>,
-    worker: &mut WorkerState<'a, S>,
-    block: BorrowedDecodedBlock<'_>,
-) -> std::result::Result<ProjectedTokenBlock, PipelineError> {
-    let source_row = block.index_row;
-    let slot = source_row.slot;
-    let block_ordinal = source_row.block_id;
-    let signatures_available = reader.signatures_available();
-    let msg_projector =
-        CompactV2MessageProjector::new(reader.message_schema(), reader.registry_entries());
-    let meta_projector =
-        CompactV2MetadataProjector::new(reader.metadata_schema(), reader.registry_entries());
-    let resolver: &dyn PubkeyResolver = match dense_registry {
-        Some(dense) => dense,
-        None => &worker.sparse_resolver,
-    };
-
-    let mut jsonl_bytes = worker
-        .recycle
-        .lock()
-        .expect("worker buffer recycle mutex")
-        .pop()
-        .unwrap_or_else(|| Vec::with_capacity(64 * 1024));
-    jsonl_bytes.clear();
-
-    let mut block_prefix_ready = false;
-    let mut sig_offset_in_block = 0u64;
-    let mut row_count = 0u64;
-    let message_lane = block.message_bytes();
-    let metadata_lane = block.metadata_bytes();
-
-    for (expected_idx, row) in block.tx_rows().enumerate() {
-        if row.tx_index as usize != expected_idx {
-            return Err(anyhow!(
-                "slot {slot} transaction order differs from block: got {}, expected {expected_idx}",
-                row.tx_index
-            )
-            .into());
+impl<W: Write> TokenSink<W> {
+    fn new(output: W, source_id: &str) -> Self {
+        let mut source_prefix = b"{\"source_id\":".to_vec();
+        serde_json::to_writer(&mut source_prefix, source_id).expect("a string serializes");
+        source_prefix.extend_from_slice(b",\"epoch\":");
+        Self {
+            output,
+            source_prefix,
+            numbers: itoa::Buffer::new(),
+            rows: 0,
+            blocks: 0,
+            last_report: Instant::now(),
         }
-        let tx_sig_ord = source_row.first_signature_ordinal + sig_offset_in_block;
-        sig_offset_in_block += u64::from(row.signature_count);
+    }
 
-        if row.flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK != 0
-            && row.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0
-        {
-            return Err(anyhow!(
-                "slot {slot} transaction {} has METADATA_RAW_FALLBACK without HAS_METADATA",
-                row.tx_index
-            )
-            .into());
-        }
+    fn number(&mut self, value: impl itoa::Integer) -> io::Result<()> {
+        let text = self.numbers.format(value);
+        self.output.write_all(text.as_bytes())
+    }
 
-        // Enforce strict completeness before emitting any row of this block.
-        if row.flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK != 0
-            || row.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0
-            || row.flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK != 0
-        {
-            if row.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0
-                && (row.flags
-                    & (ARCHIVE_V2_TX_FLAG_HAS_ERROR
-                        | ARCHIVE_V2_TX_FLAG_HAS_INNER_IX
-                        | ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES))
-                    != 0
-            {
-                return Err(anyhow!(
-                    "slot {slot} transaction {} sets metadata flags without HAS_METADATA",
-                    row.tx_index
-                )
-                .into());
-            }
-            return Err(anyhow!(
-                "Incomplete token data at slot {slot}, transaction {}",
-                row.tx_index
-            )
-            .into());
-        }
-
-        // Fast path: ~85-90% of Solana transactions (Votes, System transfers, ComputeBudget)
-        // have zero recorded token balances. Completeness flags and signature counts were
-        // already verified above.
-        if row.flags & ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES == 0 {
-            continue;
-        }
-
-        let msg_bytes = lane_slice(message_lane, row.message_offset, row.message_len)?;
-        let message = msg_projector
-            .count_message(msg_bytes)
-            .map_err(|err| anyhow!("slot {slot} tx {} message decode: {err}", row.tx_index))?;
-        let message_is_v0 = matches!(
-            message.version(),
-            ProjectedCompactV2MessageVersion::V0 { .. }
-        );
-        if message_is_v0 != (row.flags & ARCHIVE_V2_TX_FLAG_MESSAGE_V0 != 0) {
-            return Err(anyhow!(
-                "slot {slot} transaction {} message version differs from row flags",
-                row.tx_index
-            )
-            .into());
-        }
-        if row.signature_count != message.header().num_required_signatures {
-            return Err(anyhow!(
-                "slot {slot} transaction {} has {} signature rows but requires {}",
-                row.tx_index,
-                row.signature_count,
-                message.header().num_required_signatures
-            )
-            .into());
-        }
-
-        let meta_bytes = lane_slice(metadata_lane, row.metadata_offset, row.metadata_len)?;
-        let limits = CompactV2MetadataProjectionLimits::for_message(&message);
-        let summary = meta_projector
-            .project_token_balances_and_status_reusing(
-                meta_bytes,
-                limits,
-                &mut worker.token_balances,
-                false,
-            )
-            .map_err(|err| anyhow!("slot {slot} tx {} metadata decode: {err}", row.tx_index))?;
-
-        if (!summary.execution_status.is_success())
-            != (row.flags & ARCHIVE_V2_TX_FLAG_HAS_ERROR != 0)
-        {
-            return Err(anyhow!(
-                "slot {slot} transaction {} HAS_ERROR flag disagrees with metadata",
-                row.tx_index
-            )
-            .into());
-        }
-        if summary.inner.is_some() != (row.flags & ARCHIVE_V2_TX_FLAG_HAS_INNER_IX != 0) {
-            return Err(anyhow!(
-                "slot {slot} transaction {} HAS_INNER_IX flag disagrees with metadata",
-                row.tx_index
-            )
-            .into());
-        }
-        if (message.expected_loaded_addresses() != 0)
-            != (row.flags & ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES != 0)
-        {
-            return Err(anyhow!(
-                "slot {slot} transaction {} HAS_LOADED_ADDRESSES flag disagrees with message",
-                row.tx_index
-            )
-            .into());
-        }
-
-        // Quick scan before touching signatures.bin or formatting prefixes.
-        let has_match = match mint_selector {
-            None => !worker.token_balances.pre.is_empty() || !worker.token_balances.post.is_empty(),
-            Some(sel) => worker
-                .token_balances
-                .pre
-                .iter()
-                .chain(worker.token_balances.post.iter())
-                .any(|b| sel.matches(b.mint)),
+    /// A JSON string with the base58 transaction signature, or `null`.
+    fn signature(&mut self, signature: Option<&[u8; 64]>) -> io::Result<()> {
+        let Some(signature) = signature else {
+            return self.output.write_all(b"null");
         };
-        if !has_match {
-            continue;
-        }
+        let mut text = [0u8; five8::BASE58_ENCODED_64_MAX_LEN];
+        let length = usize::from(five8::encode_64(signature, &mut text));
+        self.output.write_all(b"\"")?;
+        self.output.write_all(&text[..length])?;
+        self.output.write_all(b"\"")
+    }
 
-        if !block_prefix_ready {
-            worker.block_prefix.clear();
-            worker.block_prefix.extend_from_slice(source_prefix);
-            push_int(&mut worker.block_prefix, &mut worker.numbers, block_ordinal);
-            worker.block_prefix.extend_from_slice(b",\"slot\":");
-            push_int(&mut worker.block_prefix, &mut worker.numbers, slot);
-            worker.block_prefix.extend_from_slice(b",\"tx_index\":");
-            block_prefix_ready = true;
-        }
+    /// A JSON string with the base58 key, or `null`.
+    fn key(&mut self, key: Option<&[u8; 32]>) -> io::Result<()> {
+        let Some(key) = key else {
+            return self.output.write_all(b"null");
+        };
+        let mut text = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+        let length = usize::from(five8::encode_32(key, &mut text));
+        self.output.write_all(b"\"")?;
+        self.output.write_all(&text[..length])?;
+        self.output.write_all(b"\"")
+    }
 
-        // Build per-transaction prefix once (including base58 primary signature).
-        worker.tx_prefix.clear();
-        worker.tx_prefix.extend_from_slice(&worker.block_prefix);
-        push_int(&mut worker.tx_prefix, &mut worker.numbers, row.tx_index);
-        worker.tx_prefix.extend_from_slice(b",\"signature\":");
-        if signatures_available && row.signature_count > 0 {
-            let sig = sig_cache
-                .read_signature_at(tx_sig_ord)
-                .map_err(|err| anyhow!("read signature at ordinal {tx_sig_ord}: {err}"))?;
-            let mut sig_quoted = [0u8; QUOTED_B58_64_MAX_LEN];
-            let total_len = encode_quoted_64(&sig, &mut sig_quoted);
-            worker.tx_prefix.extend_from_slice(&sig_quoted[..total_len]);
-        } else {
-            worker.tx_prefix.extend_from_slice(b"null");
-        }
-        if summary.execution_status.is_success() {
-            worker
-                .tx_prefix
-                .extend_from_slice(b",\"execution_status\":\"succeeded\",\"side\":\"");
-        } else {
-            worker
-                .tx_prefix
-                .extend_from_slice(b",\"execution_status\":\"failed\",\"side\":\"");
-        }
+    /// One row. The field order and text are those of the earlier
+    /// `#[derive(Serialize)]` row struct, so the bytes are unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        &mut self,
+        epoch: u64,
+        block_ordinal: u32,
+        slot: u64,
+        tx_index: u32,
+        signature: Option<&[u8; 64]>,
+        status: &'static [u8],
+        balance: &blockzilla_model::RecordedTokenBalance,
+    ) -> io::Result<()> {
+        self.output.write_all(&self.source_prefix)?;
+        self.number(epoch)?;
+        self.output.write_all(b",\"block_ordinal\":")?;
+        self.number(block_ordinal)?;
+        self.output.write_all(b",\"slot\":")?;
+        self.number(slot)?;
+        self.output.write_all(b",\"tx_index\":")?;
+        self.number(tx_index)?;
+        self.output.write_all(b",\"signature\":")?;
+        self.signature(signature)?;
+        self.output.write_all(b",\"execution_status\":\"")?;
+        self.output.write_all(status)?;
+        self.output.write_all(match balance.side {
+            TokenBalanceSide::Pre => b"\",\"side\":\"pre\",\"balance_index\":",
+            TokenBalanceSide::Post => b"\",\"side\":\"post\",\"balance_index\":",
+        })?;
+        self.number(balance.balance_index)?;
+        self.output.write_all(b",\"account_index\":")?;
+        self.number(balance.account_index)?;
+        self.output.write_all(b",\"mint\":")?;
+        self.key(balance.mint.as_ref())?;
+        self.output.write_all(b",\"owner\":")?;
+        self.key(balance.owner.as_ref())?;
+        self.output.write_all(b",\"token_program\":")?;
+        self.key(balance.token_program.as_ref())?;
+        // A decimal string also preserves every UInt64 value in JavaScript clients.
+        self.output.write_all(b",\"amount\":\"")?;
+        self.number(balance.amount)?;
+        self.output.write_all(b"\",\"decimals\":")?;
+        self.number(balance.decimals)?;
+        self.output.write_all(b"}\n")
+    }
+}
 
-        for (side_suffix, balances) in [
-            (
-                &b"pre\",\"balance_index\":"[..],
-                worker.token_balances.pre.as_slice(),
-            ),
-            (
-                &b"post\",\"balance_index\":"[..],
-                worker.token_balances.post.as_slice(),
-            ),
-        ] {
-            for (balance_idx, balance) in balances.iter().enumerate() {
-                if let Some(sel) = mint_selector
-                    && !sel.matches(balance.mint)
-                {
-                    continue;
-                }
-                let balance_index =
-                    u32::try_from(balance_idx).context("token balance index exceeds u32")?;
-                append_balance_row(
-                    &mut jsonl_bytes,
-                    &worker.tx_prefix,
-                    side_suffix,
-                    balance_index,
-                    balance,
-                    mint_selector,
-                    resolver,
-                    &mut worker.key_b58_cache,
-                    &mut worker.numbers,
-                )?;
-                row_count += 1;
+impl<W: Write> BlockSink for TokenSink<W> {
+    fn visit_block(&mut self, block: BlockView<'_>) -> QueryResult<()> {
+        // Do not publish a partly accepted block when required facts are absent.
+        for tx in block.transaction_views() {
+            if matches!(tx.header.status, ExecutionStatus::Unknown(_))
+                || tx.token_balance_coverage != TokenBalanceCoverage::Complete
+            {
+                return Err(QueryError::sink(std::io::Error::other(format!(
+                    "Incomplete token data at slot {}, transaction {}",
+                    block.header.slot, tx.header.tx_index,
+                ))));
             }
         }
-    }
-
-    if sig_offset_in_block != u64::from(source_row.signature_count) {
-        return Err(anyhow!(
-            "slot {slot} rows consume {sig_offset_in_block} of {} block signatures",
-            source_row.signature_count
-        )
-        .into());
-    }
-
-    Ok(ProjectedTokenBlock {
-        block_ordinal,
-        slot,
-        tx_count: u64::from(source_row.tx_count),
-        row_count,
-        jsonl_bytes,
-        recycle: Arc::clone(&worker.recycle),
-    })
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn append_balance_row(
-    out: &mut Vec<u8>,
-    tx_prefix: &[u8],
-    side_suffix: &[u8],
-    balance_index: u32,
-    balance: &CompactTokenBalance,
-    mint_selector: Option<&MintSelector>,
-    resolver: &dyn PubkeyResolver,
-    key_cache: &mut KeyB58Cache,
-    numbers: &mut itoa::Buffer,
-) -> Result<()> {
-    out.extend_from_slice(tx_prefix);
-    out.extend_from_slice(side_suffix);
-    push_int(out, numbers, balance_index);
-    out.extend_from_slice(b",\"account_index\":");
-    push_int(out, numbers, balance.account_index);
-    out.extend_from_slice(b",\"mint\":");
-    match (mint_selector, balance.mint) {
-        (_, None) => out.extend_from_slice(b"null"),
-        (Some(sel), Some(_)) => out.extend_from_slice(sel.quoted_bytes()),
-        (None, key) => key_cache.write_quoted_key(out, resolver, key)?,
-    }
-    out.extend_from_slice(b",\"owner\":");
-    key_cache.write_quoted_key(out, resolver, balance.owner)?;
-    out.extend_from_slice(b",\"token_program\":");
-    key_cache.write_quoted_key(out, resolver, balance.program_id)?;
-    out.extend_from_slice(b",\"amount\":\"");
-    push_int(out, numbers, balance.amount);
-    out.extend_from_slice(b"\",\"decimals\":");
-    push_int(out, numbers, balance.decimals);
-    out.extend_from_slice(b"}\n");
-    Ok(())
-}
-
-struct TokenDumpVisitor<'a> {
-    args: &'a TokenDumpArgs,
-    request: &'a ScanRequest,
-    source_id: &'a str,
-    first_epoch_slot: u64,
-    slots_per_epoch: u64,
-    started: Instant,
-}
-
-impl CompactV2ArchiveReaderVisitor for TokenDumpVisitor<'_> {
-    type Output = Result<()>;
-
-    fn visit<S: RangeSource + Sync>(self, reader: &ArchiveReader<S>) -> Self::Output {
-        run_with_reader(
-            reader,
-            self.args,
-            self.request,
-            self.source_id,
-            self.first_epoch_slot,
-            self.slots_per_epoch,
-            self.started,
-        )
-    }
-}
-
-fn scan_key_slice_for_mint(bytes: &[u8], base_id: u32, target: &[u8; 32]) -> Option<u32> {
-    let target_head = u64::from_ne_bytes(target[..8].try_into().expect("8-byte prefix"));
-    for (i, chunk) in bytes.chunks_exact(32).enumerate() {
-        let head = u64::from_ne_bytes(chunk[..8].try_into().expect("8-byte prefix"));
-        if head == target_head && chunk == target {
-            return base_id.checked_add(u32::try_from(i).ok()?);
+        for tx in block.transaction_views() {
+            let status: &'static [u8] = match tx.header.status {
+                ExecutionStatus::Succeeded => b"succeeded",
+                ExecutionStatus::Failed => b"failed",
+                ExecutionStatus::Unknown(_) => unreachable!("checked above"),
+            };
+            for balance in tx.token_balances {
+                self.row(
+                    block.header.epoch,
+                    block.header.block_ordinal,
+                    block.header.slot,
+                    tx.header.tx_index,
+                    tx.primary_signature,
+                    status,
+                    balance,
+                )
+                .map_err(QueryError::sink)?;
+                self.rows += 1;
+            }
         }
-    }
-    None
-}
-
-/// Resolve a target mint's 1-based `registry.bin` ID from the local/cached
-/// `registry.bin` without issuing remote `registry_index.bin` HTTP requests.
-fn find_mint_registry_id<S: RangeSource + Sync>(
-    reader: &ArchiveReader<S>,
-    dense_registry: Option<&DensePubkeyTable>,
-    mint_raw: &[u8; 32],
-    workers: usize,
-) -> Result<Option<u32>> {
-    let total_entries = reader.registry_entries() as usize;
-    if total_entries == 0 {
-        return Ok(None);
-    }
-    if let Some(dense) = dense_registry {
-        return Ok(scan_key_slice_for_mint(&dense.bytes, 1, mint_raw));
-    }
-
-    let total_bytes = total_entries
-        .checked_mul(32)
-        .context("registry byte length overflow")?;
-
-    // Stage 1: Compact V2 orders registry.bin by descending frequency, so popular
-    // mints (USDC, WSOL, USDT, major SPL tokens) sit in the first 8,192 keys (256 KiB).
-    let hot_bytes = total_bytes.min(256 * 1024);
-    let mut hot_buf = vec![0u8; hot_bytes];
-    reader
-        .source()
-        .read_range_into_slice(ARCHIVE_V2_PUBKEY_REGISTRY_FILE, 0, &mut hot_buf)?;
-    if let Some(id) = scan_key_slice_for_mint(&hot_buf, 1, mint_raw) {
-        return Ok(Some(id));
-    }
-    if hot_bytes >= total_bytes {
-        return Ok(None);
-    }
-
-    // Stage 2: Parallel 8 MiB local/cached pread scan over the remaining tail.
-    let remaining_bytes = total_bytes - hot_bytes;
-    let chunk_bytes = REGISTRY_READ_CHUNK_BYTES;
-    let total_chunks = remaining_bytes.div_ceil(chunk_bytes);
-    let pool_size = workers.clamp(1, 8).min(total_chunks);
-    let next_chunk = AtomicU64::new(0);
-    let found_id = AtomicU64::new(0);
-
-    thread::scope(|scope| -> Result<()> {
-        let mut handles = Vec::with_capacity(pool_size);
-        for _ in 0..pool_size {
-            handles.push(scope.spawn(|| -> Result<()> {
-                let mut buf = vec![0u8; chunk_bytes];
-                loop {
-                    if found_id.load(Ordering::Relaxed) != 0 {
-                        return Ok(());
-                    }
-                    let idx = next_chunk.fetch_add(1, Ordering::Relaxed) as usize;
-                    let rel_offset = idx.saturating_mul(chunk_bytes);
-                    if rel_offset >= remaining_bytes {
-                        return Ok(());
-                    }
-                    let len = (remaining_bytes - rel_offset).min(chunk_bytes);
-                    let abs_offset = (hot_bytes + rel_offset) as u64;
-                    reader.source().read_range_into_slice(
-                        ARCHIVE_V2_PUBKEY_REGISTRY_FILE,
-                        abs_offset,
-                        &mut buf[..len],
-                    )?;
-                    let base_id = u32::try_from((hot_bytes + rel_offset) / 32 + 1)
-                        .context("registry base ID overflow")?;
-                    if let Some(id) = scan_key_slice_for_mint(&buf[..len], base_id, mint_raw) {
-                        found_id.store(u64::from(id), Ordering::Relaxed);
-                        return Ok(());
-                    }
-                }
-            }));
-        }
-        for handle in handles {
-            handle
-                .join()
-                .map_err(|_| anyhow!("mint registry scan worker panicked"))??;
+        self.output.flush().map_err(QueryError::sink)?;
+        self.blocks += 1;
+        if self.last_report.elapsed().as_secs() >= 3 {
+            eprintln!(
+                "Read {} blocks, wrote {} token balance rows",
+                self.blocks, self.rows
+            );
+            self.last_report = Instant::now();
         }
         Ok(())
-    })?;
-
-    let raw_id = found_id.load(Ordering::Relaxed);
-    Ok((raw_id != 0).then_some(raw_id as u32))
-}
-fn build_source_prefix(source_id: &str, epoch: u64) -> Vec<u8> {
-    let mut prefix = Vec::with_capacity(128);
-    prefix.extend_from_slice(b"{\"source_id\":");
-    serde_json::to_writer(&mut prefix, source_id).expect("source_id serializes");
-    prefix.extend_from_slice(b",\"epoch\":");
-    prefix.extend_from_slice(itoa::Buffer::new().format(epoch).as_bytes());
-    prefix.extend_from_slice(b",\"block_ordinal\":");
-    prefix
+    }
 }
 
-fn run_with_reader<S: RangeSource + Sync>(
-    reader: &ArchiveReader<S>,
-    args: &TokenDumpArgs,
-    request: &ScanRequest,
-    source_id: &str,
-    first_epoch_slot: u64,
-    slots_per_epoch: u64,
-    started: Instant,
-) -> Result<()> {
-    let total_rows = reader.index().rows.len();
-    let (start, end) = match request.range {
-        Some(range) => {
-            let s = range.first_block as usize;
-            let e = s
-                .checked_add(range.block_count.get() as usize)
-                .ok_or_else(|| anyhow!("requested block range overflows usize"))?;
-            anyhow::ensure!(
-                e <= total_rows,
-                "requested block range exceeds archive index"
-            );
-            (s, e)
+#[cfg(all(unix, feature = "profile"))]
+struct FlamegraphGuard {
+    guard: pprof::ProfilerGuard<'static>,
+    svg_path: PathBuf,
+    folded_path: Option<PathBuf>,
+}
+
+#[cfg(all(unix, feature = "profile"))]
+impl FlamegraphGuard {
+    fn from_env() -> Result<Option<Self>> {
+        let Ok(svg) = std::env::var("BLOCKZILLA_FLAMEGRAPH") else {
+            return Ok(None);
+        };
+        if svg.trim().is_empty() {
+            return Ok(None);
         }
-        None => (0, total_rows),
-    };
-    let block_range: Range<usize> = start..end;
-    let expected_blocks = (end - start) as u64;
-    let expected_txs: u64 = reader.index().rows[block_range.clone()]
-        .iter()
-        .map(|r| u64::from(r.tx_count))
-        .sum();
-    let is_full_epoch = start == 0 && end == total_rows && !block_range.is_empty();
-    let decode_workers = args.scan.resolved_threads();
-
-    // Preload dense registry when scanning large slices so worker cache misses
-    // resolve via lock-free O(1) slice indexing without touching disk or locks.
-    let dense_min = if args.mint.is_some() {
-        DENSE_REGISTRY_MINT_MIN_TRANSACTIONS
-    } else {
-        DENSE_REGISTRY_MIN_TRANSACTIONS
-    };
-    let dense_registry = if is_full_epoch || expected_txs >= dense_min {
-        DensePubkeyTable::try_load_parallel(reader, decode_workers)?
-    } else {
-        None
-    };
-
-    let mint_selector = if let Some(mint_raw) = args.mint {
-        let registry_id =
-            find_mint_registry_id(reader, dense_registry.as_deref(), &mint_raw, decode_workers)?;
-        Some(MintSelector::new(mint_raw, registry_id))
-    } else {
-        None
-    };
-
-    let shared_pages = SharedRegistryPageTable::new(reader.registry_entries());
-    let (sig_start_byte, sig_end_byte) = if block_range.is_empty() || !reader.signatures_available()
-    {
-        (0u64, 0u64)
-    } else {
-        let first = &reader.index().rows[start];
-        let last = &reader.index().rows[end - 1];
-        let s = first
-            .first_signature_ordinal
-            .checked_mul(SIGNATURE_BYTES as u64)
-            .context("first signature byte offset overflow")?;
-        let e = last
-            .first_signature_ordinal
-            .checked_add(u64::from(last.signature_count))
-            .and_then(|ord| ord.checked_mul(SIGNATURE_BYTES as u64))
-            .context("end signature byte offset overflow")?;
-        (s, e)
-    };
-
-    let is_net = is_network_reader(reader);
-    let eager_sig_prefetch = args.mint.is_none() && sig_end_byte > sig_start_byte;
-    let sig_cache = SignatureWindowCache::new(
-        reader.source(),
-        is_net,
-        eager_sig_prefetch,
-        sig_start_byte,
-        sig_end_byte,
-    );
-
-    let mut parallel_config = OrderedParallelBlockConfig {
-        decode_workers,
-        compressed_buffer_count: if is_net {
-            MAX_ORDERED_PARALLEL_COMPRESSED_BUFFERS
-        } else {
-            decode_workers.clamp(2, 8)
-        },
-        max_blocks_per_batch: 128,
-        uncompressed_batch_budget_bytes: 64 * 1024 * 1024,
-        retained_decompressed_bytes_per_worker: (32 * 1024 * 1024).min(
-            blockzilla_compact_v2_reader::MAX_ORDERED_PARALLEL_RETAINED_DECOMPRESSED_BYTES
-                / decode_workers.max(1),
-        ),
-        discard_rewards: true,
-        ..OrderedParallelBlockConfig::default()
-    };
-    if is_net {
-        let net_workers = args.scan.resolved_cached_net_workers();
-        let range_bytes = if is_full_epoch { 16 << 20 } else { 8 << 20 };
-        let max_buffer_bytes = (net_workers * range_bytes).clamp(
-            range_bytes,
-            blockzilla_compact_v2_reader::MAX_NETWORK_INPUT_BUFFER_BYTES,
-        );
-        parallel_config.network_input = Some(NetworkInputConfig {
-            workers: net_workers,
-            range_bytes,
-            max_buffer_bytes,
-        });
-    } else if args.scan.read_concurrency > 1 {
-        parallel_config.network_input = Some(NetworkInputConfig {
-            workers: usize::from(args.scan.read_concurrency),
-            ..NetworkInputConfig::default()
-        });
+        let folded_path = std::env::var("BLOCKZILLA_FOLDED")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let guard = pprof::ProfilerGuardBuilder::default()
+            .frequency(499)
+            .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+            .build()
+            .context("start pprof CPU profiler")?;
+        Ok(Some(Self {
+            guard,
+            svg_path: PathBuf::from(svg),
+            folded_path,
+        }))
     }
 
-    let source_prefix = build_source_prefix(source_id, reader.epoch());
-    let last_epoch_slot = first_epoch_slot
-        .checked_add(slots_per_epoch.saturating_sub(1))
-        .context("epoch slot range overflow")?;
+    fn finish(self) -> Result<()> {
+        let report = self.guard.report().build().context("build pprof report")?;
+        let mut svg_file = std::fs::File::create(&self.svg_path)
+            .with_context(|| format!("create flamegraph {}", self.svg_path.display()))?;
+        report
+            .flamegraph(&mut svg_file)
+            .context("write flamegraph SVG")?;
+        eprintln!("Wrote CPU flamegraph to {}", self.svg_path.display());
 
-    let mut file_writer: Option<BufWriter<File>> = if let Some(path) = &args.output {
-        let file = File::create(path)
-            .with_context(|| format!("Cannot create output file {}", path.display()))?;
-        Some(BufWriter::with_capacity(8 << 20, file))
-    } else {
-        None
-    };
-    let stdout_handle = io::stdout();
-    let mut stdout_writer = if !args.benchmark_only && file_writer.is_none() {
-        Some(BufWriter::with_capacity(
-            OUTPUT_BUFFER_BYTES,
-            stdout_handle.lock(),
-        ))
-    } else {
-        None
-    };
-
-    let flush_each_block = expected_blocks <= SMALL_STREAM_FLUSH_LIMIT;
-    let setup_elapsed = started.elapsed();
-    let scan_started = Instant::now();
-    let mut last_report = Instant::now();
-    let mut blocks_done = 0u64;
-    let mut txs_done = 0u64;
-    let mut rows_written = 0u64;
-    let mut jsonl_bytes_total = 0u64;
-    let mut expected_ordinal = u32::try_from(start).context("start block exceeds u32")?;
-    let mut previous_slot: Option<u64> = None;
-
-    let stats: OrderedParallelBlockStats = thread::scope(
-        |scope| -> Result<OrderedParallelBlockStats> {
-            let sig_workers = if sig_end_byte > sig_start_byte {
-                let target = if is_net {
-                    SIGNATURE_PREFETCH_WORKERS_NETWORK
-                } else if args.scan.read_concurrency > 1 || args.mint.is_none() {
-                    SIGNATURE_PREFETCH_WORKERS_LOCAL
-                } else {
-                    1
-                };
-                target.min(sig_cache.total_windows as usize)
-            } else {
-                0
-            };
-            let mut sig_handles = Vec::with_capacity(sig_workers);
-            for _ in 0..sig_workers {
-                sig_handles.push(scope.spawn(|| sig_cache.prefetch_loop()));
+        if let Some(folded_path) = self.folded_path {
+            let mut f = BufWriter::new(std::fs::File::create(&folded_path)?);
+            let mut entries: Vec<(String, isize)> = report
+                .data
+                .iter()
+                .map(|(frames, count)| {
+                    let stack = frames
+                        .frames
+                        .iter()
+                        .rev()
+                        .flat_map(|symbols| symbols.iter().rev())
+                        .map(|sym| sym.name())
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    (format!("{};{}", frames.thread_name, stack), *count)
+                })
+                .collect();
+            entries.sort_by(|a, b| b.1.cmp(&a.1));
+            for (stack, count) in entries {
+                writeln!(f, "{stack} {count}")?;
             }
-
-            let scan_res = reader
-            .process_borrowed_blocks_parallel_ordered::<_, _, PipelineError, _, _, _>(
-                block_range.clone(),
-                parallel_config,
-                |_| {
-                    Ok(WorkerState {
-                        sparse_resolver: SparseWorkerResolver::new(
-                            reader,
-                            Arc::clone(&shared_pages),
-                        ),
-                        key_b58_cache: KeyB58Cache::new(),
-                        token_balances: ProjectedCompactV2TokenBalances::default(),
-                        block_prefix: Vec::with_capacity(192),
-                        tx_prefix: Vec::with_capacity(320),
-                        numbers: itoa::Buffer::new(),
-                        recycle: Arc::new(Mutex::new(Vec::with_capacity(
-                            MAX_RECYCLED_BUFFERS_PER_WORKER,
-                        ))),
-                    })
-                },
-                |worker, _seq, block| {
-                    project_token_block(
-                        reader,
-                        dense_registry.as_deref(),
-                        &sig_cache,
-                        &source_prefix,
-                        mint_selector.as_ref(),
-                        worker,
-                        block,
-                    )
-                },
-                |_seq, mut projected| {
-                    if projected.block_ordinal != expected_ordinal {
-                        return Err(anyhow!(
-                            "block ordinal is {}, expected {expected_ordinal}",
-                            projected.block_ordinal
-                        )
-                        .into());
-                    }
-                    expected_ordinal = expected_ordinal
-                        .checked_add(1)
-                        .context("block ordinal overflow")?;
-                    if projected.slot < first_epoch_slot || projected.slot > last_epoch_slot {
-                        return Err(anyhow!(
-                            "block slot {} is outside epoch slots {first_epoch_slot}..={last_epoch_slot}",
-                            projected.slot
-                        )
-                        .into());
-                    }
-                    if let Some(prev) = previous_slot
-                        && projected.slot <= prev
-                    {
-                        return Err(anyhow!(
-                            "block slot {} is not after previous slot {prev}",
-                            projected.slot
-                        )
-                        .into());
-                    }
-                    previous_slot = Some(projected.slot);
-
-                    if let Some(index_row) =
-                        reader.index().rows.get(projected.block_ordinal as usize)
-                    {
-                        let end_sig_byte = index_row
-                            .first_signature_ordinal
-                            .saturating_add(u64::from(index_row.signature_count))
-                            .saturating_mul(SIGNATURE_BYTES as u64);
-                        sig_cache.release_windows_before(end_sig_byte);
-                    }
-
-                    if !projected.jsonl_bytes.is_empty() {
-                        if let Some(w) = &mut file_writer {
-                            w.write_all(&projected.jsonl_bytes)?;
-                            if flush_each_block {
-                                w.flush()?;
-                            }
-                        } else if let Some(w) = &mut stdout_writer {
-                            w.write_all(&projected.jsonl_bytes)?;
-                            if flush_each_block {
-                                w.flush()?;
-                            }
-                        }
-                    }
-
-                    blocks_done += 1;
-                    txs_done += projected.tx_count;
-                    rows_written += projected.row_count;
-                    jsonl_bytes_total += projected.jsonl_bytes.len() as u64;
-
-                    let buf = std::mem::take(&mut projected.jsonl_bytes);
-                    if buf.capacity() <= MAX_RECYCLED_BUFFER_CAPACITY
-                        && let Ok(mut pool) = projected.recycle.lock()
-                        && pool.len() < MAX_RECYCLED_BUFFERS_PER_WORKER
-                    {
-                        pool.push(buf);
-                    }
-
-                    if last_report.elapsed().as_secs() >= 3 {
-                        let elapsed = scan_started.elapsed().as_secs_f64().max(1e-9);
-                        eprintln!(
-                            "Read {blocks_done}/{expected_blocks} blocks, wrote {rows_written} token balance rows ({:.0} tx/s, {:.0} rows/s)",
-                            txs_done as f64 / elapsed,
-                            rows_written as f64 / elapsed,
-                        );
-                        last_report = Instant::now();
-                    }
-                    Ok(())
-                },
-            )
-            .map_err(|err| err.0);
-
-            sig_cache.stop();
-            for handle in sig_handles {
-                let _ = handle.join();
-            }
-            scan_res
-        },
-    )?;
-
-    if let Some(w) = &mut file_writer {
-        w.flush().context("flush token dump output file")?;
+            f.flush()?;
+            eprintln!("Wrote folded stacks to {}", folded_path.display());
+        }
+        Ok(())
     }
-    if let Some(w) = &mut stdout_writer {
-        w.flush().context("flush token dump stdout")?;
-    }
-
-    anyhow::ensure!(
-        blocks_done == expected_blocks,
-        "Token dump block counts differ: got {blocks_done}, expected {expected_blocks}"
-    );
-
-    let scan_elapsed = scan_started.elapsed();
-    let total_elapsed = started.elapsed();
-    if args.stats || args.benchmark_only {
-        let scan_secs = scan_elapsed.as_secs_f64().max(1e-9);
-        let mib = jsonl_bytes_total as f64 / (1024.0 * 1024.0);
-        eprintln!(
-            "Token dump stats: setup={:.2}s scan={:.2}s total={:.2}s workers={} blocks={} txs={} ({:.0} tx/s) rows={} ({:.0} rows/s) jsonl={:.2} MiB ({:.1} MiB/s) compressed_in={:.2} MiB",
-            setup_elapsed.as_secs_f64(),
-            scan_secs,
-            total_elapsed.as_secs_f64(),
-            decode_workers,
-            blocks_done,
-            txs_done,
-            txs_done as f64 / scan_secs,
-            rows_written,
-            rows_written as f64 / scan_secs,
-            mib,
-            mib / scan_secs,
-            stats.compressed_bytes as f64 / (1024.0 * 1024.0),
-        );
-    }
-    eprintln!(
-        "Token dump complete: {} blocks, {} balance rows in {:.2}s",
-        blocks_done,
-        rows_written,
-        total_elapsed.as_secs_f64(),
-    );
-    Ok(())
 }
 
 pub(crate) fn run(args: TokenDumpArgs) -> Result<()> {
+    #[cfg(all(unix, feature = "profile"))]
+    let profiler = FlamegraphGuard::from_env()?;
+
+    let result = match args.effective_output()? {
+        TokenDumpOutput::Jsonl => run_legacy_jsonl(args),
+        TokenDumpOutput::Sqlite | TokenDumpOutput::Summary => {
+            if args.source.archive_dir.is_some() {
+                run_local_token_events(&args)
+            } else {
+                run_firehose_token_events(&args)
+            }
+        }
+    };
+
+    #[cfg(all(unix, feature = "profile"))]
+    if let Some(profiler) = profiler {
+        profiler.finish()?;
+    }
+
+    result
+}
+
+fn run_legacy_jsonl(args: TokenDumpArgs) -> Result<()> {
     let started = Instant::now();
-    let archive =
+    let mut archive =
         stream::open_with_read_concurrency(&args.source, usize::from(args.scan.read_concurrency))?;
     let request = stream::request(&archive, &args.scan)?
         .without_instructions()
         .without_required_signers();
-    let request = match args.mint {
-        Some(mint) => request.with_token_balances_for([mint]),
-        None => request.with_token_balances(),
+    let request = if args.mints.is_empty() {
+        request.with_token_balances()
+    } else {
+        request.with_token_balances_for(args.mints.iter().copied())
     };
     let source_bytes = serde_json::to_vec(archive.identity())?;
     let source_id = Sha256::digest(&source_bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    if args.benchmark_only {
-        eprintln!("Source ID: {source_id}\nBenchmarking token balance projection...");
-    } else if let Some(path) = &args.output {
-        eprintln!(
-            "Source ID: {source_id}\nWriting recorded token balances to {}...",
-            path.display()
-        );
-    } else {
-        eprintln!("Source ID: {source_id}\nWriting recorded token balances to stdout...");
+    eprintln!("Source ID: {source_id}\nWriting recorded token balances to stdout...");
+    let mut sink = TokenSink::new(
+        BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, io::stdout().lock()),
+        &source_id,
+    );
+    let receipt = archive
+        .scan_ordered_parallel(
+            &request,
+            &mut sink,
+            stream::parallel_scan_config(&args.source, &args.scan),
+        )
+        .context("Token dump stopped; output can contain an incomplete prefix")?;
+    sink.output.flush().context("flush token dump output")?;
+    archive.verify_local_unchanged()?;
+    anyhow::ensure!(
+        receipt.scan.blocks == sink.blocks,
+        "Token dump block counts differ"
+    );
+    eprintln!(
+        "Token dump complete: {} blocks, {} balance rows in {:.1}s",
+        sink.blocks,
+        sink.rows,
+        started.elapsed().as_secs_f64(),
+    );
+    Ok(())
+}
+
+enum EventSinkDispatch {
+    Sqlite(SqliteTokenSink),
+    Counting(CountingTokenEventSink),
+}
+
+impl TokenEventSink for EventSinkDispatch {
+    #[inline]
+    fn on_mint_created(
+        &mut self,
+        slot: u64,
+        tx_index: u32,
+        program: blockzilla_compact_v2_reader::token_events::TokenProgramKind,
+        mint_id: PubkeyId,
+        decimals: u8,
+        mint_authority_id: Option<PubkeyId>,
+        freeze_authority_id: Option<PubkeyId>,
+    ) -> Result<(), SourceError> {
+        match self {
+            Self::Sqlite(s) => s.on_mint_created(
+                slot,
+                tx_index,
+                program,
+                mint_id,
+                decimals,
+                mint_authority_id,
+                freeze_authority_id,
+            ),
+            Self::Counting(s) => s.on_mint_created(
+                slot,
+                tx_index,
+                program,
+                mint_id,
+                decimals,
+                mint_authority_id,
+                freeze_authority_id,
+            ),
+        }
     }
 
-    archive
-        .visit_reader(TokenDumpVisitor {
-            args: &args,
-            request: &request,
-            source_id: &source_id,
-            first_epoch_slot: archive.identity().first_slot,
-            slots_per_epoch: archive.identity().slots_per_epoch,
-            started,
-        })
-        .context("Token dump stopped; output can contain an incomplete prefix")?;
-    archive.verify_local_unchanged()?;
+    #[inline]
+    fn on_account_created(
+        &mut self,
+        slot: u64,
+        tx_index: u32,
+        program: blockzilla_compact_v2_reader::token_events::TokenProgramKind,
+        account_id: PubkeyId,
+        generation: u32,
+        mint_id: PubkeyId,
+        owner_id: Option<PubkeyId>,
+    ) -> Result<(), SourceError> {
+        match self {
+            Self::Sqlite(s) => s.on_account_created(
+                slot, tx_index, program, account_id, generation, mint_id, owner_id,
+            ),
+            Self::Counting(s) => s.on_account_created(
+                slot, tx_index, program, account_id, generation, mint_id, owner_id,
+            ),
+        }
+    }
+
+    #[inline]
+    fn on_account_closed(
+        &mut self,
+        slot: u64,
+        tx_index: u32,
+        account_id: PubkeyId,
+        generation: u32,
+    ) -> Result<(), SourceError> {
+        match self {
+            Self::Sqlite(s) => s.on_account_closed(slot, tx_index, account_id, generation),
+            Self::Counting(s) => s.on_account_closed(slot, tx_index, account_id, generation),
+        }
+    }
+
+    #[inline]
+    fn on_account_owner_changed(
+        &mut self,
+        slot: u64,
+        tx_index: u32,
+        account_id: PubkeyId,
+        generation: u32,
+        new_owner_id: PubkeyId,
+    ) -> Result<(), SourceError> {
+        match self {
+            Self::Sqlite(s) => {
+                s.on_account_owner_changed(slot, tx_index, account_id, generation, new_owner_id)
+            }
+            Self::Counting(s) => {
+                s.on_account_owner_changed(slot, tx_index, account_id, generation, new_owner_id)
+            }
+        }
+    }
+
+    #[inline]
+    fn on_transfer(
+        &mut self,
+        slot: u64,
+        tx_index: u32,
+        ix_order: u16,
+        program: blockzilla_compact_v2_reader::token_events::TokenProgramKind,
+        mint_id: PubkeyId,
+        src_id: PubkeyId,
+        dst_id: PubkeyId,
+        amount: u64,
+    ) -> Result<(), SourceError> {
+        match self {
+            Self::Sqlite(s) => s.on_transfer(
+                slot, tx_index, ix_order, program, mint_id, src_id, dst_id, amount,
+            ),
+            Self::Counting(s) => s.on_transfer(
+                slot, tx_index, ix_order, program, mint_id, src_id, dst_id, amount,
+            ),
+        }
+    }
+
+    #[inline]
+    fn on_mint_to(
+        &mut self,
+        slot: u64,
+        tx_index: u32,
+        ix_order: u16,
+        program: blockzilla_compact_v2_reader::token_events::TokenProgramKind,
+        mint_id: PubkeyId,
+        dst_id: PubkeyId,
+        amount: u64,
+    ) -> Result<(), SourceError> {
+        match self {
+            Self::Sqlite(s) => {
+                s.on_mint_to(slot, tx_index, ix_order, program, mint_id, dst_id, amount)
+            }
+            Self::Counting(s) => {
+                s.on_mint_to(slot, tx_index, ix_order, program, mint_id, dst_id, amount)
+            }
+        }
+    }
+
+    #[inline]
+    fn on_burn(
+        &mut self,
+        slot: u64,
+        tx_index: u32,
+        ix_order: u16,
+        program: blockzilla_compact_v2_reader::token_events::TokenProgramKind,
+        mint_id: PubkeyId,
+        src_id: PubkeyId,
+        amount: u64,
+    ) -> Result<(), SourceError> {
+        match self {
+            Self::Sqlite(s) => {
+                s.on_burn(slot, tx_index, ix_order, program, mint_id, src_id, amount)
+            }
+            Self::Counting(s) => {
+                s.on_burn(slot, tx_index, ix_order, program, mint_id, src_id, amount)
+            }
+        }
+    }
+
+    #[inline]
+    fn on_block_complete(&mut self, slot: u64) -> Result<(), SourceError> {
+        match self {
+            Self::Sqlite(s) => s.on_block_complete(slot),
+            Self::Counting(s) => s.on_block_complete(slot),
+        }
+    }
+}
+
+fn build_firehose_config(args: &TokenDumpArgs, is_tty: bool) -> Result<FirehoseConfig> {
+    let mut config = FirehoseConfig::foundation_epoch(args.source.epoch);
+    if let Some(origin) = &args.source.origin {
+        config.epoch_url = format!("{}/compact-v2", origin.trim_end_matches('/'));
+        config.object_path_layout = HttpObjectPathLayout::FlatEpoch;
+    } else {
+        config.epoch_url = args.source.resolved_epoch_url();
+        config.object_path_layout = HttpObjectPathLayout::FlatObjects;
+    }
+    if let Some(region) = &args.source.s3_region {
+        let signer = S3SigV4Signer::new(S3Credentials::from_env()?, region.as_str())?;
+        config.signer = Some(Arc::new(signer));
+    }
+    if let Some(nw) = args.scan.net_workers {
+        config.net_workers = usize::from(nw);
+    }
+    if let Some(dw) = args.scan.threads {
+        config.decode_workers = usize::from(dw);
+    }
+    config.segment_bytes = usize::from(args.segment_mb) * 1024 * 1024;
+    config.sub_batch_bytes = usize::from(args.sub_batch_mb) * 1024 * 1024;
+    config.first_block = args.scan.first_block;
+    config.max_blocks = args.scan.max_blocks.map(NonZeroU32::get);
+    config.progress_interval = if is_tty {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs(2)
+    };
+    Ok(config)
+}
+
+fn mode_label(mode: TokenTrackingMode, mint_count: usize, seed_balances: bool) -> String {
+    match mode {
+        TokenTrackingMode::CreatedMints => {
+            "created-mints (mints & token accounts as created)".into()
+        }
+        TokenTrackingMode::TargetMints => format!(
+            "target-mints ({mint_count} mint{}, balance-seed={})",
+            if mint_count == 1 { "" } else { "s" },
+            if seed_balances { "on" } else { "off" }
+        ),
+        TokenTrackingMode::AllMints => "all-mints".into(),
+    }
+}
+
+struct FirehoseTokenSetup {
+    matcher: TokenProgramMatcher,
+    registry_entries: u32,
+    bind_elapsed: Duration,
+}
+
+/// Build a zero-false-negative V3 Frame 0 block prefilter for SPL Token / Token-2022
+/// indexing (and optional `--mint` targets).
+///
+/// Every committed SPL Token / Token-2022 op invokes SPL Token or Token-2022
+/// (present in Frame 0 `block_program_ids`), and every op touching a target mint
+/// (including unchecked `Transfer`, `CloseAccount`, `SetAuthority`, and
+/// `InitializeMint`) references the mint in either `block_mints` (via runtime
+/// pre/post token balances) or `block_pubkey_ids` (via instruction accounts).
+fn build_token_frame0_filter(
+    matcher: &TokenProgramMatcher,
+    is_definitive_v3: bool,
+    epoch: u64,
+) -> V3Frame0BlockFilter {
+    let mut program_ids = Vec::with_capacity(2);
+    if let Some(id) = matcher.spl_token_id {
+        program_ids.push(id);
+    }
+    if let Some(id) = matcher.token_2022_id {
+        program_ids.push(id);
+    }
+    let program_raws = if is_definitive_v3 {
+        Vec::new()
+    } else {
+        vec![SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]
+    };
+    let mut impossible = is_definitive_v3 && program_ids.is_empty();
+
+    // `I9`: Epochs prior to 146 have no runtime `pre/post_token_balances`, so Frame 0
+    // `block_mints` is empty and plain SPL `Transfer` instructions do not name the mint key.
+    // Filter by SPL Token / Token-2022 programs only on those early epochs to avoid false negatives.
+    let mut mint_ids = Vec::new();
+    let mut mint_raws = Vec::new();
+    if !matcher.target_mints.is_empty() && epoch >= 146 {
+        mint_ids.reserve(matcher.target_mints.len());
+        for &(raw, id) in &matcher.target_mints {
+            if let Some(id) = id {
+                mint_ids.push(id);
+            }
+            if !is_definitive_v3 {
+                mint_raws.push(raw);
+            }
+        }
+        if is_definitive_v3 && mint_ids.is_empty() {
+            impossible = true;
+        }
+    }
+
+    V3Frame0BlockFilter {
+        any_pubkey_ids: Vec::new(),
+        any_pubkey_raws: Vec::new(),
+        any_program_ids: program_ids,
+        any_program_raws: program_raws,
+        any_mint_ids: mint_ids,
+        any_mint_raws: mint_raws,
+        impossible,
+    }
+    .normalized()
+}
+
+fn run_firehose_token_events(args: &TokenDumpArgs) -> Result<()> {
+    let wall_t0 = Instant::now();
+    let is_tty = !args.plain && io::stdout().is_terminal();
+    let config = build_firehose_config(args, is_tty)?;
+    let tracking_mode = args.tracking_mode();
+    let seed_from_balances = args.seed_from_balances();
+    let mode_text = mode_label(tracking_mode, args.mints.len(), seed_from_balances);
+
+    let mut sink = match &args.sqlite {
+        Some(path) => {
+            EventSinkDispatch::Sqlite(SqliteTokenSink::create(path.clone(), args.overwrite)?)
+        }
+        None => EventSinkDispatch::Counting(CountingTokenEventSink),
+    };
+
+    if is_tty {
+        println!("\x1b[1;36m⚡ BLOCKZILLA TOKEN-DUMP\x1b[0m — Zero-Copy Ordered Token Stream");
+    } else {
+        println!("BLOCKZILLA TOKEN-DUMP — Zero-Copy Ordered Token Stream");
+    }
+    println!("  Source : {}", config.epoch_url);
+    println!(
+        "  Config : epoch={} · nw={} ({} MiB segs / {} MiB chunks) · dw={} · mode={}",
+        config.epoch,
+        config.net_workers,
+        args.segment_mb,
+        args.sub_batch_mb,
+        config.decode_workers,
+        mode_text
+    );
+    if let Some(path) = &args.sqlite {
+        println!("  Output : {}", path.display());
+    }
+
+    let printed_lines = AtomicUsize::new(0);
+    let tracker: RefCell<Option<TokenEventTracker>> = RefCell::new(None);
+    let mut resolved_pubkeys: Vec<(PubkeyId, [u8; 32])> = Vec::new();
+    let mut resolve_elapsed = Duration::ZERO;
+    let mut bind_elapsed = Duration::ZERO;
+    let resolve_workers = config.net_workers.clamp(4, 64);
+
+    let report = stream_epoch_firehose_with_filter(
+        &config,
+        |http, registry_entries, idx, is_definitive_v3| {
+            let bind_t0 = Instant::now();
+            let matcher = TokenProgramMatcher::bind_from_source(
+                http,
+                registry_entries,
+                &args.mints,
+                seed_from_balances,
+            )?;
+            let bind_dt = bind_t0.elapsed();
+            bind_elapsed = bind_dt;
+            let f0_filter = build_token_frame0_filter(&matcher, is_definitive_v3, config.epoch);
+            *tracker.borrow_mut() = Some(TokenEventTracker::new(
+                tracking_mode,
+                registry_entries,
+                &matcher.target_mints,
+            ));
+            println!(
+                "  Index  : {} blocks · {} txs · {:.2} GiB zstd · index {:.0} ms + mphf bind {:.0} ms (spl={:?}, t22={:?}{})",
+                fmt_u64(idx.blocks),
+                fmt_u64(idx.transactions),
+                idx.compressed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                idx.elapsed.as_secs_f64() * 1_000.0,
+                bind_dt.as_secs_f64() * 1_000.0,
+                matcher.spl_token_id,
+                matcher.token_2022_id,
+                if is_definitive_v3 {
+                    ", v3-f0-filter=on"
+                } else {
+                    ""
+                },
+            );
+            println!();
+            Ok((
+                FirehoseTokenSetup {
+                    matcher,
+                    registry_entries,
+                    bind_elapsed: bind_dt,
+                },
+                Some(f0_filter),
+            ))
+        },
+        |p| {
+            let secs = p.elapsed.as_secs_f64().max(0.001);
+            let frac_ord = (p.ordered_blocks as f64) / (p.total_blocks.max(1) as f64);
+            let frac_dec = (p.decoded_blocks as f64) / (p.total_blocks.max(1) as f64);
+            let ord_tps = p.ordered_transactions as f64 / secs;
+            let dec_tps = p.decoded_transactions as f64 / secs;
+            let gbps = (p.wire_bytes as f64) * 8.0 / 1e9 / secs;
+            let mib_s = (p.wire_bytes as f64) / (1024.0 * 1024.0) / secs;
+            let dec_gibs = (p.ordered_decoded_bytes as f64) / (1024.0 * 1024.0 * 1024.0) / secs;
+
+            if is_tty {
+                let prev = printed_lines.swap(3, Ordering::Relaxed);
+                if prev > 0 {
+                    print!("\x1b[{prev}A");
+                }
+                print!(
+                    "\x1b[2K  Ordered : [\x1b[32m{}\x1b[0m] {:5.1}%  {:>9} / {} blks  \x1b[1;32m{:>12}\x1b[0m\n",
+                    progress_bar(frac_ord, 28),
+                    frac_ord * 100.0,
+                    fmt_u64(p.ordered_blocks),
+                    fmt_u64(p.total_blocks),
+                    fmt_tps(ord_tps),
+                );
+                print!(
+                    "\x1b[2K  Decoded : [\x1b[36m{}\x1b[0m] {:5.1}%  {:>9} / {} blks  \x1b[1;36m{:>12}\x1b[0m\n",
+                    progress_bar(frac_dec, 28),
+                    frac_dec * 100.0,
+                    fmt_u64(p.decoded_blocks),
+                    fmt_u64(p.total_blocks),
+                    fmt_tps(dec_tps),
+                );
+                print!(
+                    "\x1b[2K  Wire    : \x1b[1;33m{:5.2} Gbps\x1b[0m ({:6.1} MiB/s) · dec {:4.2} GiB/s · tok-ix {:>10} · streams {:>3} · {:5.1}s\n",
+                    gbps,
+                    mib_s,
+                    dec_gibs,
+                    fmt_u64(p.ordered_instructions),
+                    p.active_streams,
+                    secs,
+                );
+                let _ = io::stdout().flush();
+            } else if !p.is_final {
+                println!(
+                    "  [{:5.1}s] ord={:5.1}% ({:>12}) dec={:5.1}% ({:>12}) | {:5.2} Gbps ({:6.1} MiB/s) | tok-ix={} streams={}",
+                    secs,
+                    frac_ord * 100.0,
+                    fmt_tps(ord_tps),
+                    frac_dec * 100.0,
+                    fmt_tps(dec_tps),
+                    gbps,
+                    mib_s,
+                    fmt_u64(p.ordered_instructions),
+                    p.active_streams,
+                );
+            }
+        },
+        |_worker_id, _setup| TokenExtractorScratch::new(),
+        |scratch, setup, borrowed| {
+            let (tx_count, outer_tok, inner_tok, ops) =
+                if let Some(f0) = borrowed.block.v3_skipped_frame0() {
+                    (u64::from(f0.tx_count), 0, 0, BlockTokenOps::default())
+                } else {
+                    extract_block_token_ops(
+                        scratch,
+                        &setup.matcher,
+                        CompactV2MessageSchema::Current,
+                        CompactV2MetadataSchema::CurrentTypedError,
+                        borrowed.registry_entries,
+                        borrowed.row.slot,
+                        borrowed.block.tx_rows(),
+                        borrowed.block.message_bytes(),
+                        borrowed.block.metadata_bytes(),
+                    )?
+                };
+            let checksum = tx_count ^ ((ops.ops.len() as u64) << 17) ^ borrowed.row.slot;
+            Ok(FirehoseProjectedBlock {
+                block_ordinal: borrowed.block_ordinal,
+                slot: borrowed.row.slot,
+                transactions: tx_count,
+                instructions: outer_tok + inner_tok,
+                inner_instructions: inner_tok,
+                decoded_bytes: borrowed.decoded_bytes,
+                checksum,
+                value: ops,
+            })
+        },
+        |projected: FirehoseProjectedBlock<BlockTokenOps>| {
+            let mut guard = tracker.borrow_mut();
+            let t = guard.as_mut().expect("tracker initialized during setup");
+            t.process_block(
+                projected.slot,
+                projected.transactions,
+                &projected.value,
+                &mut sink,
+            )
+        },
+        |http, setup| {
+            let _ = setup.bind_elapsed;
+            if args.sqlite.is_some() && !args.no_resolve_pubkeys {
+                let guard = tracker.borrow();
+                let t = guard.as_ref().expect("tracker exists");
+                let t_res = Instant::now();
+                let mut pairs = resolve_registry_ids_batched(
+                    http,
+                    setup.registry_entries,
+                    t.referenced_registry_ids(),
+                    resolve_workers,
+                )?;
+                pairs.extend_from_slice(t.inline_keys());
+                resolved_pubkeys = pairs;
+                resolve_elapsed = t_res.elapsed();
+            }
+            Ok(())
+        },
+    )?;
+
+    let tracker = tracker.into_inner().expect("tracker exists");
+    let stats = tracker.stats;
+
+    let sqlite_stats = match sink {
+        EventSinkDispatch::Sqlite(sqlite_sink) => {
+            if args.no_resolve_pubkeys {
+                resolved_pubkeys.extend_from_slice(tracker.inline_keys());
+            }
+            let meta = vec![
+                ("epoch", args.source.epoch.to_string()),
+                ("source_url", config.epoch_url.clone()),
+                ("mode", mode_text.clone()),
+                ("blocks", stats.blocks.to_string()),
+                ("transactions", stats.transactions.to_string()),
+                ("mints_created", stats.mints_created.to_string()),
+                ("accounts_created", stats.accounts_created.to_string()),
+                ("accounts_closed", stats.accounts_closed.to_string()),
+                ("transfers", stats.transfers.to_string()),
+                ("mint_tos", stats.mint_tos.to_string()),
+                ("burns", stats.burns.to_string()),
+            ];
+            Some(sqlite_sink.finish(
+                &resolved_pubkeys,
+                &meta,
+                args.effective_index_mode(),
+                config.decode_workers,
+            )?)
+        }
+        EventSinkDispatch::Counting(_) => None,
+    };
+
+    let end_to_end = wall_t0.elapsed();
+    print_token_summary_box(
+        args.source.epoch,
+        &mode_text,
+        end_to_end,
+        report.index.elapsed,
+        bind_elapsed,
+        report.stream_elapsed,
+        report.compressed_bytes,
+        report.decoded_bytes,
+        report.wire_bytes,
+        report.stream_wire_bytes,
+        report.skipped_blocks_by_frame0,
+        stats,
+        tracker.referenced_registry_ids().len(),
+        tracker.inline_keys().len(),
+        resolve_elapsed,
+        sqlite_stats,
+        args.sqlite.as_deref(),
+        is_tty,
+    );
     Ok(())
+}
+
+fn run_local_token_events(args: &TokenDumpArgs) -> Result<()> {
+    let wall_t0 = Instant::now();
+    let tracking_mode = args.tracking_mode();
+    let seed_from_balances = args.seed_from_balances();
+    let mode_text = mode_label(tracking_mode, args.mints.len(), seed_from_balances);
+
+    let archive =
+        stream::open_with_read_concurrency(&args.source, usize::from(args.scan.read_concurrency))?;
+    let reader = archive
+        .local_reader()
+        .context("local token event scan requires --archive-dir")?;
+    let bind_t0 = Instant::now();
+    let matcher = Arc::new(TokenProgramMatcher::bind_from_source(
+        reader.source(),
+        reader.registry_entries(),
+        &args.mints,
+        seed_from_balances,
+    )?);
+    let bind_elapsed = bind_t0.elapsed();
+
+    let total_rows = reader.index().rows.len();
+    let start_row = (args.scan.first_block as usize).min(total_rows);
+    let end_row = match args.scan.max_blocks {
+        Some(limit) => start_row
+            .saturating_add(limit.get() as usize)
+            .min(total_rows),
+        None => total_rows,
+    };
+
+    let mut sink = match &args.sqlite {
+        Some(path) => {
+            EventSinkDispatch::Sqlite(SqliteTokenSink::create(path.clone(), args.overwrite)?)
+        }
+        None => EventSinkDispatch::Counting(CountingTokenEventSink),
+    };
+    let mut tracker = TokenEventTracker::new(
+        tracking_mode,
+        reader.registry_entries(),
+        &matcher.target_mints,
+    );
+    let workers = args.scan.resolved_threads();
+    let message_schema = reader.message_schema();
+    let metadata_schema = reader.metadata_schema();
+    let registry_entries = reader.registry_entries();
+
+    let stream_t0 = Instant::now();
+    let mut local_decoded_bytes = 0u64;
+    let mut local_compressed_bytes = 0u64;
+    let mut skipped_blocks_by_frame0 = 0u64;
+
+    let use_local_v3_frame0_filter = reader.is_compact_hot_payload()
+        && (!args.mints.is_empty()
+            || reader
+                .source()
+                .size(FRAME0_SIDECAR_DATA)
+                .ok()
+                .flatten()
+                .is_some());
+
+    if use_local_v3_frame0_filter {
+        let f0_filter = build_token_frame0_filter(
+            &matcher,
+            reader.is_definitive_v3(),
+            archive.identity().epoch,
+        );
+        let total_in_range = (end_row - start_row) as u64;
+        let matched_rows = reader.filter_matching_v3_rows_parallel(
+            start_row..end_row,
+            &f0_filter,
+            workers.max(1),
+        )?;
+        skipped_blocks_by_frame0 = total_in_range.saturating_sub(matched_rows.len() as u64);
+        tracker.stats.blocks = tracker
+            .stats
+            .blocks
+            .saturating_add(skipped_blocks_by_frame0);
+
+        let worker_count = workers.clamp(1, 64).min(matched_rows.len().max(1));
+        let chunk_size = (worker_count * 4).clamp(16, 256);
+        for chunk in matched_rows.chunks(chunk_size) {
+            let next = AtomicUsize::new(0);
+            let mut results: Vec<Option<Result<(u64, u64, u64, u64, BlockTokenOps)>>> =
+                (0..chunk.len()).map(|_| None).collect();
+            let results_mutex = std::sync::Mutex::new(&mut results);
+            std::thread::scope(|scope| {
+                let active = worker_count.min(chunk.len());
+                let mut handles = Vec::with_capacity(active);
+                for _ in 0..active {
+                    let next = &next;
+                    let results_mutex = &results_mutex;
+                    let matcher = &matcher;
+                    handles.push(scope.spawn(move || {
+                        let mut scratch = TokenExtractorScratch::new();
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&row_idx) = chunk.get(idx) else {
+                                break;
+                            };
+                            let res = (|| -> Result<(u64, u64, u64, u64, BlockTokenOps)> {
+                                let decoded = reader.read_block(row_idx)?;
+                                let slot = decoded.block.header.slot;
+                                let comp_len = u64::from(decoded.index_row.compressed_len);
+                                let unc_len = u64::from(decoded.index_row.uncompressed_len);
+                                let (tx_count, _outer, _inner, ops) = extract_block_token_ops(
+                                    &mut scratch,
+                                    matcher,
+                                    message_schema,
+                                    metadata_schema,
+                                    registry_entries,
+                                    slot,
+                                    decoded.block.tx_rows.iter().copied(),
+                                    &decoded.block.message_bytes,
+                                    &decoded.block.metadata_bytes,
+                                )?;
+                                Ok((slot, tx_count, comp_len, unc_len, ops))
+                            })();
+                            results_mutex.lock().unwrap()[idx] = Some(res);
+                        }
+                    }));
+                }
+                for h in handles {
+                    h.join().expect("local v3 token decode worker panicked");
+                }
+            });
+            for slot_res in results {
+                let (slot, tx_count, comp_len, unc_len, ops) =
+                    slot_res.expect("chunk row completed")?;
+                local_compressed_bytes += comp_len;
+                local_decoded_bytes += unc_len;
+                tracker
+                    .process_block(slot, tx_count, &ops, &mut sink)
+                    .map_err(anyhow::Error::from)?;
+            }
+        }
+    } else {
+        let mut parallel = OrderedParallelBlockConfig {
+            decode_workers: workers,
+            discard_rewards: true,
+            ..OrderedParallelBlockConfig::default()
+        };
+        parallel.compressed_buffer_count = workers.clamp(1, 4);
+
+        let stats_reader = reader.process_borrowed_blocks_parallel_ordered(
+            start_row..end_row,
+            parallel,
+            |_| Ok::<_, anyhow::Error>(TokenExtractorScratch::new()),
+            |scratch, _row_idx, block| {
+                let slot = block.header().slot;
+                let unc_len = u64::from(block.index_row.uncompressed_len);
+                let (tx_count, _outer, _inner, ops) = extract_block_token_ops(
+                    scratch,
+                    &matcher,
+                    message_schema,
+                    metadata_schema,
+                    registry_entries,
+                    slot,
+                    block.tx_rows(),
+                    block.message_bytes(),
+                    block.metadata_bytes(),
+                )?;
+                Ok((slot, tx_count, unc_len, ops))
+            },
+            |_row_idx, (slot, tx_count, unc_len, ops)| {
+                local_decoded_bytes += unc_len;
+                tracker
+                    .process_block(slot, tx_count, &ops, &mut sink)
+                    .map_err(anyhow::Error::from)
+            },
+        )?;
+        local_compressed_bytes = stats_reader.compressed_bytes;
+    }
+    let stream_elapsed = stream_t0.elapsed();
+    archive.verify_local_unchanged()?;
+
+    let mut resolve_elapsed = Duration::ZERO;
+    let mut resolved_pubkeys = Vec::new();
+    if args.sqlite.is_some() && !args.no_resolve_pubkeys {
+        let t_res = Instant::now();
+        let mut pairs = resolve_registry_ids_batched(
+            reader.source(),
+            registry_entries,
+            tracker.referenced_registry_ids(),
+            workers,
+        )?;
+        pairs.extend_from_slice(tracker.inline_keys());
+        resolved_pubkeys = pairs;
+        resolve_elapsed = t_res.elapsed();
+    }
+
+    let stats = tracker.stats;
+    let sqlite_stats = match sink {
+        EventSinkDispatch::Sqlite(sqlite_sink) => {
+            if args.no_resolve_pubkeys {
+                resolved_pubkeys.extend_from_slice(tracker.inline_keys());
+            }
+            let meta = vec![
+                ("epoch", args.source.epoch.to_string()),
+                ("mode", mode_text.clone()),
+                ("blocks", stats.blocks.to_string()),
+                ("transactions", stats.transactions.to_string()),
+                ("mints_created", stats.mints_created.to_string()),
+                ("accounts_created", stats.accounts_created.to_string()),
+                ("accounts_closed", stats.accounts_closed.to_string()),
+                ("transfers", stats.transfers.to_string()),
+                ("mint_tos", stats.mint_tos.to_string()),
+                ("burns", stats.burns.to_string()),
+            ];
+            Some(sqlite_sink.finish(
+                &resolved_pubkeys,
+                &meta,
+                args.effective_index_mode(),
+                workers,
+            )?)
+        }
+        EventSinkDispatch::Counting(_) => None,
+    };
+
+    print_token_summary_box(
+        args.source.epoch,
+        &mode_text,
+        wall_t0.elapsed(),
+        Duration::ZERO,
+        bind_elapsed,
+        stream_elapsed,
+        local_compressed_bytes,
+        local_decoded_bytes,
+        local_compressed_bytes,
+        local_compressed_bytes,
+        skipped_blocks_by_frame0,
+        stats,
+        tracker.referenced_registry_ids().len(),
+        tracker.inline_keys().len(),
+        resolve_elapsed,
+        sqlite_stats,
+        args.sqlite.as_deref(),
+        !args.plain && io::stdout().is_terminal(),
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_token_summary_box(
+    epoch: u64,
+    mode: &str,
+    total_elapsed: Duration,
+    index_elapsed: Duration,
+    bind_elapsed: Duration,
+    stream_elapsed: Duration,
+    compressed_bytes: u64,
+    decoded_bytes: u64,
+    wire_bytes: u64,
+    stream_wire_bytes: u64,
+    skipped_blocks_by_frame0: u64,
+    stats: TokenTrackerStats,
+    unique_reg_ids: usize,
+    unique_inline_keys: usize,
+    resolve_elapsed: Duration,
+    sqlite: Option<SqliteFinalizeStats>,
+    sqlite_path: Option<&std::path::Path>,
+    is_tty: bool,
+) {
+    let total_secs = total_elapsed.as_secs_f64().max(0.001);
+    let stream_secs = stream_elapsed.as_secs_f64().max(0.001);
+    let cold_tps = stats.transactions as f64 / total_secs;
+    let stream_tps = stats.transactions as f64 / stream_secs;
+    let blk_s = stats.blocks as f64 / total_secs;
+    let wire_gbps = (wire_bytes as f64) * 8.0 / 1e9 / total_secs;
+    let stream_gbps = (stream_wire_bytes as f64) * 8.0 / 1e9 / stream_secs;
+    let dec_gibs = (decoded_bytes as f64) / (1024.0 * 1024.0 * 1024.0) / total_secs;
+    let total_events = stats.transfers + stats.mint_tos + stats.burns;
+
+    let (b_cyan, b_green, b_yellow, reset) = if is_tty {
+        ("\x1b[1;36m", "\x1b[1;32m", "\x1b[1;33m", "\x1b[0m")
+    } else {
+        ("", "", "", "")
+    };
+
+    let row = |plain: String, colored: Option<String>| {
+        let pad = 74usize.saturating_sub(plain.chars().count());
+        let body = colored.unwrap_or(plain);
+        println!(
+            "{b_cyan}║{reset}  {body}{}  {b_cyan}║{reset}",
+            " ".repeat(pad)
+        );
+    };
+
+    println!();
+    println!(
+        "{b_cyan}╔══════════════════════════════════════════════════════════════════════════════╗{reset}"
+    );
+    row(
+        format!("BLOCKZILLA TOKEN-DUMP EPOCH {epoch} — COMPLETE"),
+        None,
+    );
+    println!(
+        "{b_cyan}╠══════════════════════════════════════════════════════════════════════════════╣{reset}"
+    );
+    let r_tps_e2e = format!(
+        "TPS (end-to-end)        : {:>14} tx/s  ({} blk/s)",
+        fmt_u64(cold_tps.round() as u64),
+        fmt_u64(blk_s.round() as u64),
+    );
+    let r_tps_e2e_c = format!(
+        "{b_green}TPS (end-to-end)        : {:>14} tx/s{reset}  ({} blk/s)",
+        fmt_u64(cold_tps.round() as u64),
+        fmt_u64(blk_s.round() as u64),
+    );
+    row(r_tps_e2e, Some(r_tps_e2e_c));
+    row(
+        format!(
+            "TPS (stream + track)    : {:>14} tx/s  (stream {:.2}s)",
+            fmt_u64(stream_tps.round() as u64),
+            stream_secs,
+        ),
+        None,
+    );
+    let r_net = format!(
+        "Network / Decode        : {:>5.2} Gbps (stream {:.2} Gbps) · dec {:.2} GiB/s",
+        wire_gbps, stream_gbps, dec_gibs,
+    );
+    let r_net_c = format!(
+        "{b_yellow}Network / Decode        : {:>5.2} Gbps{reset} (stream {:.2} Gbps) · dec {:.2} GiB/s",
+        wire_gbps, stream_gbps, dec_gibs,
+    );
+    row(r_net, Some(r_net_c));
+    row(
+        format!(
+            "Archive Size            : {:.2} GiB zstd -> {:.2} GiB raw ({} blks)",
+            compressed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            decoded_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            fmt_u64(stats.blocks),
+        ),
+        None,
+    );
+    println!(
+        "{b_cyan}╠══════════════════════════════════════════════════════════════════════════════╣{reset}"
+    );
+    row(format!("Tracking Mode           : {mode}"), None);
+    if skipped_blocks_by_frame0 > 0 {
+        let skip_pct = if stats.blocks > 0 {
+            (skipped_blocks_by_frame0 as f64) * 100.0 / (stats.blocks as f64)
+        } else {
+            0.0
+        };
+        row(
+            format!(
+                "V3 Frame-0 Prefilter    : {} / {} blks skipped ({skip_pct:.2}%)",
+                fmt_u64(skipped_blocks_by_frame0),
+                fmt_u64(stats.blocks),
+            ),
+            None,
+        );
+    }
+    row(
+        format!(
+            "Transactions            : {} total · {} tok-tx · {} failed skipped",
+            fmt_u64(stats.transactions),
+            fmt_u64(stats.token_txs),
+            fmt_u64(stats.skipped_failed_txs),
+        ),
+        None,
+    );
+    row(
+        format!(
+            "Lifecycle               : {} mints · {} accts created · {} closed",
+            fmt_u64(stats.mints_created),
+            fmt_u64(stats.accounts_created),
+            fmt_u64(stats.accounts_closed),
+        ),
+        None,
+    );
+    row(
+        format!(
+            "Events ({:>11})   : {} xfer · {} mint · {} burn",
+            fmt_u64(total_events),
+            fmt_u64(stats.transfers),
+            fmt_u64(stats.mint_tos),
+            fmt_u64(stats.burns),
+        ),
+        None,
+    );
+    row(
+        format!(
+            "Unique Pubkeys          : {} registry + {} inline (raw ops: {})",
+            fmt_u64(unique_reg_ids as u64),
+            fmt_u64(unique_inline_keys as u64),
+            fmt_u64(stats.raw_ops_seen),
+        ),
+        None,
+    );
+    row(
+        format!(
+            "Timings (total {:>6.2}s) : idx {:.0}ms · mphf {:.0}ms · stream {:.2}s · reg {:.2}s",
+            total_secs,
+            index_elapsed.as_secs_f64() * 1_000.0,
+            bind_elapsed.as_secs_f64() * 1_000.0,
+            stream_secs,
+            resolve_elapsed.as_secs_f64(),
+        ),
+        None,
+    );
+    if let Some(sq) = sqlite {
+        row(
+            format!(
+                "SQLite Timings          : sql {:.2}s · pubkeys {:.2}s · indexes {:.2}s",
+                sq.writer_sql_elapsed.as_secs_f64(),
+                sq.pubkey_insert_elapsed.as_secs_f64(),
+                sq.index_build_elapsed.as_secs_f64(),
+            ),
+            None,
+        );
+        if let Some(path) = sqlite_path {
+            row(
+                format!(
+                    "SQLite Output           : {:.2} MiB · {} pubkeys ({})",
+                    sq.file_bytes as f64 / (1024.0 * 1024.0),
+                    fmt_u64(sq.pubkeys_written as u64),
+                    path.display(),
+                ),
+                None,
+            );
+        }
+    }
+    println!(
+        "{b_cyan}╚══════════════════════════════════════════════════════════════════════════════╝{reset}"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blockzilla_model::{
+        BlockHeader, CanonicalTransaction, CoverageReason, CpiCoverage, InstructionCoverage,
+        RecordedTokenBalance, TransactionHeader,
+    };
+
+    fn transaction() -> CanonicalTransaction {
+        CanonicalTransaction {
+            header: TransactionHeader {
+                tx_index: 0,
+                status: ExecutionStatus::Failed,
+                failed_outer_instruction_index: None,
+                instruction_coverage: InstructionCoverage::Unknown(
+                    CoverageReason::ProjectionNotRequested,
+                ),
+                cpi_coverage: CpiCoverage::NotRecorded,
+            },
+            primary_signature: Some([5; 64]),
+            required_signers: Vec::new(),
+            instructions: Vec::new(),
+            token_balance_coverage: TokenBalanceCoverage::Complete,
+            token_balances: vec![RecordedTokenBalance {
+                side: TokenBalanceSide::Post,
+                balance_index: 9,
+                account_index: 4,
+                mint: None,
+                owner: Some([1; 32]),
+                token_program: None,
+                amount: u64::MAX,
+                decimals: 9,
+            }],
+        }
+    }
+
+    fn sink() -> TokenSink<Vec<u8>> {
+        TokenSink::new(Vec::new(), "source-test")
+    }
+
+    /// The row struct the dump serialized before the direct writer.
+    #[derive(serde::Serialize)]
+    struct TokenRow<'a> {
+        source_id: &'a str,
+        epoch: u64,
+        block_ordinal: u32,
+        slot: u64,
+        tx_index: u32,
+        signature: Option<String>,
+        execution_status: &'static str,
+        side: TokenBalanceSide,
+        balance_index: u32,
+        account_index: u32,
+        mint: Option<String>,
+        owner: Option<String>,
+        token_program: Option<String>,
+        amount: String,
+        decimals: u8,
+    }
+
+    #[test]
+    fn direct_rows_equal_the_serde_rows_byte_for_byte() {
+        let key = |seed: u64| {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut key = [0u8; 32];
+            for byte in &mut key {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = state as u8;
+            }
+            key[..(seed % 4) as usize].fill(0);
+            key
+        };
+        let encode_32 = |key: [u8; 32]| {
+            let mut out = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+            let len = five8::encode_32(&key, &mut out) as usize;
+            String::from_utf8(out[..len].to_vec()).unwrap()
+        };
+        let encode_64 = |sig: [u8; 64]| {
+            let mut out = [0u8; five8::BASE58_ENCODED_64_MAX_LEN];
+            let len = five8::encode_64(&sig, &mut out) as usize;
+            String::from_utf8(out[..len].to_vec()).unwrap()
+        };
+        let text = |key: Option<[u8; 32]>| key.map(encode_32);
+        let signature_text = |signature: Option<[u8; 64]>| signature.map(encode_64);
+        for source_id in ["source-test", "a\"b\\c\u{1}"] {
+            let mut sink = TokenSink::new(Vec::new(), source_id);
+            let mut expected = Vec::new();
+            for index in 0..300u64 {
+                let balance = RecordedTokenBalance {
+                    side: if index % 2 == 0 {
+                        TokenBalanceSide::Pre
+                    } else {
+                        TokenBalanceSide::Post
+                    },
+                    balance_index: [0, 9, u32::MAX][index as usize % 3],
+                    account_index: [0, 4, u32::MAX][index as usize % 3],
+                    mint: (index % 5 != 0).then(|| key(index)),
+                    owner: (index % 3 != 0).then(|| key(index + 1000)),
+                    token_program: (index % 7 != 0).then(|| [0; 32]),
+                    amount: [0, 1, u64::MAX, 123_456_789][index as usize % 4],
+                    decimals: [0, 6, 9, u8::MAX][index as usize % 4],
+                };
+                let signature = (index % 4 != 0).then(|| {
+                    let mut signature = [0u8; 64];
+                    signature[..32].copy_from_slice(&key(index));
+                    signature[32..].copy_from_slice(&key(index + 7));
+                    signature
+                });
+                let (status, status_text) = if index % 3 == 0 {
+                    (&b"failed"[..], "failed")
+                } else {
+                    (&b"succeeded"[..], "succeeded")
+                };
+                let (epoch, ordinal, slot, tx_index) = (
+                    [0, 900, u64::MAX][index as usize % 3],
+                    index as u32,
+                    index * 7,
+                    index as u32,
+                );
+                serde_json::to_writer(
+                    &mut expected,
+                    &TokenRow {
+                        source_id,
+                        epoch,
+                        block_ordinal: ordinal,
+                        slot,
+                        tx_index,
+                        signature: signature_text(signature),
+                        execution_status: status_text,
+                        side: balance.side,
+                        balance_index: balance.balance_index,
+                        account_index: balance.account_index,
+                        mint: text(balance.mint),
+                        owner: text(balance.owner),
+                        token_program: text(balance.token_program),
+                        amount: balance.amount.to_string(),
+                        decimals: balance.decimals,
+                    },
+                )
+                .unwrap();
+                expected.push(b'\n');
+                sink.row(
+                    epoch,
+                    ordinal,
+                    slot,
+                    tx_index,
+                    signature.as_ref(),
+                    status,
+                    &balance,
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                String::from_utf8(sink.output).unwrap(),
+                String::from_utf8(expected).unwrap()
+            );
+        }
+    }
+
+    fn header() -> BlockHeader {
+        BlockHeader {
+            epoch: 900,
+            block_ordinal: 7,
+            slot: 388_800_010,
+        }
+    }
+
+    #[test]
+    fn dump_keeps_exact_amount_source_coordinates_failed_status_and_unknown_keys() {
+        let mut sink = sink();
+        sink.visit_block(BlockView {
+            counts: None,
+            header: header(),
+            transactions: &[transaction()],
+        })
+        .unwrap();
+        let row: serde_json::Value = serde_json::from_slice(&sink.output).unwrap();
+        assert_eq!(row["amount"], u64::MAX.to_string());
+        assert_eq!(row["mint"], serde_json::Value::Null);
+        let mut expected_sig = [0u8; five8::BASE58_ENCODED_64_MAX_LEN];
+        let expected_sig_len = five8::encode_64(&[5; 64], &mut expected_sig) as usize;
+        assert_eq!(
+            row["signature"],
+            std::str::from_utf8(&expected_sig[..expected_sig_len]).unwrap()
+        );
+        assert_eq!(row["execution_status"], "failed");
+        assert_eq!(row["balance_index"], 9);
+        assert_eq!(row["account_index"], 4);
+        assert_eq!(row["source_id"], "source-test");
+        assert_eq!(sink.rows, 1);
+    }
+
+    #[test]
+    fn incomplete_block_is_rejected_before_its_first_output_row() {
+        let first = transaction();
+        let mut second = transaction();
+        second.header.tx_index = 1;
+        second.token_balance_coverage =
+            TokenBalanceCoverage::Unknown(CoverageReason::MetadataAbsent);
+        let mut sink = sink();
+        assert!(
+            sink.visit_block(BlockView {
+                counts: None,
+                header: header(),
+                transactions: &[first, second]
+            })
+            .is_err()
+        );
+        assert!(sink.output.is_empty());
+        assert_eq!(sink.blocks, 0);
+    }
+
+    #[test]
+    fn mint_parser_requires_exact_public_key_length() {
+        assert!(parse_mint("bad!").is_err());
+        assert!(parse_mint("1").is_err());
+        assert!(parse_mint(&"1".repeat(33)).is_err());
+        let mut max_key = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
+        let max_key_len = five8::encode_32(&[255; 32], &mut max_key) as usize;
+        assert_eq!(
+            parse_mint(std::str::from_utf8(&max_key[..max_key_len]).unwrap()).unwrap(),
+            [255; 32]
+        );
+        assert_eq!(
+            parse_mint("11111111111111111111111111111111").unwrap(),
+            [0; 32]
+        );
+    }
 }

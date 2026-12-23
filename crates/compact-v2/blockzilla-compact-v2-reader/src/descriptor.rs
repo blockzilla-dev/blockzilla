@@ -8,7 +8,9 @@ use blockzilla_archive_v2::{
     ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE, ARCHIVE_V2_PUBKEY_HOT_SEED_FILE,
     ARCHIVE_V2_PUBKEY_REGISTRY_COUNTS_FILE, ARCHIVE_V2_PUBKEY_REGISTRY_FILE,
     ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE, ARCHIVE_V2_SHREDDING_FILE, ARCHIVE_V2_SIGNATURES_FILE,
-    ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE,
+    ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE, ARCHIVE_V3_BLOCKS_FILE,
+    ARCHIVE_V3_DEFINITIVE_SERVING_NON_BLOCK_REQUIRED_FILES, ARCHIVE_V3_SLOT_OFFSETS_FILE,
+    FRAME0_SIDECAR_DATA, parse_archive_v3_blocks_shard_file_name,
 };
 
 use crate::{Error, Result};
@@ -28,7 +30,7 @@ pub const COMPACT_V2_REQUIRED_OBJECTS: [&str; 4] =
 ///
 /// Readers probe only this fixed list. A directory listing or a separately
 /// published inventory is not part of admission.
-pub const COMPACT_V2_OPTIONAL_OBJECTS: [&str; 15] = [
+pub const COMPACT_V2_OPTIONAL_OBJECTS: [&str; 20] = [
     blockzilla_archive_v2::CAR_SLOT_META_FILE,
     SIGNATURES_FILE,
     ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE,
@@ -44,6 +46,11 @@ pub const COMPACT_V2_OPTIONAL_OBJECTS: [&str; 15] = [
     ARCHIVE_V2_BLOCK_ACCESS_FILE,
     ARCHIVE_V2_BLOCK_ACCESS_INDEX_FILE,
     ARCHIVE_V2_GET_BLOCK_INDEX_FILE,
+    blockzilla_archive_v2::ARCHIVE_V2_SKIPPED_SLOTS_FILE,
+    blockzilla_archive_v2::BLOCK_TIME_GAP_FILE,
+    ARCHIVE_V3_BLOCKS_FILE,
+    ARCHIVE_V3_SLOT_OFFSETS_FILE,
+    FRAME0_SIDECAR_DATA,
 ];
 
 /// Caller-supplied identity for one Compact V2 archive build.
@@ -170,8 +177,40 @@ impl ArchiveDescriptor {
                 )));
             }
         }
-        for required in COMPACT_V2_REQUIRED_OBJECTS {
-            self.required_object(required)?;
+        if self.object(ARCHIVE_V3_SLOT_OFFSETS_FILE).is_some() {
+            for required in ARCHIVE_V3_DEFINITIVE_SERVING_NON_BLOCK_REQUIRED_FILES {
+                self.required_object(required)?;
+            }
+            let has_monolithic = self.object(ARCHIVE_V3_BLOCKS_FILE).is_some();
+            let mut shard_ids: Vec<u16> = self
+                .objects
+                .iter()
+                .filter_map(|o| parse_archive_v3_blocks_shard_file_name(&o.name))
+                .collect();
+            shard_ids.sort_unstable();
+            if has_monolithic {
+                if !shard_ids.is_empty() {
+                    return Err(Error::InvalidLocalDescriptor(
+                        "Definitive V3 descriptor cannot mix blocks.zstd with blocks-NNN.zstd shards"
+                            .into(),
+                    ));
+                }
+            } else {
+                if shard_ids.is_empty() {
+                    return Err(Error::MissingLocalFile(ARCHIVE_V3_BLOCKS_FILE.to_owned()));
+                }
+                for (expected, &actual) in shard_ids.iter().enumerate() {
+                    if usize::from(actual) != expected {
+                        return Err(Error::InvalidLocalDescriptor(format!(
+                            "Definitive V3 shard sequence gap: expected blocks-{expected:03}.zstd, found blocks-{actual:03}.zstd"
+                        )));
+                    }
+                }
+            }
+        } else {
+            for required in COMPACT_V2_REQUIRED_OBJECTS {
+                self.required_object(required)?;
+            }
         }
         Ok(())
     }

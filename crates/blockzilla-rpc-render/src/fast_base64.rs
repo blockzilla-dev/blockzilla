@@ -1,4 +1,4 @@
-//! Zero-dependency standard Base64 encoder with AArch64 NEON and WASM SIMD128 fast paths.
+//! Zero-dependency standard Base64 encoder with AArch64 NEON, x86_64 SSSE3, and WASM SIMD128 fast paths.
 //!
 //! Writes directly into `Vec<u8>` spare capacity without zero-initializing the output region
 //! first, matching `base64::engine::general_purpose::STANDARD` byte-for-byte.
@@ -9,7 +9,7 @@ const ENCODE_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrst
 
 /// Append standard padded Base64 of `input` directly onto `out`, returning bytes written.
 #[inline]
-pub(super) fn encode_into_vec(input: &[u8], out: &mut Vec<u8>) -> Result<usize, String> {
+pub fn encode_into_vec(input: &[u8], out: &mut Vec<u8>) -> Result<usize, String> {
     if input.is_empty() {
         return Ok(0);
     }
@@ -39,6 +39,19 @@ fn encode_to_uninit(input: &[u8], dst: &mut [MaybeUninit<u8>]) -> usize {
             // SAFETY: NEON is mandatory on AArch64; `dst` has at least `encoded_len` bytes.
             unsafe {
                 let (consumed, written) = encode_neon_chunks(input, dst.as_mut_ptr().cast::<u8>());
+                in_pos = consumed;
+                out_pos = written;
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    {
+        if input.len() >= 16 {
+            // SAFETY: `ssse3` target feature is enabled; `dst` has at least `encoded_len` bytes.
+            unsafe {
+                let (consumed, written) =
+                    encode_x86_ssse3_chunks(input, dst.as_mut_ptr().cast::<u8>());
                 in_pos = consumed;
                 out_pos = written;
             }
@@ -150,6 +163,63 @@ unsafe fn encode_neon_chunks(input: &[u8], mut dst: *mut u8) -> (usize, usize) {
     (in_pos, out_pos)
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+#[inline]
+unsafe fn encode_x86_ssse3_chunks(input: &[u8], mut dst: *mut u8) -> (usize, usize) {
+    use core::arch::x86_64::{
+        __m128i, _mm_add_epi8, _mm_and_si128, _mm_cmplt_epi8, _mm_loadu_si128, _mm_or_si128,
+        _mm_set1_epi8, _mm_set1_epi32, _mm_setr_epi8, _mm_shuffle_epi8, _mm_slli_epi32,
+        _mm_srli_epi32, _mm_storeu_si128, _mm_subs_epu8,
+    };
+
+    let (shuffle, mask0, mask1, mask2, mask3, v51, v26, v13, offsets) = unsafe {
+        (
+            _mm_setr_epi8(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10),
+            _mm_set1_epi32(0x0000_fc00_u32 as i32),
+            _mm_set1_epi32(0x0000_03f0_u32 as i32),
+            _mm_set1_epi32(0x0fc0_0000_u32 as i32),
+            _mm_set1_epi32(0x003f_0000_u32 as i32),
+            _mm_set1_epi8(51),
+            _mm_set1_epi8(26),
+            _mm_set1_epi8(13),
+            // Exact same LUT offsets as the WASM SIMD128 path (valid for sextets 0..=63, all < 128).
+            _mm_setr_epi8(
+                71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 65, 0, 0,
+            ),
+        )
+    };
+
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    let mut src = input.as_ptr();
+
+    while in_pos + 16 <= input.len() {
+        unsafe {
+            let v = _mm_loadu_si128(src.cast::<__m128i>());
+            let x = _mm_shuffle_epi8(v, shuffle);
+            let t0 = _mm_srli_epi32::<10>(_mm_and_si128(x, mask0));
+            let t1 = _mm_slli_epi32::<4>(_mm_and_si128(x, mask1));
+            let t2 = _mm_srli_epi32::<6>(_mm_and_si128(x, mask2));
+            let t3 = _mm_slli_epi32::<8>(_mm_and_si128(x, mask3));
+            let indices = _mm_or_si128(_mm_or_si128(t0, t1), _mm_or_si128(t2, t3));
+
+            let lut_base = _mm_subs_epu8(indices, v51);
+            // Signed compare is identical to unsigned compare because all sextets are in 0..=63.
+            let less26 = _mm_cmplt_epi8(indices, v26);
+            let lut_idx = _mm_or_si128(lut_base, _mm_and_si128(less26, v13));
+            let ascii = _mm_add_epi8(indices, _mm_shuffle_epi8(offsets, lut_idx));
+
+            _mm_storeu_si128(dst.cast::<__m128i>(), ascii);
+            src = src.add(12);
+            dst = dst.add(16);
+        }
+        in_pos += 12;
+        out_pos += 16;
+    }
+
+    (in_pos, out_pos)
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
 unsafe fn encode_wasm_simd128_chunks(input: &[u8], mut dst: *mut u8) -> (usize, usize) {
@@ -229,7 +299,7 @@ mod tests {
             assert_eq!(&buf[7..], expected.as_bytes(), "len={len}");
         }
 
-        // Verify all 256 byte values in sequence across multiple NEON/SIMD chunks.
+        // Verify all 256 byte values in sequence across multiple SIMD chunks.
         let all_bytes: Vec<u8> = (0u8..=255).collect();
         buf.clear();
         encode_into_vec(&all_bytes, &mut buf).unwrap();
@@ -237,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn wasm_simd128_offset_lut_formula_is_exact_for_all_64_sextets() {
+    fn simd_offset_lut_formula_is_exact_for_all_64_sextets() {
         const OFFSETS: [u8; 16] = [
             71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 237, 240, 65, 0, 0,
         ];

@@ -22,7 +22,7 @@ zstd = { workspace = true }
 tx-index = { path = "../tx-index" }
 blockzilla-archive-v2 = { path = "../compact-v2/blockzilla-archive-v2", features = ["known-program-logs"] }
 blockzilla-compact = { path = "../compact-v2/blockzilla-compact", features = ["known-program-logs"] }
-blockzilla-compact-v2-reader = { path = "../compact-v2/blockzilla-compact-v2-reader", default-features = false }
+blockzilla-compact-v2-reader = { path = "../compact-v2/blockzilla-compact-v2-reader", default-features = false, features = ["ed25519"] }
 blockzilla-primitives = { path = "../blockzilla-primitives" }
 
 [lints]

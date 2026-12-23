@@ -1,6 +1,7 @@
 use axum::body::Bytes;
+use rustc_hash::FxHashMap;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 // The owner deferred Foundation RAM caching. Enable only with an explicit budget.
@@ -44,7 +45,7 @@ pub struct CacheStats {
 
 /// A bounded LRU. No queues grow with cache hits, and no cache entry is written to disk.
 pub struct Cache {
-    entries: HashMap<Key, Entry>,
+    entries: FxHashMap<Key, Entry>,
     age: BTreeMap<u64, Key>,
     tick: u64,
     stats: CacheStats,
@@ -53,7 +54,7 @@ pub struct Cache {
 impl Cache {
     pub fn new(limit_bytes: usize) -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             age: BTreeMap::new(),
             tick: 0,
             stats: CacheStats {

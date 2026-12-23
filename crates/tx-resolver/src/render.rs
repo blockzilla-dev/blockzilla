@@ -525,6 +525,9 @@ fn write_meta_json_bytes(
     out.extend_from_slice(b"],\"logMessages\":");
     match &m.logs {
         Some(cls) => {
+            // `X1`: validate log string/data table indices before rendering to avoid panic-abort.
+            cls.validate_tables()
+                .map_err(|msg| anyhow::anyhow!("invalid log tables: {msg}"))?;
             let rendered = render_log_stream(cls, pubkey_resolver);
             out.push(b'[');
             for (i, line) in rendered.iter().enumerate() {
@@ -936,6 +939,10 @@ fn render_log_stream(cls: &CompactLogStream, resolver: &dyn PubkeyResolver) -> V
         fn resolve_pubkey(&self, id: u32) -> Option<[u8; 32]> {
             self.0.resolve_pubkey(id)
         }
+    }
+    // `X1`: guard against out-of-bounds nested string/data table indices (release panic=abort).
+    if cls.validate_tables().is_err() {
+        return Vec::new();
     }
     render_logs(cls, &Wrap(resolver))
 }

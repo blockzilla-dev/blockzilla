@@ -13,11 +13,11 @@ use std::{
 };
 
 use blockzilla_compact_v2_reader::{
+    MAX_NETWORK_INPUT_WORKERS, MAX_ORDERED_PARALLEL_DECODE_WORKERS, NetworkInputConfig,
     archive::{
         BlockView, CompactV2Archive, CompactV2ParallelScanConfig, QueryError, QueryResult,
         ScanRequest,
     },
-    NetworkInputConfig, MAX_NETWORK_INPUT_WORKERS, MAX_ORDERED_PARALLEL_DECODE_WORKERS,
 };
 use blockzilla_model::CpiCoverage;
 
@@ -36,7 +36,10 @@ fn encode_32(bytes: &[u8; 32]) -> String {
     String::from_utf8(out[..len].to_vec()).expect("five8 ASCII")
 }
 
-fn required_arg(args: &mut impl Iterator<Item = String>, name: &str) -> Result<String, Box<dyn Error>> {
+fn required_arg(
+    args: &mut impl Iterator<Item = String>,
+    name: &str,
+) -> Result<String, Box<dyn Error>> {
     args.next()
         .ok_or_else(|| format!("missing {name}\n{USAGE}").into())
 }
@@ -104,10 +107,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(USAGE.into());
     }
     if decode_workers == 0 || decode_workers > MAX_ORDERED_PARALLEL_DECODE_WORKERS {
-        return Err(format!(
-            "decode-workers must be in 1..={MAX_ORDERED_PARALLEL_DECODE_WORKERS}"
-        )
-        .into());
+        return Err(
+            format!("decode-workers must be in 1..={MAX_ORDERED_PARALLEL_DECODE_WORKERS}").into(),
+        );
     }
     if http_requests == 0 || http_requests > MAX_NETWORK_INPUT_WORKERS {
         return Err(format!("http-requests must be in 1..={MAX_NETWORK_INPUT_WORKERS}").into());
@@ -150,11 +152,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         "Scanning epoch {epoch} with {decode_workers} decode workers, {http_requests} HTTP requests, {range_mib} MiB ranges"
     );
 
-    let receipt = archive.scan_ordered_parallel_map(
-        &request,
-        config,
-        rank_block,
-        |block_rank| {
+    let receipt =
+        archive.scan_ordered_parallel_map(&request, config, rank_block, |block_rank| {
             blocks += 1;
             transactions += block_rank.transactions;
             incomplete_cpi += block_rank.incomplete_cpi;
@@ -169,8 +168,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 last_progress = Instant::now();
             }
             Ok(())
-        },
-    )?;
+        })?;
 
     let mut ranked: Vec<_> = counts.into_iter().collect();
     ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
@@ -196,7 +194,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     eprintln!(
         "Read epoch {epoch}: {} blocks, {} transactions, {} distinct programs, {} workers",
-        receipt.scan.blocks, transactions, ranked.len(), receipt.effective_workers
+        receipt.scan.blocks,
+        transactions,
+        ranked.len(),
+        receipt.effective_workers
     );
     eprintln!(
         "Transactions with incomplete CPI: {incomplete_cpi} ({incomplete_pct:.6}% of transactions)"

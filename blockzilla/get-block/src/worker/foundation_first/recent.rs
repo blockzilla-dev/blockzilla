@@ -53,23 +53,20 @@ impl RecentRequest {
                 .ok_or("invalid compact route")?,
         )?;
         let mut values = BTreeMap::new();
-        if let Some(raw_q) = raw_request_query(req) {
-            for (key, value) in iter_query_pairs(&raw_q) {
-                if !matches!(
-                    key.as_ref(),
-                    "blockhash"
-                        | "commitment"
-                        | "cursor"
-                        | "source_session"
-                        | "bank_id"
-                        | "profile"
-                ) || value.len() > 512
-                    || values
-                        .insert(key.into_owned(), value.into_owned())
-                        .is_some()
-                {
-                    return Err("unknown, repeated or oversized compact query field".into());
-                }
+        for (key, value) in req
+            .url()
+            .map_err(|_| "invalid compact query")?
+            .query_pairs()
+        {
+            if !matches!(
+                key.as_ref(),
+                "blockhash" | "commitment" | "cursor" | "source_session" | "bank_id" | "profile"
+            ) || value.len() > 512
+                || values
+                    .insert(key.into_owned(), value.into_owned())
+                    .is_some()
+            {
+                return Err("unknown, repeated or oversized compact query field".into());
             }
         }
         let blockhash = values
@@ -209,17 +206,22 @@ impl Config {
             return Err("requested recent source differs from the configured source".into());
         }
         let (_, plan) = self.plan(request.slot, read_mode(source))?;
-        let mut url = format!("{}/v1/recent/{}", self.endpoint_origin, request.slot);
-        append_query_param(&mut url, true, "blockhash", &request.blockhash);
-        append_query_param(&mut url, false, "commitment", &request.commitment);
-        if let Some(cursor) = &request.cursor {
-            append_query_param(&mut url, false, "cursor", cursor);
-        }
-        if let Some(session) = &request.source_session {
-            append_query_param(&mut url, false, "source_session", session);
-        }
-        if let Some(bank) = request.bank_id {
-            append_query_param(&mut url, false, "bank_id", &bank.to_string());
+        let mut url = self.endpoint.clone();
+        url.set_path(&format!("/v1/recent/{}", request.slot));
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("blockhash", &request.blockhash)
+                .append_pair("commitment", &request.commitment);
+            if let Some(cursor) = &request.cursor {
+                query.append_pair("cursor", cursor);
+            }
+            if let Some(session) = &request.source_session {
+                query.append_pair("source_session", session);
+            }
+            if let Some(bank) = request.bank_id {
+                query.append_pair("bank_id", &bank.to_string());
+            }
         }
         let headers = Headers::new();
         for (name, value) in plan {
@@ -455,4 +457,232 @@ fn hash(text: &str) -> std::result::Result<[u8; 32], String> {
         _ => "compact block hash must have 32 bytes",
     })?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source() -> RecentSource {
+        RecentSource {
+            genesis_hash: base58_32(&[1; 32]),
+            node_identity: base58_32(&[2; 32]),
+            agave_revision: "revision-1".into(),
+            session_id: "source-1".into(),
+        }
+    }
+    fn request(processed: bool) -> RecentRequest {
+        RecentRequest {
+            slot: 432001,
+            blockhash: base58_32(&[11; 32]),
+            expected_hash: [11; 32],
+            commitment: if processed { "processed" } else { "finalized" }.into(),
+            cursor: processed.then(|| format!("source-1:p7:{}", "ab".repeat(32))),
+            source_session: processed.then(|| "source-1".into()),
+            bank_id: processed.then_some(19),
+        }
+    }
+    fn metadata(processed: bool) -> RecentMetadata {
+        RecentMetadata {
+            version: 1,
+            slot: 432001,
+            blockhash: base58_32(&[11; 32]),
+            parent_slot: 432000,
+            parent_blockhash: base58_32(&[10; 32]),
+            bank_id: 19,
+            source: source(),
+            cursor: format!("source-1:p7:{}", "ab".repeat(32)),
+            frame_sha256: "ab".repeat(32),
+            commitment: if processed { "processed" } else { "finalized" }.into(),
+        }
+    }
+    fn config() -> Config {
+        Config::parse(
+            "https://foundation.example",
+            "fixture_secret_abcdefghijklmnopqrstuvwxyz".into(),
+            "compact-v2/test",
+            "generation-1".into(),
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+    }
+    fn headers() -> BTreeMap<String, String> {
+        [
+            ("X-BZ-Foundation-Protocol", "1".into()),
+            ("X-BZ-Foundation-Generation", "generation-1".into()),
+            ("X-BZ-Foundation-Source-Prefix", "compact-v2/test".into()),
+            ("Content-Type", STREAM_TYPE.into()),
+            ("Content-Length", "200".into()),
+            ("X-BZ-Foundation-SHA256", "ab".repeat(32)),
+            ("X-BZ-Foundation-Result", "recent".into()),
+            (
+                "X-BZ-Recent-Metadata",
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&metadata(false)).unwrap()),
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
+    }
+    #[test]
+    fn recent_only_configuration_skips_the_legacy_lookup_without_disabling_recovery() {
+        assert_eq!(archive_lookup_mode(None).unwrap(), ArchiveLookupMode::All);
+        assert_eq!(
+            archive_lookup_mode(Some("all")).unwrap(),
+            ArchiveLookupMode::All
+        );
+        assert_eq!(
+            archive_lookup_mode(Some("recent-only")).unwrap(),
+            ArchiveLookupMode::RecentOnly
+        );
+        assert_eq!(
+            archive_lookup_mode(Some("historical")).unwrap(),
+            ArchiveLookupMode::Historical
+        );
+        for mode in ["", "off", "recent", "RECENT-ONLY"] {
+            assert!(archive_lookup_mode(Some(mode)).is_err());
+        }
+    }
+    #[test]
+    fn recent_source_requires_exact_complete_canonical_identity() {
+        let valid = serde_json::to_string(&source()).unwrap();
+        assert_eq!(RecentSource::parse(&valid).unwrap(), source());
+        let mut value = serde_json::to_value(source()).unwrap();
+        value["session_id"] = json!("bad:session");
+        assert!(RecentSource::parse(&value.to_string()).is_err());
+        value["session_id"] = json!("source-1");
+        value["unknown"] = json!(1);
+        assert!(RecentSource::parse(&value.to_string()).is_err());
+    }
+    #[test]
+    fn metadata_binds_hash_parent_source_and_exact_processed_cursor_bank() {
+        for processed in [false, true] {
+            let valid = metadata(processed);
+            assert!(
+                valid
+                    .validate(&request(processed), &source(), &[0xab; 32])
+                    .is_ok()
+            );
+            for change in 0..9 {
+                let mut wrong = valid.clone();
+                match change {
+                    0 => wrong.slot += 1,
+                    1 => wrong.blockhash = base58_32(&[12; 32]),
+                    2 => wrong.parent_slot = wrong.slot,
+                    3 => wrong.parent_blockhash = "invalid".into(),
+                    4 => wrong.source.session_id = "another-source".into(),
+                    5 => wrong.commitment = "confirmed".into(),
+                    6 => wrong.frame_sha256 = "ac".repeat(32),
+                    7 => wrong.cursor = format!("another-source:p7:{}", "ab".repeat(32)),
+                    _ => wrong.version = 2,
+                }
+                assert!(
+                    wrong
+                        .validate(&request(processed), &source(), &[0xab; 32])
+                        .is_err(),
+                    "change {change}"
+                );
+            }
+        }
+        let mut wrong = metadata(true);
+        wrong.bank_id += 1;
+        assert!(
+            wrong
+                .validate(&request(true), &source(), &[0xab; 32])
+                .is_err()
+        );
+        let mut wrong = metadata(true);
+        wrong.cursor = format!("source-1:p8:{}", "ab".repeat(32));
+        assert!(
+            wrong
+                .validate(&request(true), &source(), &[0xab; 32])
+                .is_err()
+        );
+    }
+    #[test]
+    fn recent_headers_require_protocol_digest_length_and_metadata() {
+        let valid = headers();
+        let config = config();
+        assert!(matches!(
+            config
+                .recent_headers(200, &request(false), &source(), |n| valid.get(n).cloned())
+                .unwrap(),
+            RecentHeaders::Recent { length: 200, .. }
+        ));
+        for (name, value) in [
+            ("X-BZ-Foundation-Protocol", "2"),
+            ("X-BZ-Foundation-Generation", "other"),
+            ("X-BZ-Foundation-Source-Prefix", "other"),
+            ("Content-Length", "0200"),
+            ("Content-Length", "0"),
+            ("Content-Length", "17000000"),
+            ("X-BZ-Foundation-SHA256", "bad"),
+            ("X-BZ-Foundation-SHA256", &"ac".repeat(32)),
+            ("Content-Type", BUNDLE_TYPE),
+            ("Content-Encoding", "gzip"),
+            ("X-BZ-Recent-Metadata", "bad=="),
+        ] {
+            let mut wrong = valid.clone();
+            wrong.insert(name.into(), value.into());
+            assert!(
+                config
+                    .recent_headers(200, &request(false), &source(), |n| wrong.get(n).cloned())
+                    .is_err(),
+                "{name}={value}"
+            );
+        }
+        assert!(
+            config
+                .recent_headers(302, &request(false), &source(), |n| valid.get(n).cloned())
+                .is_err()
+        );
+    }
+    #[test]
+    fn error_headers_allow_only_small_tagged_errors_and_explicit_misses() {
+        let mut valid = headers();
+        valid.insert("Content-Type".into(), "application/json".into());
+        valid.insert("X-BZ-Foundation-Result".into(), "unavailable".into());
+        assert!(matches!(
+            config()
+                .recent_headers(503, &request(false), &source(), |n| valid.get(n).cloned())
+                .unwrap(),
+            RecentHeaders::Small { .. }
+        ));
+        assert!(
+            config()
+                .recent_headers(500, &request(false), &source(), |n| valid.get(n).cloned())
+                .is_err()
+        );
+        valid.insert("X-BZ-Foundation-Result".into(), "not_cached".into());
+        assert!(matches!(
+            config()
+                .recent_headers(404, &request(false), &source(), |n| valid.get(n).cloned())
+                .unwrap(),
+            RecentHeaders::Small { .. }
+        ));
+        valid.insert("Content-Length".into(), "4097".into());
+        assert!(
+            config()
+                .recent_headers(404, &request(false), &source(), |n| valid.get(n).cloned())
+                .is_err()
+        );
+    }
+    #[test]
+    fn cursors_and_numbers_reject_aliases_controls_and_extra_fields() {
+        assert_eq!(canonical_number("0").unwrap(), 0);
+        for number in ["00", "+1", "-1", "9007199254740992", " 1", "1 "] {
+            assert!(canonical_number(number).is_err());
+        }
+        assert!(cursor_parts(&format!("source-1:p1:{}", "ab".repeat(32))).is_ok());
+        for cursor in [
+            format!("source-1:p0:{}", "ab".repeat(32)),
+            format!("source-1:p01:{}", "ab".repeat(32)),
+            format!("source-1:p1:{}:extra", "ab".repeat(32)),
+            format!("bad_source:p1:{}", "ab".repeat(32)),
+        ] {
+            assert!(cursor_parts(&cursor).is_err());
+        }
+    }
 }

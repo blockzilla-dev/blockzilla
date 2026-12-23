@@ -219,6 +219,11 @@ pub trait ArchiveV2WireRewriteVisitor {
         Ok(())
     }
 
+    fn rewrite_recent_blockhash_id(&mut self, id: i32) -> anyhow::Result<i32> {
+        self.recent_blockhash_id(id)?;
+        Ok(id)
+    }
+
     /// Rewrite an inline recent-blockhash nonce (e.g. when promoting a
     /// block-local bundle into an epoch archive with a rolling blockhash window).
     fn rewrite_recent_blockhash_nonce(
@@ -230,10 +235,29 @@ pub trait ArchiveV2WireRewriteVisitor {
         ))
     }
 
+    /// Called once with the static `account_keys` length before rewriting static keys in a message.
+    fn on_static_account_count(&mut self, _count: usize) {}
+
     /// Called for vote-state hashes and TowerSync block-id hashes. Switch-proof hashes are parsed
     /// and preserved but are intentionally not emitted.
     fn vote_hash_block_id(&mut self, _block_id: u32) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Rewrites an `ArchiveV2VoteHashRef::Block(block_id)` reference in place.
+    /// `is_block_id_hash` is true for TowerSync's `block_id_hash` field and false for
+    /// bank/switch-proof hashes; `collect` is true for bank/block-id hashes and false for
+    /// switch-proof hashes.
+    fn rewrite_vote_hash_block_id(
+        &mut self,
+        block_id: u32,
+        _is_block_id_hash: bool,
+        collect: bool,
+    ) -> anyhow::Result<u32> {
+        if collect {
+            self.vote_hash_block_id(block_id)?;
+        }
+        Ok(block_id)
     }
 
     fn rollback(&mut self, checkpoint: Self::Checkpoint);
@@ -1397,40 +1421,48 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
         debug_assert!(!TRANSCODE_PRE_TO_POST || PRE_UNKNOWN_FALLBACKS);
         let variant = self.enum_tag("hot message variant")?;
         match variant {
-            0 => self.message_body::<PRE_UNKNOWN_FALLBACKS, TRANSCODE_PRE_TO_POST>(false, false),
-            1 => self.message_body::<PRE_UNKNOWN_FALLBACKS, TRANSCODE_PRE_TO_POST>(true, false),
-            2 => self.message_body::<PRE_UNKNOWN_FALLBACKS, TRANSCODE_PRE_TO_POST>(false, true),
+            0 => self.message_body::<PRE_UNKNOWN_FALLBACKS, TRANSCODE_PRE_TO_POST>(false),
+            1 => self.message_body::<PRE_UNKNOWN_FALLBACKS, TRANSCODE_PRE_TO_POST>(true),
+            2 if !PRE_UNKNOWN_FALLBACKS => self.message_v1_body(),
             tag => Err(ArchiveV2WireRewriteError::fallback(
                 ArchiveV2WireFallbackReason::UnsupportedMessageVariant(tag),
             )),
         }
     }
 
+    fn message_v1_body(&mut self) -> ArchiveV2WireRewriteResult<()> {
+        self.scalar::<u8>("message v1 required signature count")?;
+        self.scalar::<u8>("message v1 readonly signed account count")?;
+        self.scalar::<u8>("message v1 readonly unsigned account count")?;
+        self.copy_owned::<blockzilla_compact::CompactTransactionConfig>(
+            "message v1 transaction config",
+        )?;
+
+        let account_count = self.sequence_len::<CompactPubkey>("message v1 account-key count")?;
+        self.visitor.on_static_account_count(account_count);
+        for _ in 0..account_count {
+            self.pubkey(ArchiveV2WireReferenceClass::Eligible)?;
+        }
+        self.recent_blockhash()?;
+
+        let instruction_count =
+            self.sequence_len::<crate::ArchiveV2HotInstruction>("message v1 instruction count")?;
+        for _ in 0..instruction_count {
+            self.instruction::<false, false>()?;
+        }
+        Ok(())
+    }
+
     fn message_body<const PRE_UNKNOWN_FALLBACKS: bool, const TRANSCODE_PRE_TO_POST: bool>(
         &mut self,
         v0: bool,
-        v1: bool,
     ) -> ArchiveV2WireRewriteResult<()> {
         self.scalar::<u8>("message required signature count")?;
         self.scalar::<u8>("message readonly signed account count")?;
         self.scalar::<u8>("message readonly unsigned account count")?;
 
-        if v1 {
-            if self.option_tag("v1 message priority_fee tag")? {
-                self.scalar::<u64>("v1 message priority_fee")?;
-            }
-            if self.option_tag("v1 message compute_unit_limit tag")? {
-                self.scalar::<u32>("v1 message compute_unit_limit")?;
-            }
-            if self.option_tag("v1 message loaded_accounts_data_size_limit tag")? {
-                self.scalar::<u32>("v1 message loaded_accounts_data_size_limit")?;
-            }
-            if self.option_tag("v1 message heap_size tag")? {
-                self.scalar::<u32>("v1 message heap_size")?;
-            }
-        }
-
         let account_count = self.sequence_len::<CompactPubkey>("message account-key count")?;
+        self.visitor.on_static_account_count(account_count);
         for _ in 0..account_count {
             self.pubkey(ArchiveV2WireReferenceClass::Eligible)?;
         }
@@ -1460,10 +1492,12 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
         match self.get::<u32>("recent blockhash variant")? {
             0 => {
                 self.put_small(&0u32, "recent blockhash id variant")?;
-                let id = self.scalar::<i32>("recent blockhash id")?;
-                self.visitor
-                    .recent_blockhash_id(id)
+                let id = self.get::<i32>("recent blockhash id")?;
+                let rewritten = self
+                    .visitor
+                    .rewrite_recent_blockhash_id(id)
                     .map_err(ArchiveV2WireRewriteError::visitor)?;
+                self.put_small(&rewritten, "recent blockhash id")?;
                 self.stats.recent_blockhash_ids += 1;
                 Ok(())
             }
@@ -1533,12 +1567,12 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
                 3 => self.vote_state_update(true),
                 4 => {
                     self.vote_state_update(true)?;
-                    self.vote_hash_ref(false)
+                    self.vote_hash_ref(false, false)
                 }
                 5 => self.vote_tower_sync(),
                 6 => {
                     self.vote_tower_sync()?;
-                    self.vote_hash_ref(false)
+                    self.vote_hash_ref(false, false)
                 }
                 tag => Err(ArchiveV2WireRewriteError::fallback(
                     ArchiveV2WireFallbackReason::UnsupportedInstructionVariant(tag),
@@ -1554,12 +1588,12 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
                 5 => self.vote_state_update(true),
                 6 => {
                     self.vote_state_update(true)?;
-                    self.vote_hash_ref(false)
+                    self.vote_hash_ref(false, false)
                 }
                 7 => self.vote_tower_sync(),
                 8 => {
                     self.vote_tower_sync()?;
-                    self.vote_hash_ref(false)
+                    self.vote_hash_ref(false, false)
                 }
                 tag => Err(ArchiveV2WireRewriteError::fallback(
                     ArchiveV2WireFallbackReason::UnsupportedInstructionVariant(tag),
@@ -1627,7 +1661,7 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
             self.scalar::<u64>("vote lockout offset")?;
             self.scalar::<u8>("vote lockout confirmation count")?;
         }
-        self.vote_hash_ref(collect_hash)?;
+        self.vote_hash_ref(collect_hash, false)?;
         if self.option_tag("vote timestamp")? {
             self.scalar::<i64>("vote timestamp value")?;
         }
@@ -1636,18 +1670,24 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
 
     fn vote_tower_sync(&mut self) -> ArchiveV2WireRewriteResult<()> {
         self.vote_state_update(true)?;
-        self.vote_hash_ref(true)
+        self.vote_hash_ref(true, true)
     }
 
-    fn vote_hash_ref(&mut self, collect: bool) -> ArchiveV2WireRewriteResult<()> {
+    fn vote_hash_ref(
+        &mut self,
+        collect: bool,
+        is_block_id_hash: bool,
+    ) -> ArchiveV2WireRewriteResult<()> {
         match self.enum_tag("vote hash reference variant")? {
             0 => Ok(()),
             1 => {
-                let block_id = self.scalar::<u32>("vote hash block id")?;
+                let block_id = self.get::<u32>("vote hash block id")?;
+                let rewritten = self
+                    .visitor
+                    .rewrite_vote_hash_block_id(block_id, is_block_id_hash, collect)
+                    .map_err(ArchiveV2WireRewriteError::visitor)?;
+                self.put_small(&rewritten, "vote hash block id")?;
                 if collect {
-                    self.visitor
-                        .vote_hash_block_id(block_id)
-                        .map_err(ArchiveV2WireRewriteError::visitor)?;
                     self.stats.vote_hash_block_ids += 1;
                 }
                 Ok(())
@@ -1905,8 +1945,24 @@ impl<V: ArchiveV2WireRewriteVisitor> Transformer<'_, V> {
             self.scalar::<i64>("metadata reward lamports")?;
             self.scalar::<u64>("metadata reward post balance")?;
             self.scalar::<i32>("metadata reward type")?;
-            if self.option_tag("metadata reward commission option")? {
-                self.scalar::<u8>("metadata reward commission")?;
+            let tag = self.scalar::<u8>("metadata reward commission tag")?;
+            match tag {
+                0 => {}
+                1 => {
+                    self.scalar::<u8>("metadata reward commission")?;
+                }
+                2 => {
+                    self.scalar::<u16>("metadata reward commission_bps")?;
+                }
+                3 => {
+                    self.scalar::<u8>("metadata reward commission")?;
+                    self.scalar::<u16>("metadata reward commission_bps")?;
+                }
+                other => {
+                    return Err(ArchiveV2WireRewriteError::invalid_value(format_args!(
+                        "metadata reward commission tag has invalid value {other}"
+                    )));
+                }
             }
         }
         Ok(())
@@ -3217,6 +3273,7 @@ mod tests {
                 post_balance: 44,
                 reward_type: -2,
                 commission: Some(5),
+                commission_bps: None,
             }],
             loaded_writable_addresses: vec![pk(207, offset)],
             loaded_readonly_addresses: vec![pk(208, offset)],
@@ -4652,100 +4709,79 @@ mod tests {
     }
 
     #[test]
-    fn hot_v1_message_and_nonce_blockhash_promotion_round_trip() {
-        use crate::{
-            ArchiveV2HotInstruction, ArchiveV2HotInstructionData, ArchiveV2HotMessagePayload,
-            ArchiveV2HotV1Message,
-        };
-        use blockzilla_compact::{
-            CompactMessageHeader, CompactTransactionConfig, OwnedCompactRecentBlockhash,
-        };
+    fn rewrites_v1_message_and_shifts_non_negative_blockhash_ids() {
+        use crate::ArchiveV2HotV1Message;
+        use blockzilla_compact::CompactTransactionConfig;
 
-        struct PromoteVisitor {
-            target_nonce: [u8; 32],
-            promoted_id: i32,
-        }
-        impl ArchiveV2WireRewriteVisitor for PromoteVisitor {
+        struct ShiftingVisitor;
+        impl ArchiveV2WireRewriteVisitor for ShiftingVisitor {
             type Checkpoint = ();
-            fn checkpoint(&mut self) -> Self::Checkpoint {}
+            fn checkpoint(&mut self) {}
             fn rewrite_pubkey(
                 &mut self,
                 pubkey: CompactPubkey,
                 _class: ArchiveV2WireReferenceClass,
             ) -> anyhow::Result<CompactPubkey> {
-                match pubkey {
-                    CompactPubkey::Id(id) => Ok(CompactPubkey::Id(id + 100)),
-                    other => Ok(other),
-                }
+                Ok(match pubkey {
+                    CompactPubkey::Id(id) => CompactPubkey::Id(id + 100),
+                    raw => raw,
+                })
             }
-            fn rewrite_recent_blockhash_nonce(
-                &mut self,
-                nonce: [u8; 32],
-            ) -> anyhow::Result<OwnedCompactRecentBlockhash> {
-                if nonce == self.target_nonce {
-                    Ok(OwnedCompactRecentBlockhash::Id(self.promoted_id))
-                } else {
-                    Ok(OwnedCompactRecentBlockhash::Nonce(nonce))
-                }
+            fn rewrite_recent_blockhash_id(&mut self, id: i32) -> anyhow::Result<i32> {
+                Ok(if id >= 0 { id + 1 } else { id })
             }
-            fn rollback(&mut self, _checkpoint: Self::Checkpoint) {}
+            fn rollback(&mut self, _checkpoint: ()) {}
         }
 
-        let target_nonce = [0x44; 32];
-        let input_msg = ArchiveV2HotMessagePayload::V1(ArchiveV2HotV1Message {
+        let msg = ArchiveV2HotMessagePayload::V1(ArchiveV2HotV1Message {
             header: CompactMessageHeader {
                 num_required_signatures: 1,
                 num_readonly_signed_accounts: 0,
                 num_readonly_unsigned_accounts: 1,
             },
             config: CompactTransactionConfig {
-                priority_fee: Some(42_000),
+                priority_fee: Some(42),
                 compute_unit_limit: Some(200_000),
                 loaded_accounts_data_size_limit: None,
                 heap_size: Some(65_536),
             },
             account_keys: vec![CompactPubkey::Id(1), CompactPubkey::Id(2)],
-            recent_blockhash: OwnedCompactRecentBlockhash::Nonce(target_nonce),
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(7),
             instructions: vec![ArchiveV2HotInstruction {
                 program_id_index: 1,
                 accounts: vec![0],
-                data: ArchiveV2HotInstructionData::Raw(vec![1, 2, 3, 4]),
+                data: ArchiveV2HotInstructionData::Raw(vec![9, 8, 7]),
             }],
         });
-        let encoded = wincode::config::serialize(&input_msg, wincode_leb128_config()).unwrap();
+
+        let input = wincode::config::serialize(&msg, wincode_leb128_config()).unwrap();
         let mut output = Vec::new();
-        let mut visitor = PromoteVisitor {
-            target_nonce,
-            promoted_id: -7,
-        };
         let stats = rewrite_archive_v2_hot_message_wire(
-            &encoded,
+            &input,
             &mut output,
-            &mut visitor,
+            &mut ShiftingVisitor,
             ArchiveV2WireRewriteLimits::default(),
         )
         .unwrap();
+        assert_eq!(stats.recent_blockhash_ids, 1);
         assert_eq!(stats.eligible_pubkey_references, 2);
 
         let decoded: ArchiveV2HotMessagePayload =
-            wincode::config::deserialize(&output, wincode_leb128_config()).unwrap();
-        match decoded {
-            ArchiveV2HotMessagePayload::V1(v1) => {
-                assert_eq!(
-                    v1.account_keys,
-                    vec![CompactPubkey::Id(101), CompactPubkey::Id(102)]
-                );
-                assert!(matches!(
-                    v1.recent_blockhash,
-                    OwnedCompactRecentBlockhash::Id(-7)
-                ));
-                assert_eq!(v1.config.priority_fee, Some(42_000));
-                assert_eq!(v1.config.compute_unit_limit, Some(200_000));
-                assert_eq!(v1.config.loaded_accounts_data_size_limit, None);
-                assert_eq!(v1.config.heap_size, Some(65_536));
-                assert_eq!(v1.instructions.len(), 1);
-            }
-            other => panic!("expected V1 message, got {other:?}"),
-        }
+            wincode::config::deserialize_exact(&output, wincode_leb128_config()).unwrap();
+        let ArchiveV2HotMessagePayload::V1(v1) = decoded else {
+            panic!("expected V1 message");
+        };
+        assert_eq!(v1.config.priority_fee, Some(42));
+        assert_eq!(v1.config.compute_unit_limit, Some(200_000));
+        assert_eq!(v1.config.loaded_accounts_data_size_limit, None);
+        assert_eq!(v1.config.heap_size, Some(65_536));
+        assert_eq!(
+            v1.account_keys,
+            vec![CompactPubkey::Id(101), CompactPubkey::Id(102)]
+        );
+        assert!(matches!(
+            v1.recent_blockhash,
+            OwnedCompactRecentBlockhash::Id(8)
+        ));
     }
 }

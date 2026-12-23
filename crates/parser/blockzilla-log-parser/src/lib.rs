@@ -362,7 +362,7 @@ fn parse_program_line<'a>(line: &'a str, program_rest: &'a str) -> ParsedLogLine
     }
 
     if let Some(data) = parse_program_data(program_rest) {
-        return ParsedLogLine::ProgramData { data: data.trim() };
+        return ParsedLogLine::ProgramData { data };
     }
 
     if let Some((program, data)) = parse_program_return(program_rest) {
@@ -512,10 +512,10 @@ fn parse_program_data(input: &str) -> Option<&str> {
 fn parse_program_return(input: &str) -> Option<(&str, &str)> {
     let rest = input.strip_prefix("return: ")?;
     let (program, data) = rest.split_once(' ')?;
-    if program.is_empty() {
+    if program.is_empty() || program.trim() != program {
         return None;
     }
-    Some((program.trim(), data.trim()))
+    Some((program, data))
 }
 
 #[inline]

@@ -24,7 +24,7 @@ impl RecordLog {
     pub fn as_str(&self, st: &StringTable) -> String {
         match self {
             Self::ReallocatingPlusBytesDebug { bytes } => {
-                format!("reallocating +{:?} bytes", st.resolve(*bytes))
+                format!("reallocating +{} bytes", st.resolve(*bytes))
             }
         }
     }

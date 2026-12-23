@@ -189,11 +189,31 @@ impl DataTable {
         let bytes_len = self.bytes.len();
         let mut chunk_count = 0u32;
 
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            for token in trimmed.split_whitespace() {
+        if !text.is_empty() {
+            // Preserve exact whitespace: `write_rendered` joins chunks with a single ASCII `' '`
+            // and standard padded base64. Leading/trailing spaces, double spaces, tabs/newlines,
+            // or non-canonical base64 must fall back to `Plain` so log rendering is bit-exact.
+            if text.starts_with(' ') || text.ends_with(' ') {
+                return None;
+            }
+            let mut reenc = String::new();
+            for token in text.split(' ') {
+                if token.is_empty() || token.bytes().any(|b| b.is_ascii_whitespace()) {
+                    self.arrays.truncate(arrays_len);
+                    self.chunk_lengths.truncate(chunks_len);
+                    self.bytes.truncate(bytes_len);
+                    return None;
+                }
                 scratch.clear();
                 if BASE64.decode_vec(token.as_bytes(), scratch).is_err() {
+                    self.arrays.truncate(arrays_len);
+                    self.chunk_lengths.truncate(chunks_len);
+                    self.bytes.truncate(bytes_len);
+                    return None;
+                }
+                reenc.clear();
+                BASE64.encode_string(&*scratch, &mut reenc);
+                if reenc != token {
                     self.arrays.truncate(arrays_len);
                     self.chunk_lengths.truncate(chunks_len);
                     self.bytes.truncate(bytes_len);
@@ -223,6 +243,37 @@ impl DataTable {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.arrays.is_empty()
+    }
+
+    #[inline]
+    pub fn try_chunks(&self, id: DataId) -> Option<DataChunks<'_>> {
+        let id = id as usize;
+        let array = self.arrays.get(id)?;
+        let mut first_chunk = 0usize;
+        for prev in &self.arrays[..id] {
+            first_chunk = first_chunk.checked_add(prev.chunk_count as usize)?;
+        }
+        let chunk_count = array.chunk_count as usize;
+        let chunk_end = first_chunk.checked_add(chunk_count)?;
+        let lengths = self.chunk_lengths.get(first_chunk..chunk_end)?;
+        let mut byte_offset = 0usize;
+        for &len in self.chunk_lengths.get(..first_chunk)? {
+            byte_offset = byte_offset.checked_add(len as usize)?;
+        }
+        let mut total_bytes = 0usize;
+        for &len in lengths {
+            total_bytes = total_bytes.checked_add(len as usize)?;
+        }
+        let byte_end = byte_offset.checked_add(total_bytes)?;
+        if byte_end > self.bytes.len() {
+            return None;
+        }
+        Some(DataChunks {
+            lengths,
+            bytes: &self.bytes[byte_offset..byte_end],
+            offset: 0,
+            next: 0,
+        })
     }
 
     #[inline]
@@ -517,6 +568,171 @@ impl CompactLogStream {
         }
         Ok(())
     }
+
+    /// Validate `StringTable`, `DataTable`, and every referenced `StrId`/`DataId` in `self.events`
+    /// so corrupt records fail closed with an error instead of panicking during rendering.
+    pub fn validate_tables(&self) -> Result<(), &'static str> {
+        self.strings.validate()?;
+        self.data.validate()?;
+        let str_len = self.strings.len() as u32;
+        let data_len = self.data.len() as u32;
+        let mut check_str = |id: StrId| -> Result<(), &'static str> {
+            if id < str_len {
+                Ok(())
+            } else {
+                Err("log_event_str_id_out_of_bounds")
+            }
+        };
+        let check_data = |id: DataId| -> Result<(), &'static str> {
+            if id < data_len {
+                Ok(())
+            } else {
+                Err("log_event_data_id_out_of_bounds")
+            }
+        };
+        let check_pk_or_str = |v: &system_program::PubkeyOrString,
+                               check_str: &mut dyn FnMut(StrId) -> Result<(), &'static str>|
+         -> Result<(), &'static str> {
+            match v {
+                system_program::PubkeyOrString::Pubkey(_) => Ok(()),
+                system_program::PubkeyOrString::Text(id) => check_str(*id),
+            }
+        };
+        let check_sys_addr = |a: &system_program::SystemAddress,
+                              check_str: &mut dyn FnMut(StrId) -> Result<(), &'static str>|
+         -> Result<(), &'static str> {
+            match a {
+                system_program::SystemAddress::Pubkey(p) => check_pk_or_str(p, check_str),
+                system_program::SystemAddress::Debug { address, base } => {
+                    check_pk_or_str(address, check_str)?;
+                    if let Some(b) = base {
+                        check_pk_or_str(b, check_str)?;
+                    }
+                    Ok(())
+                }
+            }
+        };
+        for ev in &self.events {
+            match ev {
+                LogEvent::ProgramLogError { msg } => check_str(*msg)?,
+                LogEvent::ProgramLog(pl)
+                | LogEvent::ProgramIdLog { log: pl, .. }
+                | LogEvent::ProgramPlainLog(pl) => pl.try_visit_str_ids(&mut check_str)?,
+                LogEvent::Failure { reason, .. }
+                | LogEvent::BpfFailure { reason, .. }
+                | LogEvent::FailedToComplete { reason } => check_str(*reason)?,
+                LogEvent::Return { data, .. } | LogEvent::Data { data } => check_data(*data)?,
+                LogEvent::UnknownProgram { program } => check_str(*program)?,
+                LogEvent::UnknownAccount { account } => check_str(*account)?,
+                LogEvent::Plain { text } | LogEvent::Unparsed { text } => check_str(*text)?,
+                LogEvent::System(sys) => match sys {
+                    system_program::SystemProgramLog::Instruction(_)
+                    | system_program::SystemProgramLog::AllocateRequestedTooLarge { .. }
+                    | system_program::SystemProgramLog::CreateAccountDataSizeLimitedInInnerInstructions { .. }
+                    | system_program::SystemProgramLog::TransferFromMustNotCarryData
+                    | system_program::SystemProgramLog::TransferFromMustSign { .. }
+                    | system_program::SystemProgramLog::TransferInsufficient { .. }
+                    | system_program::SystemProgramLog::AdvanceNonceRecentBlockhashesEmpty
+                    | system_program::SystemProgramLog::InitializeNonceRecentBlockhashesEmpty
+                    | system_program::SystemProgramLog::NonceInsufficientLamports { .. }
+                    | system_program::SystemProgramLog::NonceCanOnlyAdvanceOncePerSlot { .. } => {}
+                    system_program::SystemProgramLog::CreateAddressMismatch {
+                        derived_addr, ..
+                    }
+                    | system_program::SystemProgramLog::TransferFromAddressMismatch {
+                        derived_addr,
+                        ..
+                    } => check_pk_or_str(derived_addr, &mut check_str)?,
+                    system_program::SystemProgramLog::CreateAccountAlreadyInUse { addr }
+                    | system_program::SystemProgramLog::AllocateAlreadyInUse { addr }
+                    | system_program::SystemProgramLog::AllocateToMustSign { addr }
+                    | system_program::SystemProgramLog::AllocateAccountAlreadyInUse { addr }
+                    | system_program::SystemProgramLog::AssignAccountMustSign { addr }
+                    | system_program::SystemProgramLog::CreateAccountAccountAlreadyInUse { addr } => {
+                        check_sys_addr(addr, &mut check_str)?;
+                    }
+                    system_program::SystemProgramLog::AuthorizeNonceAccount { msg } => {
+                        check_str(*msg)?;
+                    }
+                    system_program::SystemProgramLog::NonceAccountMustBeWriteable {
+                        account, ..
+                    }
+                    | system_program::SystemProgramLog::NonceAccountMustBeSigner {
+                        account, ..
+                    }
+                    | system_program::SystemProgramLog::NonceAccountMustSign { account, .. }
+                    | system_program::SystemProgramLog::NonceAccountStateInvalid {
+                        account, ..
+                    } => check_pk_or_str(account, &mut check_str)?,
+                },
+                LogEvent::LogTruncated
+                | LogEvent::StakeMergingAccounts
+                | LogEvent::LoaderUpgradedProgram { .. }
+                | LogEvent::LoaderFinalizedAccount { .. }
+                | LogEvent::ProgramAccountNotWritable
+                | LogEvent::ProgramIdMismatch
+                | LogEvent::ProgramNotUpgradeable
+                | LogEvent::ProgramAndProgramDataAccountMismatch
+                | LogEvent::ProgramWasExtendedInThisBlockAlready
+                | LogEvent::Invoke { .. }
+                | LogEvent::BpfInvoke { .. }
+                | LogEvent::Consumed { .. }
+                | LogEvent::BpfConsumed { .. }
+                | LogEvent::Success { .. }
+                | LogEvent::BpfSuccess { .. }
+                | LogEvent::FailureCustomProgramError { .. }
+                | LogEvent::BpfFailureCustomProgramError { .. }
+                | LogEvent::FailureInvalidAccountData { .. }
+                | LogEvent::BpfFailureInvalidAccountData { .. }
+                | LogEvent::FailureInvalidProgramArgument { .. }
+                | LogEvent::BpfFailureInvalidProgramArgument { .. }
+                | LogEvent::CustomProgramError { .. }
+                | LogEvent::Consumption { .. }
+                | LogEvent::CbRequestUnits { .. }
+                | LogEvent::ProgramNotDeployed { .. }
+                | LogEvent::ProgramNotCached { .. }
+                | LogEvent::VerifyEd25519
+                | LogEvent::VerifySecp256k1
+                | LogEvent::RuntimeWritablePrivilegeEscalated { .. }
+                | LogEvent::RuntimeSignerPrivilegeEscalated { .. }
+                | LogEvent::RuntimeAccountOwnerBalanceVerificationFailed { .. }
+                | LogEvent::CloseContextState => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Rewrite every `CompactPubkey` contained in this log stream in place.
+    #[inline]
+    pub fn try_map_pubkeys_in_place<E>(
+        &mut self,
+        mut mapper: impl FnMut(CompactPubkey) -> Result<CompactPubkey, E>,
+    ) -> Result<(), E> {
+        for event in &mut self.events {
+            event.try_map_pubkeys_in_place(&mut mapper)?;
+        }
+        Ok(())
+    }
+}
+
+impl LogEvent {
+    /// Visit every `CompactPubkey` contained in this single log event.
+    #[inline]
+    pub fn try_visit_pubkeys<E>(
+        &self,
+        mut visitor: impl FnMut(CompactPubkey) -> Result<(), E>,
+    ) -> Result<(), E> {
+        try_visit_log_event_pubkeys(self, &mut visitor)
+    }
+
+    /// Rewrite every `CompactPubkey` contained in this single log event in place.
+    #[inline]
+    pub fn try_map_pubkeys_in_place<E>(
+        &mut self,
+        mapper: &mut impl FnMut(CompactPubkey) -> Result<CompactPubkey, E>,
+    ) -> Result<(), E> {
+        try_map_log_event_pubkeys_mut(self, mapper)
+    }
 }
 
 #[inline]
@@ -739,6 +955,247 @@ fn try_visit_pubkey_or_string<E>(
 ) -> Result<(), E> {
     match pubkey {
         system_program::PubkeyOrString::Pubkey(pubkey) => visitor(pubkey),
+        system_program::PubkeyOrString::Text(_) => Ok(()),
+    }
+}
+
+#[inline]
+fn try_map_log_event_pubkeys_mut<E>(
+    event: &mut LogEvent,
+    mapper: &mut impl FnMut(CompactPubkey) -> Result<CompactPubkey, E>,
+) -> Result<(), E> {
+    match event {
+        LogEvent::System(log) => try_map_system_program_log_pubkeys_mut(log, mapper),
+        LogEvent::LoaderUpgradedProgram { program }
+        | LogEvent::Invoke { program, depth: _ }
+        | LogEvent::BpfInvoke { program }
+        | LogEvent::Consumed {
+            program,
+            used: _,
+            limit: _,
+        }
+        | LogEvent::Success { program }
+        | LogEvent::BpfSuccess { program }
+        | LogEvent::Failure { program, reason: _ }
+        | LogEvent::BpfFailure { program, reason: _ }
+        | LogEvent::FailureCustomProgramError { program, code: _ }
+        | LogEvent::BpfFailureCustomProgramError { program, code: _ }
+        | LogEvent::FailureInvalidAccountData { program }
+        | LogEvent::BpfFailureInvalidAccountData { program }
+        | LogEvent::FailureInvalidProgramArgument { program }
+        | LogEvent::BpfFailureInvalidProgramArgument { program }
+        | LogEvent::Return { program, data: _ } => {
+            *program = mapper(*program)?;
+            Ok(())
+        }
+        LogEvent::LoaderFinalizedAccount { account }
+        | LogEvent::RuntimeWritablePrivilegeEscalated { account }
+        | LogEvent::RuntimeSignerPrivilegeEscalated { account }
+        | LogEvent::RuntimeAccountOwnerBalanceVerificationFailed { account } => {
+            *account = mapper(*account)?;
+            Ok(())
+        }
+        LogEvent::ProgramLog(log) | LogEvent::ProgramPlainLog(log) => {
+            try_map_program_log_pubkeys_mut(log, mapper)
+        }
+        LogEvent::ProgramIdLog { program, log } => {
+            try_map_program_log_pubkeys_mut(log, mapper)?;
+            *program = mapper(*program)?;
+            Ok(())
+        }
+        LogEvent::ProgramNotDeployed { program } | LogEvent::ProgramNotCached { program } => {
+            if let Some(program) = program {
+                *program = mapper(*program)?;
+            }
+            Ok(())
+        }
+        LogEvent::LogTruncated
+        | LogEvent::StakeMergingAccounts
+        | LogEvent::ProgramLogError { msg: _ }
+        | LogEvent::ProgramAccountNotWritable
+        | LogEvent::ProgramIdMismatch
+        | LogEvent::ProgramNotUpgradeable
+        | LogEvent::ProgramAndProgramDataAccountMismatch
+        | LogEvent::ProgramWasExtendedInThisBlockAlready
+        | LogEvent::BpfConsumed { used: _, limit: _ }
+        | LogEvent::FailedToComplete { reason: _ }
+        | LogEvent::CustomProgramError { code: _ }
+        | LogEvent::Data { data: _ }
+        | LogEvent::Consumption { units: _ }
+        | LogEvent::CbRequestUnits { units: _ }
+        | LogEvent::UnknownProgram { program: _ }
+        | LogEvent::UnknownAccount { account: _ }
+        | LogEvent::VerifyEd25519
+        | LogEvent::VerifySecp256k1
+        | LogEvent::CloseContextState
+        | LogEvent::Plain { text: _ }
+        | LogEvent::Unparsed { text: _ } => Ok(()),
+    }
+}
+
+#[inline]
+fn try_map_program_log_pubkeys_mut<E>(
+    log: &mut ProgramLog,
+    mapper: &mut impl FnMut(CompactPubkey) -> Result<CompactPubkey, E>,
+) -> Result<(), E> {
+    match log {
+        ProgramLog::Token2022(log) => try_map_token_2022_log_pubkeys_mut(log, mapper),
+        ProgramLog::Empty
+        | ProgramLog::Token(_)
+        | ProgramLog::Ata(_)
+        | ProgramLog::AddressLookupTable(_)
+        | ProgramLog::LoaderV3(_)
+        | ProgramLog::LoaderV4(_)
+        | ProgramLog::Memo(_)
+        | ProgramLog::Record(_)
+        | ProgramLog::TransferHook(_)
+        | ProgramLog::AccountCompression(_)
+        | ProgramLog::Stake(_)
+        | ProgramLog::ZkElgamalProof(_)
+        | ProgramLog::AnchorInstruction { name: _ }
+        | ProgramLog::AnchorErrorOccurred {
+            code: _,
+            number: _,
+            msg: _,
+        }
+        | ProgramLog::AnchorErrorThrown {
+            file: _,
+            line: _,
+            code: _,
+            number: _,
+            msg: _,
+        }
+        | ProgramLog::Unknown(_) => Ok(()),
+        #[cfg(feature = "known-program-logs")]
+        ProgramLog::Known(_) => Ok(()),
+    }
+}
+
+#[inline]
+fn try_map_token_2022_log_pubkeys_mut<E>(
+    log: &mut program_logs::token_2022::Token2022Log,
+    mapper: &mut impl FnMut(CompactPubkey) -> Result<CompactPubkey, E>,
+) -> Result<(), E> {
+    use program_logs::token_2022::Token2022Log;
+
+    match log {
+        Token2022Log::ErrorHarvestingFrom {
+            account_key,
+            error: _,
+        }
+        | Token2022Log::ErrorHarvestingFrom2 {
+            account_key,
+            error: _,
+        }
+        | Token2022Log::ErrorHarvestingFrom3 {
+            account_key,
+            error: _,
+        }
+        | Token2022Log::ErrorHarvestingFrom4 {
+            account_key,
+            error: _,
+        } => {
+            *account_key = mapper(*account_key)?;
+            Ok(())
+        }
+        Token2022Log::Error(_)
+        | Token2022Log::Static(_)
+        | Token2022Log::CalculatedFee {
+            calculated_fee: _,
+            fee: _,
+        }
+        | Token2022Log::AccountNeedsResizePlusBytesDebug { bytes: _ }
+        | Token2022Log::AccountNeedsResizePlusBytesDebug2 { bytes: _ } => Ok(()),
+    }
+}
+
+#[inline]
+fn try_map_system_program_log_pubkeys_mut<E>(
+    log: &mut system_program::SystemProgramLog,
+    mapper: &mut impl FnMut(CompactPubkey) -> Result<CompactPubkey, E>,
+) -> Result<(), E> {
+    use system_program::SystemProgramLog;
+
+    match log {
+        SystemProgramLog::CreateAddressMismatch {
+            provided_addr,
+            derived_addr,
+        }
+        | SystemProgramLog::TransferFromAddressMismatch {
+            provided_addr,
+            derived_addr,
+        } => {
+            try_map_pubkey_or_string_mut(derived_addr, mapper)?;
+            *provided_addr = mapper(*provided_addr)?;
+            Ok(())
+        }
+        SystemProgramLog::CreateAccountAlreadyInUse { addr }
+        | SystemProgramLog::AllocateAlreadyInUse { addr }
+        | SystemProgramLog::AllocateToMustSign { addr }
+        | SystemProgramLog::AllocateAccountAlreadyInUse { addr }
+        | SystemProgramLog::AssignAccountMustSign { addr }
+        | SystemProgramLog::CreateAccountAccountAlreadyInUse { addr } => {
+            try_map_system_address_mut(addr, mapper)
+        }
+        SystemProgramLog::TransferFromMustSign { from } => {
+            *from = mapper(*from)?;
+            Ok(())
+        }
+        SystemProgramLog::NonceAccountMustBeWriteable { action: _, account }
+        | SystemProgramLog::NonceAccountMustBeSigner { action: _, account }
+        | SystemProgramLog::NonceAccountMustSign { action: _, account }
+        | SystemProgramLog::NonceAccountStateInvalid { action: _, account } => {
+            try_map_pubkey_or_string_mut(account, mapper)
+        }
+        SystemProgramLog::Instruction(_)
+        | SystemProgramLog::AllocateRequestedTooLarge {
+            requested: _,
+            max_allowed: _,
+        }
+        | SystemProgramLog::CreateAccountDataSizeLimitedInInnerInstructions { limit: _ }
+        | SystemProgramLog::TransferFromMustNotCarryData
+        | SystemProgramLog::TransferInsufficient { have: _, need: _ }
+        | SystemProgramLog::AdvanceNonceRecentBlockhashesEmpty
+        | SystemProgramLog::InitializeNonceRecentBlockhashesEmpty
+        | SystemProgramLog::AuthorizeNonceAccount { msg: _ }
+        | SystemProgramLog::NonceInsufficientLamports {
+            action: _,
+            have: _,
+            need: _,
+        }
+        | SystemProgramLog::NonceCanOnlyAdvanceOncePerSlot { action: _ } => Ok(()),
+    }
+}
+
+#[inline]
+fn try_map_system_address_mut<E>(
+    address: &mut system_program::SystemAddress,
+    mapper: &mut impl FnMut(CompactPubkey) -> Result<CompactPubkey, E>,
+) -> Result<(), E> {
+    match address {
+        system_program::SystemAddress::Pubkey(pubkey) => {
+            try_map_pubkey_or_string_mut(pubkey, mapper)
+        }
+        system_program::SystemAddress::Debug { address, base } => {
+            try_map_pubkey_or_string_mut(address, mapper)?;
+            if let Some(base) = base {
+                try_map_pubkey_or_string_mut(base, mapper)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[inline]
+fn try_map_pubkey_or_string_mut<E>(
+    pubkey: &mut system_program::PubkeyOrString,
+    mapper: &mut impl FnMut(CompactPubkey) -> Result<CompactPubkey, E>,
+) -> Result<(), E> {
+    match pubkey {
+        system_program::PubkeyOrString::Pubkey(pubkey) => {
+            *pubkey = mapper(*pubkey)?;
+            Ok(())
+        }
         system_program::PubkeyOrString::Text(_) => Ok(()),
     }
 }
@@ -2045,6 +2502,8 @@ pub fn try_render_logs<R: PubkeyResolver + ?Sized>(
     cls.data
         .validate()
         .map_err(CompactLogRenderError::InvalidTable)?;
+    cls.validate_tables()
+        .map_err(CompactLogRenderError::InvalidReference)?;
     cls.try_for_each_pubkey(|key| {
         if key.resolve(resolver).is_none() {
             Err(CompactLogRenderError::UnresolvedPubkey(key))
@@ -2052,24 +2511,8 @@ pub fn try_render_logs<R: PubkeyResolver + ?Sized>(
             Ok(())
         }
     })?;
-    for ev in &cls.events {
-        match ev {
-            LogEvent::Return { data, .. } | LogEvent::Data { data }
-                if (*data as usize) >= cls.data.len() =>
-            {
-                return Err(CompactLogRenderError::InvalidReference(
-                    "log_data_id_out_of_bounds",
-                ));
-            }
-            _ => {}
-        }
-    }
 
-    let lines =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_logs(cls, resolver)))
-            .map_err(|_| {
-                CompactLogRenderError::InvalidReference("invalid_compact_log_reference")
-            })?;
+    let lines = render_logs(cls, resolver);
     let mut total_bytes = 0usize;
     for line in &lines {
         total_bytes = total_bytes.checked_add(line.len()).ok_or(
@@ -2565,6 +3008,11 @@ mod tests {
             format!("Program {program} failed: custom reason "),
             "Program failed to complete: trailing ".to_string(),
             "Program data: AQID ".to_string(),
+            "Program data: AQID  AQID".to_string(),
+            "Program data:  AQID".to_string(),
+            "Program data: AQID\tAQID".to_string(),
+            "Program data: ".to_string(),
+            "Program data: AQID AQID".to_string(),
             "Transfer: insufficient lamports 1, need 2 ".to_string(),
             "   ".to_string(),
             String::new(),
@@ -2577,5 +3025,66 @@ mod tests {
             LogEvent::ProgramLog(ProgramLog::Unknown(_))
         ));
         assert_eq!(render_logs(&logs, &store), lines);
+    }
+
+    #[test]
+    fn x1_validate_tables_rejects_out_of_bounds_nested_str_ids_and_x9_renders_verbatim() {
+        let store = key_store(&[]);
+
+        // X1: Out-of-bounds StrId inside nested ProgramLog variant must fail validation cleanly
+        // (never panic / abort in release builds).
+        let bad_nested = CompactLogStream {
+            events: vec![LogEvent::ProgramLog(ProgramLog::AnchorInstruction {
+                name: 99,
+            })],
+            strings: StringTable::default(),
+            data: DataTable::default(),
+        };
+        assert!(bad_nested.validate_tables().is_err());
+        assert!(matches!(
+            try_render_logs(&bad_nested, &store, 64, 4096, 4096),
+            Err(CompactLogRenderError::InvalidReference(_))
+        ));
+
+        // X1: Out-of-bounds StrId inside nested SystemProgramLog variant must also fail cleanly.
+        let bad_sys = CompactLogStream {
+            events: vec![LogEvent::System(
+                system_program::SystemProgramLog::AuthorizeNonceAccount { msg: 7 },
+            )],
+            strings: StringTable::default(),
+            data: DataTable::default(),
+        };
+        assert!(bad_sys.validate_tables().is_err());
+
+        // X9: RecordLog::ReallocatingPlusBytesDebug renders `+123` verbatim (no spurious quotes),
+        // and MemoLenAndDebug preserves unquoted text verbatim.
+        let mut st = StringTable::default();
+        let rec_id = st.push("123");
+        let len_id = st.push("10");
+        let memo_id = st.push("hello memo");
+        let stream = CompactLogStream {
+            events: vec![
+                LogEvent::ProgramLog(ProgramLog::Record(
+                    program_logs::record::RecordLog::ReallocatingPlusBytesDebug { bytes: rec_id },
+                )),
+                LogEvent::ProgramLog(ProgramLog::Memo(
+                    program_logs::memo::MemoLog::MemoLenAndDebug {
+                        len: len_id,
+                        memo: memo_id,
+                    },
+                )),
+            ],
+            strings: st,
+            data: DataTable::default(),
+        };
+        stream.validate_tables().unwrap();
+        let rendered = render_logs(&stream, &store);
+        assert_eq!(
+            rendered,
+            vec![
+                "Program log: reallocating +123 bytes".to_string(),
+                "Program log: Memo (len 10): hello memo".to_string(),
+            ]
+        );
     }
 }
