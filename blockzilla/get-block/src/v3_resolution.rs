@@ -24,9 +24,17 @@ use sha2::{Digest, Sha256};
 pub const V3_RESOLUTION_CONTENT_TYPE: &str = "application/vnd.blockzilla.v3-slot-resolution";
 pub const V3_RESOLUTION_MAGIC: &[u8; 8] = b"BZV3RES1";
 pub const V3_RESOLUTION_V2_MAGIC: &[u8; 8] = b"BZV3RES2";
+pub const V3_RANGE_RESOLUTION_CONTENT_TYPE: &str = "application/vnd.blockzilla.v3-slot-range";
+pub const V3_RANGE_RESOLUTION_MAGIC: &[u8; 8] = b"BZR2\x01\x00\x00\x00";
+pub const V3_RANGE_STREAM_CONTENT_TYPE: &str = "application/vnd.blockzilla.v3-block-range.v1";
+pub const V3_RANGE_STREAM_MAGIC: &[u8; 8] = b"BZRNG1\x01\x00";
+pub const V3_RANGE_MAX_COUNT: u32 = 64;
+pub const V3_RANGE_MAX_R2_BYTES: u64 = 32 * 1024 * 1024;
+pub const V3_RANGE_MAX_RES_BYTES: usize = 16 * 1024 * 1024;
 pub const V3_BLOCKS_SHORT_NAME: &str = "blocks.zstd";
 const V3_REFS_HASH_DOMAIN: &[u8; 8] = b"BZV3REF1";
 const V3_V6_REFS_HASH_DOMAIN: &[u8; 8] = b"BZV3REF2";
+const V3_V6_REFS_PREFIX_HASH_DOMAIN: &[u8; 8] = b"BZV3REF3";
 const MAX_LOCATOR_BYTES: usize = 4096;
 
 /// Canonical filename for a `4 GiB` single-part V3 block shard (`blocks-000.zstd ..`).
@@ -780,10 +788,38 @@ pub fn compute_v6_refs_sha256_from_frame0_ex(
     include_rewards: bool,
     consensus_only: bool,
 ) -> [u8; 32] {
+    compute_v6_refs_sha256_from_frame0_with_prefix(
+        f0,
+        ctx,
+        include_votes,
+        include_vote_pubkeys,
+        include_rewards,
+        consensus_only,
+        0,
+    )
+}
+
+/// Extended `BZV3REF2`/`BZV3REF3` SHA-256 commitment supporting optional hot-prefix pubkey elision
+/// (`prefix_limit = 65_536`). When `prefix_limit == 0`, output is byte-identical to `BZV3REF2`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_v6_refs_sha256_from_frame0_with_prefix(
+    f0: &blockzilla_archive_v2::ArchiveV3Frame0V6,
+    ctx: &blockzilla_archive_v2::V6BlockContext,
+    include_votes: bool,
+    include_vote_pubkeys: bool,
+    include_rewards: bool,
+    consensus_only: bool,
+    prefix_limit: u32,
+) -> [u8; 32] {
     let eff_vote_pks = !consensus_only && (include_votes || include_vote_pubkeys);
     let extra_vote_pks_flag = u8::from(eff_vote_pks && !include_votes);
     let mut h = Sha256::new();
-    h.update(V3_V6_REFS_HASH_DOMAIN);
+    if prefix_limit > 0 {
+        h.update(V3_V6_REFS_PREFIX_HASH_DOMAIN);
+        h.update(prefix_limit.to_le_bytes());
+    } else {
+        h.update(V3_V6_REFS_HASH_DOMAIN);
+    }
     h.update(ctx.slot.to_le_bytes());
     h.update(ctx.parent_slot.to_le_bytes());
     h.update(ctx.blockhash_id.to_le_bytes());
@@ -899,11 +935,31 @@ impl AnyV3SlotResolutionRaw {
         generation: &str,
         slot: u64,
     ) -> Result<Self, String> {
+        Self::decode_checked_with_prefix(bytes, source_prefix, generation, slot, 0)
+    }
+
+    pub fn decode_checked_with_prefix(
+        bytes: Vec<u8>,
+        source_prefix: &str,
+        generation: &str,
+        slot: u64,
+        prefix_limit: u32,
+    ) -> Result<Self, String> {
         if bytes.len() >= 8 && &bytes[..8] == V3_RESOLUTION_V2_MAGIC {
-            V3SlotResolutionV2Raw::decode_checked(bytes, source_prefix, generation, slot)
-                .map(Self::V2)
+            V3SlotResolutionV2Raw::decode_checked_with_prefix(
+                bytes,
+                source_prefix,
+                generation,
+                slot,
+                prefix_limit,
+            )
+            .map(Self::V2)
         } else {
-            V3SlotResolutionV1::decode_checked(&bytes, source_prefix, generation, slot).map(Self::V1)
+            if prefix_limit != 0 {
+                return Err("BZV3RES1 does not support hot-prefix pubkey elision".into());
+            }
+            V3SlotResolutionV1::decode_checked(&bytes, source_prefix, generation, slot)
+                .map(Self::V1)
         }
     }
 
@@ -1284,12 +1340,8 @@ impl V3SlotResolutionV2 {
         generation: &str,
         slot: u64,
     ) -> Result<Self, String> {
-        let raw = V3SlotResolutionV2Raw::decode_checked(
-            bytes.to_vec(),
-            source_prefix,
-            generation,
-            slot,
-        )?;
+        let raw =
+            V3SlotResolutionV2Raw::decode_checked(bytes.to_vec(), source_prefix, generation, slot)?;
         Ok(raw.to_owned_v2())
     }
 }
@@ -1322,6 +1374,9 @@ pub struct V3SlotResolutionV2Raw {
     pub block_time: Option<i64>,
     pub block_height: Option<u64>,
     pub refs_sha256: [u8; 32],
+    /// Non-zero (e.g. `65_536`) when `bz-2` elided hot-prefix pubkeys (`1..=prefix_limit`)
+    /// from `pubkeys_raw` and bound `prefix_limit` into `refs_sha256` (`BZV3REF3`).
+    pub prefix_limit: u32,
     wire: Vec<u8>,
     pubkeys_range: core::ops::Range<usize>,
     blockhashes_range: core::ops::Range<usize>,
@@ -1461,25 +1516,33 @@ impl V3SlotResolutionV2Raw {
             return Err("BZV3RES2 Frame 0 vote_sig_total differs from vote_sig_count".into());
         }
         let eff_vote_pks = self.has_vote_pubkeys();
+        let count_cold = |ids: &[u32]| -> usize {
+            if self.prefix_limit == 0 {
+                ids.len()
+            } else {
+                ids.len() - ids.partition_point(|&id| id <= self.prefix_limit)
+            }
+        };
         let expected_pks = if self.consensus_only {
             0
         } else {
-            f0.main_pubkey_ids.len()
+            count_cold(&f0.main_pubkey_ids)
                 + if eff_vote_pks {
-                    f0.vote_only_pubkey_ids.len()
+                    count_cold(&f0.vote_only_pubkey_ids)
                 } else {
                     0
                 }
                 + if self.include_rewards {
-                    f0.reward_only_pubkey_ids.len()
+                    count_cold(&f0.reward_only_pubkey_ids)
                 } else {
                     0
                 }
         };
         if self.pubkeys_slice().len() != expected_pks {
             return Err(format!(
-                "BZV3RES2 pubkey count {} differs from Frame 0 expected {expected_pks}",
-                self.pubkeys_slice().len()
+                "BZV3RES2 pubkey count {} differs from Frame 0 expected {expected_pks} (prefix_limit={})",
+                self.pubkeys_slice().len(),
+                self.prefix_limit,
             ));
         }
         let expected_bhs = if self.consensus_only {
@@ -1498,13 +1561,14 @@ impl V3SlotResolutionV2Raw {
         if self.vote_hashes_slice().len() != expected_vhs {
             return Err("BZV3RES2 vote_hash count differs from Frame 0".into());
         }
-        let expected_sha = compute_v6_refs_sha256_from_frame0_ex(
+        let expected_sha = compute_v6_refs_sha256_from_frame0_with_prefix(
             f0,
             &ctx,
             self.include_votes,
             eff_vote_pks,
             self.include_rewards,
             self.consensus_only,
+            self.prefix_limit,
         );
         if expected_sha != self.refs_sha256 {
             return Err("BZV3RES2 refs_sha256 commitment differs from R2 Frame 0".into());
@@ -1545,6 +1609,16 @@ impl V3SlotResolutionV2Raw {
         source_prefix: &str,
         generation: &str,
         slot: u64,
+    ) -> Result<Self, String> {
+        Self::decode_checked_with_prefix(wire, source_prefix, generation, slot, 0)
+    }
+
+    pub fn decode_checked_with_prefix(
+        wire: Vec<u8>,
+        source_prefix: &str,
+        generation: &str,
+        slot: u64,
+        prefix_limit: u32,
     ) -> Result<Self, String> {
         let bytes = wire.as_slice();
         if bytes.len() > MAX_RESOLUTION_BYTES {
@@ -1607,18 +1681,19 @@ impl V3SlotResolutionV2Raw {
             None
         };
         let refs_sha256: [u8; 32] = take_bytes(&mut r, 32)?.try_into().unwrap();
-        let take_flat_range = |r: &mut &[u8], label: &str| -> Result<core::ops::Range<usize>, String> {
-            let count = take_u32(r)? as usize;
-            if count > MAX_FAMILY_IDS {
-                return Err(format!("BZV3RES2 {label} count exceeds bound"));
-            }
-            let byte_len = count
-                .checked_mul(32)
-                .ok_or_else(|| format!("BZV3RES2 {label} overflow"))?;
-            let raw = take_bytes(r, byte_len)?;
-            let start = raw.as_ptr() as usize - base_ptr;
-            Ok(start..start + byte_len)
-        };
+        let take_flat_range =
+            |r: &mut &[u8], label: &str| -> Result<core::ops::Range<usize>, String> {
+                let count = take_u32(r)? as usize;
+                if count > MAX_FAMILY_IDS {
+                    return Err(format!("BZV3RES2 {label} count exceeds bound"));
+                }
+                let byte_len = count
+                    .checked_mul(32)
+                    .ok_or_else(|| format!("BZV3RES2 {label} overflow"))?;
+                let raw = take_bytes(r, byte_len)?;
+                let start = raw.as_ptr() as usize - base_ptr;
+                Ok(start..start + byte_len)
+            };
         let pubkeys_range = take_flat_range(&mut r, "pubkey")?;
         let blockhashes_range = take_flat_range(&mut r, "blockhash")?;
         let vote_hashes_range = take_flat_range(&mut r, "vote_hash")?;
@@ -1648,6 +1723,7 @@ impl V3SlotResolutionV2Raw {
             block_time,
             block_height,
             refs_sha256,
+            prefix_limit,
             wire,
             pubkeys_range,
             blockhashes_range,
@@ -1657,6 +1733,76 @@ impl V3SlotResolutionV2Raw {
             return Err("BZV3RES2 frame lengths sum differs from hot.compressed_len".into());
         }
         Ok(res)
+    }
+}
+
+/// Decoded batch resolution returned by `bz-2 GET /v1/block-range/{start}/{count}` (`BZR2\x01\x00\x00\x00`).
+#[derive(Debug, Clone)]
+pub struct V3SlotRangeResolutionRaw {
+    pub next_slot: u64,
+    pub entries: Vec<(u64, V3SlotResolutionV2Raw)>,
+}
+
+impl V3SlotRangeResolutionRaw {
+    pub fn decode_checked(
+        bytes: &[u8],
+        source_prefix: &str,
+        generation: &str,
+        start_slot: u64,
+        count: u32,
+        prefix_limit: u32,
+    ) -> Result<Self, String> {
+        if count == 0 || count > V3_RANGE_MAX_COUNT {
+            return Err("BZR2 range count out of bounds".into());
+        }
+        if bytes.len() > V3_RANGE_MAX_RES_BYTES {
+            return Err("BZR2 range payload exceeds bound".into());
+        }
+        let mut r = bytes;
+        if take_bytes(&mut r, 8)? != V3_RANGE_RESOLUTION_MAGIC {
+            return Err("invalid BZR2 range magic".into());
+        }
+        let next_slot = take_u64(&mut r)?;
+        let max_end = start_slot.saturating_add(u64::from(count));
+        if next_slot < start_slot || next_slot > max_end {
+            return Err(format!(
+                "BZR2 next_slot {next_slot} outside [{start_slot}, {max_end}]"
+            ));
+        }
+        let entry_count = take_u32(&mut r)? as usize;
+        if entry_count > count as usize {
+            return Err("BZR2 entry_count exceeds requested count".into());
+        }
+        let mut entries = Vec::with_capacity(entry_count);
+        let mut prev_slot: Option<u64> = None;
+        for _ in 0..entry_count {
+            let slot = take_u64(&mut r)?;
+            if slot < start_slot || slot >= next_slot {
+                return Err(format!(
+                    "BZR2 entry slot {slot} outside [{start_slot}, {next_slot})"
+                ));
+            }
+            if let Some(prev) = prev_slot
+                && slot <= prev
+            {
+                return Err("BZR2 entry slots are not strictly ascending".into());
+            }
+            let res_len = take_u32(&mut r)? as usize;
+            let res_raw = take_bytes(&mut r, res_len)?;
+            let decoded = V3SlotResolutionV2Raw::decode_checked_with_prefix(
+                res_raw.to_vec(),
+                source_prefix,
+                generation,
+                slot,
+                prefix_limit,
+            )?;
+            entries.push((slot, decoded));
+            prev_slot = Some(slot);
+        }
+        if !r.is_empty() {
+            return Err(format!("BZR2 payload has {} trailing bytes", r.len()));
+        }
+        Ok(Self { next_slot, entries })
     }
 }
 
@@ -2125,5 +2271,66 @@ mod tests {
         assert!(dec_cons.pubkeys.is_empty());
         assert!(dec_cons.blockhashes.is_empty());
         dec_cons.verify_against_frame0_v6(&f0).unwrap();
+
+        // Prefix-elided `BZV3RES2` + `BZR2` range decode check (`prefix_limit = 65_536`)
+        let mut f0_mix = f0.clone();
+        f0_mix.main_pubkey_ids = vec![1, 5, 70_000];
+        f0_mix.vote_only_pubkey_ids = vec![200, 80_000];
+        f0_mix.reward_only_pubkey_ids = vec![500, 90_000];
+        let mut res_elided = res_full.clone();
+        res_elided.pubkeys = vec![[70; 32], [80; 32], [90; 32]]; // ONLY ids > 65_536!
+        res_elided.refs_sha256 = compute_v6_refs_sha256_from_frame0_with_prefix(
+            &f0_mix,
+            &res_elided.block_context(),
+            true,
+            true,
+            true,
+            false,
+            65_536,
+        );
+        let wire_elided = res_elided.encode().unwrap();
+        let raw_elided = V3SlotResolutionV2Raw::decode_checked_with_prefix(
+            wire_elided.clone(),
+            "compact-v3",
+            "gen-v6",
+            f0_mix.slot,
+            65_536,
+        )
+        .unwrap();
+        raw_elided.verify_against_frame0_v6(&f0_mix).unwrap();
+        // Wrong prefix_limit fails cryptographic commitment check!
+        let wrong_prefix = V3SlotResolutionV2Raw::decode_checked_with_prefix(
+            wire_elided.clone(),
+            "compact-v3",
+            "gen-v6",
+            f0_mix.slot,
+            0,
+        )
+        .unwrap();
+        assert!(wrong_prefix.verify_against_frame0_v6(&f0_mix).is_err());
+
+        // BZR2 range decode
+        let mut bzr2 = Vec::new();
+        bzr2.extend_from_slice(V3_RANGE_RESOLUTION_MAGIC);
+        bzr2.extend_from_slice(&(f0_mix.slot + 4).to_le_bytes());
+        bzr2.extend_from_slice(&1u32.to_le_bytes());
+        bzr2.extend_from_slice(&f0_mix.slot.to_le_bytes());
+        bzr2.extend_from_slice(&(wire_elided.len() as u32).to_le_bytes());
+        bzr2.extend_from_slice(&wire_elided);
+        let range = V3SlotRangeResolutionRaw::decode_checked(
+            &bzr2,
+            "compact-v3",
+            "gen-v6",
+            f0_mix.slot,
+            4,
+            65_536,
+        )
+        .unwrap();
+        assert_eq!(range.next_slot, f0_mix.slot + 4);
+        assert_eq!(range.entries.len(), 1);
+        range.entries[0]
+            .1
+            .verify_against_frame0_v6(&f0_mix)
+            .unwrap();
     }
 }

@@ -1877,20 +1877,48 @@ async fn fetch_slot_for_tx_with_options(
             } else {
                 source.backend_read.mark();
                 source.storage_metrics.attempt_foundation_lookup_http();
+                let req_epoch = epoch_for_slot(slot);
+                let has_isolate_prefix =
+                    stored::get_cached_epoch_registry_prefix(&source, req_epoch).is_some();
+                let prefix_limit = if has_isolate_prefix {
+                    blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT
+                } else {
+                    0
+                };
                 if source.stored_compact {
                     future::join(
-                        config.lookup_v3(&source, slot),
+                        config.lookup_v3_with_options_ex(
+                            &source,
+                            slot,
+                            true,
+                            false,
+                            false,
+                            prefix_limit,
+                        ),
                         stored::prefetch_slot_payloads(
                             &source,
                             slot,
                             RouteBlockMode::Full,
                             false,
                             true,
+                            false,
                         ),
                     )
                     .await
                 } else {
-                    (config.lookup_v3(&source, slot).await, None)
+                    (
+                        config
+                            .lookup_v3_with_options_ex(
+                                &source,
+                                slot,
+                                true,
+                                false,
+                                false,
+                                prefix_limit,
+                            )
+                            .await,
+                        None,
+                    )
                 }
             };
             if let Some(prefetched) = prefetched {
@@ -1907,6 +1935,19 @@ async fn fetch_slot_for_tx_with_options(
                 }
                 Ok(result @ foundation_first::Outcome::V3Resolution { .. }) => {
                     foundation_status = "V3_RESOLUTION";
+                    if matches!(
+                        &result,
+                        foundation_first::Outcome::V3Resolution {
+                            resolution: crate::v3_resolution::AnyV3SlotResolutionRaw::V2(_),
+                        }
+                    ) {
+                        stored::maybe_warm_dense_page_in_background(&source, slot, ctx);
+                        stored::maybe_warm_registry_prefix_in_background(
+                            &source,
+                            epoch_for_slot(slot),
+                            ctx,
+                        );
+                    }
                     source.foundation_prepared.borrow_mut().replace(result);
                 }
                 Ok(foundation_first::Outcome::NotCached {
@@ -1986,16 +2027,24 @@ async fn fetch_slot_for_tx_with_options(
         return Ok((source, fetched, "SURGICAL_TX"));
     }
 
-    let mut fetched =
-        fetch_direct_json_block(&source, slot, None, false, true, RouteBlockMode::Full)
-            .await
-            .map_err(|e| {
-                ApiError::status_err(
-                    502,
-                    "block_fetch_failed",
-                    format!("Failed to fetch block for slot {slot}: {e}"),
-                )
-            })?;
+    let mut fetched = fetch_direct_json_block(
+        &source,
+        slot,
+        None,
+        false,
+        true,
+        false,
+        TransactionDetails::Full,
+        RouteBlockMode::Full,
+    )
+    .await
+    .map_err(|e| {
+        ApiError::status_err(
+            502,
+            "block_fetch_failed",
+            format!("Failed to fetch block for slot {slot}: {e}"),
+        )
+    })?;
     if let Some(ref mut f) = fetched {
         materialize_v3_frames_for_tx(f).map_err(|e| {
             ApiError::status_err(
@@ -4288,20 +4337,40 @@ struct TypedGetBlockConfigParam<'a> {
     transaction_details: Option<&'a str>,
     #[serde(default)]
     rewards: Option<bool>,
+    #[serde(default, alias = "includeVotes")]
+    votes: Option<bool>,
+    #[serde(default, alias = "excludeVotes")]
+    exclude_votes: Option<bool>,
+    #[serde(default, alias = "includeConsensus")]
+    consensus: Option<bool>,
     #[serde(default, alias = "maxSupportedTransactionVersion")]
     max_supported_transaction_version: Option<u8>,
     #[serde(default)]
     commitment: Option<&'a str>,
 }
 
+#[derive(Clone, Copy)]
+struct ParsedGetBlockRpcParams {
+    slot: u64,
+    include_rewards: bool,
+    include_votes: bool,
+    include_consensus: bool,
+    transaction_details: TransactionDetails,
+}
+
 fn parse_get_block_params(
     params: &[&serde_json::value::RawValue],
-) -> std::result::Result<(u64, bool), ApiError> {
+) -> std::result::Result<ParsedGetBlockRpcParams, ApiError> {
     let slot = params
         .first()
         .and_then(|raw| serde_json::from_str::<u64>(raw.get()).ok())
         .ok_or_else(|| ApiError::bad_request("params[0] must be a slot number"))?;
+    // 100% Solana JSON-RPC compatible defaults: full transactions, rewards=true, votes=true, consensus=true,
+    // with omitted `encoding` defaulting to compact `base64`.
     let mut include_rewards = true;
+    let mut include_votes = true;
+    let mut include_consensus = true;
+    let mut transaction_details = TransactionDetails::Full;
     if let Some(cfg_raw) = params.get(1) {
         let trimmed = cfg_raw.get().trim();
         if trimmed != "null" {
@@ -4314,12 +4383,17 @@ fn parse_get_block_params(
                     "Only base64 transaction encoding is supported for getBlock",
                 ));
             }
-            if let Some(details) = cfg.transaction_details
-                && details != "full"
-            {
-                return Err(ApiError::bad_request(
-                    "Only transactionDetails='full' is supported for getBlock",
-                ));
+            if let Some(details) = cfg.transaction_details {
+                transaction_details = match details {
+                    "full" => TransactionDetails::Full,
+                    "signatures" => TransactionDetails::Signatures,
+                    "none" => TransactionDetails::None,
+                    _ => {
+                        return Err(ApiError::bad_request(
+                            "transactionDetails must be 'full', 'signatures', or 'none' for getBlock",
+                        ));
+                    }
+                };
             }
             if let Some(max_v) = cfg.max_supported_transaction_version
                 && max_v > 2
@@ -4338,9 +4412,22 @@ fn parse_get_block_params(
             if let Some(rewards) = cfg.rewards {
                 include_rewards = rewards;
             }
+            if let Some(votes) = cfg.votes {
+                include_votes = votes;
+            }
+            if let Some(exclude_votes) = cfg.exclude_votes {
+                include_votes = !exclude_votes;
+            }
+            include_consensus = cfg.consensus.unwrap_or(include_votes);
         }
     }
-    Ok((slot, include_rewards))
+    Ok(ParsedGetBlockRpcParams {
+        slot,
+        include_rewards,
+        include_votes,
+        include_consensus,
+        transaction_details,
+    })
 }
 
 /// Rewrite the `"id"` field of a `GET /v1/block/:slot.json` JSON-RPC envelope (which emits `"id":1`)
@@ -4386,18 +4473,41 @@ struct RpcForwardContext {
 }
 
 fn build_synthetic_get_block_request(
-    slot: u64,
-    include_rewards: bool,
+    parsed: ParsedGetBlockRpcParams,
     fwd: &RpcForwardContext,
 ) -> std::result::Result<Request, ApiError> {
-    let mut url = format!("https://blockzilla.local/v1/block/{slot}.json");
-    let mut first = true;
-    if !include_rewards {
-        append_query_param(&mut url, first, "rewards", "false");
-        first = false;
+    // Always pass explicit flags so `POST /` stays 100% Solana RPC compatible even though
+    // direct `GET /v1/block/:slot.{bin,json}` defaults to lean (`votes=false&rewards=false&consensus=false`).
+    let mut url = format!(
+        "https://blockzilla.local/v1/block/{}.json?rewards={}&votes={}&consensus={}",
+        parsed.slot,
+        if parsed.include_rewards {
+            "true"
+        } else {
+            "false"
+        },
+        if parsed.include_votes {
+            "true"
+        } else {
+            "false"
+        },
+        if parsed.include_consensus {
+            "true"
+        } else {
+            "false"
+        },
+    );
+    match parsed.transaction_details {
+        TransactionDetails::Full => {}
+        TransactionDetails::Signatures => {
+            append_query_param(&mut url, false, "transactionDetails", "signatures");
+        }
+        TransactionDetails::None => {
+            append_query_param(&mut url, false, "transactionDetails", "none");
+        }
     }
     if let Some(profile) = fwd.profile.as_deref() {
-        append_query_param(&mut url, first, "profile", profile);
+        append_query_param(&mut url, false, "profile", profile);
     }
     let headers = Headers::new();
     if let Some(auth) = fwd.authorization.as_deref() {
@@ -4454,11 +4564,11 @@ async fn resolve_get_block_rpc_bytes(
     params: &[&serde_json::value::RawValue],
     id_raw: &str,
 ) -> Vec<u8> {
-    let (slot, include_rewards) = match parse_get_block_params(params) {
+    let parsed = match parse_get_block_params(params) {
         Ok(v) => v,
         Err(err) => return err.to_rpc_error_bytes_raw(id_raw),
     };
-    let synth_req = match build_synthetic_get_block_request(slot, include_rewards, fwd) {
+    let synth_req = match build_synthetic_get_block_request(parsed, fwd) {
         Ok(req) => req,
         Err(err) => return err.to_rpc_error_bytes_raw(id_raw),
     };
@@ -4482,7 +4592,7 @@ async fn handle_single_get_block_rpc(
     params: &[&serde_json::value::RawValue],
     id_raw: &str,
 ) -> Result<Response> {
-    let (slot, include_rewards) = match parse_get_block_params(params) {
+    let parsed = match parse_get_block_params(params) {
         Ok(v) => v,
         Err(err) => {
             return bytes_response(
@@ -4494,7 +4604,7 @@ async fn handle_single_get_block_rpc(
             );
         }
     };
-    let synth_req = match build_synthetic_get_block_request(slot, include_rewards, fwd) {
+    let synth_req = match build_synthetic_get_block_request(parsed, fwd) {
         Ok(req) => req,
         Err(err) => {
             return bytes_response(
@@ -4528,43 +4638,65 @@ async fn handle_single_get_block_rpc(
             .with_status(200)
             .with_headers(headers));
     }
-    if id_raw == "1" {
-        // Zero-copy streaming fast path: `GET /v1/block/:slot.json` already streams
-        // `{"jsonrpc":"2.0","result":...,"id":1}` straight out of Cache::default() or WASM.
+    // Zero-WASM-copy streaming fast path for ANY JSON-RPC `id` (both `id == 1` and arbitrary IDs!):
+    // On `id != 1`, `rewrite_rpc_id_stream` swaps only the trailing 8 bytes `,"id":1}` in JS
+    // without buffering 3–15 MiB blocks in WASM linear memory!
+    #[cfg(target_arch = "wasm32")]
+    {
+        let response = if id_raw == "1" {
+            response
+        } else {
+            super::stream_parts::rewrite_rpc_id_stream(response, id_raw)
+                .map_err(worker::Error::RustError)?
+        };
         let mut response = response_with_mutable_headers(response);
-        response.headers_mut().set("Cache-Control", "no-store")?;
-        response
-            .headers_mut()
-            .set("Access-Control-Allow-Origin", "*")?;
-        response
-            .headers_mut()
-            .set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")?;
-        response.headers_mut().set(
+        let h = response.headers_mut();
+        h.set("Cache-Control", "no-store")?;
+        h.set("Access-Control-Allow-Origin", "*")?;
+        h.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")?;
+        h.set(
             "Access-Control-Allow-Headers",
             "content-type, accept, authorization, x-api-key",
         )?;
-        response
-            .headers_mut()
-            .set("Access-Control-Expose-Headers", "*")?;
+        if fwd.profile.is_some() {
+            h.set("Access-Control-Expose-Headers", "*")?;
+        }
         return Ok(response);
     }
-    let headers = response.headers().clone();
-    let mut response = response;
-    let bytes = response.bytes().await?;
-    let rewritten = rewrite_rpc_envelope_id(bytes, id_raw);
-    headers.set("Content-Type", "application/json; charset=utf-8")?;
-    headers.set("Cache-Control", "no-store")?;
-    headers.delete("Content-Length")?;
-    headers.set("Access-Control-Allow-Origin", "*")?;
-    headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")?;
-    headers.set(
-        "Access-Control-Allow-Headers",
-        "content-type, accept, authorization, x-api-key",
-    )?;
-    headers.set("Access-Control-Expose-Headers", "*")?;
-    Ok(Response::from_bytes(rewritten)?
-        .with_status(200)
-        .with_headers(headers))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if id_raw == "1" {
+            let mut response = response_with_mutable_headers(response);
+            response.headers_mut().set("Cache-Control", "no-store")?;
+            response
+                .headers_mut()
+                .set("Access-Control-Allow-Origin", "*")?;
+            response
+                .headers_mut()
+                .set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")?;
+            response.headers_mut().set(
+                "Access-Control-Allow-Headers",
+                "content-type, accept, authorization, x-api-key",
+            )?;
+            return Ok(response);
+        }
+        let headers = response.headers().clone();
+        let mut response = response;
+        let bytes = response.bytes().await?;
+        let rewritten = rewrite_rpc_envelope_id(bytes, id_raw);
+        headers.set("Content-Type", "application/json; charset=utf-8")?;
+        headers.set("Cache-Control", "no-store")?;
+        headers.delete("Content-Length")?;
+        headers.set("Access-Control-Allow-Origin", "*")?;
+        headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")?;
+        headers.set(
+            "Access-Control-Allow-Headers",
+            "content-type, accept, authorization, x-api-key",
+        )?;
+        Ok(Response::from_bytes(rewritten)?
+            .with_status(200)
+            .with_headers(headers))
+    }
 }
 
 async fn handle_json_rpc_post(
@@ -4670,19 +4802,32 @@ async fn handle_json_rpc_post(
                 );
             }
         };
-        if serde_json::from_str::<serde::de::IgnoredAny>(raw_str).is_err() {
-            let err_bytes = rpc_error_bytes_raw("null", -32700, "Parse error: invalid JSON");
-            return bytes_response(
-                err_bytes,
-                400,
-                "application/json; charset=utf-8",
-                "no-store",
-                &[],
-            );
-        }
-        if let Ok(parsed) = serde_json::from_str::<TypedRpcRequest<'_>>(raw_str)
-            && parsed.method == Some("getBlock")
-        {
+        // Single-pass JSON parse (eliminates 3× redundant serde_json passes per POST / request).
+        let parsed = match serde_json::from_str::<TypedRpcRequest<'_>>(raw_str) {
+            Ok(p) => p,
+            Err(err) => {
+                if err.is_syntax() || err.is_eof() {
+                    let err_bytes =
+                        rpc_error_bytes_raw("null", -32700, "Parse error: invalid JSON");
+                    return bytes_response(
+                        err_bytes,
+                        400,
+                        "application/json; charset=utf-8",
+                        "no-store",
+                        &[],
+                    );
+                }
+                let err_bytes = rpc_error_bytes_raw("null", -32600, "Invalid Request");
+                return bytes_response(
+                    err_bytes,
+                    200,
+                    "application/json; charset=utf-8",
+                    "no-store",
+                    &[],
+                );
+            }
+        };
+        if parsed.method == Some("getBlock") {
             let id_raw = parsed.id.map_or("null", serde_json::value::RawValue::get);
             let params: Vec<&serde_json::value::RawValue> = match parsed.params {
                 Some(p) => serde_json::from_str(p.get()).unwrap_or_default(),
@@ -4690,7 +4835,7 @@ async fn handle_json_rpc_post(
             };
             return handle_single_get_block_rpc(env, ctx, &fwd, &params, id_raw).await;
         }
-        handle_json_rpc_item_raw(env, &ctx, &fwd, raw_str).await
+        handle_json_rpc_parsed_item(env, &ctx, &fwd, parsed, raw_str).await
     } else {
         let err_bytes = rpc_error_bytes_raw("null", -32600, "Invalid Request");
         return bytes_response(
@@ -4755,6 +4900,16 @@ async fn handle_json_rpc_item_raw(
     let Ok(parsed) = serde_json::from_str::<TypedRpcRequest<'_>>(raw_json) else {
         return rpc_error_bytes_raw("null", -32600, "Invalid Request");
     };
+    handle_json_rpc_parsed_item(env, ctx, fwd, parsed, raw_json).await
+}
+
+async fn handle_json_rpc_parsed_item(
+    env: &worker::Env,
+    ctx: &Rc<worker::Context>,
+    fwd: &RpcForwardContext,
+    parsed: TypedRpcRequest<'_>,
+    raw_json: &str,
+) -> Vec<u8> {
     let id_raw = parsed.id.map_or("null", serde_json::value::RawValue::get);
     let Some(method) = parsed.method else {
         return rpc_error_bytes_raw(id_raw, -32600, "Invalid Request");

@@ -50,6 +50,7 @@ const H_REQ_SHA256: HeaderName = HeaderName::from_static("x-bz-foundation-reques
 const H_PREAD_CALLS: HeaderName = HeaderName::from_static("x-bz-foundation-pread-calls");
 const H_PREAD_BYTES: HeaderName = HeaderName::from_static("x-bz-foundation-pread-bytes");
 const H_RESOLVE_US: HeaderName = HeaderName::from_static("x-bz-foundation-resolve-micros");
+const H_PREFIX_IDS: HeaderName = HeaderName::from_static("x-bz-foundation-prefix-ids");
 const H_CPU_US: HeaderName = HeaderName::from_static("x-bz-foundation-cpu-micros");
 const H_WORK_US: HeaderName = HeaderName::from_static("x-bz-foundation-work-micros");
 const H_REQ_SHA_US: HeaderName = HeaderName::from_static("x-bz-foundation-request-sha-micros");
@@ -211,6 +212,7 @@ pub fn router_with_archive_miss(
         .route("/healthz", get(|| async { "ready\n" }))
         .route("/v1/info", get(info))
         .route("/v1/block/{slot}", get(block))
+        .route("/v1/block-range/{start}/{count}", get(block_range))
         .route("/v1/frame0/{slot}", get(frame0_info))
         .route("/v1/pubkey-id/{epoch}/{pubkey}", get(pubkey_id))
         .route("/v1/recent/{slot}", get(recent_block))
@@ -529,6 +531,14 @@ async fn block(
         .split('&')
         .any(|p| p == "rewards=false" || p == "rewards=0");
     let consensus_only = query_str.split('&').any(|p| p == "mode=consensus");
+    let verbose_profile = text(&headers, "x-bz-foundation-read-mode")
+        .is_some_and(|m| m != "normal")
+        || query_str.split('&').any(|p| p == "profile=1");
+    let prefix_limit = match text(&headers, "x-bz-prefix-ids") {
+        None | Some("") | Some("0") => 0u32,
+        Some("65536") => blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT,
+        Some(_) => return plain_error(StatusCode::BAD_REQUEST, "invalid x-bz-prefix-ids header"),
+    };
     let wants_v3_direct =
         not_pending && accept.is_some_and(|a| a.contains(V3_RESOLUTION_CONTENT_TYPE));
     let wants_direct_resolution = not_pending && accept.is_some_and(|a| a.contains(RESPONSE_TYPE));
@@ -544,6 +554,7 @@ async fn block(
                 include_votes,
                 include_rewards,
                 consensus_only,
+                prefix_limit,
             ))
         } else {
             let catalog = state.catalog.clone();
@@ -556,6 +567,7 @@ async fn block(
                     include_votes,
                     include_rewards,
                     consensus_only,
+                    prefix_limit,
                 )
             })
             .await
@@ -582,6 +594,7 @@ async fn block(
                     None,
                     "FRAME0",
                     started.elapsed().as_micros() as u64,
+                    verbose_profile,
                 );
             }
             Ok(Ok(None)) => {}
@@ -688,6 +701,147 @@ async fn block(
     )
 }
 
+async fn block_range(
+    State(state): State<Arc<AppState>>,
+    Path((start, count)): Path<(u64, u32)>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return plain_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !pinned(&headers, &state) {
+        return plain_error(StatusCode::CONFLICT, "source identity differs");
+    }
+    if count == 0 || count > blockzilla_get_block::v3_resolution::V3_RANGE_MAX_COUNT {
+        return plain_error(StatusCode::BAD_REQUEST, "range count must be 1..=64");
+    }
+    let query_str = query.as_deref().unwrap_or("");
+    let include_votes = !query_str
+        .split('&')
+        .any(|p| p == "votes=false" || p == "votes=0");
+    let include_rewards = !query_str
+        .split('&')
+        .any(|p| p == "rewards=false" || p == "rewards=0");
+    let consensus_only = query_str.split('&').any(|p| p == "mode=consensus");
+    let prefix_limit = match text(&headers, "x-bz-prefix-ids") {
+        None | Some("") | Some("0") => 0u32,
+        Some("65536") => blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT,
+        Some(_) => return plain_error(StatusCode::BAD_REQUEST, "invalid x-bz-prefix-ids header"),
+    };
+    if !state.catalog.has_frame0(start) {
+        return unavailable(
+            &state,
+            start,
+            StatusCode::NOT_FOUND,
+            "coverage_unavailable",
+            None,
+        );
+    }
+    let Some(permit) = acquire_permit(&state).await else {
+        return plain_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lookup capacity unavailable",
+        );
+    };
+    state.counters.lookups.fetch_add(1, Ordering::Relaxed);
+    let started = Instant::now();
+    let res = if state.catalog.is_v3_slot_ram_pinned(start) {
+        let _permit = permit;
+        Ok(state.catalog.resolve_v3_slot_range_wire(
+            start,
+            count,
+            include_votes,
+            include_rewards,
+            consensus_only,
+            prefix_limit,
+        ))
+    } else {
+        let catalog = state.catalog.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            catalog.resolve_v3_slot_range_wire(
+                start,
+                count,
+                include_votes,
+                include_rewards,
+                consensus_only,
+                prefix_limit,
+            )
+        })
+        .await
+    };
+    match res {
+        Ok(Ok(Some(wire))) => {
+            state
+                .counters
+                .resolves
+                .fetch_add(u64::from(wire.entry_count), Ordering::Relaxed);
+            state
+                .counters
+                .pread_calls
+                .fetch_add(wire.pread_calls, Ordering::Relaxed);
+            state
+                .counters
+                .pread_bytes
+                .fetch_add(wire.pread_bytes, Ordering::Relaxed);
+            let sha = hex::encode(Sha256::digest(&wire.body));
+            let mut reply = response(
+                &state,
+                StatusCode::OK,
+                "range",
+                blockzilla_get_block::v3_resolution::V3_RANGE_RESOLUTION_CONTENT_TYPE,
+                Bytes::from(wire.body),
+                &sha,
+            );
+            let mut num_buf = itoa::Buffer::new();
+            let rh = reply.headers_mut();
+            rh.insert(H_CACHE, HeaderValue::from_static("FRAME0"));
+            rh.insert(
+                H_PREAD_CALLS,
+                u64_header_value(&mut num_buf, wire.pread_calls),
+            );
+            rh.insert(
+                H_PREAD_BYTES,
+                u64_header_value(&mut num_buf, wire.pread_bytes),
+            );
+            rh.insert(
+                H_RESOLVE_US,
+                u64_header_value(&mut num_buf, started.elapsed().as_micros() as u64),
+            );
+            if wire.prefix_limit > 0 {
+                rh.insert(
+                    H_PREFIX_IDS,
+                    u64_header_value(&mut num_buf, u64::from(wire.prefix_limit)),
+                );
+            }
+            reply
+        }
+        Ok(Ok(None)) => unavailable(
+            &state,
+            start,
+            StatusCode::NOT_FOUND,
+            "coverage_unavailable",
+            None,
+        ),
+        Ok(Err(error)) => {
+            eprintln!("block-range failed start={start} count={count}: {error:#}");
+            state
+                .counters
+                .resolve_errors
+                .fetch_add(1, Ordering::Relaxed);
+            unavailable(&state, start, StatusCode::CONFLICT, "source_changed", None)
+        }
+        Err(_) => {
+            state
+                .counters
+                .resolve_errors
+                .fetch_add(1, Ordering::Relaxed);
+            plain_error(StatusCode::SERVICE_UNAVAILABLE, "resolution task failed")
+        }
+    }
+}
+
 fn work_direct_slot(
     catalog: &dyn ResolutionCatalog,
     slot: u64,
@@ -742,6 +896,7 @@ fn work_direct_slot(
         calls: resolved.pread_calls,
         bytes: resolved.pread_bytes,
         profile,
+        prefix_limit: 0,
     }))
 }
 
@@ -751,6 +906,7 @@ fn work_direct_v3_slot(
     include_votes: bool,
     include_rewards: bool,
     consensus_only: bool,
+    prefix_limit: u32,
 ) -> std::result::Result<Option<WorkOutput>, Failure> {
     let total = Clock::start()
         .map_err(|_| Failure::plain(StatusCode::SERVICE_UNAVAILABLE, "CPU clock unavailable"))?;
@@ -758,11 +914,12 @@ fn work_direct_v3_slot(
     let stage = Clock::start()
         .map_err(|_| Failure::plain(StatusCode::SERVICE_UNAVAILABLE, "CPU clock unavailable"))?;
     let Some(resolved) = catalog
-        .resolve_v3_slot_direct_wire_ex(
+        .resolve_v3_slot_direct_wire_with_prefix(
             slot,
             include_votes,
             include_rewards,
             consensus_only,
+            prefix_limit,
         )
         .map_err(|error| {
             eprintln!("direct v3 frame0 resolution rejected slot={slot}: {error:#}");
@@ -801,6 +958,7 @@ fn work_direct_v3_slot(
         calls: resolved.pread_calls,
         bytes: resolved.pread_bytes,
         profile,
+        prefix_limit: resolved.prefix_limit,
     }))
 }
 
@@ -851,7 +1009,10 @@ async fn frame0_info(
     let catalog = state.catalog.clone();
     let started = Instant::now();
     let epoch = slot / crate::catalog::SLOTS;
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<serde_json::Value>> {
+    let inline_pinned = query.pubkey.is_none()
+        && query.program.is_none()
+        && state.catalog.is_v3_slot_ram_pinned(slot);
+    let work_frame0 = move || -> anyhow::Result<Option<serde_json::Value>> {
         let _permit = permit;
         let Some(f0r) = catalog.read_frame0_direct(slot)? else {
             return Ok(None);
@@ -926,10 +1087,11 @@ async fn frame0_info(
                     runs
                 };
                 if let Some(inline_off) = f0r.inline_signatures_offset {
-                    obj["blocksFile"] = json!(blockzilla_get_block::v3_resolution::v3_blocks_file_name(
-                        f0r.blocks_short_name,
-                        f0r.shard_id,
-                    ));
+                    obj["blocksFile"] =
+                        json!(blockzilla_get_block::v3_resolution::v3_blocks_file_name(
+                            f0r.blocks_short_name,
+                            f0r.shard_id,
+                        ));
                     if !f0.has_vote_lane() {
                         // Non-vote v6 blocks store all signatures contiguously at `inline_off`.
                         obj["inlineSignaturesOffset"] = json!(inline_off);
@@ -972,7 +1134,11 @@ async fn frame0_info(
                     f0.main_pubkey_ids
                         .binary_search(&id)
                         .ok()
-                        .is_some_and(|idx| f0.main_program_lids.binary_search(&((idx as u32) + 1)).is_ok())
+                        .is_some_and(|idx| {
+                            f0.main_program_lids
+                                .binary_search(&((idx as u32) + 1))
+                                .is_ok()
+                        })
                 };
                 if let Some(pk) = query.pubkey.as_deref() {
                     if let Ok(id) = pk.parse::<u32>() {
@@ -1014,10 +1180,9 @@ async fn frame0_info(
                         // even when it does not appear in `main_program_lids`.
                         let is_vote_prog_id = f0.has_vote_lane()
                             && catalog.has_pubkey_index(epoch)
-                            && catalog.lookup_pubkey_id(
-                                epoch,
-                                &blockzilla_primitives::VOTE_PROGRAM_ID,
-                            )? == Some(id);
+                            && catalog
+                                .lookup_pubkey_id(epoch, &blockzilla_primitives::VOTE_PROGRAM_ID)?
+                                == Some(id);
                         let hit = contains_prog_v6(id) || is_vote_prog_id;
                         obj["containsProgram"] = json!(hit);
                         obj["containsProgramId"] = json!(hit);
@@ -1061,141 +1226,146 @@ async fn frame0_info(
                 return Ok(Some(obj));
             }
             crate::Frame0Payload::Legacy(f0) => {
-        let mut obj = json!({
-            "slot": f0.slot,
-            "parentSlot": f0.parent_slot,
-            "blockhash": encode_base58_32(&f0r.blockhash),
-            "previousBlockhash": encode_base58_32(&f0r.previous_blockhash),
-            "blockTime": f0.block_time.filter(|&t| t != 0),
-            "blockHeight": f0.block_height,
-            "txCount": f0.tx_count,
-            "rewardCount": if f0.reward_count == blockzilla_archive_v2::ARCHIVE_V3_REWARD_COUNT_DEFERRED {
-                serde_json::Value::Null
-            } else {
-                json!(f0.reward_count)
-            },
-            "hasRewardsEnvelope": f0.has_rewards_envelope,
-            "firstSignatureOrdinal": f0r.first_signature_ordinal,
-            "signatureCount": f0r.signature_count,
-            "uniquePubkeyIds": f0.block_pubkey_ids.len(),
-            "uniquePubkeyRaws": f0.block_pubkey_raws.len(),
-            "uniquePrograms": f0.block_program_ids.len() + f0.block_program_raws.len(),
-            "uniqueMints": f0.block_mints.len(),
-            "uniqueBlockhashes": f0.block_blockhash_ids.len(),
-            "compressedBytes": f0r.compressed_len,
-            "fetchedBytes": 0,
-            "uncompressedBytes": f0r.uncompressed_len,
-            "frame0UncompressedBytes": f0r.frame0_uncompressed_len,
-            "frameCompressedBytes": [
-                f0r.frame0_compressed_len,
-                f0.slot_stored_lens[0],
-                f0.slot_stored_lens[1],
-                f0.slot_stored_lens[2]
-            ],
-            "source": "bz2_frame0_mmap",
-        });
-        if let Some(inline_off) = f0r.inline_signatures_offset {
-            obj["inlineSignaturesOffset"] = json!(inline_off);
-            obj["blocksFile"] = json!(blockzilla_get_block::v3_resolution::v3_blocks_file_name(
-                f0r.blocks_short_name,
-                f0r.shard_id,
-            ));
-        }
-        if query.signatures.is_some_and(|v| v != 0) && f0.has_signature_counts() {
-            let mut runs: Vec<[u32; 2]> = Vec::new();
-            let mut i = 0usize;
-            while i < f0.signature_counts.len() {
-                let val = f0.signature_counts[i];
-                let mut j = i + 1;
-                while j < f0.signature_counts.len() && f0.signature_counts[j] == val {
-                    j += 1;
+                let mut obj = json!({
+                    "slot": f0.slot,
+                    "parentSlot": f0.parent_slot,
+                    "blockhash": encode_base58_32(&f0r.blockhash),
+                    "previousBlockhash": encode_base58_32(&f0r.previous_blockhash),
+                    "blockTime": f0.block_time.filter(|&t| t != 0),
+                    "blockHeight": f0.block_height,
+                    "txCount": f0.tx_count,
+                    "rewardCount": if f0.reward_count == blockzilla_archive_v2::ARCHIVE_V3_REWARD_COUNT_DEFERRED {
+                        serde_json::Value::Null
+                    } else {
+                        json!(f0.reward_count)
+                    },
+                    "hasRewardsEnvelope": f0.has_rewards_envelope,
+                    "firstSignatureOrdinal": f0r.first_signature_ordinal,
+                    "signatureCount": f0r.signature_count,
+                    "uniquePubkeyIds": f0.block_pubkey_ids.len(),
+                    "uniquePubkeyRaws": f0.block_pubkey_raws.len(),
+                    "uniquePrograms": f0.block_program_ids.len() + f0.block_program_raws.len(),
+                    "uniqueMints": f0.block_mints.len(),
+                    "uniqueBlockhashes": f0.block_blockhash_ids.len(),
+                    "compressedBytes": f0r.compressed_len,
+                    "fetchedBytes": 0,
+                    "uncompressedBytes": f0r.uncompressed_len,
+                    "frame0UncompressedBytes": f0r.frame0_uncompressed_len,
+                    "frameCompressedBytes": [
+                        f0r.frame0_compressed_len,
+                        f0.slot_stored_lens[0],
+                        f0.slot_stored_lens[1],
+                        f0.slot_stored_lens[2]
+                    ],
+                    "source": "bz2_frame0_mmap",
+                });
+                if let Some(inline_off) = f0r.inline_signatures_offset {
+                    obj["inlineSignaturesOffset"] = json!(inline_off);
+                    obj["blocksFile"] =
+                        json!(blockzilla_get_block::v3_resolution::v3_blocks_file_name(
+                            f0r.blocks_short_name,
+                            f0r.shard_id,
+                        ));
                 }
-                runs.push([(j - i) as u32, u32::from(val)]);
-                i = j;
-            }
-            obj["signatureCountsRle"] = json!(runs);
-        }
-        if let Some(pk) = query.pubkey.as_deref() {
-            if let Ok(id) = pk.parse::<u32>() {
-                let hit = f0.contains_pubkey_id(id);
-                obj["containsPubkey"] = json!(hit);
-                obj["containsPubkeyId"] = json!(hit);
-                obj["filterCoverage"] = json!("exact_id");
-            } else if let Some(raw) = parse_pubkey_param(pk) {
-                if f0.contains_pubkey_raw(&raw) {
-                    obj["containsPubkey"] = json!(true);
-                    obj["containsPubkeyRaw"] = json!(true);
-                    obj["filterCoverage"] = json!("exact_raw");
-                } else if catalog.has_pubkey_index(epoch) {
-                    match catalog.lookup_pubkey_id(epoch, &raw)? {
-                        Some(id) => {
-                            let hit = f0.contains_pubkey_id(id);
-                            obj["containsPubkey"] = json!(hit);
-                            obj["containsPubkeyId"] = json!(hit);
-                            obj["matchedPubkeyId"] = json!(id);
-                            obj["containsPubkeyRaw"] = json!(false);
-                            obj["filterCoverage"] = json!("exact_mphf");
+                if query.signatures.is_some_and(|v| v != 0) && f0.has_signature_counts() {
+                    let mut runs: Vec<[u32; 2]> = Vec::new();
+                    let mut i = 0usize;
+                    while i < f0.signature_counts.len() {
+                        let val = f0.signature_counts[i];
+                        let mut j = i + 1;
+                        while j < f0.signature_counts.len() && f0.signature_counts[j] == val {
+                            j += 1;
                         }
-                        None => {
+                        runs.push([(j - i) as u32, u32::from(val)]);
+                        i = j;
+                    }
+                    obj["signatureCountsRle"] = json!(runs);
+                }
+                if let Some(pk) = query.pubkey.as_deref() {
+                    if let Ok(id) = pk.parse::<u32>() {
+                        let hit = f0.contains_pubkey_id(id);
+                        obj["containsPubkey"] = json!(hit);
+                        obj["containsPubkeyId"] = json!(hit);
+                        obj["filterCoverage"] = json!("exact_id");
+                    } else if let Some(raw) = parse_pubkey_param(pk) {
+                        if f0.contains_pubkey_raw(&raw) {
+                            obj["containsPubkey"] = json!(true);
+                            obj["containsPubkeyRaw"] = json!(true);
+                            obj["filterCoverage"] = json!("exact_raw");
+                        } else if catalog.has_pubkey_index(epoch) {
+                            match catalog.lookup_pubkey_id(epoch, &raw)? {
+                                Some(id) => {
+                                    let hit = f0.contains_pubkey_id(id);
+                                    obj["containsPubkey"] = json!(hit);
+                                    obj["containsPubkeyId"] = json!(hit);
+                                    obj["matchedPubkeyId"] = json!(id);
+                                    obj["containsPubkeyRaw"] = json!(false);
+                                    obj["filterCoverage"] = json!("exact_mphf");
+                                }
+                                None => {
+                                    obj["containsPubkey"] = json!(false);
+                                    obj["containsPubkeyId"] = json!(false);
+                                    obj["matchedPubkeyId"] = serde_json::Value::Null;
+                                    obj["containsPubkeyRaw"] = json!(false);
+                                    obj["filterCoverage"] = json!("exact_mphf_absent");
+                                }
+                            }
+                        } else {
                             obj["containsPubkey"] = json!(false);
-                            obj["containsPubkeyId"] = json!(false);
-                            obj["matchedPubkeyId"] = serde_json::Value::Null;
                             obj["containsPubkeyRaw"] = json!(false);
-                            obj["filterCoverage"] = json!("exact_mphf_absent");
+                            obj["filterCoverage"] = json!("mphf_unavailable");
                         }
+                    } else {
+                        anyhow::bail!("invalid pubkey parameter");
                     }
-                } else {
-                    obj["containsPubkey"] = json!(false);
-                    obj["containsPubkeyRaw"] = json!(false);
-                    obj["filterCoverage"] = json!("mphf_unavailable");
                 }
-            } else {
-                anyhow::bail!("invalid pubkey parameter");
-            }
-        }
-        if let Some(pg) = query.program.as_deref() {
-            if let Ok(id) = pg.parse::<u32>() {
-                let hit = f0.contains_program_id(id);
-                obj["containsProgram"] = json!(hit);
-                obj["containsProgramId"] = json!(hit);
-                obj["programFilterCoverage"] = json!("exact_id");
-            } else if let Some(raw) = parse_pubkey_param(pg) {
-                if f0.contains_program_raw(&raw) {
-                    obj["containsProgram"] = json!(true);
-                    obj["containsProgramRaw"] = json!(true);
-                    obj["programFilterCoverage"] = json!("exact_raw");
-                } else if catalog.has_pubkey_index(epoch) {
-                    match catalog.lookup_pubkey_id(epoch, &raw)? {
-                        Some(id) => {
-                            let hit = f0.contains_program_id(id);
-                            obj["containsProgram"] = json!(hit);
-                            obj["containsProgramId"] = json!(hit);
-                            obj["matchedProgramId"] = json!(id);
-                            obj["containsProgramRaw"] = json!(false);
-                            obj["programFilterCoverage"] = json!("exact_mphf");
-                        }
-                        None => {
+                if let Some(pg) = query.program.as_deref() {
+                    if let Ok(id) = pg.parse::<u32>() {
+                        let hit = f0.contains_program_id(id);
+                        obj["containsProgram"] = json!(hit);
+                        obj["containsProgramId"] = json!(hit);
+                        obj["programFilterCoverage"] = json!("exact_id");
+                    } else if let Some(raw) = parse_pubkey_param(pg) {
+                        if f0.contains_program_raw(&raw) {
+                            obj["containsProgram"] = json!(true);
+                            obj["containsProgramRaw"] = json!(true);
+                            obj["programFilterCoverage"] = json!("exact_raw");
+                        } else if catalog.has_pubkey_index(epoch) {
+                            match catalog.lookup_pubkey_id(epoch, &raw)? {
+                                Some(id) => {
+                                    let hit = f0.contains_program_id(id);
+                                    obj["containsProgram"] = json!(hit);
+                                    obj["containsProgramId"] = json!(hit);
+                                    obj["matchedProgramId"] = json!(id);
+                                    obj["containsProgramRaw"] = json!(false);
+                                    obj["programFilterCoverage"] = json!("exact_mphf");
+                                }
+                                None => {
+                                    obj["containsProgram"] = json!(false);
+                                    obj["containsProgramId"] = json!(false);
+                                    obj["matchedProgramId"] = serde_json::Value::Null;
+                                    obj["containsProgramRaw"] = json!(false);
+                                    obj["programFilterCoverage"] = json!("exact_mphf_absent");
+                                }
+                            }
+                        } else {
                             obj["containsProgram"] = json!(false);
-                            obj["containsProgramId"] = json!(false);
-                            obj["matchedProgramId"] = serde_json::Value::Null;
                             obj["containsProgramRaw"] = json!(false);
-                            obj["programFilterCoverage"] = json!("exact_mphf_absent");
+                            obj["programFilterCoverage"] = json!("mphf_unavailable");
                         }
+                    } else {
+                        anyhow::bail!("invalid program parameter");
                     }
-                } else {
-                    obj["containsProgram"] = json!(false);
-                    obj["containsProgramRaw"] = json!(false);
-                    obj["programFilterCoverage"] = json!("mphf_unavailable");
                 }
-            } else {
-                anyhow::bail!("invalid program parameter");
+                Ok(Some(obj))
             }
         }
-        Ok(Some(obj))
-            }
-        }
-    })
-    .await;
+    };
+    let res = if inline_pinned {
+        Ok(work_frame0())
+    } else {
+        tokio::task::spawn_blocking(work_frame0).await
+    };
     let elapsed_us = started.elapsed().as_micros() as u64;
     let mut obj = match res {
         Ok(Ok(Some(obj))) => obj,
@@ -1419,8 +1589,12 @@ async fn resolve_ids(State(state): State<Arc<AppState>>, request: Request) -> Re
         .fetch_add(1, Ordering::Relaxed);
     let started = Instant::now();
     let total_ids = n_pk + n_bh + n_vt;
-    let resolved = if total_ids <= 256 {
-        // Sub-microsecond mmap RAM slice copy: run inline without blocking-pool handoff latency.
+    let resolved = if total_ids <= 256
+        || state
+            .catalog
+            .is_v3_slot_ram_pinned(epoch.saturating_mul(crate::catalog::SLOTS))
+    {
+        // Sub-microsecond HugePage/RAM-pinned slice copy: run inline without blocking-pool hop.
         state
             .catalog
             .resolve_ids_batch(epoch, &pubkey_ids, &blockhash_ids, &vote_ids)
@@ -1587,6 +1761,7 @@ struct WorkOutput {
     calls: u64,
     bytes: u64,
     profile: Profile,
+    prefix_limit: u32,
 }
 struct Failure {
     status: StatusCode,
@@ -1719,6 +1894,7 @@ fn work(
         calls: resolved.pread_calls,
         bytes: resolved.pread_bytes,
         profile,
+        prefix_limit: 0,
     })
 }
 async fn resolve_input(state: Arc<AppState>, request: Request, input: Input) -> Response {
@@ -1859,6 +2035,7 @@ fn resolved_response(
         request_sha,
         cache_label,
         elapsed,
+        request_sha.is_some(),
     )
 }
 
@@ -1869,6 +2046,7 @@ fn resolved_response_with_type(
     request_sha: Option<&str>,
     cache_label: &'static str,
     elapsed: u64,
+    verbose_profile: bool,
 ) -> Response {
     let mut reply = response(
         state,
@@ -1892,28 +2070,40 @@ fn resolved_response_with_type(
             HeaderValue::from_str(sha).expect("validated request sha header"),
         );
     }
-    let p = &value.profile;
     let mut num_buf = itoa::Buffer::new();
     for (name, val) in [
         (H_PREAD_CALLS, value.calls),
         (H_PREAD_BYTES, value.bytes),
         (H_RESOLVE_US, elapsed),
-        (H_CPU_US, p.total.cpu_ns / 1000),
-        (H_WORK_US, p.total.wall_ns / 1000),
-        (H_REQ_SHA_US, p.request_sha.wall_ns / 1000),
-        (H_REQ_SHA_CPU_US, p.request_sha.cpu_ns / 1000),
-        (H_DECOMP_US, p.decompress.wall_ns / 1000),
-        (H_DECOMP_CPU_US, p.decompress.cpu_ns / 1000),
-        (H_HOT_DEC_US, p.hot_decode.wall_ns / 1000),
-        (H_HOT_DEC_CPU_US, p.hot_decode.cpu_ns / 1000),
-        (H_COLLECT_US, p.collect.wall_ns / 1000),
-        (H_COLLECT_CPU_US, p.collect.cpu_ns / 1000),
-        (H_TBL_US, p.table_resolve.wall_ns / 1000),
-        (H_TBL_CPU_US, p.table_resolve.cpu_ns / 1000),
-        (H_ENCODE_US, p.encode.wall_ns / 1000),
-        (H_ENCODE_CPU_US, p.encode.cpu_ns / 1000),
     ] {
         headers.insert(name, u64_header_value(&mut num_buf, val));
+    }
+    if value.prefix_limit > 0 {
+        headers.insert(
+            H_PREFIX_IDS,
+            u64_header_value(&mut num_buf, u64::from(value.prefix_limit)),
+        );
+    }
+    if verbose_profile {
+        let p = &value.profile;
+        for (name, val) in [
+            (H_CPU_US, p.total.cpu_ns / 1000),
+            (H_WORK_US, p.total.wall_ns / 1000),
+            (H_REQ_SHA_US, p.request_sha.wall_ns / 1000),
+            (H_REQ_SHA_CPU_US, p.request_sha.cpu_ns / 1000),
+            (H_DECOMP_US, p.decompress.wall_ns / 1000),
+            (H_DECOMP_CPU_US, p.decompress.cpu_ns / 1000),
+            (H_HOT_DEC_US, p.hot_decode.wall_ns / 1000),
+            (H_HOT_DEC_CPU_US, p.hot_decode.cpu_ns / 1000),
+            (H_COLLECT_US, p.collect.wall_ns / 1000),
+            (H_COLLECT_CPU_US, p.collect.cpu_ns / 1000),
+            (H_TBL_US, p.table_resolve.wall_ns / 1000),
+            (H_TBL_CPU_US, p.table_resolve.cpu_ns / 1000),
+            (H_ENCODE_US, p.encode.wall_ns / 1000),
+            (H_ENCODE_CPU_US, p.encode.cpu_ns / 1000),
+        ] {
+            headers.insert(name, u64_header_value(&mut num_buf, val));
+        }
     }
     reply
 }

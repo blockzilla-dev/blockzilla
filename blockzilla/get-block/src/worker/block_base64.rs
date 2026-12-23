@@ -20,6 +20,42 @@ struct WireScratch {
     tx_wire: Vec<u8>,
 }
 
+async fn write_block_signatures_array(
+    writer: &mut JsonByteWriter,
+    access: &FetchedAccess,
+) -> std::result::Result<(), String> {
+    let sigs_raw = access.signatures();
+    let counts = access.signature_counts();
+    writer.raw(b",\"signatures\":[");
+    let mut off = 0usize;
+    let mut first = true;
+    for (idx, &cnt) in counts.iter().enumerate() {
+        let cnt_usize = usize::from(cnt);
+        let end = off
+            .checked_add(cnt_usize * SIGNATURE_BYTES as usize)
+            .ok_or("signature offset overflow")?;
+        if end > sigs_raw.len() {
+            return Err("signature window truncated".into());
+        }
+        if cnt_usize > 0 {
+            if !first {
+                writer.raw(b",");
+            }
+            first = false;
+            let sig: &[u8; 64] = sigs_raw[off..off + 64]
+                .try_into()
+                .map_err(|_| "invalid signature slice")?;
+            writer.base58_64(sig);
+        }
+        off = end;
+        if idx & 0x7f == 0x7f || writer.pending_bytes() >= JSON_STREAM_CHUNK_BYTES {
+            writer.flush_chunk_async().await?;
+        }
+    }
+    writer.raw(b"]");
+    Ok(())
+}
+
 pub(super) async fn stream_full_value_into(
     source: &WorkerSource,
     fetched: &FetchedHotBlock,
@@ -70,6 +106,29 @@ pub(super) async fn stream_full_value_into(
         writer.raw(b",\"rewards\":");
         stream_rewards_value(writer, &mut resolver, fetched.block.header.rewards.as_ref()).await?;
         stream_reward_partitions(writer, fetched.block.header.rewards.as_ref());
+    }
+    if config.transaction_details == TransactionDetails::None {
+        writer.raw(b"}");
+        source.record_elapsed(
+            "render_base64_get_block",
+            started,
+            writer.len().saturating_sub(start_len) as u64,
+            "none",
+            None,
+        );
+        return Ok(());
+    }
+    if config.transaction_details == TransactionDetails::Signatures {
+        write_block_signatures_array(writer, access).await?;
+        writer.raw(b"}");
+        source.record_elapsed(
+            "render_base64_get_block",
+            started,
+            writer.len().saturating_sub(start_len) as u64,
+            "signatures",
+            None,
+        );
+        return Ok(());
     }
     writer.raw(b",\"transactions\":[");
     let mut signature_index = 0usize;
@@ -259,6 +318,43 @@ async fn stream_full_v3_direct_into(
         .frame0
         .is_v5()
         .then_some(blockzilla_archive_v2::V3KeySource::Resolver(&key_lookup));
+    if config.transaction_details != TransactionDetails::Full {
+        write_block_header_fields(writer, fetched, access);
+        if config.rewards {
+            let (_, rewards_stream) =
+                blockzilla_archive_v2::V3DirectCursor::open_with_keys_streaming_rewards(
+                    &v3.frame0,
+                    &v3.frame1_raw,
+                    v3.frame2_raw.as_deref(),
+                    None,
+                    key_source,
+                    v3_scratch,
+                )?;
+            if let Some(mut rstream) = rewards_stream {
+                writer.raw(b",\"rewards\":");
+                super::stream_v3_rewards_stream(writer, &mut resolver, &mut rstream).await?;
+                super::stream_v3_rewards_partitions(writer, &rstream);
+            } else {
+                writer.raw(b",\"rewards\":[]");
+            }
+        }
+        if config.transaction_details == TransactionDetails::Signatures {
+            write_block_signatures_array(writer, access).await?;
+        }
+        writer.raw(b"}");
+        source.record_elapsed(
+            "render_base64_get_block",
+            started,
+            writer.len().saturating_sub(start_len) as u64,
+            if config.transaction_details == TransactionDetails::Signatures {
+                "v3_direct_signatures"
+            } else {
+                "v3_direct_none"
+            },
+            None,
+        );
+        return Ok(());
+    }
     let (mut cursor, rewards_stream) =
         blockzilla_archive_v2::V3DirectCursor::open_with_keys_streaming_rewards(
             &v3.frame0,
@@ -388,6 +484,37 @@ async fn stream_full_v6_direct_into(
     let v6_scratch = scratch_guard.0.as_mut().expect("checked");
     let mut resolver =
         Resolver::new_v6_for_frame0(source, full_access, &v6.frame0, v6.has_vote_pubkeys);
+    // Fast path for `transactionDetails: "none" | "signatures"` — zero tx/F1a/F1b/F3/FrameC decoding!
+    if config.transaction_details != TransactionDetails::Full {
+        write_block_header_fields(writer, fetched, access);
+        if config.rewards {
+            if let Some(f2_bytes) = v6.f2_raw.as_deref() {
+                let mut rstream =
+                    blockzilla_archive_v2::V6RewardsStream::open(v6.ctx.rewards_kind, f2_bytes)?;
+                writer.raw(b",\"rewards\":");
+                super::stream_v6_rewards_stream(writer, &mut resolver, &mut rstream).await?;
+                super::stream_v6_rewards_partitions(writer, &rstream);
+            } else {
+                writer.raw(b",\"rewards\":[]");
+            }
+        }
+        if config.transaction_details == TransactionDetails::Signatures {
+            write_block_signatures_array(writer, access).await?;
+        }
+        writer.raw(b"}");
+        source.record_elapsed(
+            "render_base64_get_block",
+            started,
+            writer.len().saturating_sub(start_len) as u64,
+            if config.transaction_details == TransactionDetails::Signatures {
+                "v6_direct_signatures"
+            } else {
+                "v6_direct_none"
+            },
+            None,
+        );
+        return Ok(());
+    }
     let key_lookup = |pk: CompactPubkey| -> std::result::Result<[u8; 32], String> {
         match pk {
             CompactPubkey::Raw(k) => Ok(k),

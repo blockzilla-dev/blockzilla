@@ -302,6 +302,8 @@ pub(super) async fn fetch_v3_checked_block_mode(
     mode: RouteBlockMode,
     include_rewards: bool,
     include_votes: bool,
+    include_consensus: bool,
+    tx_details: TransactionDetails,
 ) -> std::result::Result<FetchedHotBlock, String> {
     let resolution = match resolution {
         crate::v3_resolution::AnyV3SlotResolutionRaw::V1(r) => r,
@@ -313,6 +315,8 @@ pub(super) async fn fetch_v3_checked_block_mode(
                 mode,
                 include_rewards,
                 include_votes,
+                include_consensus,
+                tx_details,
             )
             .await;
         }
@@ -577,6 +581,7 @@ pub(super) async fn fetch_v3_checked_block_mode(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_v6_checked_block_mode(
     source: &WorkerSource,
     slot: u64,
@@ -584,6 +589,8 @@ async fn fetch_v6_checked_block_mode(
     mode: RouteBlockMode,
     include_rewards: bool,
     include_votes: bool,
+    include_consensus: bool,
+    tx_details: TransactionDetails,
 ) -> std::result::Result<FetchedHotBlock, String> {
     let started = now_ms();
     let locator = &resolution.locator;
@@ -595,7 +602,7 @@ async fn fetch_v6_checked_block_mode(
         &resolution.blocks_file_name(),
     );
     let eff_votes = include_votes && resolution.has_vote_lane();
-    if eff_votes && !resolution.include_votes {
+    if tx_details == TransactionDetails::Full && eff_votes && !resolution.include_votes {
         return Err("BZV3RES2 resolution omitted vote data required for votes=true".into());
     }
     if include_rewards
@@ -615,13 +622,34 @@ async fn fetch_v6_checked_block_mode(
     }
     let frames_only_len = resolution.frames_only_len()?;
     let main_end = resolution.main_end()?;
+    let f0_f1a_f2 = resolution.f0_f1a_f2_len()?;
     let total_span = resolution.total_span_len()?;
-    let fetch_len =
-        if eff_votes || (resolution.has_consensus_meta() && mode == RouteBlockMode::Full) {
-            total_span
-        } else {
-            main_end
-        };
+    let need_c = match tx_details {
+        TransactionDetails::Full => {
+            eff_votes
+                || (include_consensus
+                    && resolution.has_consensus_meta()
+                    && mode == RouteBlockMode::Full)
+        }
+        TransactionDetails::Signatures | TransactionDetails::None => false,
+    };
+    let fetch_len = match tx_details {
+        TransactionDetails::None => f0_f1a_f2,
+        TransactionDetails::Signatures => {
+            if eff_votes {
+                total_span
+            } else {
+                main_end
+            }
+        }
+        TransactionDetails::Full => {
+            if need_c {
+                total_span
+            } else {
+                main_end
+            }
+        }
+    };
 
     let f0_end = resolution.f0_len as usize;
     let f0_to_f1b = f0_end
@@ -629,17 +657,29 @@ async fn fetch_v6_checked_block_mode(
         .and_then(|n| n.checked_add(resolution.f2_len as usize))
         .and_then(|n| n.checked_add(resolution.f1b_len as usize))
         .ok_or_else(|| "BZV3RES2 f0..f1b length overflow".to_string())?;
-    let skip_f3_range = mode == RouteBlockMode::Lite && (resolution.f3_len as usize) > 64 * 1024;
-    let expected_head_len = if skip_f3_range { f0_to_f1b } else { fetch_len };
-    let expected_tail_len = if skip_f3_range {
+    let skip_f3_range = tx_details == TransactionDetails::Full
+        && mode == RouteBlockMode::Lite
+        && (resolution.f3_len as usize) > 64 * 1024;
+    let skip_f1b_f3_for_sigs = tx_details == TransactionDetails::Signatures
+        && (resolution.f1b_len as usize).saturating_add(resolution.f3_len as usize) > 64 * 1024;
+    let split_head_len = if skip_f1b_f3_for_sigs {
+        f0_f1a_f2
+    } else if skip_f3_range {
+        f0_to_f1b
+    } else {
+        fetch_len
+    };
+    let split_two_ranges = skip_f3_range || skip_f1b_f3_for_sigs;
+    let expected_head_len = split_head_len;
+    let expected_tail_len = if split_two_ranges {
         fetch_len.saturating_sub(frames_only_len)
     } else {
         0
     };
 
     let ranges_started = now_ms();
-    let (frames_prefix, tail_sigs_and_c, range_detail) = if let Some((pref_head, pref_tail)) =
-        take_matching_v6_prefetch(
+    let (frames_prefix, tail_sigs_and_c, range_detail) = if !skip_f1b_f3_for_sigs
+        && let Some((pref_head, pref_tail)) = take_matching_v6_prefetch(
             source,
             slot,
             locator.epoch,
@@ -655,20 +695,20 @@ async fn fetch_v6_checked_block_mode(
             pref_tail,
             if skip_f3_range {
                 "prefetched_r2_v6_lite_skip_f3"
-            } else if eff_votes {
+            } else if need_c {
                 "prefetched_r2_v6_one_range"
             } else {
                 "prefetched_r2_v6_no_votes"
             },
         )
-    } else if skip_f3_range {
+    } else if split_two_ranges {
         let tail_len = expected_tail_len;
         let (head, tail) = future::try_join(
             pinned_bytes(
                 source,
                 &block_path,
                 row.compressed_offset,
-                f0_to_f1b,
+                split_head_len,
                 &locator.blocks,
             ),
             async {
@@ -690,7 +730,9 @@ async fn fetch_v6_checked_block_mode(
         (
             head,
             Some(tail),
-            if eff_votes {
+            if skip_f1b_f3_for_sigs {
+                "v6_packed_sigs_skip_f1b_f3"
+            } else if eff_votes {
                 "v6_packed_lite_skip_f3_two_ranges"
             } else {
                 "v6_packed_lite_no_votes_skip_f3"
@@ -708,7 +750,9 @@ async fn fetch_v6_checked_block_mode(
         (
             span,
             None,
-            if eff_votes {
+            if tx_details == TransactionDetails::None {
+                "v6_packed_none_rewards_only"
+            } else if need_c {
                 "v6_packed_one_range"
             } else {
                 "v6_packed_no_votes_one_range"
@@ -731,61 +775,82 @@ async fn fetch_v6_checked_block_mode(
     resolution.verify_against_frame0_v6(&f0)?;
 
     let main_sigs_len = main_end - frames_only_len;
-    let (main_sigs_slice, c_span_slice) = match tail_sigs_and_c.as_deref() {
-        Some(tail) => (
-            &tail[..main_sigs_len],
-            if fetch_len > main_end && resolution.c_len > 0 {
-                &tail[main_sigs_len..]
-            } else {
-                &[][..]
-            },
-        ),
-        None => (
-            &frames_prefix[frames_only_len..main_end],
-            if fetch_len > main_end && resolution.c_len > 0 {
-                &frames_prefix[main_end..total_span]
-            } else {
-                &[][..]
-            },
-        ),
+    let (main_sigs_slice, c_span_slice) = if tx_details == TransactionDetails::None {
+        (&[][..], &[][..])
+    } else {
+        match tail_sigs_and_c.as_deref() {
+            Some(tail) => (
+                &tail[..main_sigs_len],
+                if fetch_len > main_end && resolution.c_len > 0 {
+                    &tail[main_sigs_len..]
+                } else {
+                    &[][..]
+                },
+            ),
+            None => (
+                &frames_prefix[frames_only_len..main_end],
+                if fetch_len > main_end && resolution.c_len > 0 {
+                    &frames_prefix[main_end..total_span]
+                } else {
+                    &[][..]
+                },
+            ),
+        }
     };
     let (c_zstd_slice, vote_sigs_slice) = if !c_span_slice.is_empty() {
         blockzilla_archive_v2::split_v6_frame_c_compressed(c_span_slice, f0.vote_sig_total())?
     } else {
         (&[][..], &[][..])
     };
-    let need_f2 = mode == RouteBlockMode::Full
+    let need_f1a = tx_details == TransactionDetails::Full;
+    let need_f2 = (tx_details == TransactionDetails::Full && mode == RouteBlockMode::Full)
         || (include_rewards
             && resolution.rewards_kind != crate::slot_index::SLOT_INDEX_V3_REWARDS_NONE);
-    let need_f3 = mode == RouteBlockMode::Full;
-    let need_c = eff_votes || (resolution.has_consensus_meta() && mode == RouteBlockMode::Full);
+    let need_f1b = tx_details == TransactionDetails::Full;
+    let need_f3 = tx_details == TransactionDetails::Full && mode == RouteBlockMode::Full;
 
-    // Zero-copy separate Frame C slice passed directly to `decode_v6_frames_raw`
+    // Zero-copy separate Frame C slice passed directly to `decode_v6_frames_raw_ex`
     // (eliminates allocating and copying all of `[F0..F3]` just to append `c_zstd`).
-    let base_frames_len = if skip_f3_range {
+    let base_frames_len = if tx_details == TransactionDetails::None || skip_f1b_f3_for_sigs {
+        f0_f1a_f2
+    } else if skip_f3_range {
         f0_to_f1b
     } else {
         frames_only_len
     };
-    let eff_f3_len = if skip_f3_range { 0 } else { resolution.f3_len };
-    let (decoded_len, f1a_raw, f2_raw, f1b_raw, f3_raw, frame_c_raw) = super::decode_v6_frames_raw(
-        &frames_prefix[..base_frames_len],
-        first_raw.len(),
-        f0_end,
-        resolution.f1a_len,
-        resolution.f2_len,
-        resolution.f1b_len,
-        eff_f3_len,
-        if need_c { c_zstd_slice } else { &[] },
-        MAX_DECODED_BLOCK_BYTES,
-        MAX_DECODED_BLOCK_BYTES,
-        need_f2,
-        true,
-        need_f3,
-        need_c,
-    )?;
+    let eff_f1b_len = if tx_details == TransactionDetails::None || skip_f1b_f3_for_sigs {
+        0
+    } else {
+        resolution.f1b_len
+    };
+    let eff_f3_len =
+        if tx_details == TransactionDetails::None || skip_f1b_f3_for_sigs || skip_f3_range {
+            0
+        } else {
+            resolution.f3_len
+        };
+    let (decoded_len, f1a_raw, f2_raw, f1b_raw, f3_raw, frame_c_raw) =
+        super::decode_v6_frames_raw_ex(
+            &frames_prefix[..base_frames_len],
+            first_raw.len(),
+            f0_end,
+            resolution.f1a_len,
+            resolution.f2_len,
+            eff_f1b_len,
+            eff_f3_len,
+            if need_c { c_zstd_slice } else { &[] },
+            MAX_DECODED_BLOCK_BYTES,
+            MAX_DECODED_BLOCK_BYTES,
+            need_f1a,
+            need_f2,
+            need_f1b,
+            need_f3,
+            need_c,
+        )?;
 
-    let (sig_counts, sigs) = if eff_votes && f0.has_vote_lane() {
+    let (sig_counts, sigs) = if tx_details == TransactionDetails::None {
+        (Vec::new(), Vec::new())
+    } else if eff_votes && f0.has_vote_lane() {
         let mut interleaved = Vec::with_capacity(main_sigs_slice.len() + vote_sigs_slice.len());
         blockzilla_archive_v2::interleave_sigs_by_vote_bitmap(
             main_sigs_slice,
@@ -842,6 +907,26 @@ async fn fetch_v6_checked_block_mode(
 
     let ctx = resolution.block_context();
     let has_vote_pubkeys = resolution.has_vote_pubkeys();
+    let v3_packed_pubkeys = if resolution.prefix_limit > 0 && !resolution.consensus_only {
+        let prefix = stored::load_epoch_registry_prefix(source, locator.epoch)
+            .await?
+            .ok_or_else(|| {
+                format!(
+                    "missing epoch {} 65k prefix dictionary for elided BZV3RES2",
+                    locator.epoch
+                )
+            })?;
+        blockzilla_archive_v2::expand_v6_elided_pubkeys(
+            &f0,
+            has_vote_pubkeys,
+            resolution.include_rewards,
+            resolution.prefix_limit,
+            &prefix,
+            resolution.pubkeys_raw(),
+        )?
+    } else {
+        resolution.pubkeys_slice().to_vec()
+    };
     let access = FullAccessData {
         version: WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
         flags: 0,
@@ -851,21 +936,26 @@ async fn fetch_v6_checked_block_mode(
         signatures: bytes::Bytes::from(sigs),
         signatures_base_ordinal: 0,
         pubkeys: Vec::new(),
-        v3_packed_pubkeys: resolution.pubkeys_slice().to_vec(),
+        v3_packed_pubkeys,
         blockhashes,
         vote_hashes,
     };
     let mut out_row = row;
-    out_row.tx_count = if eff_votes {
-        f0.total_tx_count()
+    if tx_details == TransactionDetails::None {
+        out_row.tx_count = 0;
+        out_row.signature_count = 0;
     } else {
-        f0.main_tx_count
-    };
-    out_row.signature_count = if eff_votes {
-        f0.total_sig_count()
-    } else {
-        f0.main_sig_total()
-    };
+        out_row.tx_count = if eff_votes {
+            f0.total_tx_count()
+        } else {
+            f0.main_tx_count
+        };
+        out_row.signature_count = if eff_votes {
+            f0.total_sig_count()
+        } else {
+            f0.main_sig_total()
+        };
+    }
     validate_access_blob(&access, &out_row)?;
     source.record_elapsed(
         "resolution_fetch_total",
@@ -2662,6 +2752,18 @@ async fn pinned_bytes(
             return Ok(bytes);
         }
     }
+    if let Some(bytes) = stored::try_get_r2_slab_bytes(
+        source,
+        path,
+        offset,
+        len,
+        Some(identity.etag.as_str()),
+        identity.length,
+    )
+    .await
+    {
+        return Ok(bytes);
+    }
     let mut response = pinned_origin_response(source, path, offset, len, identity).await?;
     let body_started = now_ms();
     let bytes = response.bytes().await.map_err(|e| e.to_string())?;
@@ -2948,6 +3050,7 @@ async fn pinned_origin_response(
             {
                 return Err("pinned S3 object length differs".into());
             }
+            source.remember_object_size(path, identity.length);
             Ok(response)
         }
         ArchiveBackend::R2 { bucket, .. } => {
@@ -2984,6 +3087,7 @@ async fn pinned_origin_response(
             {
                 return Err("pinned R2 ETag or object length differs".into());
             }
+            source.remember_object_size(path, identity.length);
             Response::from_body(
                 object
                     .body()
@@ -3086,11 +3190,12 @@ pub(super) async fn binary_response_v3_checked(
     slot: u64,
     resolution: crate::v3_resolution::AnyV3SlotResolutionRaw,
     bin_mode: BlockBinMode,
+    dict_prefix_ids: u32,
 ) -> std::result::Result<Response, String> {
     let resolution = match resolution {
         crate::v3_resolution::AnyV3SlotResolutionRaw::V1(r) => r,
         crate::v3_resolution::AnyV3SlotResolutionRaw::V2(r) => {
-            return binary_response_v6_checked(source, slot, r, bin_mode).await;
+            return binary_response_v6_checked(source, slot, r, bin_mode, dict_prefix_ids).await;
         }
     };
     let started = now_ms();
@@ -3252,6 +3357,7 @@ async fn binary_response_v6_checked(
     slot: u64,
     resolution: crate::v3_resolution::V3SlotResolutionV2Raw,
     bin_mode: BlockBinMode,
+    dict_prefix_ids: u32,
 ) -> std::result::Result<Response, String> {
     let started = now_ms();
     let generation = resolution.locator.generation.clone();
@@ -3283,6 +3389,16 @@ async fn binary_response_v6_checked(
         0
     };
 
+    // Guard against emitting TowerBFT vote-lane Frame C when caller requested `consensus=true&votes=false`
+    // (TowerBFT blocks have no non-vote Alpenglow consensus meta; vote Frame C requires vote pubkeys).
+    let bin_mode = if bin_mode == BlockBinMode::Full
+        && !resolution.include_votes
+        && resolution.has_vote_lane()
+    {
+        BlockBinMode::NoVotes
+    } else {
+        bin_mode
+    };
     let mut base_flags = 0u8;
     if resolution.has_vote_lane() {
         base_flags |= blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_HAS_VOTE_LANE;
@@ -3294,12 +3410,21 @@ async fn binary_response_v6_checked(
         base_flags |= blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_INCOMPLETE_METADATA;
     }
 
+    let emit_elided_65k = bin_mode != BlockBinMode::ConsensusOnly
+        && dict_prefix_ids == blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT
+        && resolution.prefix_limit == blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT;
+    let needs_worker_expand =
+        bin_mode != BlockBinMode::ConsensusOnly && !emit_elided_65k && resolution.prefix_limit > 0;
     let rsv_flags_non_consensus = if resolution.has_vote_pubkeys() {
         blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS
     } else {
         0
     } | if resolution.include_rewards {
         blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS
+    } else {
+        0
+    } | if emit_elided_65k {
+        blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_PREFIX_ELIDED_65K
     } else {
         0
     };
@@ -3468,17 +3593,6 @@ async fn binary_response_v6_checked(
         }
     };
 
-    let (rsv_hdr, resolve_total_len) =
-        blockzilla_archive_v2::encode_v3_block_resolve_info_v2_header(
-            rsv_flags,
-            locator.blockhash,
-            locator.previous_blockhash,
-            pk_raw.len() / 32,
-            bh_raw.len() / 32,
-            vh_raw.len() / 32,
-            out_main_sigs_len,
-            out_vote_sigs_len,
-        )?;
     let hdr_bytes = blockzilla_archive_v2::encode_v3_stored_frames_v2_header(&hdr)?;
     let stored_frames_total_len = blockzilla_archive_v2::V3_STORED_FRAMES_V2_HEADER_LEN
         .checked_add(peek_f0_len)
@@ -3502,6 +3616,18 @@ async fn binary_response_v6_checked(
     ) {
         prefetched_hit = true;
         Some(pref)
+    } else if let Some(slab_resp) = stored::try_get_r2_slab_native_stream(
+        source,
+        &block_path,
+        range_offset,
+        range_len,
+        Some(locator.blocks.etag.as_str()),
+        locator.blocks.length,
+    )
+    .await
+    {
+        prefetched_hit = true;
+        Some(slab_resp)
     } else {
         prefetched_hit = false;
         Some(
@@ -3518,37 +3644,112 @@ async fn binary_response_v6_checked(
 
     #[cfg(target_arch = "wasm32")]
     {
-        let (f0_peeked, leftover_opt, r2_source_js, is_reader) = if peek_f0_len > 0 {
+        let (f0_peeked, decoded_f0, leftover_opt, r2_source_js, is_reader) = if peek_f0_len > 0 {
             let resp = r2_response.ok_or("missing R2 stream for Frame 0 verification")?;
             let (_, body) = resp.into_parts();
             let peeked = super::stream_parts::peek_r2_stream_prefix(body, peek_f0_len).await?;
-            let verify_res = (|| -> std::result::Result<(), String> {
-                let (first_raw, f0_zlen) = super::decode_one_zstd_frame_with_consumed(
-                    &peeked.prefix,
-                    MAX_DECODED_BLOCK_BYTES,
-                    MAX_DECODED_BLOCK_BYTES,
-                )?;
-                if f0_zlen != peek_f0_len {
-                    return Err("BZV3RES2 f0_len differs from R2 Frame 0".into());
+            let verify_res =
+                (|| -> std::result::Result<blockzilla_archive_v2::ArchiveV3Frame0V6, String> {
+                    let (first_raw, f0_zlen) = super::decode_one_zstd_frame_with_consumed(
+                        &peeked.prefix,
+                        MAX_DECODED_BLOCK_BYTES,
+                        MAX_DECODED_BLOCK_BYTES,
+                    )?;
+                    if f0_zlen != peek_f0_len {
+                        return Err("BZV3RES2 f0_len differs from R2 Frame 0".into());
+                    }
+                    let f0 = blockzilla_archive_v2::decode_v6_frame0(&first_raw, Some(slot))?;
+                    resolution.verify_against_frame0_v6(&f0)?;
+                    Ok(f0)
+                })();
+            let f0 = match verify_res {
+                Ok(f0) => f0,
+                Err(err) => {
+                    peeked.cancel();
+                    return Err(err);
                 }
-                let f0 = blockzilla_archive_v2::decode_v6_frame0(&first_raw, Some(slot))?;
-                resolution.verify_against_frame0_v6(&f0)
-            })();
-            if let Err(err) = verify_res {
-                peeked.cancel();
-                return Err(err);
-            }
-            (peeked.prefix, Some(peeked.leftover), peeked.reader, true)
+            };
+            (
+                peeked.prefix,
+                Some(f0),
+                Some(peeked.leftover),
+                peeked.reader,
+                true,
+            )
         } else if let Some(resp) = r2_response {
             let (_, body) = resp.into_parts();
             let stream_js = match body {
                 ResponseBody::Stream(s) => wasm_bindgen::JsValue::from(s),
                 _ => return Err("R2 stream body must be a native ReadableStream".into()),
             };
-            (Vec::new(), None, stream_js, false)
+            (Vec::new(), None, None, stream_js, false)
         } else {
-            (Vec::new(), None, wasm_bindgen::JsValue::NULL, false)
+            (Vec::new(), None, None, wasm_bindgen::JsValue::NULL, false)
         };
+
+        let expanded_pk_owned;
+        let out_pk_raw: &[u8] = if needs_worker_expand {
+            let f0 = decoded_f0
+                .as_ref()
+                .ok_or("missing decoded Frame 0 for prefix expansion")?;
+            let prefix = match stored::load_epoch_registry_prefix(source, locator.epoch).await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    if is_reader {
+                        super::stream_parts::cancel_peeked_reader(&r2_source_js);
+                    }
+                    return Err(format!(
+                        "missing epoch {} 65k prefix dictionary for elided BZV3RES2",
+                        locator.epoch
+                    ));
+                }
+                Err(err) => {
+                    if is_reader {
+                        super::stream_parts::cancel_peeked_reader(&r2_source_js);
+                    }
+                    return Err(err);
+                }
+            };
+            expanded_pk_owned = match blockzilla_archive_v2::expand_v6_elided_pubkeys_raw(
+                f0,
+                resolution.has_vote_pubkeys(),
+                resolution.include_rewards,
+                resolution.prefix_limit,
+                &prefix,
+                pk_raw,
+            ) {
+                Ok(buf) => buf,
+                Err(err) => {
+                    if is_reader {
+                        super::stream_parts::cancel_peeked_reader(&r2_source_js);
+                    }
+                    return Err(err);
+                }
+            };
+            &expanded_pk_owned
+        } else {
+            pk_raw
+        };
+
+        let (rsv_hdr, resolve_total_len) =
+            match blockzilla_archive_v2::encode_v3_block_resolve_info_v2_header(
+                rsv_flags,
+                locator.blockhash,
+                locator.previous_blockhash,
+                out_pk_raw.len() / 32,
+                bh_raw.len() / 32,
+                vh_raw.len() / 32,
+                out_main_sigs_len,
+                out_vote_sigs_len,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    if is_reader {
+                        super::stream_parts::cancel_peeked_reader(&r2_source_js);
+                    }
+                    return Err(err);
+                }
+            };
 
         // Build tiny bundle prefix (~80 B + ~3 KiB f0_peeked) and resolve prefix (~105 B).
         let mut bundle_prefix = Vec::with_capacity(
@@ -3580,7 +3781,7 @@ async fn binary_response_v6_checked(
             r2_hold_len,
             r2_c_zstd_len,
             &resolve_prefix,
-            pk_raw,
+            out_pk_raw,
             bh_raw,
             vh_raw,
             r2_tail_sigs_len,
@@ -3607,11 +3808,16 @@ async fn binary_response_v6_checked(
             ("Content-Type", foundation_first::BUNDLE_TYPE),
             ("Cache-Control", cache_control),
             ("X-Blockzilla-Body", "v6-native-stream"),
-            ("X-Blockzilla-Resolution-Generation", generation.as_str()),
         ] {
             response
                 .headers_mut()
                 .set(name, value)
+                .map_err(|e| e.to_string())?;
+        }
+        if source.profile.is_some() {
+            response
+                .headers_mut()
+                .set("X-Blockzilla-Resolution-Generation", generation.as_str())
                 .map_err(|e| e.to_string())?;
         }
         return Ok(response);
@@ -3619,13 +3825,19 @@ async fn binary_response_v6_checked(
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (prefetched_hit, r2_frames_rem, r2_hold_len, r2_c_zstd_len, r2_tail_sigs_len);
+        let _ = (
+            prefetched_hit,
+            r2_frames_rem,
+            r2_hold_len,
+            r2_c_zstd_len,
+            r2_tail_sigs_len,
+        );
         let span = if let Some(mut resp) = r2_response {
             resp.bytes().await.map_err(|e| e.to_string())?
         } else {
             Vec::new()
         };
-        if peek_f0_len > 0 {
+        let decoded_f0 = if peek_f0_len > 0 {
             let (first_raw, f0_zlen) = super::decode_one_zstd_frame_with_consumed(
                 &span[..peek_f0_len],
                 MAX_DECODED_BLOCK_BYTES,
@@ -3636,7 +3848,46 @@ async fn binary_response_v6_checked(
             }
             let f0 = blockzilla_archive_v2::decode_v6_frame0(&first_raw, Some(slot))?;
             resolution.verify_against_frame0_v6(&f0)?;
-        }
+            Some(f0)
+        } else {
+            None
+        };
+        let expanded_pk_owned;
+        let out_pk_raw: &[u8] = if needs_worker_expand {
+            let f0 = decoded_f0
+                .as_ref()
+                .ok_or("missing decoded Frame 0 for prefix expansion")?;
+            let prefix = stored::load_epoch_registry_prefix(source, locator.epoch)
+                .await?
+                .ok_or_else(|| {
+                    format!(
+                        "missing epoch {} 65k prefix dictionary for elided BZV3RES2",
+                        locator.epoch
+                    )
+                })?;
+            expanded_pk_owned = blockzilla_archive_v2::expand_v6_elided_pubkeys_raw(
+                f0,
+                resolution.has_vote_pubkeys(),
+                resolution.include_rewards,
+                resolution.prefix_limit,
+                &prefix,
+                pk_raw,
+            )?;
+            &expanded_pk_owned
+        } else {
+            pk_raw
+        };
+        let (rsv_hdr, resolve_total_len) =
+            blockzilla_archive_v2::encode_v3_block_resolve_info_v2_header(
+                rsv_flags,
+                locator.blockhash,
+                locator.previous_blockhash,
+                out_pk_raw.len() / 32,
+                bh_raw.len() / 32,
+                vh_raw.len() / 32,
+                out_main_sigs_len,
+                out_vote_sigs_len,
+            )?;
         let mut stored_frames = Vec::with_capacity(stored_frames_total_len);
         stored_frames.extend_from_slice(&hdr_bytes);
         let mut main_sigs_buf = Vec::new();
@@ -3664,7 +3915,7 @@ async fn binary_response_v6_checked(
         }
         let mut resolve_bytes = Vec::with_capacity(resolve_total_len);
         resolve_bytes.extend_from_slice(&rsv_hdr);
-        resolve_bytes.extend_from_slice(pk_raw);
+        resolve_bytes.extend_from_slice(out_pk_raw);
         resolve_bytes.extend_from_slice(bh_raw);
         resolve_bytes.extend_from_slice(vh_raw);
         resolve_bytes.extend_from_slice(&main_sigs_buf);
@@ -3691,6 +3942,624 @@ async fn binary_response_v6_checked(
             .map_err(|e| e.to_string())?;
         Ok(response)
     }
+}
+
+/// Encode one verified `BZV3 v6` slot span into a framed `BZRNG1` entry:
+/// `[slot: u64 LE][bundle_len: u32 LE][BlockzillaGetBlockBundleV1]`.
+fn encode_v6_range_entry_from_span(
+    slot: u64,
+    resolution: &crate::v3_resolution::V3SlotResolutionV2Raw,
+    bin_mode: BlockBinMode,
+    dict_prefix_ids: u32,
+    epoch_prefix: Option<&[u8]>,
+    span: &[u8],
+) -> std::result::Result<Vec<u8>, String> {
+    let locator = &resolution.locator;
+    let frames_only_len = resolution.frames_only_len()?;
+    let main_sigs_len = resolution.main_sigs_bytes()?;
+    let main_end = resolution.main_end()?;
+    let f0_f1a_f2 = resolution.f0_f1a_f2_len()?;
+    let vote_sigs_len = (resolution.vote_sig_count as usize)
+        .checked_mul(64)
+        .ok_or_else(|| "BZV3RES2 vote_sigs_len overflow".to_string())?;
+    let c_len = resolution.c_len as usize;
+    let c_zstd_len = if c_len > 0 {
+        c_len
+            .checked_sub(vote_sigs_len)
+            .ok_or_else(|| "BZV3RES2 vote_sig_count exceeds c_len".to_string())?
+    } else {
+        if vote_sigs_len != 0 {
+            return Err("BZV3RES2 non-zero vote_sig_count with c_len == 0".into());
+        }
+        0
+    };
+
+    // Guard against emitting TowerBFT vote-lane Frame C when caller requested `consensus=true&votes=false`
+    // (TowerBFT blocks have no non-vote Alpenglow consensus meta; vote Frame C requires vote pubkeys).
+    let bin_mode = if bin_mode == BlockBinMode::Full
+        && !resolution.include_votes
+        && resolution.has_vote_lane()
+    {
+        BlockBinMode::NoVotes
+    } else {
+        bin_mode
+    };
+    let mut base_flags = 0u8;
+    if resolution.has_vote_lane() {
+        base_flags |= blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_HAS_VOTE_LANE;
+    }
+    if resolution.has_consensus_meta() {
+        base_flags |= blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_HAS_CONSENSUS_META;
+    }
+    if resolution.incomplete_metadata() {
+        base_flags |= blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_INCOMPLETE_METADATA;
+    }
+
+    let emit_elided_65k = bin_mode != BlockBinMode::ConsensusOnly
+        && dict_prefix_ids == blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT
+        && resolution.prefix_limit == blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT;
+    let needs_worker_expand =
+        bin_mode != BlockBinMode::ConsensusOnly && !emit_elided_65k && resolution.prefix_limit > 0;
+    let rsv_flags_non_consensus = if resolution.has_vote_pubkeys() {
+        blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS
+    } else {
+        0
+    } | if resolution.include_rewards {
+        blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS
+    } else {
+        0
+    } | if emit_elided_65k {
+        blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_PREFIX_ELIDED_65K
+    } else {
+        0
+    };
+
+    let (hdr, rsv_flags, pk_raw, bh_raw, vh_raw, out_main_sigs, out_vote_sigs, peek_f0_len) =
+        match bin_mode {
+            BlockBinMode::ConsensusOnly => (
+                blockzilla_archive_v2::V3StoredFramesV2Header {
+                    slot,
+                    parent_slot: locator.parent_slot,
+                    block_time: resolution.block_time,
+                    block_height: resolution.block_height,
+                    f0_len: 0,
+                    f1a_len: 0,
+                    f2_len: 0,
+                    f1b_len: 0,
+                    f3_len: 0,
+                    c_zstd_len: c_zstd_len as u32,
+                    rewards_kind: resolution.rewards_kind,
+                    flags: base_flags
+                        | blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_PARTIAL_CONSENSUS_ONLY,
+                },
+                0u32,
+                &[][..],
+                &[][..],
+                resolution.vote_hashes_raw(),
+                &[][..],
+                &span[c_zstd_len..],
+                0usize,
+            ),
+            BlockBinMode::StateOnly => (
+                blockzilla_archive_v2::V3StoredFramesV2Header {
+                    slot,
+                    parent_slot: locator.parent_slot,
+                    block_time: resolution.block_time,
+                    block_height: resolution.block_height,
+                    f0_len: resolution.f0_len,
+                    f1a_len: resolution.f1a_len,
+                    f2_len: resolution.f2_len,
+                    f1b_len: 0,
+                    f3_len: 0,
+                    c_zstd_len: 0,
+                    rewards_kind: resolution.rewards_kind,
+                    flags: base_flags
+                        | blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_PARTIAL_STATE_ONLY,
+                },
+                rsv_flags_non_consensus,
+                resolution.pubkeys_raw(),
+                resolution.blockhashes_raw(),
+                &[][..],
+                &[][..],
+                &[][..],
+                resolution.f0_len as usize,
+            ),
+            BlockBinMode::NoVotes => (
+                blockzilla_archive_v2::V3StoredFramesV2Header {
+                    slot,
+                    parent_slot: locator.parent_slot,
+                    block_time: resolution.block_time,
+                    block_height: resolution.block_height,
+                    f0_len: resolution.f0_len,
+                    f1a_len: resolution.f1a_len,
+                    f2_len: resolution.f2_len,
+                    f1b_len: resolution.f1b_len,
+                    f3_len: resolution.f3_len,
+                    c_zstd_len: 0,
+                    rewards_kind: resolution.rewards_kind,
+                    flags: base_flags
+                        | blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_PARTIAL_NO_VOTES,
+                },
+                rsv_flags_non_consensus,
+                resolution.pubkeys_raw(),
+                resolution.blockhashes_raw(),
+                &[][..],
+                &span[frames_only_len..main_end],
+                &[][..],
+                resolution.f0_len as usize,
+            ),
+            BlockBinMode::Full => (
+                blockzilla_archive_v2::V3StoredFramesV2Header {
+                    slot,
+                    parent_slot: locator.parent_slot,
+                    block_time: resolution.block_time,
+                    block_height: resolution.block_height,
+                    f0_len: resolution.f0_len,
+                    f1a_len: resolution.f1a_len,
+                    f2_len: resolution.f2_len,
+                    f1b_len: resolution.f1b_len,
+                    f3_len: resolution.f3_len,
+                    c_zstd_len: c_zstd_len as u32,
+                    rewards_kind: resolution.rewards_kind,
+                    flags: base_flags,
+                },
+                rsv_flags_non_consensus,
+                resolution.pubkeys_raw(),
+                resolution.blockhashes_raw(),
+                resolution.vote_hashes_raw(),
+                &span[frames_only_len..main_end],
+                if c_len > 0 {
+                    &span[main_end + c_zstd_len..]
+                } else {
+                    &[][..]
+                },
+                resolution.f0_len as usize,
+            ),
+        };
+
+    let decoded_f0 = if peek_f0_len > 0 {
+        let (first_raw, f0_zlen) = super::decode_one_zstd_frame_with_consumed(
+            &span[..peek_f0_len],
+            MAX_DECODED_BLOCK_BYTES,
+            MAX_DECODED_BLOCK_BYTES,
+        )?;
+        if f0_zlen != peek_f0_len {
+            return Err(format!(
+                "BZV3RES2 slot {slot} f0_len differs from R2 Frame 0"
+            ));
+        }
+        let f0 = blockzilla_archive_v2::decode_v6_frame0(&first_raw, Some(slot))?;
+        resolution.verify_against_frame0_v6(&f0)?;
+        Some(f0)
+    } else {
+        None
+    };
+
+    let expanded_pk_owned;
+    let out_pk_raw: &[u8] = if needs_worker_expand {
+        let f0 = decoded_f0
+            .as_ref()
+            .ok_or("missing decoded Frame 0 for prefix expansion")?;
+        let prefix = epoch_prefix.ok_or("missing epoch 65k prefix dictionary")?;
+        expanded_pk_owned = blockzilla_archive_v2::expand_v6_elided_pubkeys_raw(
+            f0,
+            resolution.has_vote_pubkeys(),
+            resolution.include_rewards,
+            resolution.prefix_limit,
+            prefix,
+            pk_raw,
+        )?;
+        &expanded_pk_owned
+    } else {
+        pk_raw
+    };
+
+    let (rsv_hdr, resolve_total_len) =
+        blockzilla_archive_v2::encode_v3_block_resolve_info_v2_header(
+            rsv_flags,
+            locator.blockhash,
+            locator.previous_blockhash,
+            out_pk_raw.len() / 32,
+            bh_raw.len() / 32,
+            vh_raw.len() / 32,
+            out_main_sigs.len(),
+            out_vote_sigs.len(),
+        )?;
+    let hdr_bytes = blockzilla_archive_v2::encode_v3_stored_frames_v2_header(&hdr)?;
+    let frames_payload_len = match bin_mode {
+        BlockBinMode::ConsensusOnly => c_zstd_len,
+        BlockBinMode::StateOnly => f0_f1a_f2,
+        BlockBinMode::NoVotes => frames_only_len,
+        BlockBinMode::Full => frames_only_len + c_zstd_len,
+    };
+    let stored_frames_total_len =
+        blockzilla_archive_v2::V3_STORED_FRAMES_V2_HEADER_LEN + frames_payload_len;
+
+    let mut bundle_prefix = Vec::with_capacity(32);
+    leb(
+        &mut bundle_prefix,
+        u64::from(WINCODE_BLOCKZILLA_GET_BLOCK_BUNDLE_VERSION),
+    );
+    leb(&mut bundle_prefix, slot);
+    bundle_prefix.push(2u8); // V3StoredFrames
+    leb(&mut bundle_prefix, stored_frames_total_len as u64);
+
+    let mut resolve_prefix = Vec::with_capacity(16);
+    resolve_prefix.push(3u8); // V3ResolveInfo
+    resolve_prefix.push(1u8); // Some(resolve_info)
+    leb(&mut resolve_prefix, resolve_total_len as u64);
+
+    let bundle_len =
+        bundle_prefix.len() + stored_frames_total_len + resolve_prefix.len() + resolve_total_len;
+    let bundle_len_u32 =
+        u32::try_from(bundle_len).map_err(|_| "range entry bundle exceeds u32".to_string())?;
+    let mut out = Vec::with_capacity(12 + bundle_len);
+    out.extend_from_slice(&slot.to_le_bytes());
+    out.extend_from_slice(&bundle_len_u32.to_le_bytes());
+    out.extend_from_slice(&bundle_prefix);
+    out.extend_from_slice(&hdr_bytes);
+    match bin_mode {
+        BlockBinMode::ConsensusOnly => {
+            out.extend_from_slice(&span[..c_zstd_len]);
+        }
+        BlockBinMode::StateOnly => {
+            out.extend_from_slice(&span[..f0_f1a_f2]);
+        }
+        BlockBinMode::NoVotes => {
+            out.extend_from_slice(&span[..frames_only_len]);
+        }
+        BlockBinMode::Full => {
+            out.extend_from_slice(&span[..frames_only_len]);
+            if c_zstd_len > 0 {
+                out.extend_from_slice(&span[main_end..main_end + c_zstd_len]);
+            }
+        }
+    }
+    out.extend_from_slice(&resolve_prefix);
+    out.extend_from_slice(&rsv_hdr);
+    out.extend_from_slice(out_pk_raw);
+    out.extend_from_slice(bh_raw);
+    out.extend_from_slice(vh_raw);
+    out.extend_from_slice(out_main_sigs);
+    out.extend_from_slice(out_vote_sigs);
+    debug_assert_eq!(out.len(), 12 + bundle_len);
+    let _ = main_sigs_len;
+    Ok(out)
+}
+
+/// Streaming multi-slot range response (`GET /v3/range/:start/:count.bin`):
+/// - Issues **1 single contiguous R2 range GET** covering all produced slots in the shard,
+/// - Streams `BZRNG1\x01\x00` + per-slot verified `[slot][bundle_len][BlockzillaGetBlockBundleV1]`
+///   + terminal `[u64::MAX][0u32]` with O(1 single block) peak Worker RAM!
+pub(super) async fn stream_v3_range_response(
+    source: &WorkerSource,
+    range: crate::v3_resolution::V3SlotRangeResolutionRaw,
+    bin_mode: BlockBinMode,
+    dict_prefix_ids: u32,
+) -> std::result::Result<Response, String> {
+    use crate::v3_resolution::{
+        V3_RANGE_MAX_R2_BYTES, V3_RANGE_STREAM_CONTENT_TYPE, V3_RANGE_STREAM_MAGIC,
+    };
+    let next_slot = range.next_slot;
+    let block_count = range.entries.len();
+    let cache_control = if source.profile.is_some() {
+        ERROR_CACHE_CONTROL
+    } else {
+        BLOCK_CACHE_CONTROL
+    };
+
+    if range.entries.is_empty() {
+        let mut empty = Vec::with_capacity(20);
+        empty.extend_from_slice(V3_RANGE_STREAM_MAGIC);
+        empty.extend_from_slice(&u64::MAX.to_le_bytes());
+        empty.extend_from_slice(&0u32.to_le_bytes());
+        let mut resp = Response::from_bytes(empty).map_err(|e| e.to_string())?;
+        let h = resp.headers_mut();
+        h.set("Content-Type", V3_RANGE_STREAM_CONTENT_TYPE)
+            .map_err(|e| e.to_string())?;
+        h.set("Cache-Control", cache_control)
+            .map_err(|e| e.to_string())?;
+        h.set("Access-Control-Allow-Origin", "*")
+            .map_err(|e| e.to_string())?;
+        h.set("Access-Control-Expose-Headers", "*")
+            .map_err(|e| e.to_string())?;
+        h.set("X-Blockzilla-Range-Next-Slot", &next_slot.to_string())
+            .map_err(|e| e.to_string())?;
+        h.set("X-Blockzilla-Range-Blocks", "0")
+            .map_err(|e| e.to_string())?;
+        h.set("X-Blockzilla-Body", "v6-range-stream")
+            .map_err(|e| e.to_string())?;
+        return Ok(resp);
+    }
+
+    struct PlannedSlot {
+        slot: u64,
+        range_offset: u64,
+        range_len: usize,
+        resolution: crate::v3_resolution::V3SlotResolutionV2Raw,
+    }
+
+    let first_epoch = range.entries[0].1.locator.epoch;
+    let first_file = range.entries[0].1.blocks_file_name().into_owned();
+    let first_blocks_id = range.entries[0].1.locator.blocks.clone();
+    let mut needs_prefix_dict = false;
+    let mut plans = std::collections::VecDeque::with_capacity(block_count);
+    let mut min_off = u64::MAX;
+    let mut max_end = 0u64;
+    let mut prev_end = 0u64;
+
+    for (slot, res) in range.entries {
+        if res.locator.epoch != first_epoch
+            || res.blocks_file_name().as_ref() != first_file.as_str()
+            || res.locator.blocks != first_blocks_id
+        {
+            return Err("BZR2 range entries span multiple epochs or shards".into());
+        }
+        let main_end = res.main_end()?;
+        let f0_f1a_f2 = res.f0_f1a_f2_len()?;
+        let total_span = res.total_span_len()?;
+        let base_off = res.locator.hot.compressed_offset;
+        let (r_off, r_len) = match bin_mode {
+            BlockBinMode::Full => (base_off, total_span),
+            BlockBinMode::NoVotes => (base_off, main_end),
+            BlockBinMode::StateOnly => (base_off, f0_f1a_f2),
+            BlockBinMode::ConsensusOnly => (base_off + main_end as u64, res.c_len as usize),
+        };
+        let r_end = r_off
+            .checked_add(r_len as u64)
+            .ok_or("BZR2 slot R2 range overflow")?;
+        if r_len > 0 {
+            if prev_end > 0 && r_off < prev_end {
+                return Err("BZR2 range R2 offsets are not strictly ascending".into());
+            }
+            min_off = min_off.min(r_off);
+            max_end = max_end.max(r_end);
+            prev_end = r_end;
+        }
+        if bin_mode != BlockBinMode::ConsensusOnly
+            && dict_prefix_ids != blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT
+            && res.prefix_limit > 0
+        {
+            needs_prefix_dict = true;
+        }
+        plans.push_back(PlannedSlot {
+            slot,
+            range_offset: r_off,
+            range_len: r_len,
+            resolution: res,
+        });
+    }
+
+    let epoch_prefix = if needs_prefix_dict {
+        Some(
+            stored::load_epoch_registry_prefix(source, first_epoch)
+                .await?
+                .ok_or_else(|| format!("missing epoch {first_epoch} 65k prefix dictionary"))?,
+        )
+    } else {
+        None
+    };
+
+    let span_len_u64 = if max_end > min_off {
+        max_end - min_off
+    } else {
+        0
+    };
+    if span_len_u64 > V3_RANGE_MAX_R2_BYTES {
+        return Err("BZR2 contiguous R2 span exceeds V3_RANGE_MAX_R2_BYTES".into());
+    }
+    let span_len = usize::try_from(span_len_u64).map_err(|_| "R2 span length overflow")?;
+    let block_path = epoch_file(&source.archive_prefix, first_epoch, &first_file);
+
+    // On `ArchiveBackend::S3` (HTTP Range across the WAN), a single >2 MiB TCP stream suffers
+    // from single-connection slow-start & BDP caps. Split >2 MiB S3 spans into up to 4 parallel
+    // range GETs whose streams are drained strictly in order (still O(1 block) peak RAM!).
+    let r2_streams: std::collections::VecDeque<worker::ByteStream> = if span_len == 0 {
+        std::collections::VecDeque::new()
+    } else if matches!(source.backend, ArchiveBackend::S3(_)) && span_len > 2 * 1024 * 1024 {
+        let chunks = (span_len / (2 * 1024 * 1024)).clamp(2, 4);
+        let chunk_len = span_len.div_ceil(chunks);
+        let mut ranges = Vec::with_capacity(chunks);
+        let mut off = min_off;
+        let mut rem = span_len;
+        while rem > 0 {
+            let take = rem.min(chunk_len);
+            ranges.push((off, take));
+            off += take as u64;
+            rem -= take;
+        }
+        let responses = future::try_join_all(
+            ranges
+                .into_iter()
+                .map(|(o, l)| pinned_origin_response(source, &block_path, o, l, &first_blocks_id)),
+        )
+        .await?;
+        let mut q = std::collections::VecDeque::with_capacity(responses.len());
+        for mut r in responses {
+            q.push_back(r.stream().map_err(|e| e.to_string())?);
+        }
+        q
+    } else {
+        let mut r2_resp =
+            pinned_origin_response(source, &block_path, min_off, span_len, &first_blocks_id)
+                .await?;
+        let mut q = std::collections::VecDeque::with_capacity(1);
+        q.push_back(r2_resp.stream().map_err(|e| e.to_string())?);
+        q
+    };
+
+    struct RangeStreamState {
+        r2_streams: std::collections::VecDeque<worker::ByteStream>,
+        buf: Vec<u8>,
+        buf_pos: usize,
+        r2_cursor: u64,
+        plans: std::collections::VecDeque<PlannedSlot>,
+        bin_mode: BlockBinMode,
+        dict_prefix_ids: u32,
+        epoch_prefix: Option<Rc<[u8]>>,
+        eof_sent: bool,
+    }
+
+    async fn next_r2_chunk(
+        streams: &mut std::collections::VecDeque<worker::ByteStream>,
+    ) -> std::result::Result<Option<Vec<u8>>, worker::Error> {
+        while let Some(front) = streams.front_mut() {
+            match front.next().await {
+                Some(Ok(chunk)) => {
+                    if !chunk.is_empty() {
+                        return Ok(Some(chunk));
+                    }
+                }
+                Some(Err(err)) => return Err(err),
+                None => {
+                    streams.pop_front();
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn read_next_slot_frame(
+        st: &mut RangeStreamState,
+    ) -> std::result::Result<Option<Vec<u8>>, worker::Error> {
+        let Some(plan) = st.plans.pop_front() else {
+            if st.eof_sent {
+                return Ok(None);
+            }
+            st.eof_sent = true;
+            let mut eof = Vec::with_capacity(12);
+            eof.extend_from_slice(&u64::MAX.to_le_bytes());
+            eof.extend_from_slice(&0u32.to_le_bytes());
+            return Ok(Some(eof));
+        };
+        let span_owned: Vec<u8>;
+        let span_slice: &[u8] = if plan.range_len == 0 {
+            &[]
+        } else {
+            // 1. Skip any gap between `st.r2_cursor` and `plan.range_offset`.
+            if plan.range_offset < st.r2_cursor {
+                return Err(worker::Error::RustError(
+                    "BZR2 R2 cursor moved past slot offset".into(),
+                ));
+            }
+            let mut to_skip = (plan.range_offset - st.r2_cursor) as usize;
+            while to_skip > 0 {
+                let avail = st.buf.len() - st.buf_pos;
+                if avail > 0 {
+                    let take = avail.min(to_skip);
+                    st.buf_pos += take;
+                    st.r2_cursor += take as u64;
+                    to_skip -= take;
+                    if st.buf_pos == st.buf.len() {
+                        st.buf.clear();
+                        st.buf_pos = 0;
+                    }
+                    continue;
+                }
+                match next_r2_chunk(&mut st.r2_streams).await? {
+                    Some(chunk) => {
+                        if chunk.len() <= to_skip {
+                            st.r2_cursor += chunk.len() as u64;
+                            to_skip -= chunk.len();
+                        } else {
+                            st.r2_cursor += to_skip as u64;
+                            st.buf.extend_from_slice(&chunk[to_skip..]);
+                            to_skip = 0;
+                        }
+                    }
+                    None => {
+                        return Err(worker::Error::RustError(
+                            "R2 range stream ended prematurely during gap skip".into(),
+                        ));
+                    }
+                }
+            }
+            // 2. Read exact `plan.range_len` bytes for this single block.
+            if st.buf_pos > 0 && (st.buf_pos >= 65_536 || st.buf_pos * 2 >= st.buf.len()) {
+                st.buf.drain(..st.buf_pos);
+                st.buf_pos = 0;
+            }
+            while st.buf.len() - st.buf_pos < plan.range_len {
+                match next_r2_chunk(&mut st.r2_streams).await? {
+                    Some(chunk) => st.buf.extend_from_slice(&chunk),
+                    None => {
+                        return Err(worker::Error::RustError(
+                            "R2 range stream ended before slot end".into(),
+                        ));
+                    }
+                }
+            }
+            let start = st.buf_pos;
+            let end = start + plan.range_len;
+            span_owned = st.buf[start..end].to_vec();
+            st.buf_pos = end;
+            st.r2_cursor += plan.range_len as u64;
+            if st.buf_pos == st.buf.len() {
+                st.buf.clear();
+                st.buf_pos = 0;
+            }
+            &span_owned
+        };
+        let entry = encode_v6_range_entry_from_span(
+            plan.slot,
+            &plan.resolution,
+            st.bin_mode,
+            st.dict_prefix_ids,
+            st.epoch_prefix.as_deref(),
+            span_slice,
+        )
+        .map_err(worker::Error::RustError)?;
+        Ok(Some(entry))
+    }
+
+    let mut state = RangeStreamState {
+        r2_streams,
+        buf: Vec::new(),
+        buf_pos: 0,
+        r2_cursor: if span_len > 0 { min_off } else { 0 },
+        plans,
+        bin_mode,
+        dict_prefix_ids,
+        epoch_prefix,
+        eof_sent: false,
+    };
+
+    // Fail-fast on slot 0 BEFORE returning HTTP 200 headers so any R2 or F0 verification
+    // error surfaces cleanly as HTTP 502 instead of a truncated HTTP 200 stream!
+    let first_entry = read_next_slot_frame(&mut state)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("empty range stream")?;
+    let mut head_chunk = Vec::with_capacity(V3_RANGE_STREAM_MAGIC.len() + first_entry.len());
+    head_chunk.extend_from_slice(V3_RANGE_STREAM_MAGIC);
+    head_chunk.extend_from_slice(&first_entry);
+
+    let tail_stream = futures_util::stream::try_unfold(state, |mut st| async move {
+        match read_next_slot_frame(&mut st).await? {
+            Some(chunk) => Ok::<_, worker::Error>(Some((chunk, st))),
+            None => Ok(None),
+        }
+    });
+    let full_stream =
+        futures_util::stream::once(future::ready(Ok::<Vec<u8>, worker::Error>(head_chunk)))
+            .chain(tail_stream);
+    let mut resp = Response::from_stream(full_stream).map_err(|e| e.to_string())?;
+    let h = resp.headers_mut();
+    h.set("Content-Type", V3_RANGE_STREAM_CONTENT_TYPE)
+        .map_err(|e| e.to_string())?;
+    h.set("Cache-Control", cache_control)
+        .map_err(|e| e.to_string())?;
+    h.set("Access-Control-Allow-Origin", "*")
+        .map_err(|e| e.to_string())?;
+    h.set("Access-Control-Expose-Headers", "*")
+        .map_err(|e| e.to_string())?;
+    h.set("X-Blockzilla-Range-Next-Slot", &next_slot.to_string())
+        .map_err(|e| e.to_string())?;
+    h.set("X-Blockzilla-Range-Blocks", &block_count.to_string())
+        .map_err(|e| e.to_string())?;
+    h.set("X-Blockzilla-Body", "v6-range-stream")
+        .map_err(|e| e.to_string())?;
+    Ok(resp)
 }
 
 async fn binary_response_from_descriptor(

@@ -437,6 +437,163 @@ export function bzStreamV6Bundle(
     void completion.catch(() => {});
     return { body: fixed.readable, completion, totalBytes };
 }
+
+// Slice [skipBytes .. skipBytes + takeBytes) from a native JS ReadableStream (e.g. a cached
+// 2 MiB PoP R2 slab) into a FixedLengthStream(takeBytes) with ZERO WASM copies.
+export function bzSliceStream(stream, skipBytes, takeBytes) {
+    if (stream === null || typeof stream.getReader !== 'function' || stream.locked) {
+        throw new TypeError('Blockzilla slice requires an unlocked ReadableStream');
+    }
+    if (!Number.isSafeInteger(skipBytes) || skipBytes < 0 || !Number.isSafeInteger(takeBytes) || takeBytes <= 0) {
+        throw new RangeError('Blockzilla slice bounds invalid');
+    }
+    const reader = stream.getReader();
+    let toSkip = skipBytes;
+    let toTake = takeBytes;
+    let cancelled = false;
+    let cancellation = null;
+    function cancelReader(reason) {
+        if (cancellation !== null) return cancellation;
+        cancelled = true;
+        cancellation = (async () => {
+            try { await reader.cancel(reason); } catch (_) {}
+            try { reader.releaseLock(); } catch (_) {}
+        })();
+        return cancellation;
+    }
+    const sliced = new ReadableStream({
+        async pull(controller) {
+            try {
+                while (!cancelled && toTake > 0) {
+                    const next = await reader.read();
+                    if (cancelled) return;
+                    if (next.done) {
+                        throw new RangeError('Blockzilla slab stream ended before slice end');
+                    }
+                    let chunk = next.value;
+                    if (!(chunk instanceof Uint8Array)) {
+                        throw new TypeError('Blockzilla slab stream yielded non-byte chunk');
+                    }
+                    if (chunk.byteLength === 0) continue;
+                    if (toSkip > 0) {
+                        if (chunk.byteLength <= toSkip) {
+                            toSkip -= chunk.byteLength;
+                            continue;
+                        }
+                        chunk = chunk.subarray(toSkip);
+                        toSkip = 0;
+                    }
+                    if (chunk.byteLength >= toTake) {
+                        const out = chunk.byteLength === toTake ? chunk : chunk.subarray(0, toTake);
+                        toTake = 0;
+                        controller.enqueue(out);
+                        controller.close();
+                        // Done with remaining slab tail; cancel cleanly in background.
+                        void cancelReader('slice complete');
+                        return;
+                    }
+                    toTake -= chunk.byteLength;
+                    controller.enqueue(chunk);
+                    return;
+                }
+                if (!cancelled) {
+                    controller.close();
+                    void cancelReader('slice complete');
+                }
+            } catch (error) {
+                if (!cancelled) controller.error(error);
+                await cancelReader(error);
+            }
+        },
+        cancel(reason) { return cancelReader(reason); }
+    }, { highWaterMark: 0 });
+    const fixed = new FixedLengthStream(takeBytes);
+    void sliced.pipeTo(fixed.writable).catch(() => {});
+    return fixed.readable;
+}
+
+// Zero-WASM-copy streaming JSON-RPC `"id"` trailer rewriter:
+// Holds only the trailing 8 bytes (`,"id":1}`) in JS while passing every preceding
+// chunk straight through untouched, so `POST /` `getBlock` streams zero-copy for ANY
+// JSON-RPC `id` (not just `id === 1`) with O(8 bytes) memory instead of buffering 3–15 MiB!
+export function bzRewriteRpcIdStream(stream, replacementSuffix) {
+    if (stream === null || typeof stream.getReader !== 'function' || stream.locked) {
+        throw new TypeError('Blockzilla RPC id rewriter requires an unlocked ReadableStream');
+    }
+    if (!(replacementSuffix instanceof Uint8Array)) {
+        throw new TypeError('Blockzilla RPC id replacement must be a Uint8Array');
+    }
+    // ASCII: ,"id":1}
+    const EXPECT = [44, 34, 105, 100, 34, 58, 49, 125];
+    const TAIL = 8;
+    const reader = stream.getReader();
+    let tail = new Uint8Array(0);
+    let cancelled = false;
+    let cancellation = null;
+    function cancelReader(reason) {
+        if (cancellation !== null) return cancellation;
+        cancelled = true;
+        tail = null;
+        cancellation = (async () => {
+            try { await reader.cancel(reason); } catch (_) {}
+            try { reader.releaseLock(); } catch (_) {}
+        })();
+        return cancellation;
+    }
+    return new ReadableStream({
+        async pull(controller) {
+            try {
+                while (!cancelled) {
+                    const next = await reader.read();
+                    if (cancelled) return;
+                    if (next.done) {
+                        if (tail && tail.byteLength === TAIL) {
+                            let match = true;
+                            for (let i = 0; i < TAIL; i++) {
+                                if (tail[i] !== EXPECT[i]) { match = false; break; }
+                            }
+                            controller.enqueue(match ? replacementSuffix : tail);
+                        } else if (tail && tail.byteLength > 0) {
+                            controller.enqueue(tail);
+                        }
+                        tail = null;
+                        controller.close();
+                        try { reader.releaseLock(); } catch (_) {}
+                        return;
+                    }
+                    const chunk = next.value;
+                    if (!(chunk instanceof Uint8Array)) {
+                        throw new TypeError('Blockzilla RPC id stream yielded non-byte chunk');
+                    }
+                    if (chunk.byteLength === 0) continue;
+                    if (chunk.byteLength >= TAIL) {
+                        const prevTail = tail;
+                        const prefixLen = chunk.byteLength - TAIL;
+                        tail = chunk.slice(prefixLen);
+                        if (prevTail.byteLength > 0) controller.enqueue(prevTail);
+                        if (prefixLen > 0) controller.enqueue(chunk.subarray(0, prefixLen));
+                        if (prevTail.byteLength > 0 || prefixLen > 0) return;
+                        continue;
+                    }
+                    const combined = new Uint8Array(tail.byteLength + chunk.byteLength);
+                    combined.set(tail, 0);
+                    combined.set(chunk, tail.byteLength);
+                    if (combined.byteLength > TAIL) {
+                        const emitLen = combined.byteLength - TAIL;
+                        tail = combined.subarray(emitLen);
+                        controller.enqueue(combined.subarray(0, emitLen));
+                        return;
+                    }
+                    tail = combined;
+                }
+            } catch (error) {
+                if (!cancelled) controller.error(error);
+                await cancelReader(error);
+            }
+        },
+        cancel(reason) { return cancelReader(reason); }
+    }, { highWaterMark: 0 });
+}
 "#)]
 extern "C" {
     #[wasm_bindgen(catch, js_name = bzStreamParts)]
@@ -472,6 +629,19 @@ extern "C" {
         resolve_vh: &Uint8Array,
         r2_tail_sigs_len: f64,
     ) -> std::result::Result<Object, JsValue>;
+
+    #[wasm_bindgen(catch, js_name = bzSliceStream)]
+    fn native_slice_stream(
+        stream: &JsValue,
+        skip_bytes: f64,
+        take_bytes: f64,
+    ) -> std::result::Result<ReadableStream, JsValue>;
+
+    #[wasm_bindgen(catch, js_name = bzRewriteRpcIdStream)]
+    fn native_rewrite_rpc_id_stream(
+        stream: &JsValue,
+        replacement_suffix: &Uint8Array,
+    ) -> std::result::Result<ReadableStream, JsValue>;
 }
 
 /// `completion` resolves only after both exact upstream windows and all
@@ -576,6 +746,80 @@ impl PeekedR2Stream {
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(super) fn cancel_peeked_reader(reader: &JsValue) {
+    native_cancel_peeked_reader(reader);
+}
+
+/// Slice `[skip..skip + take)` out of a native JS `ReadableStream` (e.g. a cached 2 MiB PoP slab)
+/// with zero WASM copies.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn slice_native_stream(
+    body: ResponseBody,
+    skip: usize,
+    take: usize,
+) -> std::result::Result<Response, String> {
+    let stream = match body {
+        ResponseBody::Stream(s) => JsValue::from(s),
+        _ => return Err("slice_native_stream requires a native ReadableStream".into()),
+    };
+    let readable = native_slice_stream(&stream, skip as f64, take as f64)
+        .map_err(|e| format!("bzSliceStream failed: {e:?}"))?;
+    let mut response =
+        Response::from_body(ResponseBody::Stream(readable)).map_err(|e| e.to_string())?;
+    response
+        .headers_mut()
+        .set("Content-Length", &take.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(response)
+}
+
+/// Zero-WASM-copy streaming rewrite of the trailing `,"id":1}` JSON-RPC envelope suffix
+/// to `,"id":<id_raw>}` for arbitrary caller JSON-RPC IDs.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn rewrite_rpc_id_stream(
+    response: Response,
+    id_raw: &str,
+) -> std::result::Result<Response, String> {
+    if id_raw == "1" {
+        return Ok(response);
+    }
+    let headers = response.headers().clone();
+    let (_, body) = response.into_parts();
+    let stream = match body {
+        ResponseBody::Stream(s) => JsValue::from(s),
+        ResponseBody::Body(mut bytes) => {
+            const SUFFIX: &[u8] = b",\"id\":1}";
+            if bytes.ends_with(SUFFIX) {
+                bytes.truncate(bytes.len() - SUFFIX.len());
+                bytes.extend_from_slice(b",\"id\":");
+                bytes.extend_from_slice(id_raw.as_bytes());
+                bytes.push(b'}');
+            }
+            let _ = headers.delete("Content-Length");
+            return Response::from_bytes(bytes)
+                .map(|r| r.with_status(200).with_headers(headers))
+                .map_err(|e| e.to_string());
+        }
+        ResponseBody::Empty => {
+            return Response::empty()
+                .map(|r| r.with_status(200).with_headers(headers))
+                .map_err(|e| e.to_string());
+        }
+    };
+    let mut suffix = Vec::with_capacity(7 + id_raw.len());
+    suffix.extend_from_slice(b",\"id\":");
+    suffix.extend_from_slice(id_raw.as_bytes());
+    suffix.push(b'}');
+    let js_suffix = Uint8Array::from(suffix.as_slice());
+    let readable = native_rewrite_rpc_id_stream(&stream, &js_suffix)
+        .map_err(|e| format!("bzRewriteRpcIdStream failed: {e:?}"))?;
+    let _ = headers.delete("Content-Length");
+    Response::from_body(ResponseBody::Stream(readable))
+        .map(|r| r.with_status(200).with_headers(headers))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(super) async fn peek_r2_stream_prefix(
     body: ResponseBody,
     prefix_len: usize,
@@ -660,7 +904,8 @@ pub(super) fn stream_v6_bundle_response(
         .map_err(|e| format!("bzStreamV6Bundle body missing: {e:?}"))?
         .dyn_into::<ReadableStream>()
         .map_err(|_| "bzStreamV6Bundle body is not a ReadableStream".to_string())?;
-    let mut response = Response::from_body(ResponseBody::Stream(body)).map_err(|e| e.to_string())?;
+    let mut response =
+        Response::from_body(ResponseBody::Stream(body)).map_err(|e| e.to_string())?;
     response
         .headers_mut()
         .set("Content-Length", &total.to_string())

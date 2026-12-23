@@ -46,13 +46,13 @@ use blockzilla_archive_v2::{
     ArchiveV2VoteStateUpdate, ArchiveV2WireReferenceClass, ArchiveV2WireRewriteLimits,
     ArchiveV2WireRewriteVisitor, ArchiveV3BlockhashRegistryHeader, ArchiveV3Frame0Context,
     ArchiveV3Frame0V6, ArchiveV3GenerationManifest, ArchiveV3PohWriter, ArchiveV3SeedProvenance,
-    ArchiveV3ShreddingWriter, ArchiveV3SlotOffsetsEntry, ArchiveV3SlotOffsetsHeader,
-    ArchiveV3SlotOffsetsRow, ArchiveV3VoteHashRegistryHeader, BorrowedArchiveV2HotBlockBlob,
-    CAR_SLOT_META_FILE, CanonicalVoteHashSlot, FRAME0_SIDECAR_DATA, PohRecordSchema,
-    ReplayMetadataOverlayReader, ReplayMetadataOverlayRecord, ReplayOverlayProvenance,
-    V3BlockPrescan, V3CompactIxProgramKeys, V3DecodeScratch, V3EncodeOptions, V3KeyScanScratch,
-    V3KeySource, V3PubkeyIdRemap, V3PubkeyRemap, V6BlockContext, V6DecodeScratch, V6EncodeScratch,
-    V6Frame0VerifyScratch, WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY,
+    ArchiveV3SlotOffsetsEntry, ArchiveV3SlotOffsetsHeader, ArchiveV3SlotOffsetsRow,
+    ArchiveV3VoteHashRegistryHeader, BorrowedArchiveV2HotBlockBlob, CAR_SLOT_META_FILE,
+    CanonicalVoteHashSlot, FRAME0_SIDECAR_DATA, PohRecordSchema, ReplayMetadataOverlayReader,
+    ReplayMetadataOverlayRecord, ReplayOverlayProvenance, V3BlockPrescan, V3CompactIxProgramKeys,
+    V3DecodeScratch, V3EncodeOptions, V3KeyScanScratch, V3KeySource, V3PubkeyIdRemap,
+    V3PubkeyRemap, V6BlockContext, V6DecodeScratch, V6EncodeScratch, V6Frame0VerifyScratch,
+    WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY,
     WINCODE_ARCHIVE_V3_FLAG_HAS_REPLAY_BACKFILLED_METADATA, WINCODE_ARCHIVE_V3_VERSION,
     WincodeArchiveV2Genesis, WincodeArchiveV2Header, WincodeArchiveV2PohRecord,
     WincodeArchiveV2PohRecordLegacyNoSignatureCount, WincodeArchiveV2ShreddingRecord,
@@ -1173,6 +1173,12 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         total_transactions = stats.total_transactions;
         inline_verified_blocks = stats.inline_verified_blocks;
         any_vote_refs = stats.any_vote_refs;
+        if let Some(sh) = stats.shredding_hash {
+            precomputed_hashes.insert(ARCHIVE_V2_SHREDDING_FILE.to_owned(), sh);
+        }
+        if let Some(ch) = stats.reg_counts_hash {
+            precomputed_hashes.insert(ARCHIVE_V2_PUBKEY_REGISTRY_COUNTS_FILE.to_owned(), ch);
+        }
     } else if use_fast_2pass_sorted {
         // ===================================================================
         // PATH 3: OPTIMIZED PARALLEL 2-PASS USAGE-SORTED CONVERTER
@@ -2257,12 +2263,13 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
     // (skipped when Path 0 spliced/hardlinked or Path 2 overlapped it with registry scatter!).
     if !shredding_done {
         let t_shred = Instant::now();
-        rewrite_shredding_v3(
+        let sh = rewrite_shredding_v3(
             &src_shred,
             &work_stage.join(ARCHIVE_V2_SHREDDING_FILE),
             epoch,
             &src_rows,
         )?;
+        precomputed_hashes.insert(ARCHIVE_V2_SHREDDING_FILE.to_owned(), sh);
         alloc_snap = crate::profile::log_phase(
             "tail_shredding_v3",
             t_shred.elapsed().as_secs_f64(),
@@ -5102,6 +5109,8 @@ struct PipelineStats {
     metadata_source_bytes: u64,
     inline_verified_blocks: u64,
     any_vote_refs: bool,
+    shredding_hash: Option<(u64, String)>,
+    reg_counts_hash: Option<(u64, String)>,
 }
 
 fn spawn_coalesced_block_reader<'scope, 'env>(
@@ -5474,8 +5483,10 @@ fn encode_single_raw_block_into_out_slot(
     dec_scratch: &mut V3DecodeScratch,
     v6_dec_scratch: &mut V6DecodeScratch,
     f0_verify_scratch: &mut V6Frame0VerifyScratch,
+    verify_f0: &mut ArchiveV3Frame0V6,
     verify_buf: &mut Vec<u8>,
     verify_blob: &mut ArchiveV2HotBlockBlob,
+    verify_ix_scratch: &mut Vec<u8>,
     out_slot: &mut FastBlockOut,
     mut timers: Option<&mut Stage3ThreadTimers>,
 ) -> Result<()> {
@@ -5600,8 +5611,10 @@ fn encode_single_raw_block_into_out_slot(
                             decomp,
                             v6_dec_scratch,
                             f0_verify_scratch,
+                            verify_f0,
                             verify_buf,
                             verify_blob,
+                            verify_ix_scratch,
                             timers.as_deref_mut(),
                         )?;
                     } else {
@@ -5619,8 +5632,10 @@ fn encode_single_raw_block_into_out_slot(
                             decomp,
                             v6_dec_scratch,
                             f0_verify_scratch,
+                            verify_f0,
                             verify_buf,
                             verify_blob,
+                            verify_ix_scratch,
                         )?;
                     }
                     if let (Some(tm), Some(t0)) = (timers.as_deref_mut(), t_ver) {
@@ -5934,9 +5949,11 @@ fn run_parallel_encode_pipeline(
                     let mut dec_scratch = V3DecodeScratch::default();
                     let mut v6_dec_scratch = V6DecodeScratch::default();
                     let mut f0_verify_scratch = V6Frame0VerifyScratch::default();
+                    let mut verify_f0 = ArchiveV3Frame0V6::default();
                     let mut raw_v2_buf = Vec::with_capacity(2 << 20);
                     let mut verify_buf = Vec::with_capacity(2 << 20);
                     let mut verify_blob = empty_hot_block_blob();
+                    let mut verify_ix_scratch = Vec::with_capacity(256);
 
                     loop {
                         if cancel_ref.load(Ordering::Relaxed) {
@@ -6045,8 +6062,10 @@ fn run_parallel_encode_pipeline(
                                 &mut dec_scratch,
                                 &mut v6_dec_scratch,
                                 &mut f0_verify_scratch,
+                                &mut verify_f0,
                                 &mut verify_buf,
                                 &mut verify_blob,
+                                &mut verify_ix_scratch,
                                 &mut blocks[slot_idx],
                                 None,
                             )?;
@@ -7614,8 +7633,10 @@ fn run_1pass_first_seen_pipeline(
                     let mut dec_scratch = V3DecodeScratch::default();
                     let mut v6_dec_scratch = V6DecodeScratch::default();
                     let mut f0_verify_scratch = V6Frame0VerifyScratch::default();
+                    let mut verify_f0 = ArchiveV3Frame0V6::default();
                     let mut verify_buf = Vec::with_capacity(2 << 20);
                     let mut verify_blob = empty_hot_block_blob();
+                    let mut verify_ix_scratch = Vec::with_capacity(256);
                     let mut s3_timers = Stage3ThreadTimers::default();
                     let (mut t_wait, mut t_send) = (0u64, 0u64);
 
@@ -7699,8 +7720,10 @@ fn run_1pass_first_seen_pipeline(
                                 &mut dec_scratch,
                                 &mut v6_dec_scratch,
                                 &mut f0_verify_scratch,
+                                &mut verify_f0,
                                 &mut verify_buf,
                                 &mut verify_blob,
+                                &mut verify_ix_scratch,
                                 &mut blocks[slot_idx],
                                 if prof { Some(&mut s3_timers) } else { None },
                             )?;
@@ -8069,45 +8092,54 @@ fn run_1pass_first_seen_pipeline(
     // `threads` cores uncontested with zero extra peak RSS.
     let t_reg = Instant::now();
     std::thread::scope(|s| -> Result<()> {
-        let sidecar_handle = s.spawn(move || -> Result<(f64, f64)> {
-            let t_cnt = Instant::now();
-            {
-                let mut cf =
-                    DontNeedWriter::new(File::create(&counts_path)?, SIDECAR_BUF_CAPACITY, 0);
-                let mut vbuf = Vec::with_capacity(64 << 10);
-                for &c in &new_counts {
-                    if c < 0x80 {
-                        vbuf.push(c as u8);
-                    } else {
-                        let mut v = c;
-                        while v >= 0x80 {
-                            vbuf.push(((v as u8) & 0x7f) | 0x80);
-                            v >>= 7;
+        let sidecar_handle = s.spawn(
+            move || -> Result<(f64, f64, (u64, String), Option<(u64, String)>)> {
+                let t_cnt = Instant::now();
+                let counts_hash = {
+                    let mut cf =
+                        DontNeedWriter::new(File::create(&counts_path)?, SIDECAR_BUF_CAPACITY, 0);
+                    let mut cnt_hasher = Sha256::new();
+                    let mut cnt_bytes = 0u64;
+                    let mut vbuf = Vec::with_capacity(64 << 10);
+                    for &c in &new_counts {
+                        if c < 0x80 {
+                            vbuf.push(c as u8);
+                        } else {
+                            let mut v = c;
+                            while v >= 0x80 {
+                                vbuf.push(((v as u8) & 0x7f) | 0x80);
+                                v >>= 7;
+                            }
+                            vbuf.push(v as u8);
                         }
-                        vbuf.push(v as u8);
+                        if vbuf.len() >= (64 << 10) - 8 {
+                            cnt_hasher.update(&vbuf);
+                            cnt_bytes += vbuf.len() as u64;
+                            cf.write_all(&vbuf)?;
+                            vbuf.clear();
+                        }
                     }
-                    if vbuf.len() >= (64 << 10) - 8 {
+                    if !vbuf.is_empty() {
+                        cnt_hasher.update(&vbuf);
+                        cnt_bytes += vbuf.len() as u64;
                         cf.write_all(&vbuf)?;
-                        vbuf.clear();
                     }
-                }
-                if !vbuf.is_empty() {
-                    cf.write_all(&vbuf)?;
-                }
-                let _ = cf.finish_and_evict()?;
-            }
-            drop(new_counts);
-            let cnt_s = t_cnt.elapsed().as_secs_f64();
+                    let _ = cf.finish_and_evict()?;
+                    (cnt_bytes, hex::encode(cnt_hasher.finalize()))
+                };
+                drop(new_counts);
+                let cnt_s = t_cnt.elapsed().as_secs_f64();
 
-            let shred_s = if let Some((src_shred, dst_shred)) = shred_paths {
-                let t_sh = Instant::now();
-                rewrite_shredding_v3(src_shred, dst_shred, epoch, all_rows)?;
-                t_sh.elapsed().as_secs_f64()
-            } else {
-                0.0
-            };
-            Ok((cnt_s, shred_s))
-        });
+                let (shred_s, shred_hash) = if let Some((src_shred, dst_shred)) = shred_paths {
+                    let t_sh = Instant::now();
+                    let h = rewrite_shredding_v3(src_shred, dst_shred, epoch, all_rows)?;
+                    (t_sh.elapsed().as_secs_f64(), Some(h))
+                } else {
+                    (0.0, None)
+                };
+                Ok((cnt_s, shred_s, counts_hash, shred_hash))
+            },
+        );
 
         let reg_res = write_permuted_registry_low_memory(
             src_reg_path,
@@ -8121,7 +8153,9 @@ fn run_1pass_first_seen_pipeline(
             .join()
             .map_err(|_| anyhow::anyhow!("first-seen sidecar writer thread panicked"))?;
         reg_res?;
-        let (cnt_s, shred_s) = sidecar_res?;
+        let (cnt_s, shred_s, counts_hash, shred_hash) = sidecar_res?;
+        stats.reg_counts_hash = Some(counts_hash);
+        stats.shredding_hash = shred_hash;
         if prof {
             eprintln!(
                 "[bz-profile] overlapped_sidecars: reg_counts_write={cnt_s:.2}s | shredding_v3={shred_s:.2}s"
@@ -8280,12 +8314,14 @@ fn verify_v6_compressed_with_remap(
     decomp: &mut zstd::bulk::Decompressor<'_>,
     dec_scratch: &mut V6DecodeScratch,
     f0_verify_scratch: &mut V6Frame0VerifyScratch,
+    verify_f0: &mut ArchiveV3Frame0V6,
     verify_buf: &mut Vec<u8>,
     verify_blob: &mut ArchiveV2HotBlockBlob,
+    ix_scratch: &mut Vec<u8>,
     mut timers: Option<&mut Stage3ThreadTimers>,
 ) -> Result<()> {
     let t0 = timers.as_ref().map(|_| Instant::now());
-    let dec_f0 = decompress_and_decode_v6_for_verify(
+    decompress_and_decode_v6_for_verify(
         compressed_blob,
         cmeta,
         ctx,
@@ -8293,6 +8329,7 @@ fn verify_v6_compressed_with_remap(
         enc_scratch,
         decomp,
         dec_scratch,
+        verify_f0,
         verify_buf,
         verify_blob,
     )?;
@@ -8302,7 +8339,7 @@ fn verify_v6_compressed_with_remap(
         tm.ver_dec_ns += e.duration_since(s).as_nanos() as u64;
     }
     verify_v6_frame0_filters_against_block_with_scratch(
-        &dec_f0,
+        verify_f0,
         dec_blob,
         decode_keys,
         f0_verify_scratch,
@@ -8323,6 +8360,7 @@ fn verify_v6_compressed_with_remap(
                 block_id,
                 remap,
                 compact_ix_pks,
+                ix_scratch,
                 timers.as_deref_mut(),
             )? {
                 if let (Some(tm), Some(s)) = (timers.as_deref_mut(), t2) {
@@ -8371,6 +8409,7 @@ fn verify_borrowed_v2_vs_decoded_v3_with_remap(
     block_id: u32,
     remap: V3PubkeyRemap<'_>,
     compact_ix_pks: V3CompactIxProgramKeys,
+    ix_scratch: &mut Vec<u8>,
     mut timers: Option<&mut Stage3ThreadTimers>,
 ) -> Result<bool> {
     ensure!(src.header.slot == dec.header.slot, "slot mismatch");
@@ -8444,7 +8483,7 @@ fn verify_borrowed_v2_vs_decoded_v3_with_remap(
         src.header.slot
     );
 
-    let mut ix_scratch = Vec::new();
+    ix_scratch.clear();
     for (sr, dr) in src.tx_rows().zip(dec.tx_rows.iter()) {
         if sr.tx_index != dr.tx_index
             || (sr.flags & !ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX)
@@ -8478,7 +8517,7 @@ fn verify_borrowed_v2_vs_decoded_v3_with_remap(
             bh_shift,
             remap,
             Some(compact_ix_pks),
-            &mut ix_scratch,
+            ix_scratch,
         ) else {
             if let Some(tm) = timers.as_deref_mut() {
                 tm.ver_fb_msg += 1;
@@ -9184,9 +9223,10 @@ fn decompress_and_decode_v6_for_verify(
     enc_scratch: &V6EncodeScratch,
     decomp: &mut zstd::bulk::Decompressor<'_>,
     dec_scratch: &mut V6DecodeScratch,
+    dec_f0: &mut ArchiveV3Frame0V6,
     verify_buf: &mut Vec<u8>,
     verify_blob: &mut ArchiveV2HotBlockBlob,
-) -> Result<ArchiveV3Frame0V6> {
+) -> Result<()> {
     let slot = ctx.slot;
     let f0_end = cmeta.f0_len as usize;
     let f1a_end = f0_end + cmeta.f1a_len as usize;
@@ -9275,16 +9315,15 @@ fn decompress_and_decode_v6_for_verify(
         raw_f0.get(4)
     );
 
-    let mut dec_f0 = ArchiveV3Frame0V6::default();
-    decode_v6_frame0_into(raw_f0, Some(slot), &mut dec_f0)
+    decode_v6_frame0_into(raw_f0, Some(slot), dec_f0)
         .map_err(|e| anyhow::anyhow!("inline verify v6 Frame 0 decode slot {slot}: {e}"))?;
     ensure!(
-        dec_f0 == enc_scratch.frame0,
+        *dec_f0 == enc_scratch.frame0,
         "inline verify v6 slot {slot} decoded Frame 0 differs from encoded Frame 0"
     );
 
     decode_v6_frames_to_hot_block_into(
-        &dec_f0,
+        dec_f0,
         ctx,
         raw_f1a,
         raw_f2,
@@ -9297,7 +9336,7 @@ fn decompress_and_decode_v6_for_verify(
         verify_blob,
     )
     .map_err(|e| anyhow::anyhow!("inline verify v6 full decode slot {slot}: {e}"))?;
-    Ok(dec_f0)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9350,7 +9389,8 @@ fn compress_hot_block_v6_into(
         };
         let decode_keys = V3KeySource::Frame0Resolved(enc_scratch.v6_frame0_tx_keys());
         let mut dec_blob = empty_hot_block_blob();
-        let dec_f0 = decompress_and_decode_v6_for_verify(
+        let mut dec_f0 = ArchiveV3Frame0V6::default();
+        decompress_and_decode_v6_for_verify(
             out_buf,
             cmeta,
             ctx,
@@ -9358,6 +9398,7 @@ fn compress_hot_block_v6_into(
             enc_scratch,
             decomp,
             dec_scratch,
+            &mut dec_f0,
             verify_buf,
             &mut dec_blob,
         )?;
@@ -9394,10 +9435,12 @@ fn verify_v6_compressed_against_v2_zero_alloc(
     decomp: &mut zstd::bulk::Decompressor<'_>,
     dec_scratch: &mut V6DecodeScratch,
     f0_verify_scratch: &mut V6Frame0VerifyScratch,
+    verify_f0: &mut ArchiveV3Frame0V6,
     verify_buf: &mut Vec<u8>,
     verify_blob: &mut ArchiveV2HotBlockBlob,
+    ix_scratch: &mut Vec<u8>,
 ) -> Result<()> {
-    let dec_f0 = decompress_and_decode_v6_for_verify(
+    decompress_and_decode_v6_for_verify(
         compressed_blob,
         cmeta,
         ctx,
@@ -9405,12 +9448,13 @@ fn verify_v6_compressed_against_v2_zero_alloc(
         enc_scratch,
         decomp,
         dec_scratch,
+        verify_f0,
         verify_buf,
         verify_blob,
     )?;
     let dec_blob = &*verify_blob;
     verify_v6_frame0_filters_against_block_with_scratch(
-        &dec_f0,
+        verify_f0,
         dec_blob,
         decode_keys,
         f0_verify_scratch,
@@ -9425,6 +9469,7 @@ fn verify_v6_compressed_against_v2_zero_alloc(
             bh_shift,
             block_id,
             compact_ix_pks,
+            ix_scratch,
         )?
     {
         return Ok(());
@@ -9456,6 +9501,7 @@ fn verify_borrowed_v2_vs_decoded_v3(
     bh_shift: i32,
     block_id: u32,
     compact_ix_pks: V3CompactIxProgramKeys,
+    ix_scratch: &mut Vec<u8>,
 ) -> Result<bool> {
     ensure!(src.header.slot == dec.header.slot, "slot mismatch");
     ensure!(
@@ -9552,7 +9598,7 @@ fn verify_borrowed_v2_vs_decoded_v3(
         }
     }
 
-    let mut ix_scratch = Vec::new();
+    ix_scratch.clear();
     for (sr, dr) in src.tx_rows().zip(dec.tx_rows.iter()) {
         if sr.tx_index != dr.tx_index
             || (sr.flags & !ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX)
@@ -9585,7 +9631,7 @@ fn verify_borrowed_v2_vs_decoded_v3(
             bh_shift,
             V3PubkeyRemap::default(),
             Some(compact_ix_pks),
-            &mut ix_scratch,
+            ix_scratch,
         ) else {
             return Ok(false);
         };
@@ -10637,12 +10683,100 @@ fn decode_poh_historical_config(
     Ok(legacy.into())
 }
 
+/// Zero-alloc canonical LEB128 validator for a serialized `WincodeArchiveV2ShreddingRecord`
+/// (`block_id: u32`, `slot: u64`, `shredding: Vec<(entry_end_idx: i64, shred_end_idx: i64)>`).
+/// Returns `true` iff `buf` is strictly canonical wincode LEB128 and matches `(exp_block_id, exp_slot)`.
+#[inline]
+fn fast_validate_canonical_shredding_frame(buf: &[u8], exp_block_id: u32, exp_slot: u64) -> bool {
+    #[inline(always)]
+    fn read_u32_canon(r: &mut &[u8]) -> Option<u32> {
+        let s = *r;
+        let &b0 = s.first()?;
+        if b0 < 0x80 {
+            *r = &s[1..];
+            return Some(u32::from(b0));
+        }
+        let mut val = u32::from(b0 & 0x7f);
+        let max_i = s.len().min(5);
+        for i in 1..max_i {
+            let b = s[i];
+            if i == 4 && b > 0x0f {
+                return None;
+            }
+            val |= u32::from(b & 0x7f) << (i * 7);
+            if b < 0x80 {
+                if b == 0 {
+                    return None;
+                }
+                *r = &s[i + 1..];
+                return Some(val);
+            }
+        }
+        None
+    }
+    #[inline(always)]
+    fn read_u64_canon(r: &mut &[u8]) -> Option<u64> {
+        let s = *r;
+        let &b0 = s.first()?;
+        if b0 < 0x80 {
+            *r = &s[1..];
+            return Some(u64::from(b0));
+        }
+        let mut val = u64::from(b0 & 0x7f);
+        let max_i = s.len().min(10);
+        for i in 1..max_i {
+            let b = s[i];
+            if i == 9 && b > 1 {
+                return None;
+            }
+            val |= u64::from(b & 0x7f) << (i * 7);
+            if b < 0x80 {
+                if b == 0 {
+                    return None;
+                }
+                *r = &s[i + 1..];
+                return Some(val);
+            }
+        }
+        None
+    }
+
+    let mut r = buf;
+    let Some(block_id) = read_u32_canon(&mut r) else {
+        return false;
+    };
+    if block_id != exp_block_id {
+        return false;
+    }
+    let Some(slot) = read_u64_canon(&mut r) else {
+        return false;
+    };
+    if slot != exp_slot {
+        return false;
+    }
+    let Some(count) = read_u64_canon(&mut r) else {
+        return false;
+    };
+    let Some(total_varints) = usize::try_from(count).ok().and_then(|c| c.checked_mul(2)) else {
+        return false;
+    };
+    if total_varints > r.len() {
+        return false;
+    }
+    for _ in 0..total_varints {
+        if read_u64_canon(&mut r).is_none() {
+            return false;
+        }
+    }
+    r.is_empty()
+}
+
 fn rewrite_shredding_v3(
     src_path: &Path,
     dst_path: &Path,
     epoch: u64,
     index_rows: &[ArchiveV2HotBlockIndexRow],
-) -> Result<()> {
+) -> Result<(u64, String)> {
     let src_f = File::open(src_path)?;
     advise_file_sequential(&src_f);
     let mut reader = BufReader::with_capacity(SIDECAR_BUF_CAPACITY, src_f);
@@ -10658,10 +10792,40 @@ fn rewrite_shredding_v3(
     };
     let mut src_last_evict = 0u64;
 
-    let dst_writer = DontNeedWriter::new(File::create(dst_path)?, SIDECAR_BUF_CAPACITY, 4096);
-    let mut writer = ArchiveV3ShreddingWriter::create(dst_writer, epoch)?;
+    let mut dst_writer = DontNeedWriter::new(File::create(dst_path)?, SIDECAR_BUF_CAPACITY, 0);
+    let mut hasher = Sha256::new();
+    let mut bytes_written = 0u64;
+    let final_hdr = blockzilla_archive_v2::encode_shredding_v3_header(
+        &blockzilla_archive_v2::ArchiveV3ShreddingHeader {
+            version: blockzilla_archive_v2::ARCHIVE_V3_SHREDDING_VERSION,
+            header_len: blockzilla_archive_v2::ARCHIVE_V3_SHREDDING_HEADER_LEN as u16,
+            flags: 0,
+            epoch,
+            block_count: index_rows.len() as u64,
+        },
+    );
+    hasher.update(&final_hdr);
+    bytes_written += final_hdr.len() as u64;
+    dst_writer.write_all(&final_hdr)?;
+
     let mut frame_buf = Vec::with_capacity(16 << 10);
+    let mut fallback_buf = Vec::with_capacity(16 << 10);
+    let mut len_buf = [0u8; 5];
+    let mut prev_slot: Option<u64> = None;
     for (idx, row) in index_rows.iter().enumerate() {
+        ensure!(
+            u64::from(row.block_id) == idx as u64,
+            "shredding V3 block_id {} != expected {idx}",
+            row.block_id
+        );
+        if let Some(prev) = prev_slot {
+            ensure!(
+                row.slot > prev,
+                "shredding V3 slot {} is not strictly after {prev}",
+                row.slot
+            );
+        }
+        prev_slot = Some(row.slot);
         ensure!(
             read_leb_frame_into(&mut reader, &mut frame_buf)?,
             "shredding.wincode truncated before block {idx}"
@@ -10671,24 +10835,46 @@ fn rewrite_shredding_v3(
             advise_file_dontneed_range(reader.get_ref(), src_last_evict, src_pos - src_last_evict);
             src_last_evict = src_pos;
         }
-        let rec: WincodeArchiveV2ShreddingRecord =
-            wincode::config::deserialize(&frame_buf, wincode_leb128_config())
-                .or_else(|_| {
-                    wincode::config::deserialize(
-                        &frame_buf,
-                        historical_source_wincode_leb128_config(),
-                    )
-                })
-                .with_context(|| format!("decode shredding record {idx}"))?;
-        ensure!(
-            rec.block_id == row.block_id && rec.slot == row.slot,
-            "shredding record ({}, {}) != index ({}, {})",
-            rec.block_id,
-            rec.slot,
-            row.block_id,
-            row.slot
-        );
-        writer.write_record(&rec)?;
+        let payload: &[u8] =
+            if fast_validate_canonical_shredding_frame(&frame_buf, row.block_id, row.slot) {
+                &frame_buf
+            } else {
+                let rec: WincodeArchiveV2ShreddingRecord =
+                    wincode::config::deserialize(&frame_buf, wincode_leb128_config())
+                        .or_else(|_| {
+                            wincode::config::deserialize(
+                                &frame_buf,
+                                historical_source_wincode_leb128_config(),
+                            )
+                        })
+                        .with_context(|| format!("decode shredding record {idx}"))?;
+                ensure!(
+                    rec.block_id == row.block_id && rec.slot == row.slot,
+                    "shredding record ({}, {}) != index ({}, {})",
+                    rec.block_id,
+                    rec.slot,
+                    row.block_id,
+                    row.slot
+                );
+                fallback_buf.clear();
+                wincode::config::serialize_into(&mut fallback_buf, &rec, wincode_leb128_config())
+                    .with_context(|| format!("re-encode shredding record {idx}"))?;
+                &fallback_buf
+            };
+        let mut v = u32::try_from(payload.len()).context("shredding frame exceeds u32::MAX")?;
+        let mut n = 0usize;
+        while v >= 0x80 {
+            len_buf[n] = ((v as u8) & 0x7f) | 0x80;
+            v >>= 7;
+            n += 1;
+        }
+        len_buf[n] = v as u8;
+        n += 1;
+        hasher.update(&len_buf[..n]);
+        hasher.update(payload);
+        bytes_written += (n + payload.len()) as u64;
+        dst_writer.write_all(&len_buf[..n])?;
+        dst_writer.write_all(payload)?;
     }
     ensure!(
         !read_leb_frame_into(&mut reader, &mut frame_buf)?,
@@ -10697,9 +10883,8 @@ fn rewrite_shredding_v3(
     if src_pos > src_last_evict {
         advise_file_dontneed_range(reader.get_ref(), src_last_evict, src_pos - src_last_evict);
     }
-    let (inner, _hdr) = writer.finish()?;
-    let _ = inner.finish_and_evict()?;
-    Ok(())
+    let _ = dst_writer.finish_and_evict()?;
+    Ok((bytes_written, hex::encode(hasher.finalize())))
 }
 
 #[cfg(test)]

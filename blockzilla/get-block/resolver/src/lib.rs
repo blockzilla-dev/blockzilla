@@ -35,6 +35,18 @@ pub struct ResolvedV3Wire {
     pub locator_bytes: Vec<u8>,
     pub pread_calls: u64,
     pub pread_bytes: u64,
+    /// Non-zero (e.g. `65_536`) when hot-prefix pubkeys `1..=prefix_limit` were elided.
+    pub prefix_limit: u32,
+}
+
+/// Pre-encoded `BZR2` batch wire payload produced by `GET /v1/block-range/{start}/{count}`.
+pub struct ResolvedV3RangeWire {
+    pub body: Vec<u8>,
+    pub next_slot: u64,
+    pub entry_count: u32,
+    pub pread_calls: u64,
+    pub pread_bytes: u64,
+    pub prefix_limit: u32,
 }
 
 pub enum Frame0Payload {
@@ -145,6 +157,23 @@ pub trait ResolutionCatalog: Send + Sync + 'static {
         include_rewards: bool,
         consensus_only: bool,
     ) -> Result<Option<ResolvedV3Wire>> {
+        self.resolve_v3_slot_direct_wire_with_prefix(
+            slot,
+            include_votes,
+            include_rewards,
+            consensus_only,
+            0,
+        )
+    }
+    /// Single-buffer zero-copy wire encoder with optional 65k hot-prefix pubkey elision.
+    fn resolve_v3_slot_direct_wire_with_prefix(
+        &self,
+        slot: u64,
+        include_votes: bool,
+        include_rewards: bool,
+        consensus_only: bool,
+        _prefix_limit: u32,
+    ) -> Result<Option<ResolvedV3Wire>> {
         let Some(resolved) = self.resolve_v3_slot_direct_with_options_ex(
             slot,
             include_votes,
@@ -172,12 +201,26 @@ pub trait ResolutionCatalog: Send + Sync + 'static {
             locator_bytes,
             pread_calls: resolved.pread_calls,
             pread_bytes: resolved.pread_bytes,
+            prefix_limit: 0,
         }))
     }
     /// True when the slot's epoch tables and `frame0.zstd` are pinned in 2 MiB HugePage RAM
     /// (zero disk I/O guaranteed, safe to execute inline without `spawn_blocking` hop).
     fn is_v3_slot_ram_pinned(&self, _slot: u64) -> bool {
         false
+    }
+    /// Resolve `1..=64` consecutive slots (bounded to one epoch, one shard, and 32 MiB R2 span)
+    /// into a single `BZR2` wire payload for `GET /v1/block-range/{start}/{count}`.
+    fn resolve_v3_slot_range_wire(
+        &self,
+        _start_slot: u64,
+        _count: u32,
+        _include_votes: bool,
+        _include_rewards: bool,
+        _consensus_only: bool,
+        _prefix_limit: u32,
+    ) -> Result<Option<ResolvedV3RangeWire>> {
+        Ok(None)
     }
     /// Zero-R2 direct read of V3 Frame 0 + blockhash/previousBlockhash from `mmap`ped `frame0.{index,zstd}`.
     fn read_frame0_direct(&self, _slot: u64) -> Result<Option<Frame0Read>> {
@@ -260,22 +303,42 @@ impl ResolutionCatalog for catalog::Catalog {
             consensus_only,
         )
     }
-    fn resolve_v3_slot_direct_wire_ex(
+    fn resolve_v3_slot_direct_wire_with_prefix(
         &self,
         slot: u64,
         include_votes: bool,
         include_rewards: bool,
         consensus_only: bool,
+        prefix_limit: u32,
     ) -> Result<Option<ResolvedV3Wire>> {
-        self.resolve_v3_slot_direct_wire_ex(
+        self.resolve_v3_slot_direct_wire_with_prefix(
             slot,
             include_votes,
             include_rewards,
             consensus_only,
+            prefix_limit,
         )
     }
     fn is_v3_slot_ram_pinned(&self, slot: u64) -> bool {
         self.is_v3_slot_ram_pinned(slot)
+    }
+    fn resolve_v3_slot_range_wire(
+        &self,
+        start_slot: u64,
+        count: u32,
+        include_votes: bool,
+        include_rewards: bool,
+        consensus_only: bool,
+        prefix_limit: u32,
+    ) -> Result<Option<ResolvedV3RangeWire>> {
+        self.resolve_v3_slot_range_wire(
+            start_slot,
+            count,
+            include_votes,
+            include_rewards,
+            consensus_only,
+            prefix_limit,
+        )
     }
     fn read_frame0_direct(&self, slot: u64) -> Result<Option<Frame0Read>> {
         self.read_frame0_direct(slot)

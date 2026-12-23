@@ -71,11 +71,11 @@ use crate::{
     ARCHIVE_V3_FRAME0_MAGIC, ARCHIVE_V3_FRAME0_VERSION_V6, ARCHIVE_V3_KNOWN_TX_FLAGS,
     ARCHIVE_V3_REPLAY_PROVENANCE_TX_FLAGS, ARCHIVE_V3_SLOT_OFFSETS_REWARDS_EMPTY,
     ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE, ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY,
-    ArchiveV2ComputeBudgetInstructionData, ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader,
-    ArchiveV2HotRewards, ArchiveV2HotTxRow, ArchiveV2VoteHashRef, ArchiveV3SlotOffsetsHeader,
-    ArchiveV3SlotOffsetsRow, CompactBlockMint, CompactVoteRef, V3EncodeOptions, V3PubkeyRemap,
-    V3StoredFramesV2Header, deserialize_archive_v2_hot_block_blob_borrowed_current,
-    is_consensus_vote_metadata_eligible, is_consensus_vote_raw_bytes,
+    ArchiveV2ComputeBudgetInstructionData, ArchiveV2HotBlockBlob, ArchiveV2HotRewards,
+    ArchiveV2HotTxRow, ArchiveV2VoteHashRef, ArchiveV3SlotOffsetsHeader, ArchiveV3SlotOffsetsRow,
+    CompactBlockMint, CompactVoteRef, V3EncodeOptions, V3PubkeyRemap, V3StoredFramesV2Header,
+    deserialize_archive_v2_hot_block_blob_borrowed_current, is_consensus_vote_metadata_eligible,
+    is_consensus_vote_raw_bytes,
 };
 
 // ---------------------------------------------------------------------------
@@ -1975,6 +1975,91 @@ pub fn decode_v6_frame_c_consensus_only(c_uncompressed: &[u8]) -> Result<V6Conse
     })
 }
 
+/// Zero-alloc Frame `C` parser that populates `markers_out` with borrowed slices directly from
+/// `c_uncompressed` (or copies directly into reusable `out.block_markers` without per-block allocs).
+fn parse_v6_frame_c_into_markers<'a>(
+    c_uncompressed: &'a [u8],
+    expected_vote_tx_count: u32,
+    consensus_only: bool,
+    out_markers: &mut Vec<Vec<u8>>,
+) -> Result<(Option<[u8; 32]>, Option<BorrowedV6VoteLane<'a>>), String> {
+    let mut r = c_uncompressed;
+    let c_flags = read_u8(&mut r)?;
+    if (c_flags & !C_V6_KNOWN_FLAGS) != 0 {
+        return Err(format!("BZV3 v6 Frame C unknown c_flags {c_flags:#x}"));
+    }
+    if c_flags == 0 {
+        return Err("BZV3 v6 Frame C cannot have c_flags == 0".into());
+    }
+    let consensus_block_id = if (c_flags & C_FLAG_HAS_CONSENSUS_BLOCK_ID) != 0 {
+        Some(read_fixed32(&mut r)?)
+    } else {
+        None
+    };
+    if (c_flags & C_FLAG_HAS_BLOCK_MARKERS) != 0 {
+        let count = read_u32_fast(&mut r)? as usize;
+        if count == 0 || count > MAX_V6_BLOCK_MARKERS {
+            return Err(format!(
+                "BZV3 v6 Frame C invalid block_markers count {count}"
+            ));
+        }
+        for i in 0..count {
+            let len = read_u32_fast(&mut r)? as usize;
+            let data = read_slice(&mut r, len)?;
+            if i < out_markers.len() {
+                out_markers[i].clear();
+                out_markers[i].extend_from_slice(data);
+            } else {
+                out_markers.push(data.to_vec());
+            }
+        }
+        out_markers.truncate(count);
+    } else {
+        out_markers.clear();
+    }
+    let has_vote_lane = (c_flags & C_FLAG_HAS_VOTE_LANE) != 0;
+    if consensus_only {
+        if !has_vote_lane && !r.is_empty() {
+            return Err(format!(
+                "BZV3 v6 Frame C without vote lane has {} trailing bytes",
+                r.len()
+            ));
+        }
+        return Ok((consensus_block_id, None));
+    }
+    if has_vote_lane != (expected_vote_tx_count > 0) {
+        return Err(format!(
+            "BZV3 v6 Frame C HAS_VOTE_LANE ({has_vote_lane}) disagrees with Frame 0 vote_tx_count ({expected_vote_tx_count})"
+        ));
+    }
+    let vote_lane = if has_vote_lane {
+        let flags_len = (expected_vote_tx_count as usize)
+            .checked_mul(2)
+            .ok_or("BZV3 v6 Frame C vote_tx_flags overflow")?;
+        let tx_flags_bytes = read_slice(&mut r, flags_len)?;
+        let msgs_len = read_u32_fast(&mut r)? as usize;
+        let msgs_arena = read_slice(&mut r, msgs_len)?;
+        let state_len = read_u32_fast(&mut r)? as usize;
+        let state_arena = read_slice(&mut r, state_len)?;
+        let trace_arena = r;
+        Some(BorrowedV6VoteLane {
+            tx_flags_bytes,
+            msgs_arena,
+            state_arena,
+            trace_arena,
+        })
+    } else {
+        if !r.is_empty() {
+            return Err(format!(
+                "BZV3 v6 Frame C without vote lane has {} trailing bytes",
+                r.len()
+            ));
+        }
+        None
+    };
+    Ok((consensus_block_id, vote_lane))
+}
+
 pub(crate) fn parse_v6_frame_c_sections<'a>(
     c_uncompressed: &'a [u8],
     expected_vote_tx_count: u32,
@@ -2093,7 +2178,8 @@ pub struct V6EncodeScratch {
     tx_pass_a: Vec<V6TxPassAMeta>,
     block_cpi_prog_idxs: Vec<u32>,
     temp_tx_eids: Vec<u32>,
-    temp_tx_pks: Vec<[u8; 32]>,
+    temp_tx_src_ids: Vec<u32>,
+    temp_tx_raws: Vec<[u8; 32]>,
     vote_ids_raw: Vec<u32>,
     src_eid_pk_pairs: Vec<(u32, [u8; 32])>,
     main_id_seen: DenseIdLookup,
@@ -2130,7 +2216,8 @@ pub struct V6EncodeScratch {
     key_uniq_cur: u32,
     top_prog_idxs: Vec<u8>,
     top_prog_lids: Vec<u32>,
-    tx_luts: Vec<(CompactPubkey, Vec<u8>, Vec<u8>)>,
+    tx_luts: Vec<(CompactPubkey, u32, u32, u32, u32)>,
+    tx_lut_idxs: Vec<u8>,
     alt_local_new: Vec<(CompactPubkey, u8, CompactPubkey)>,
     pre_balances: Vec<u64>,
     post_balances: Vec<u64>,
@@ -2177,7 +2264,8 @@ impl Default for V6EncodeScratch {
             tx_pass_a: Vec::with_capacity(2048),
             block_cpi_prog_idxs: Vec::with_capacity(4096),
             temp_tx_eids: Vec::with_capacity(128),
-            temp_tx_pks: Vec::with_capacity(128),
+            temp_tx_src_ids: Vec::with_capacity(128),
+            temp_tx_raws: Vec::new(),
             vote_ids_raw: Vec::with_capacity(1024),
             src_eid_pk_pairs: Vec::with_capacity(2048),
             main_id_seen: DenseIdLookup::with_overflow_capacity(1024),
@@ -2207,6 +2295,7 @@ impl Default for V6EncodeScratch {
             top_prog_idxs: Vec::with_capacity(16),
             top_prog_lids: Vec::with_capacity(16),
             tx_luts: Vec::with_capacity(8),
+            tx_lut_idxs: Vec::with_capacity(256),
             alt_local_new: Vec::with_capacity(32),
             pre_balances: Vec::with_capacity(128),
             post_balances: Vec::with_capacity(128),
@@ -2377,7 +2466,8 @@ pub fn encode_v6_frames_from_v2_blob_into_scratch(
     scratch.tx_pass_a.clear();
     scratch.block_cpi_prog_idxs.clear();
     scratch.temp_tx_eids.clear();
-    scratch.temp_tx_pks.clear();
+    scratch.temp_tx_src_ids.clear();
+    scratch.temp_tx_raws.clear();
     scratch.vote_ids_raw.clear();
     scratch.src_eid_pk_pairs.clear();
     scratch.main_id_seen.clear();
@@ -2453,17 +2543,48 @@ pub fn encode_v6_frames_from_v2_blob_into_scratch(
     scratch.tx_pass_a.reserve(tx_count);
     let mut main_tx_count = 0u32;
     let mut vote_tx_count = 0u32;
-    let push_tx_key =
-        |k: CompactPubkey, eids: &mut Vec<u32>, pks: &mut Vec<[u8; 32]>| -> Result<(), String> {
-            let eid = remap_to_epoch_id(k, remap)?;
-            eids.push(eid);
-            if let Some(sr) = src_reg_bytes
-                && use_src_reg
-            {
-                pks.push(resolve_pre_remap_pk(k, sr)?);
+    let push_tx_key = |k: CompactPubkey,
+                       eids: &mut Vec<u32>,
+                       src_ids: &mut Vec<u32>,
+                       raws: &mut Vec<[u8; 32]>|
+     -> Result<(), String> {
+        let eid = remap_to_epoch_id(k, remap)?;
+        eids.push(eid);
+        if use_src_reg {
+            match k {
+                CompactPubkey::Id(old_id) => src_ids.push(old_id),
+                CompactPubkey::Raw(raw) => {
+                    let ri = raws.len() as u32;
+                    raws.push(raw);
+                    src_ids.push(0x8000_0000 | ri);
+                }
             }
-            Ok(())
-        };
+        }
+        Ok(())
+    };
+    #[inline]
+    fn resolve_tagged_src_pk(
+        tag: u32,
+        raws: &[[u8; 32]],
+        src_reg: &[u8],
+    ) -> Result<[u8; 32], String> {
+        if (tag & 0x8000_0000) != 0 {
+            Ok(raws[(tag & 0x7FFF_FFFF) as usize])
+        } else {
+            let idx = (tag as usize)
+                .checked_sub(1)
+                .ok_or("pre-remap pubkey id 0 is invalid")?;
+            let off = idx
+                .checked_mul(32)
+                .ok_or("src_registry_bytes offset overflow")?;
+            let slice = src_reg
+                .get(off..off + 32)
+                .ok_or_else(|| format!("pre-remap pubkey id {tag} out of bounds"))?;
+            let mut out = [0u8; 32];
+            out.copy_from_slice(slice);
+            Ok(out)
+        }
+    }
 
     for (ti, row) in borrowed.tx_rows().enumerate() {
         if (row.flags & !ARCHIVE_V3_KNOWN_TX_FLAGS) != 0 {
@@ -2494,7 +2615,8 @@ pub fn encode_v6_frames_from_v2_blob_into_scratch(
             .ok_or_else(|| format!("tx {ti} metadata range out of bounds"))?;
 
         scratch.temp_tx_eids.clear();
-        scratch.temp_tx_pks.clear();
+        scratch.temp_tx_src_ids.clear();
+        scratch.temp_tx_raws.clear();
         let mut msg_is_consensus_vote = false;
 
         if !is_raw_tx {
@@ -2517,7 +2639,12 @@ pub fn encode_v6_frames_from_v2_blob_into_scratch(
             let static_eids_start = scratch.temp_tx_eids.len();
             for _ in 0..key_count {
                 let k = read_cpk_track(&mut r, &mut nm)?;
-                push_tx_key(k, &mut scratch.temp_tx_eids, &mut scratch.temp_tx_pks)?;
+                push_tx_key(
+                    k,
+                    &mut scratch.temp_tx_eids,
+                    &mut scratch.temp_tx_src_ids,
+                    &mut scratch.temp_tx_raws,
+                )?;
             }
             let static_eids_end = scratch.temp_tx_eids.len();
             // Recent blockhash
@@ -2596,8 +2723,14 @@ pub fn encode_v6_frames_from_v2_blob_into_scratch(
                     && prog_pos < static_eids_end
                 {
                     let prog_eid = scratch.temp_tx_eids[prog_pos];
-                    let known_pk = if use_src_reg {
-                        Some(scratch.temp_tx_pks[prog_pos])
+                    let known_pk = if let Some(sr) = src_reg_bytes
+                        && use_src_reg
+                    {
+                        Some(resolve_tagged_src_pk(
+                            scratch.temp_tx_src_ids[prog_pos],
+                            &scratch.temp_tx_raws,
+                            sr,
+                        )?)
                     } else {
                         None
                     };
@@ -2610,7 +2743,12 @@ pub fn encode_v6_frames_from_v2_blob_into_scratch(
                 let lut_count = read_seq_len_track::<CompactPubkey>(&mut r, &mut nm)?;
                 for _ in 0..lut_count {
                     let ak = read_cpk_track(&mut r, &mut nm)?;
-                    push_tx_key(ak, &mut scratch.temp_tx_eids, &mut scratch.temp_tx_pks)?;
+                    push_tx_key(
+                        ak,
+                        &mut scratch.temp_tx_eids,
+                        &mut scratch.temp_tx_src_ids,
+                        &mut scratch.temp_tx_raws,
+                    )?;
                     let _ = read_byte_slice_track(&mut r, &mut nm)?;
                     let _ = read_byte_slice_track(&mut r, &mut nm)?;
                 }
@@ -2619,6 +2757,28 @@ pub fn encode_v6_frames_from_v2_blob_into_scratch(
                 return Err(format!("tx {ti} trailing {} bytes in message", r.len()));
             }
             msg_is_consensus_vote = ix0_is_consensus_vote;
+        }
+
+        // If `!msg_is_consensus_vote` (100% of Alpenglow txs & non-vote txs!), this tx is
+        // guaranteed Main Lane: flush message keys into `main_id_seen` NOW and record metadata
+        // keys directly without buffering, resolving 32-byte `src_reg_bytes` ONLY ONCE per unique key!
+        if !msg_is_consensus_vote {
+            for (k_i, &eid) in scratch.temp_tx_eids.iter().enumerate() {
+                if scratch.main_id_seen.insert_if_vacant(eid, 1) {
+                    scratch.frame0.main_pubkey_ids.push(eid);
+                    if let Some(sr) = src_reg_bytes
+                        && use_src_reg
+                        && scratch.vote_id_seen.get(eid).is_none()
+                    {
+                        let pk32 = resolve_tagged_src_pk(
+                            scratch.temp_tx_src_ids[k_i],
+                            &scratch.temp_tx_raws,
+                            sr,
+                        )?;
+                        scratch.src_eid_pk_pairs.push((eid, pk32));
+                    }
+                }
+            }
         }
 
         // Scan metadata (Pass A) to collect CPI prog_idxs, inner/logs slices, pubkeys, and vote eligibility!
@@ -2661,56 +2821,84 @@ pub fn encode_v6_frames_from_v2_blob_into_scratch(
             }
             inner_end = (dslice.len() - r.len()) as u32;
 
-            // Logs — collect any pubkeys referenced by log events!
-            skip_logs_with_callback(&mut r, &mut logs_nm, &mut scratch.rare_log_stream, |pk| {
-                push_tx_key(pk, &mut scratch.temp_tx_eids, &mut scratch.temp_tx_pks)
-            })
-            .map_err(|e| format!("tx {ti} logs: {e}"))?;
-            logs_end = (dslice.len() - r.len()) as u32;
+            {
+                let main_id_seen = &mut scratch.main_id_seen;
+                let vote_id_seen = &scratch.vote_id_seen;
+                let main_pubkey_ids = &mut scratch.frame0.main_pubkey_ids;
+                let src_eid_pk_pairs = &mut scratch.src_eid_pk_pairs;
+                let temp_tx_eids = &mut scratch.temp_tx_eids;
+                let temp_tx_src_ids = &mut scratch.temp_tx_src_ids;
+                let temp_tx_raws = &mut scratch.temp_tx_raws;
+                let mut record_meta_key = |k: CompactPubkey| -> Result<(), String> {
+                    if !msg_is_consensus_vote {
+                        let eid = remap_to_epoch_id(k, remap)?;
+                        if main_id_seen.insert_if_vacant(eid, 1) {
+                            main_pubkey_ids.push(eid);
+                            if let Some(sr) = src_reg_bytes
+                                && use_src_reg
+                                && vote_id_seen.get(eid).is_none()
+                            {
+                                src_eid_pk_pairs.push((eid, resolve_pre_remap_pk(k, sr)?));
+                            }
+                        }
+                        Ok(())
+                    } else {
+                        push_tx_key(k, temp_tx_eids, temp_tx_src_ids, temp_tx_raws)
+                    }
+                };
 
-            // pre & post token balances
-            for _side in 0..2 {
-                let tb_n = read_seq_len_track::<CompactTokenBalance>(&mut r, &mut nm)?;
-                for _ in 0..tb_n {
-                    let tb = read_token_balance_track(&mut r, &mut nm)?;
-                    if let Some(m) = tb.mint {
-                        push_tx_key(m, &mut scratch.temp_tx_eids, &mut scratch.temp_tx_pks)?;
-                    }
-                    if let Some(o) = tb.owner {
-                        push_tx_key(o, &mut scratch.temp_tx_eids, &mut scratch.temp_tx_pks)?;
-                    }
-                    if let Some(p) = tb.program_id {
-                        push_tx_key(p, &mut scratch.temp_tx_eids, &mut scratch.temp_tx_pks)?;
+                // Logs — collect any pubkeys referenced by log events!
+                skip_logs_with_callback(
+                    &mut r,
+                    &mut logs_nm,
+                    &mut scratch.rare_log_stream,
+                    &mut record_meta_key,
+                )
+                .map_err(|e| format!("tx {ti} logs: {e}"))?;
+                logs_end = (dslice.len() - r.len()) as u32;
+
+                // pre & post token balances
+                for _side in 0..2 {
+                    let tb_n = read_seq_len_track::<CompactTokenBalance>(&mut r, &mut nm)?;
+                    for _ in 0..tb_n {
+                        let tb = read_token_balance_track(&mut r, &mut nm)?;
+                        if let Some(m) = tb.mint {
+                            record_meta_key(m)?;
+                        }
+                        if let Some(o) = tb.owner {
+                            record_meta_key(o)?;
+                        }
+                        if let Some(p) = tb.program_id {
+                            record_meta_key(p)?;
+                        }
                     }
                 }
-            }
 
-            // tx rewards
-            let rw_cnt = skip_rewards_with_callback(&mut r, &mut nm, |pk| {
-                push_tx_key(pk, &mut scratch.temp_tx_eids, &mut scratch.temp_tx_pks)
-            })?;
-            if rw_cnt > 0 {
-                tx_rewards_non_empty = true;
-            }
-
-            // loaded writable + readonly
-            for _side in 0..2 {
-                let ln = read_seq_len_track::<CompactPubkey>(&mut r, &mut nm)?;
-                for _ in 0..ln {
-                    let k = read_cpk_track(&mut r, &mut nm)?;
-                    push_tx_key(k, &mut scratch.temp_tx_eids, &mut scratch.temp_tx_pks)?;
+                // tx rewards
+                let rw_cnt = skip_rewards_with_callback(&mut r, &mut nm, &mut record_meta_key)?;
+                if rw_cnt > 0 {
+                    tx_rewards_non_empty = true;
                 }
-            }
 
-            // return_data
-            match read_u8(&mut r)? {
-                0 => {}
-                1 => {
-                    let pid = read_cpk_track(&mut r, &mut nm)?;
-                    push_tx_key(pid, &mut scratch.temp_tx_eids, &mut scratch.temp_tx_pks)?;
-                    let _ = read_byte_slice_track(&mut r, &mut nm)?;
+                // loaded writable + readonly
+                for _side in 0..2 {
+                    let ln = read_seq_len_track::<CompactPubkey>(&mut r, &mut nm)?;
+                    for _ in 0..ln {
+                        let k = read_cpk_track(&mut r, &mut nm)?;
+                        record_meta_key(k)?;
+                    }
                 }
-                t => return Err(format!("tx {ti} invalid return_data tag {t}")),
+
+                // return_data
+                match read_u8(&mut r)? {
+                    0 => {}
+                    1 => {
+                        let pid = read_cpk_track(&mut r, &mut nm)?;
+                        record_meta_key(pid)?;
+                        let _ = read_byte_slice_track(&mut r, &mut nm)?;
+                    }
+                    t => return Err(format!("tx {ti} invalid return_data tag {t}")),
+                }
             }
             // CU + cost_units
             for _opt in 0..2 {
@@ -2739,22 +2927,37 @@ pub fn encode_v6_frames_from_v2_blob_into_scratch(
             for (k_i, &eid) in scratch.temp_tx_eids.iter().enumerate() {
                 if scratch.vote_id_seen.insert_if_vacant(eid, 1) {
                     scratch.vote_ids_raw.push(eid);
-                    if use_src_reg && scratch.main_id_seen.get(eid).is_none() {
-                        scratch
-                            .src_eid_pk_pairs
-                            .push((eid, scratch.temp_tx_pks[k_i]));
+                    if let Some(sr) = src_reg_bytes
+                        && use_src_reg
+                        && scratch.main_id_seen.get(eid).is_none()
+                    {
+                        let pk32 = resolve_tagged_src_pk(
+                            scratch.temp_tx_src_ids[k_i],
+                            &scratch.temp_tx_raws,
+                            sr,
+                        )?;
+                        scratch.src_eid_pk_pairs.push((eid, pk32));
                     }
                 }
             }
         } else {
             main_tx_count += 1;
-            for (k_i, &eid) in scratch.temp_tx_eids.iter().enumerate() {
-                if scratch.main_id_seen.insert_if_vacant(eid, 1) {
-                    scratch.frame0.main_pubkey_ids.push(eid);
-                    if use_src_reg && scratch.vote_id_seen.get(eid).is_none() {
-                        scratch
-                            .src_eid_pk_pairs
-                            .push((eid, scratch.temp_tx_pks[k_i]));
+            if msg_is_consensus_vote {
+                // Rare consensus-vote message disqualified by metadata -> flush buffered keys to Main Lane!
+                for (k_i, &eid) in scratch.temp_tx_eids.iter().enumerate() {
+                    if scratch.main_id_seen.insert_if_vacant(eid, 1) {
+                        scratch.frame0.main_pubkey_ids.push(eid);
+                        if let Some(sr) = src_reg_bytes
+                            && use_src_reg
+                            && scratch.vote_id_seen.get(eid).is_none()
+                        {
+                            let pk32 = resolve_tagged_src_pk(
+                                scratch.temp_tx_src_ids[k_i],
+                                &scratch.temp_tx_raws,
+                                sr,
+                            )?;
+                            scratch.src_eid_pk_pairs.push((eid, pk32));
+                        }
                     }
                 }
             }
@@ -3169,6 +3372,7 @@ fn encode_v6_main_tx_pass_b(
     scratch.all_keys.clear();
     scratch.top_prog_idxs.clear();
     scratch.tx_luts.clear();
+    scratch.tx_lut_idxs.clear();
 
     let mut tx_kind = 0u8;
     let mut tx_hdr = [0u8; 3];
@@ -3461,9 +3665,17 @@ fn encode_v6_main_tx_pass_b(
                 let r_idxs = read_byte_slice_track(&mut r, &mut nm)?;
                 expected_w_len += w_idxs.len();
                 expected_r_len += r_idxs.len();
-                scratch
-                    .tx_luts
-                    .push((CompactPubkey::Id(lid), w_idxs.to_vec(), r_idxs.to_vec()));
+                let w_start = scratch.tx_lut_idxs.len() as u32;
+                scratch.tx_lut_idxs.extend_from_slice(w_idxs);
+                let r_start = scratch.tx_lut_idxs.len() as u32;
+                scratch.tx_lut_idxs.extend_from_slice(r_idxs);
+                scratch.tx_luts.push((
+                    CompactPubkey::Id(lid),
+                    w_start,
+                    w_idxs.len() as u32,
+                    r_start,
+                    r_idxs.len() as u32,
+                ));
             }
         }
         if !r.is_empty() {
@@ -3561,11 +3773,13 @@ fn encode_v6_main_tx_pass_b(
         if can_predict {
             let mut w_cur = 0usize;
             let mut r_cur = 0usize;
-            'lut_check: for (alt_pk, w_idxs, r_idxs) in &scratch.tx_luts {
+            'lut_check: for &(alt_pk, w_start, w_len, r_start, r_len) in &scratch.tx_luts {
+                let w_idxs = &scratch.tx_lut_idxs[w_start as usize..(w_start + w_len) as usize];
+                let r_idxs = &scratch.tx_lut_idxs[r_start as usize..(r_start + r_len) as usize];
                 for &idx in w_idxs {
                     let actual = scratch.loaded_w[w_cur];
                     w_cur += 1;
-                    if let Some(cached) = scratch.main_alt_cache.get(*alt_pk, idx) {
+                    if let Some(cached) = scratch.main_alt_cache.get(alt_pk, idx) {
                         if cached != actual {
                             can_predict = false;
                             break 'lut_check;
@@ -3573,20 +3787,20 @@ fn encode_v6_main_tx_pass_b(
                     } else if let Some(&(_, _, prev)) = scratch
                         .alt_local_new
                         .iter()
-                        .find(|&&(p, i, _)| p == *alt_pk && i == idx)
+                        .find(|&&(p, i, _)| p == alt_pk && i == idx)
                     {
                         if prev != actual {
                             can_predict = false;
                             break 'lut_check;
                         }
                     } else {
-                        scratch.alt_local_new.push((*alt_pk, idx, actual));
+                        scratch.alt_local_new.push((alt_pk, idx, actual));
                     }
                 }
                 for &idx in r_idxs {
                     let actual = scratch.loaded_r[r_cur];
                     r_cur += 1;
-                    if let Some(cached) = scratch.main_alt_cache.get(*alt_pk, idx) {
+                    if let Some(cached) = scratch.main_alt_cache.get(alt_pk, idx) {
                         if cached != actual {
                             can_predict = false;
                             break 'lut_check;
@@ -3594,14 +3808,14 @@ fn encode_v6_main_tx_pass_b(
                     } else if let Some(&(_, _, prev)) = scratch
                         .alt_local_new
                         .iter()
-                        .find(|&&(p, i, _)| p == *alt_pk && i == idx)
+                        .find(|&&(p, i, _)| p == alt_pk && i == idx)
                     {
                         if prev != actual {
                             can_predict = false;
                             break 'lut_check;
                         }
                     } else {
-                        scratch.alt_local_new.push((*alt_pk, idx, actual));
+                        scratch.alt_local_new.push((alt_pk, idx, actual));
                     }
                 }
             }
@@ -3748,17 +3962,19 @@ fn emit_v6_f1a_main_entry(
         );
         let mut w_cur = 0usize;
         let mut r_cur = 0usize;
-        for (alt_pk, w_idxs, r_idxs) in &scratch.tx_luts {
-            write_cpk(&mut scratch.f1a_accounts_arena, *alt_pk);
+        for &(alt_pk, w_start, w_len, r_start, r_len) in &scratch.tx_luts {
+            let w_idxs = &scratch.tx_lut_idxs[w_start as usize..(w_start + w_len) as usize];
+            let r_idxs = &scratch.tx_lut_idxs[r_start as usize..(r_start + r_len) as usize];
+            write_cpk(&mut scratch.f1a_accounts_arena, alt_pk);
             write_u32(&mut scratch.f1a_accounts_arena, w_idxs.len() as u32);
             scratch.f1a_accounts_arena.extend_from_slice(w_idxs);
             if loaded_mode == 1 {
                 for &idx in w_idxs {
                     let actual = scratch.loaded_w[w_cur];
                     w_cur += 1;
-                    if scratch.main_alt_cache.get(*alt_pk, idx).is_none() {
+                    if scratch.main_alt_cache.get(alt_pk, idx).is_none() {
                         write_cpk(&mut scratch.f1a_accounts_arena, actual);
-                        scratch.main_alt_cache.insert(*alt_pk, idx, actual);
+                        scratch.main_alt_cache.insert(alt_pk, idx, actual);
                     }
                 }
             }
@@ -3768,9 +3984,9 @@ fn emit_v6_f1a_main_entry(
                 for &idx in r_idxs {
                     let actual = scratch.loaded_r[r_cur];
                     r_cur += 1;
-                    if scratch.main_alt_cache.get(*alt_pk, idx).is_none() {
+                    if scratch.main_alt_cache.get(alt_pk, idx).is_none() {
                         write_cpk(&mut scratch.f1a_accounts_arena, actual);
-                        scratch.main_alt_cache.insert(*alt_pk, idx, actual);
+                        scratch.main_alt_cache.insert(alt_pk, idx, actual);
                     }
                 }
             }
@@ -4791,7 +5007,8 @@ pub struct V6DecodeScratch {
     cpi_trace: Vec<V5CpiTraceEntry>,
     log_state: V5LogState,
     meta_tail: Vec<u8>,
-    tx_luts_w: Vec<(CompactPubkey, Vec<u8>, Vec<u8>)>,
+    tx_luts_w: Vec<(CompactPubkey, u32, u32, u32, u32)>,
+    tx_lut_idxs: Vec<u8>,
 }
 
 impl Default for V6DecodeScratch {
@@ -4818,6 +5035,7 @@ impl Default for V6DecodeScratch {
             log_state: V5LogState::default(),
             meta_tail: Vec::with_capacity(512),
             tx_luts_w: Vec::with_capacity(8),
+            tx_lut_idxs: Vec::with_capacity(256),
         }
     }
 }
@@ -4982,25 +5200,45 @@ impl<'a> V6RewardsStream<'a> {
         Ok(Some(reward))
     }
 
-    /// Collect all rewards into an owned `Option<ArchiveV2HotRewards>`, optionally resolving local IDs -> epoch IDs.
-    pub fn collect_owned(
+    /// Collect all rewards into a reusable `Option<ArchiveV2HotRewards>` (zero per-block `Vec` allocs!).
+    pub fn collect_into(
         mut self,
         f0_for_epoch_resolve: Option<&ArchiveV3Frame0V6>,
-    ) -> Result<Option<ArchiveV2HotRewards>, String> {
+        dst: &mut Option<ArchiveV2HotRewards>,
+    ) -> Result<(), String> {
         if !self.has_envelope {
-            return Ok(None);
+            *dst = None;
+            return Ok(());
         }
-        let mut decoded = Vec::with_capacity(self.total_count);
+        let mut decoded = dst
+            .take()
+            .map(|mut prev| {
+                prev.decoded.clear();
+                prev.decoded
+            })
+            .unwrap_or_default();
+        decoded.reserve(self.total_count);
         while let Some(mut rw) = self.next_reward()? {
             if let Some(f0) = f0_for_epoch_resolve {
                 rw.pubkey = f0.resolve_any_local_cpk(rw.pubkey)?;
             }
             decoded.push(rw);
         }
-        Ok(Some(ArchiveV2HotRewards {
+        *dst = Some(ArchiveV2HotRewards {
             num_partitions: self.num_partitions,
             decoded,
-        }))
+        });
+        Ok(())
+    }
+
+    /// Collect all rewards into an owned `Option<ArchiveV2HotRewards>`, optionally resolving local IDs -> epoch IDs.
+    pub fn collect_owned(
+        self,
+        f0_for_epoch_resolve: Option<&ArchiveV3Frame0V6>,
+    ) -> Result<Option<ArchiveV2HotRewards>, String> {
+        let mut out = None;
+        self.collect_into(f0_for_epoch_resolve, &mut out)?;
+        Ok(out)
     }
 }
 
@@ -5186,80 +5424,10 @@ fn decode_v6_frames_core_into(
         }
     }
 
-    // Parse Frame 2 (O(1) state_arena + optional rewards; O(1) skip when `discard_rewards == true`)
-    let (mut main_state_r, block_rewards, include_state) = match f2_bytes {
-        Some(f2) => {
-            if discard_rewards {
-                (extract_v6_frame2_state_arena_only(f2)?, None, true)
-            } else {
-                let rewards_stream = V6RewardsStream::open(ctx.rewards_kind, f2)?;
-                let sr = rewards_stream.state_arena;
-                let rew = rewards_stream.collect_owned(Some(f0))?;
-                (sr, rew, true)
-            }
-        }
-        None => (&[][..], None, false),
-    };
-    let include_trace = include_state && f3_bytes.is_some();
-
-    // Parse Frame C (if present)
-    let parsed_c = match frame_c_bytes {
-        Some(cb) if !cb.is_empty() => {
-            if include_votes {
-                Some(parse_v6_frame_c_sections(cb, f0.vote_tx_count)?)
-            } else if !f0.has_vote_lane() {
-                Some(parse_v6_frame_c_sections(cb, 0)?)
-            } else {
-                // votes=false on a block with votes: caller optionally passed C; extract consensus meta only
-                let cm = decode_v6_frame_c_consensus_only(cb)?;
-                Some(ParsedV6FrameC {
-                    consensus_block_id: cm.consensus_block_id,
-                    block_markers: cm.block_markers,
-                    vote_lane: None,
-                })
-            }
-        }
-        _ => {
-            if !surgical_mode && include_votes && (f0.has_vote_lane() || ctx.has_consensus_meta) {
-                return Err("BZV3 v6 full decode requires non-empty Frame C".into());
-            }
-            None
-        }
-    };
-
-    // Parse Frame 1a SoA + Frame 1b + Frame 3
-    let (main_flags_bytes, mut main_acct_r, mut main_exec_r) =
-        split_v6_frame1a_sections(f1a_bytes, f0.main_tx_count)?;
-    let mut main_f1b_r = f1b_bytes;
-    let mut main_f3_r = f3_bytes.unwrap_or(&[]);
-    if f0.main_tx_count == 0 && (!f1b_bytes.is_empty() || !main_f3_r.is_empty()) {
-        return Err("BZV3 v6 F1b/F3 must be empty when main_tx_count == 0".into());
-    }
-
-    let mut vote_flags_bytes: &[u8] = &[];
-    let mut vote_msgs_r: &[u8] = &[];
-    let mut vote_state_r: &[u8] = &[];
-    let mut vote_trace_r: &[u8] = &[];
-    if let Some(vl) = parsed_c.as_ref().and_then(|c| c.vote_lane) {
-        vote_flags_bytes = vl.tx_flags_bytes;
-        vote_msgs_r = vl.msgs_arena;
-        vote_state_r = vl.state_arena;
-        vote_trace_r = vl.trace_arena;
-    }
-
     let out_tx_count = if include_votes {
         f0.total_tx_count() as usize
     } else {
         f0.main_tx_count as usize
-    };
-    out.header = ArchiveV2HotBlockHeader {
-        slot: ctx.slot,
-        parent_slot: ctx.parent_slot,
-        blockhash_id: ctx.blockhash_id,
-        previous_blockhash_id: ctx.previous_blockhash_id,
-        block_time: ctx.block_time,
-        block_height: ctx.block_height,
-        rewards: block_rewards,
     };
     let decode_limit = if let Some(indices) = target_indices {
         match indices.iter().copied().max() {
@@ -5270,17 +5438,111 @@ fn decode_v6_frames_core_into(
         out_tx_count
     };
     let is_prefix = target_indices.is_some() && decode_limit < out_tx_count;
+    let (decode_main_lane, decode_vote_lane) = if let Some(indices) = target_indices {
+        let any_vote = include_votes
+            && indices
+                .iter()
+                .any(|&ti| (ti as usize) < decode_limit && f0.is_vote_tx(ti as usize));
+        let any_main = indices.iter().any(|&ti| {
+            (ti as usize) < decode_limit && !(include_votes && f0.is_vote_tx(ti as usize))
+        });
+        (any_main, any_vote)
+    } else {
+        (true, include_votes && f0.has_vote_lane())
+    };
+
+    // Parse Frame 2 (O(1) state_arena + optional rewards reusing `out.header.rewards` capacity!)
+    let (mut main_state_r, include_state) = match f2_bytes {
+        Some(f2) if decode_main_lane || !discard_rewards => {
+            if discard_rewards {
+                out.header.rewards = None;
+                (extract_v6_frame2_state_arena_only(f2)?, true)
+            } else {
+                let rewards_stream = V6RewardsStream::open(ctx.rewards_kind, f2)?;
+                let sr = rewards_stream.state_arena;
+                rewards_stream.collect_into(Some(f0), &mut out.header.rewards)?;
+                (sr, true)
+            }
+        }
+        _ => {
+            out.header.rewards = None;
+            (
+                &[][..],
+                surgical_mode && !decode_main_lane && decode_vote_lane && frame_c_bytes.is_some(),
+            )
+        }
+    };
+    let include_trace = include_state
+        && (f3_bytes.is_some()
+            || (surgical_mode && !decode_main_lane && decode_vote_lane && frame_c_bytes.is_some()));
+
+    // Parse Frame C directly into reusable `out.block_markers` (zero per-block marker Vec allocs!)
+    let (consensus_block_id, vote_lane) = match frame_c_bytes {
+        Some(cb) if !cb.is_empty() => {
+            if decode_vote_lane {
+                parse_v6_frame_c_into_markers(cb, f0.vote_tx_count, false, &mut out.block_markers)?
+            } else if !f0.has_vote_lane() {
+                parse_v6_frame_c_into_markers(cb, 0, false, &mut out.block_markers)?
+            } else if surgical_mode {
+                out.block_markers.clear();
+                (None, None)
+            } else {
+                // votes=false on a block with votes: caller optionally passed C; extract consensus meta only
+                parse_v6_frame_c_into_markers(cb, 0, true, &mut out.block_markers)?
+            }
+        }
+        _ => {
+            if (!surgical_mode && include_votes && (f0.has_vote_lane() || ctx.has_consensus_meta))
+                || (surgical_mode && decode_vote_lane)
+            {
+                return Err("BZV3 v6 full decode requires non-empty Frame C".into());
+            }
+            out.block_markers.clear();
+            (None, None)
+        }
+    };
+
+    // Parse Frame 1a SoA + Frame 1b + Frame 3 (skipped completely on surgical vote-only decodes!)
+    let (main_flags_bytes, mut main_acct_r, mut main_exec_r) = if decode_main_lane {
+        split_v6_frame1a_sections(f1a_bytes, f0.main_tx_count)?
+    } else {
+        (&[][..], &[][..], &[][..])
+    };
+    let mut main_f1b_r = if decode_main_lane { f1b_bytes } else { &[] };
+    let mut main_f3_r = if decode_main_lane {
+        f3_bytes.unwrap_or(&[])
+    } else {
+        &[]
+    };
+    if decode_main_lane && f0.main_tx_count == 0 && (!f1b_bytes.is_empty() || !main_f3_r.is_empty())
+    {
+        return Err("BZV3 v6 F1b/F3 must be empty when main_tx_count == 0".into());
+    }
+
+    let mut vote_flags_bytes: &[u8] = &[];
+    let mut vote_msgs_r: &[u8] = &[];
+    let mut vote_state_r: &[u8] = &[];
+    let mut vote_trace_r: &[u8] = &[];
+    if let Some(vl) = vote_lane {
+        vote_flags_bytes = vl.tx_flags_bytes;
+        vote_msgs_r = vl.msgs_arena;
+        vote_state_r = vl.state_arena;
+        vote_trace_r = vl.trace_arena;
+    }
+
+    out.header.slot = ctx.slot;
+    out.header.parent_slot = ctx.parent_slot;
+    out.header.blockhash_id = ctx.blockhash_id;
+    out.header.previous_blockhash_id = ctx.previous_blockhash_id;
+    out.header.block_time = ctx.block_time;
+    out.header.block_height = ctx.block_height;
 
     out.tx_count = out_tx_count as u32;
     out.tx_rows.clear();
     out.tx_rows.reserve(decode_limit);
     out.message_bytes.clear();
     out.metadata_bytes.clear();
-    out.consensus_block_id = parsed_c.as_ref().and_then(|c| c.consensus_block_id);
-    out.block_markers = parsed_c
-        .as_ref()
-        .map(|c| c.block_markers.clone())
-        .unwrap_or_default();
+    out.consensus_block_id = consensus_block_id;
 
     let mut main_idx = 0usize;
     let mut vote_idx = 0usize;
@@ -5292,8 +5554,21 @@ fn decode_v6_frames_core_into(
         if is_vote {
             let vi = vote_idx;
             vote_idx += 1;
-            let tx_flags = read_v6_tx_flags_at(vote_flags_bytes, vi)?;
             let sig_count = f0.vote_sig_counts[vi];
+            if !decode_vote_lane {
+                out.tx_rows.push(ArchiveV2HotTxRow {
+                    tx_index: out_ti as u32,
+                    signature_count: sig_count,
+                    message_offset: 0,
+                    message_len: 0,
+                    metadata_offset: 0,
+                    metadata_len: 0,
+                    flags: 0,
+                    reserved: [0; 3],
+                });
+                continue;
+            }
+            let tx_flags = read_v6_tx_flags_at(vote_flags_bytes, vi)?;
             let msg_off = out.message_bytes.len() as u32;
             let check_vote_keys: &[[u8; 32]] =
                 if surgical_mode && (sparse_resolved_keys.is_none() || !is_target) {
@@ -5346,8 +5621,21 @@ fn decode_v6_frames_core_into(
         } else {
             let mi = main_idx;
             main_idx += 1;
-            let tx_flags = read_v6_tx_flags_at(main_flags_bytes, mi)?;
             let sig_count = f0.main_sig_counts[mi];
+            if !decode_main_lane {
+                out.tx_rows.push(ArchiveV2HotTxRow {
+                    tx_index: out_ti as u32,
+                    signature_count: sig_count,
+                    message_offset: 0,
+                    message_len: 0,
+                    metadata_offset: 0,
+                    metadata_len: 0,
+                    flags: 0,
+                    reserved: [0; 3],
+                });
+                continue;
+            }
+            let tx_flags = read_v6_tx_flags_at(main_flags_bytes, mi)?;
             let is_raw_tx = (tx_flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK) != 0;
             let has_meta = (tx_flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA) != 0;
             let is_raw_meta = (tx_flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK) != 0;
@@ -5422,31 +5710,34 @@ fn decode_v6_frames_core_into(
     }
 
     // Strict EOF checks on every decoded arena
-    if !main_acct_r.is_empty() || !main_exec_r.is_empty() {
-        return Err(format!(
-            "BZV3 v6 F1a trailing bytes (acct={}, exec={})",
-            main_acct_r.len(),
-            main_exec_r.len()
-        ));
+    if decode_main_lane {
+        if !main_acct_r.is_empty() || !main_exec_r.is_empty() {
+            return Err(format!(
+                "BZV3 v6 F1a trailing bytes (acct={}, exec={})",
+                main_acct_r.len(),
+                main_exec_r.len()
+            ));
+        }
+        if !main_f1b_r.is_empty() {
+            return Err(format!(
+                "BZV3 v6 F1b has {} trailing bytes",
+                main_f1b_r.len()
+            ));
+        }
+        if include_state && !main_state_r.is_empty() {
+            return Err(format!(
+                "BZV3 v6 F2 state_arena has {} trailing bytes",
+                main_state_r.len()
+            ));
+        }
+        if include_trace && !main_f3_r.is_empty() {
+            return Err(format!("BZV3 v6 F3 has {} trailing bytes", main_f3_r.len()));
+        }
     }
-    if !main_f1b_r.is_empty() {
-        return Err(format!(
-            "BZV3 v6 F1b has {} trailing bytes",
-            main_f1b_r.len()
-        ));
-    }
-    if include_state && !main_state_r.is_empty() {
-        return Err(format!(
-            "BZV3 v6 F2 state_arena has {} trailing bytes",
-            main_state_r.len()
-        ));
-    }
-    if include_trace && !main_f3_r.is_empty() {
-        return Err(format!("BZV3 v6 F3 has {} trailing bytes", main_f3_r.len()));
-    }
-    if !vote_msgs_r.is_empty()
-        || (include_state && !vote_state_r.is_empty())
-        || (include_trace && !vote_trace_r.is_empty())
+    if decode_vote_lane
+        && (!vote_msgs_r.is_empty()
+            || (include_state && !vote_state_r.is_empty())
+            || (include_trace && !vote_trace_r.is_empty()))
     {
         return Err(format!(
             "BZV3 v6 Frame C vote lane trailing bytes (msgs={}, state={}, trace={})",
@@ -5522,6 +5813,7 @@ fn decode_v6_main_msg_to_v2_bytes(
     scratch.loaded_r.clear();
     scratch.top_prog_lids.clear();
     scratch.tx_luts_w.clear();
+    scratch.tx_lut_idxs.clear();
 
     if loaded_mode == 3 {
         let raw_len = read_u32_fast(f1b_r)? as usize;
@@ -5580,9 +5872,17 @@ fn decode_v6_main_msg_to_v2_bytes(
                     scratch.loaded_r.push(resolved);
                 }
             }
-            scratch
-                .tx_luts_w
-                .push((table_pk, w_idxs.to_vec(), r_idxs.to_vec()));
+            let w_start = scratch.tx_lut_idxs.len() as u32;
+            scratch.tx_lut_idxs.extend_from_slice(w_idxs);
+            let r_start = scratch.tx_lut_idxs.len() as u32;
+            scratch.tx_lut_idxs.extend_from_slice(r_idxs);
+            scratch.tx_luts_w.push((
+                table_pk,
+                w_start,
+                w_idxs.len() as u32,
+                r_start,
+                r_idxs.len() as u32,
+            ));
         }
     } else if loaded_mode == 1 {
         return Err(format!(
@@ -5783,8 +6083,10 @@ fn decode_v6_main_msg_to_v2_bytes(
     // V0 address table lookups -> emit at tail of V2 message with epoch pubkey IDs!
     if kind == 1 {
         write_u32(out_msg, scratch.tx_luts_w.len() as u32);
-        for (table_pk, w_idxs, r_idxs) in &scratch.tx_luts_w {
-            write_cpk(out_msg, f0.resolve_main_local_cpk(*table_pk)?);
+        for &(table_pk, w_start, w_len, r_start, r_len) in &scratch.tx_luts_w {
+            let w_idxs = &scratch.tx_lut_idxs[w_start as usize..(w_start + w_len) as usize];
+            let r_idxs = &scratch.tx_lut_idxs[r_start as usize..(r_start + r_len) as usize];
+            write_cpk(out_msg, f0.resolve_main_local_cpk(table_pk)?);
             write_u32(out_msg, w_idxs.len() as u32);
             out_msg.extend_from_slice(w_idxs);
             write_u32(out_msg, r_idxs.len() as u32);
@@ -7526,25 +7828,20 @@ pub fn decode_v6_frame0_sig_counts_for_slot(
 /// Reusable scratch for zero-alloc independent `BZV3 v6` Frame 0 filter & lane verification.
 pub struct V6Frame0VerifyScratch {
     id_to_local: DenseIdLookup,
-    main_eids: Vec<u32>,
-    vote_eids: Vec<u32>,
-    rew_eids: Vec<u32>,
-    main_seen: DenseIdLookup,
-    vote_seen: DenseIdLookup,
-    rew_seen: DenseIdLookup,
-    main_prog_lids: Vec<u32>,
-    main_prog_seen: DenseIdLookup,
-    mints: Vec<CompactBlockMint>,
+    main_bits: Vec<u64>,
+    vote_only_bits: Vec<u64>,
+    rew_only_bits: Vec<u64>,
+    main_prog_bits: Vec<u64>,
     mint_seen: FastSet<(u32, u32, u8)>,
-    bh_ids: Vec<i32>,
     bh_seen: FastSet<i32>,
     vote_refs: FastMap<u32, u8>,
+    exp_vrefs: Vec<CompactVoteRef>,
     main_sig_counts: Vec<u8>,
     vote_sig_counts: Vec<u8>,
     vote_bitmap: Vec<u8>,
-    tx_eids: Vec<u32>,
-    tx_static_eids: Vec<u32>,
-    tx_loaded_eids: Vec<u32>,
+    tx_lids: Vec<u32>,
+    tx_static_lids: Vec<u32>,
+    tx_loaded_lids: Vec<u32>,
     tx_top_prog_idxs: Vec<u8>,
     tx_cpi_prog_idxs: Vec<u32>,
     tx_mints: Vec<(u32, u32, u8)>,
@@ -7556,25 +7853,20 @@ impl Default for V6Frame0VerifyScratch {
     fn default() -> Self {
         Self {
             id_to_local: DenseIdLookup::with_overflow_capacity(2048),
-            main_eids: Vec::with_capacity(1024),
-            vote_eids: Vec::with_capacity(1024),
-            rew_eids: Vec::with_capacity(256),
-            main_seen: DenseIdLookup::with_overflow_capacity(1024),
-            vote_seen: DenseIdLookup::with_overflow_capacity(1024),
-            rew_seen: DenseIdLookup::with_overflow_capacity(256),
-            main_prog_lids: Vec::with_capacity(64),
-            main_prog_seen: DenseIdLookup::with_overflow_capacity(64),
-            mints: Vec::with_capacity(64),
+            main_bits: Vec::with_capacity(64),
+            vote_only_bits: Vec::with_capacity(64),
+            rew_only_bits: Vec::with_capacity(16),
+            main_prog_bits: Vec::with_capacity(64),
             mint_seen: FastSet::with_capacity_and_hasher(64, Default::default()),
-            bh_ids: Vec::with_capacity(16),
             bh_seen: FastSet::with_capacity_and_hasher(16, Default::default()),
             vote_refs: FastMap::with_capacity_and_hasher(64, Default::default()),
+            exp_vrefs: Vec::with_capacity(64),
             main_sig_counts: Vec::with_capacity(1024),
             vote_sig_counts: Vec::with_capacity(2048),
             vote_bitmap: Vec::with_capacity(512),
-            tx_eids: Vec::with_capacity(128),
-            tx_static_eids: Vec::with_capacity(64),
-            tx_loaded_eids: Vec::with_capacity(64),
+            tx_lids: Vec::with_capacity(128),
+            tx_static_lids: Vec::with_capacity(64),
+            tx_loaded_lids: Vec::with_capacity(64),
             tx_top_prog_idxs: Vec::with_capacity(16),
             tx_cpi_prog_idxs: Vec::with_capacity(64),
             tx_mints: Vec::with_capacity(16),
@@ -7586,6 +7878,33 @@ impl Default for V6Frame0VerifyScratch {
             },
         }
     }
+}
+
+#[inline(always)]
+fn set_bitset_bit(bits: &mut [u64], idx: usize) -> bool {
+    let word = &mut bits[idx >> 6];
+    let mask = 1u64 << (idx & 63);
+    let was_zero = (*word & mask) == 0;
+    *word |= mask;
+    was_zero
+}
+
+#[inline]
+fn all_bitset_bits_set(bits: &[u64], count: usize) -> bool {
+    let full_words = count >> 6;
+    for &w in &bits[..full_words] {
+        if w != u64::MAX {
+            return false;
+        }
+    }
+    let rem = count & 63;
+    if rem != 0 {
+        let mask = (1u64 << rem) - 1;
+        if (bits[full_words] & mask) != mask {
+            return false;
+        }
+    }
+    true
 }
 
 /// Zero-alloc independent verifier for `BZV3 v6` Frame 0 filter completeness, 7a/7b/7c disjointness,
@@ -7612,7 +7931,8 @@ pub fn verify_v6_frame0_filters_against_block_with_scratch(
         ));
     }
 
-    // Build `f0` local ID lookup and verify `max_main_id` / `max_vote_id` up front.
+    // Build `f0` local ID lookup across 7a (`1..=k_main`), 7b (`k_main+1..=k_tx`), and
+    // 7c (`k_tx+1..=k_all`), verifying strict ascending order, disjointness, and `max_*_id`.
     scratch.id_to_local.clear();
     let mut prev_id = 0u32;
     for (idx, &eid) in f0.main_pubkey_ids.iter().enumerate() {
@@ -7650,9 +7970,10 @@ pub fn verify_v6_frame0_filters_against_block_with_scratch(
             f0.max_vote_id
         ));
     }
-    let k_tx = k_main + (f0.vote_only_pubkey_ids.len() as u32);
+    let k_vote = f0.vote_only_pubkey_ids.len() as u32;
+    let k_tx = k_main + k_vote;
     prev_id = 0;
-    for &eid in &f0.reward_only_pubkey_ids {
+    for (idx, &eid) in f0.reward_only_pubkey_ids.iter().enumerate() {
         if eid <= prev_id {
             return Err(
                 "verify_v6_frame0: 7c reward_only_pubkey_ids not strictly ascending".into(),
@@ -7664,60 +7985,99 @@ pub fn verify_v6_frame0_filters_against_block_with_scratch(
             ));
         }
         prev_id = eid;
+        scratch.id_to_local.insert(eid, k_tx + (idx as u32) + 1);
+    }
+    let k_rew = f0.reward_only_pubkey_ids.len() as u32;
+
+    // Validate `main_program_lids` and `block_blockhash_ids` are strictly ascending up front
+    // so exact set equality reduces to O(1) bitset / count checks with zero sorting.
+    let mut prev_prog = 0u32;
+    for &lid in &f0.main_program_lids {
+        if lid <= prev_prog || lid > k_main {
+            return Err(format!(
+                "verify_v6_frame0: main_program_lids invalid or unsorted at slot {}",
+                f0.slot
+            ));
+        }
+        prev_prog = lid;
+    }
+    let mut prev_bh: Option<i32> = None;
+    for &bh in &f0.block_blockhash_ids {
+        if let Some(p) = prev_bh
+            && bh <= p
+        {
+            return Err(format!(
+                "verify_v6_frame0: block_blockhash_ids not strictly ascending at slot {}",
+                f0.slot
+            ));
+        }
+        prev_bh = Some(bh);
     }
 
-    // Reset scratch accumulators
-    scratch.main_eids.clear();
-    scratch.vote_eids.clear();
-    scratch.rew_eids.clear();
-    scratch.main_seen.clear();
-    scratch.vote_seen.clear();
-    scratch.rew_seen.clear();
-    scratch.main_prog_lids.clear();
-    scratch.main_prog_seen.clear();
-    scratch.mints.clear();
+    // Reset L1-resident bitsets & scratch accumulators
+    let main_words = (k_main as usize).div_ceil(64);
+    let vote_words = (k_vote as usize).div_ceil(64);
+    let rew_words = (k_rew as usize).div_ceil(64);
+    scratch.main_bits.clear();
+    scratch.main_bits.resize(main_words, 0);
+    scratch.vote_only_bits.clear();
+    scratch.vote_only_bits.resize(vote_words, 0);
+    scratch.rew_only_bits.clear();
+    scratch.rew_only_bits.resize(rew_words, 0);
+    scratch.main_prog_bits.clear();
+    scratch.main_prog_bits.resize(main_words, 0);
     scratch.mint_seen.clear();
-    scratch.bh_ids.clear();
     scratch.bh_seen.clear();
     scratch.vote_refs.clear();
+    scratch.exp_vrefs.clear();
     scratch.main_sig_counts.clear();
     scratch.vote_sig_counts.clear();
     scratch.vote_bitmap.clear();
 
-    // Pre-resolve VOTE_PROGRAM_ID epoch ID from `key_source` (O(1) if `Frame0Resolved`!).
-    let mut cached_vote_eid: Option<u32> = None;
+    // Pre-resolve VOTE_PROGRAM_ID local ID from `key_source` (O(1) if `Frame0Resolved`!).
+    let mut cached_vote_lid: Option<u32> = None;
     let resolve_eid = |pk: CompactPubkey| -> Result<u32, String> {
         match pk {
             CompactPubkey::Id(id) if id != 0 => Ok(id),
             _ => Err("verify_v6_frame0: raw or zero pubkey in decoded v6 block".into()),
         }
     };
-    let mut is_vote_prog = |eid: u32| -> Result<bool, String> {
-        if let Some(v) = cached_vote_eid {
-            return Ok(eid == v);
+    let mut is_vote_prog_lid = |lid: u32| -> Result<bool, String> {
+        if let Some(v) = cached_vote_lid {
+            return Ok(lid == v);
         }
         let pk_opt = match key_source {
-            V3KeySource::Frame0Resolved(keys) => scratch
-                .id_to_local
-                .get(eid)
-                .and_then(|lid| keys.get((lid - 1) as usize).copied()),
-            other => other.resolve_epoch_pubkey(CompactPubkey::Id(eid))?,
+            V3KeySource::Frame0Resolved(keys) => keys.get((lid - 1) as usize).copied(),
+            other => {
+                let eid = if lid <= k_main {
+                    f0.main_pubkey_ids[(lid - 1) as usize]
+                } else if lid <= k_tx {
+                    f0.vote_only_pubkey_ids[(lid - k_main - 1) as usize]
+                } else {
+                    return Ok(false);
+                };
+                other.resolve_epoch_pubkey(CompactPubkey::Id(eid))?
+            }
         };
         if pk_opt == Some(VOTE_PROGRAM_ID) {
-            cached_vote_eid = Some(eid);
+            cached_vote_lid = Some(lid);
             return Ok(true);
         }
         Ok(false)
     };
 
-    if f0.has_vote_lane() {
+    let has_vote_lane = f0.has_vote_lane();
+    if has_vote_lane {
         scratch.vote_bitmap.resize(tx_count.div_ceil(8), 0);
     }
+    let mut main_prog_count = 0usize;
 
     for (ti, row) in block.tx_rows.iter().enumerate() {
-        scratch.tx_eids.clear();
-        scratch.tx_static_eids.clear();
-        scratch.tx_loaded_eids.clear();
+        if has_vote_lane {
+            scratch.tx_lids.clear();
+        }
+        scratch.tx_static_lids.clear();
+        scratch.tx_loaded_lids.clear();
         scratch.tx_top_prog_idxs.clear();
         scratch.tx_cpi_prog_idxs.clear();
         scratch.tx_mints.clear();
@@ -7749,15 +8109,29 @@ pub fn verify_v6_frame0_filters_against_block_with_scratch(
             let key_count = read_seq_len_track::<CompactPubkey>(&mut r, &mut nm)?;
             for _ in 0..key_count {
                 let eid = resolve_eid(read_cpk_track(&mut r, &mut nm)?)?;
-                scratch.tx_static_eids.push(eid);
-                scratch.tx_eids.push(eid);
+                let lid = scratch.id_to_local.get(eid).ok_or_else(|| {
+                    format!(
+                        "verify_v6_frame0: pubkey {eid} missing from Frame 0 at slot {}",
+                        f0.slot
+                    )
+                })?;
+                scratch.tx_static_lids.push(lid);
+                if has_vote_lane {
+                    scratch.tx_lids.push(lid);
+                } else {
+                    if lid > k_main {
+                        return Err(format!(
+                            "verify_v6_frame0: 7a main_pubkey_ids mismatch at slot {}",
+                            f0.slot
+                        ));
+                    }
+                    set_bitset_bit(&mut scratch.main_bits, (lid - 1) as usize);
+                }
             }
             match read_u32_track(&mut r, &mut nm)? {
                 0 => {
                     let bhid = read_i32_track(&mut r, &mut nm)?;
-                    if scratch.bh_seen.insert(bhid) {
-                        scratch.bh_ids.push(bhid);
-                    }
+                    scratch.bh_seen.insert(bhid);
                 }
                 1 => {
                     let _ = read_fixed32(&mut r)?;
@@ -7842,8 +8216,8 @@ pub fn verify_v6_frame0_filters_against_block_with_scratch(
                     && (1..=2).contains(&row.signature_count)
                     && row.signature_count == hdr.num_required_signatures
                     && is_cons_vote_ix
-                    && let Some(&prog_eid) = scratch.tx_static_eids.get(usize::from(prog_idx))
-                    && is_vote_prog(prog_eid)?
+                    && let Some(&prog_lid) = scratch.tx_static_lids.get(usize::from(prog_idx))
+                    && is_vote_prog_lid(prog_lid)?
                 {
                     ix0_is_consensus_vote = true;
                 }
@@ -7852,7 +8226,23 @@ pub fn verify_v6_frame0_filters_against_block_with_scratch(
                 let lut_count = read_seq_len_track::<CompactPubkey>(&mut r, &mut nm)?;
                 for _ in 0..lut_count {
                     let eid = resolve_eid(read_cpk_track(&mut r, &mut nm)?)?;
-                    scratch.tx_eids.push(eid);
+                    let lid = scratch.id_to_local.get(eid).ok_or_else(|| {
+                        format!(
+                            "verify_v6_frame0: LUT pubkey {eid} missing from Frame 0 at slot {}",
+                            f0.slot
+                        )
+                    })?;
+                    if has_vote_lane {
+                        scratch.tx_lids.push(lid);
+                    } else {
+                        if lid > k_main {
+                            return Err(format!(
+                                "verify_v6_frame0: 7a main_pubkey_ids mismatch at slot {}",
+                                f0.slot
+                            ));
+                        }
+                        set_bitset_bit(&mut scratch.main_bits, (lid - 1) as usize);
+                    }
                     let _ = read_byte_slice_track(&mut r, &mut nm)?;
                     let _ = read_byte_slice_track(&mut r, &mut nm)?;
                 }
@@ -7883,36 +8273,127 @@ pub fn verify_v6_frame0_filters_against_block_with_scratch(
             {
                 inner_ix_non_empty = true;
             }
-            skip_logs_with_callback(&mut r, &mut nm, &mut scratch.rare_log_stream, |pk| {
-                scratch.tx_eids.push(resolve_eid(pk)?);
-                Ok(())
-            })?;
+            {
+                let id_map = &scratch.id_to_local;
+                let tx_lids = &mut scratch.tx_lids;
+                let main_bits = &mut scratch.main_bits;
+                let slot_num = f0.slot;
+                skip_logs_with_callback(&mut r, &mut nm, &mut scratch.rare_log_stream, |pk| {
+                    let eid = resolve_eid(pk)?;
+                    let lid = id_map.get(eid).ok_or_else(|| {
+                        format!(
+                            "verify_v6_frame0: log pubkey {eid} missing from Frame 0 at slot {slot_num}"
+                        )
+                    })?;
+                    if has_vote_lane {
+                        tx_lids.push(lid);
+                    } else {
+                        if lid > k_main {
+                            return Err(format!(
+                                "verify_v6_frame0: 7a main_pubkey_ids mismatch at slot {slot_num}"
+                            ));
+                        }
+                        set_bitset_bit(main_bits, (lid - 1) as usize);
+                    }
+                    Ok(())
+                })?;
+            }
             for _side in 0..2 {
                 let tb_n = read_seq_len_track::<CompactTokenBalance>(&mut r, &mut nm)?;
                 for _ in 0..tb_n {
                     let tb = read_token_balance_track(&mut r, &mut nm)?;
-                    let mut m_eid = 0u32;
-                    let mut p_eid = 0u32;
+                    let mut m_lid = 0u32;
+                    let mut p_lid = 0u32;
                     if let Some(m) = tb.mint {
-                        m_eid = resolve_eid(m)?;
-                        scratch.tx_eids.push(m_eid);
+                        let eid = resolve_eid(m)?;
+                        m_lid = scratch.id_to_local.get(eid).ok_or_else(|| {
+                            format!(
+                                "verify_v6_frame0: mint pubkey {eid} missing from Frame 0 at slot {}",
+                                f0.slot
+                            )
+                        })?;
+                        if has_vote_lane {
+                            scratch.tx_lids.push(m_lid);
+                        } else {
+                            if m_lid > k_main {
+                                return Err(format!(
+                                    "verify_v6_frame0: mint pubkey missing from 7a at slot {}",
+                                    f0.slot
+                                ));
+                            }
+                            set_bitset_bit(&mut scratch.main_bits, (m_lid - 1) as usize);
+                        }
                     }
                     if let Some(o) = tb.owner {
-                        scratch.tx_eids.push(resolve_eid(o)?);
+                        let eid = resolve_eid(o)?;
+                        let lid = scratch.id_to_local.get(eid).ok_or_else(|| {
+                            format!(
+                                "verify_v6_frame0: owner pubkey {eid} missing from Frame 0 at slot {}",
+                                f0.slot
+                            )
+                        })?;
+                        if has_vote_lane {
+                            scratch.tx_lids.push(lid);
+                        } else {
+                            if lid > k_main {
+                                return Err(format!(
+                                    "verify_v6_frame0: 7a main_pubkey_ids mismatch at slot {}",
+                                    f0.slot
+                                ));
+                            }
+                            set_bitset_bit(&mut scratch.main_bits, (lid - 1) as usize);
+                        }
                     }
                     if let Some(p) = tb.program_id {
-                        p_eid = resolve_eid(p)?;
-                        scratch.tx_eids.push(p_eid);
+                        let eid = resolve_eid(p)?;
+                        p_lid = scratch.id_to_local.get(eid).ok_or_else(|| {
+                            format!(
+                                "verify_v6_frame0: token program {eid} missing from Frame 0 at slot {}",
+                                f0.slot
+                            )
+                        })?;
+                        if has_vote_lane {
+                            scratch.tx_lids.push(p_lid);
+                        } else {
+                            if p_lid > k_main {
+                                return Err(format!(
+                                    "verify_v6_frame0: token program missing from 7a at slot {}",
+                                    f0.slot
+                                ));
+                            }
+                            set_bitset_bit(&mut scratch.main_bits, (p_lid - 1) as usize);
+                        }
                     }
-                    if m_eid != 0 {
-                        scratch.tx_mints.push((m_eid, p_eid, tb.decimals));
+                    if m_lid != 0 {
+                        scratch.tx_mints.push((m_lid, p_lid, tb.decimals));
                     }
                 }
             }
-            let rw_cnt = skip_rewards_with_callback(&mut r, &mut nm, |pk| {
-                scratch.tx_eids.push(resolve_eid(pk)?);
-                Ok(())
-            })?;
+            let rw_cnt = {
+                let id_map = &scratch.id_to_local;
+                let tx_lids = &mut scratch.tx_lids;
+                let main_bits = &mut scratch.main_bits;
+                let slot_num = f0.slot;
+                skip_rewards_with_callback(&mut r, &mut nm, |pk| {
+                    let eid = resolve_eid(pk)?;
+                    let lid = id_map.get(eid).ok_or_else(|| {
+                        format!(
+                            "verify_v6_frame0: tx reward pubkey {eid} missing from Frame 0 at slot {slot_num}"
+                        )
+                    })?;
+                    if has_vote_lane {
+                        tx_lids.push(lid);
+                    } else {
+                        if lid > k_main {
+                            return Err(format!(
+                                "verify_v6_frame0: 7a main_pubkey_ids mismatch at slot {slot_num}"
+                            ));
+                        }
+                        set_bitset_bit(main_bits, (lid - 1) as usize);
+                    }
+                    Ok(())
+                })?
+            };
             if rw_cnt > 0 {
                 tx_rewards_non_empty = true;
             }
@@ -7920,15 +8401,47 @@ pub fn verify_v6_frame0_filters_against_block_with_scratch(
                 let ln = read_seq_len_track::<CompactPubkey>(&mut r, &mut nm)?;
                 for _ in 0..ln {
                     let eid = resolve_eid(read_cpk_track(&mut r, &mut nm)?)?;
-                    scratch.tx_loaded_eids.push(eid);
-                    scratch.tx_eids.push(eid);
+                    let lid = scratch.id_to_local.get(eid).ok_or_else(|| {
+                        format!(
+                            "verify_v6_frame0: loaded pubkey {eid} missing from Frame 0 at slot {}",
+                            f0.slot
+                        )
+                    })?;
+                    scratch.tx_loaded_lids.push(lid);
+                    if has_vote_lane {
+                        scratch.tx_lids.push(lid);
+                    } else {
+                        if lid > k_main {
+                            return Err(format!(
+                                "verify_v6_frame0: 7a main_pubkey_ids mismatch at slot {}",
+                                f0.slot
+                            ));
+                        }
+                        set_bitset_bit(&mut scratch.main_bits, (lid - 1) as usize);
+                    }
                 }
             }
             match read_u8(&mut r)? {
                 0 => {}
                 1 => {
                     let eid = resolve_eid(read_cpk_track(&mut r, &mut nm)?)?;
-                    scratch.tx_eids.push(eid);
+                    let lid = scratch.id_to_local.get(eid).ok_or_else(|| {
+                        format!(
+                            "verify_v6_frame0: return_data pubkey {eid} missing from Frame 0 at slot {}",
+                            f0.slot
+                        )
+                    })?;
+                    if has_vote_lane {
+                        scratch.tx_lids.push(lid);
+                    } else {
+                        if lid > k_main {
+                            return Err(format!(
+                                "verify_v6_frame0: 7a main_pubkey_ids mismatch at slot {}",
+                                f0.slot
+                            ));
+                        }
+                        set_bitset_bit(&mut scratch.main_bits, (lid - 1) as usize);
+                    }
                     let _ = read_byte_slice_track(&mut r, &mut nm)?;
                 }
                 t => return Err(format!("verify_v6_frame0: tx {ti} return_data tag {t}")),
@@ -7961,9 +8474,15 @@ pub fn verify_v6_frame0_filters_against_block_with_scratch(
             if !scratch.vote_bitmap.is_empty() {
                 scratch.vote_bitmap[ti >> 3] |= 1u8 << (ti & 7);
             }
-            for &eid in &scratch.tx_eids {
-                if scratch.vote_seen.insert_if_vacant(eid, 1) {
-                    scratch.vote_eids.push(eid);
+            for &lid in &scratch.tx_lids {
+                if lid > k_tx {
+                    return Err(format!(
+                        "verify_v6_frame0: 7b vote_only_pubkey_ids mismatch at slot {}",
+                        f0.slot
+                    ));
+                }
+                if lid > k_main {
+                    set_bitset_bit(&mut scratch.vote_only_bits, (lid - k_main - 1) as usize);
                 }
             }
             for &(bid, mask) in &scratch.tx_vote_refs {
@@ -7980,86 +8499,66 @@ pub fn verify_v6_frame0_filters_against_block_with_scratch(
                 ));
             }
             scratch.main_sig_counts.push(row.signature_count);
-            for &eid in &scratch.tx_eids {
-                if scratch.main_seen.insert_if_vacant(eid, 1) {
-                    scratch.main_eids.push(eid);
+            if has_vote_lane {
+                for &lid in &scratch.tx_lids {
+                    if lid > k_main {
+                        return Err(format!(
+                            "verify_v6_frame0: 7a main_pubkey_ids mismatch at slot {}",
+                            f0.slot
+                        ));
+                    }
+                    set_bitset_bit(&mut scratch.main_bits, (lid - 1) as usize);
                 }
             }
-            let static_n = scratch.tx_static_eids.len();
+            let static_n = scratch.tx_static_lids.len();
             for &pi in &scratch.tx_top_prog_idxs {
                 let idx = usize::from(pi);
-                let eid_opt = if idx < static_n {
-                    Some(scratch.tx_static_eids[idx])
+                let lid_opt = if idx < static_n {
+                    Some(scratch.tx_static_lids[idx])
                 } else {
-                    scratch.tx_loaded_eids.get(idx - static_n).copied()
+                    scratch.tx_loaded_lids.get(idx - static_n).copied()
                 };
-                if let Some(eid) = eid_opt
-                    && let Some(lid) = scratch.id_to_local.get(eid)
+                if let Some(lid) = lid_opt
                     && lid <= k_main
-                    && scratch.main_prog_seen.insert_if_vacant(lid, 1)
+                    && set_bitset_bit(&mut scratch.main_prog_bits, (lid - 1) as usize)
                 {
-                    scratch.main_prog_lids.push(lid);
+                    main_prog_count += 1;
                 }
             }
             for &pi in &scratch.tx_cpi_prog_idxs {
                 let idx = pi as usize;
-                let eid_opt = if idx < static_n {
-                    Some(scratch.tx_static_eids[idx])
+                let lid_opt = if idx < static_n {
+                    Some(scratch.tx_static_lids[idx])
                 } else {
-                    scratch.tx_loaded_eids.get(idx - static_n).copied()
+                    scratch.tx_loaded_lids.get(idx - static_n).copied()
                 };
-                if let Some(eid) = eid_opt
-                    && let Some(lid) = scratch.id_to_local.get(eid)
+                if let Some(lid) = lid_opt
                     && lid <= k_main
-                    && scratch.main_prog_seen.insert_if_vacant(lid, 1)
+                    && set_bitset_bit(&mut scratch.main_prog_bits, (lid - 1) as usize)
                 {
-                    scratch.main_prog_lids.push(lid);
+                    main_prog_count += 1;
                 }
             }
-            for &(m_eid, p_eid, dec) in &scratch.tx_mints {
-                let m_lid = scratch
-                    .id_to_local
-                    .get(m_eid)
-                    .filter(|&l| l <= k_main)
-                    .ok_or("verify_v6_frame0: mint pubkey missing from 7a")?;
-                let p_lid = if p_eid == 0 {
-                    0
-                } else {
-                    scratch
-                        .id_to_local
-                        .get(p_eid)
-                        .filter(|&l| l <= k_main)
-                        .ok_or("verify_v6_frame0: token program missing from 7a")?
-                };
-                if scratch.mint_seen.insert((m_lid, p_lid, dec)) {
-                    scratch.mints.push(CompactBlockMint {
-                        mint: CompactPubkey::Id(m_lid),
-                        program_id: (p_lid != 0).then_some(CompactPubkey::Id(p_lid)),
-                        decimals: dec,
-                    });
+            for &(m_lid, p_lid, dec) in &scratch.tx_mints {
+                if m_lid > k_main {
+                    return Err("verify_v6_frame0: mint pubkey missing from 7a".into());
                 }
+                if p_lid > k_main {
+                    return Err("verify_v6_frame0: token program missing from 7a".into());
+                }
+                scratch.mint_seen.insert((m_lid, p_lid, dec));
             }
         }
     }
 
-    // Verify 7a / 7b / 7c exact sets
-    scratch.main_eids.sort_unstable();
-    if scratch.main_eids != f0.main_pubkey_ids {
+    // Verify 7a / 7b / 7c exact sets in O(K/64) via L1 bitsets!
+    if !all_bitset_bits_set(&scratch.main_bits, k_main as usize) {
         return Err(format!(
-            "verify_v6_frame0: 7a main_pubkey_ids mismatch at slot {} (expected {}, got {})",
-            f0.slot,
-            scratch.main_eids.len(),
-            f0.main_pubkey_ids.len()
+            "verify_v6_frame0: 7a main_pubkey_ids mismatch at slot {}",
+            f0.slot
         ));
     }
-    let mut vote_only_exp = Vec::with_capacity(scratch.vote_eids.len());
-    for &eid in &scratch.vote_eids {
-        if scratch.main_seen.get(eid).is_none() {
-            vote_only_exp.push(eid);
-        }
-    }
-    vote_only_exp.sort_unstable();
-    if vote_only_exp != f0.vote_only_pubkey_ids {
+    if !all_bitset_bits_set(&scratch.vote_only_bits, k_vote as usize) {
         return Err(format!(
             "verify_v6_frame0: 7b vote_only_pubkey_ids mismatch at slot {}",
             f0.slot
@@ -8068,16 +8567,18 @@ pub fn verify_v6_frame0_filters_against_block_with_scratch(
     if let Some(rw) = block.header.rewards.as_ref() {
         for r in &rw.decoded {
             let eid = resolve_eid(r.pubkey)?;
-            if scratch.main_seen.get(eid).is_none()
-                && scratch.vote_seen.get(eid).is_none()
-                && scratch.rew_seen.insert_if_vacant(eid, 1)
-            {
-                scratch.rew_eids.push(eid);
+            let lid = scratch.id_to_local.get(eid).ok_or_else(|| {
+                format!(
+                    "verify_v6_frame0: 7c reward_only_pubkey_ids mismatch at slot {}",
+                    f0.slot
+                )
+            })?;
+            if lid > k_tx {
+                set_bitset_bit(&mut scratch.rew_only_bits, (lid - k_tx - 1) as usize);
             }
         }
     }
-    scratch.rew_eids.sort_unstable();
-    if scratch.rew_eids != f0.reward_only_pubkey_ids {
+    if !all_bitset_bits_set(&scratch.rew_only_bits, k_rew as usize) {
         return Err(format!(
             "verify_v6_frame0: 7c reward_only_pubkey_ids mismatch at slot {}",
             f0.slot
@@ -8085,14 +8586,18 @@ pub fn verify_v6_frame0_filters_against_block_with_scratch(
     }
 
     // Verify `main_program_lids`, `block_mints`, `block_blockhash_ids`, `block_vote_refs`, sig counts & bitmap!
-    scratch.main_prog_lids.sort_unstable();
-    if scratch.main_prog_lids != f0.main_program_lids {
+    if main_prog_count != f0.main_program_lids.len()
+        || !f0.main_program_lids.iter().all(|&lid| {
+            let idx = (lid - 1) as usize;
+            (scratch.main_prog_bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+        })
+    {
         return Err(format!(
             "verify_v6_frame0: main_program_lids mismatch at slot {}",
             f0.slot
         ));
     }
-    if scratch.mints.len() != f0.block_mints.len()
+    if scratch.mint_seen.len() != f0.block_mints.len()
         || !f0.block_mints.iter().all(|m| {
             let m_lid = match m.mint {
                 CompactPubkey::Id(l) => l,
@@ -8103,31 +8608,39 @@ pub fn verify_v6_frame0_filters_against_block_with_scratch(
                 None => 0,
                 _ => u32::MAX,
             };
-            scratch.mint_seen.contains(&(m_lid, p_lid, m.decimals))
+            scratch.mint_seen.remove(&(m_lid, p_lid, m.decimals))
         })
+        || !scratch.mint_seen.is_empty()
     {
         return Err(format!(
             "verify_v6_frame0: block_mints mismatch at slot {}",
             f0.slot
         ));
     }
-    scratch.bh_ids.sort_unstable();
-    if scratch.bh_ids != f0.block_blockhash_ids {
+    if scratch.bh_seen.len() != f0.block_blockhash_ids.len()
+        || !f0
+            .block_blockhash_ids
+            .iter()
+            .all(|bh| scratch.bh_seen.contains(bh))
+    {
         return Err(format!(
             "verify_v6_frame0: block_blockhash_ids mismatch at slot {}",
             f0.slot
         ));
     }
-    let mut exp_vrefs: Vec<CompactVoteRef> = scratch
-        .vote_refs
-        .iter()
-        .map(|(&block_id, &presence_mask)| CompactVoteRef {
-            block_id,
-            presence_mask,
-        })
-        .collect();
-    exp_vrefs.sort_unstable_by_key(|v| v.block_id);
-    if exp_vrefs != f0.block_vote_refs {
+    scratch
+        .exp_vrefs
+        .extend(
+            scratch
+                .vote_refs
+                .iter()
+                .map(|(&block_id, &presence_mask)| CompactVoteRef {
+                    block_id,
+                    presence_mask,
+                }),
+        );
+    scratch.exp_vrefs.sort_unstable_by_key(|v| v.block_id);
+    if scratch.exp_vrefs != f0.block_vote_refs {
         return Err(format!(
             "verify_v6_frame0: block_vote_refs mismatch at slot {}",
             f0.slot
@@ -8136,14 +8649,13 @@ pub fn verify_v6_frame0_filters_against_block_with_scratch(
     if scratch.main_sig_counts != f0.main_sig_counts
         || scratch.vote_sig_counts != f0.vote_sig_counts
         || scratch.vote_bitmap != f0.vote_bitmap
-        || (f0.has_vote_lane() != !scratch.vote_sig_counts.is_empty())
+        || (has_vote_lane != !scratch.vote_sig_counts.is_empty())
     {
         return Err(format!(
             "verify_v6_frame0: lane counts/bitmap mismatch at slot {}",
             f0.slot
         ));
     }
-    let _ = k_tx;
     Ok(())
 }
 
@@ -8166,10 +8678,10 @@ pub fn verify_v6_frame0_against_block(
 mod tests {
     use super::*;
     use crate::{
-        ARCHIVE_V2_TX_FLAG_MESSAGE_V0, ArchiveV2HotInstruction, ArchiveV2HotInstructionData,
-        ArchiveV2HotLegacyMessage, ArchiveV2HotMessagePayload, ArchiveV2HotV0Message,
-        ArchiveV2HotV1Message, ArchiveV2SystemInstructionData, ArchiveV2VoteLockoutOffset,
-        ArchiveV2VoteStateUpdate, ArchiveV2VoteTowerSync,
+        ARCHIVE_V2_TX_FLAG_MESSAGE_V0, ArchiveV2HotBlockHeader, ArchiveV2HotInstruction,
+        ArchiveV2HotInstructionData, ArchiveV2HotLegacyMessage, ArchiveV2HotMessagePayload,
+        ArchiveV2HotV0Message, ArchiveV2HotV1Message, ArchiveV2SystemInstructionData,
+        ArchiveV2VoteLockoutOffset, ArchiveV2VoteStateUpdate, ArchiveV2VoteTowerSync,
     };
     use blockzilla_compact::{
         CompactInnerInstruction, CompactInnerInstructions, CompactMetaV1, CompactReturnData,
@@ -9206,5 +9718,218 @@ mod tests {
             block_markers: vec![],
         };
         assert!(encode_v6_frames_from_hot_block_into_scratch(&bad_blk, opts, &mut enc).is_err());
+    }
+
+    #[test]
+    fn v6_surgical_single_lane_skips_unused_lane_frames() {
+        let reg = make_test_registry();
+        let ks = V3KeySource::PostRemapRegistry(&reg);
+        let mut tx_idx = 0u32;
+        let mut msg_arena = Vec::new();
+        let mut meta_arena = Vec::new();
+
+        let vote_msg = ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![CompactPubkey::Id(35), CompactPubkey::Id(1)],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(10),
+            instructions: vec![ArchiveV2HotInstruction {
+                program_id_index: 1,
+                accounts: vec![0],
+                data: ArchiveV2HotInstructionData::VoteTowerSync(ArchiveV2VoteTowerSync {
+                    update: ArchiveV2VoteStateUpdate {
+                        root: None,
+                        lockout_offsets: vec![],
+                        hash: ArchiveV2VoteHashRef::Block(9),
+                        timestamp: None,
+                    },
+                    block_id_hash: ArchiveV2VoteHashRef::Zero,
+                }),
+            }],
+        });
+        let main_msg = ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![
+                CompactPubkey::Id(12),
+                CompactPubkey::Id(13),
+                CompactPubkey::Id(2),
+            ],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(10),
+            instructions: vec![ArchiveV2HotInstruction {
+                program_id_index: 2,
+                accounts: vec![0, 1],
+                data: ArchiveV2HotInstructionData::System(
+                    ArchiveV2SystemInstructionData::Transfer { lamports: 500 },
+                ),
+            }],
+        });
+        let vote_meta = CompactMetaV1 {
+            err: None,
+            fee: 5_000,
+            pre_balances: vec![100_000, 1],
+            post_balances: vec![95_000, 1],
+            inner_instructions: Some(vec![]),
+            logs: Some(empty_log_stream()),
+            pre_token_balances: vec![],
+            post_token_balances: vec![],
+            rewards: vec![],
+            loaded_writable_addresses: vec![],
+            loaded_readonly_addresses: vec![],
+            return_data: None,
+            compute_units_consumed: Some(2_100),
+            cost_units: Some(3_420),
+        };
+        let main_meta = CompactMetaV1 {
+            err: None,
+            fee: 5_000,
+            pre_balances: vec![200_000, 10_000, 1],
+            post_balances: vec![194_500, 10_500, 1],
+            inner_instructions: Some(vec![]),
+            logs: Some(empty_log_stream()),
+            pre_token_balances: vec![],
+            post_token_balances: vec![],
+            rewards: vec![],
+            loaded_writable_addresses: vec![],
+            loaded_readonly_addresses: vec![],
+            return_data: None,
+            compute_units_consumed: Some(150),
+            cost_units: Some(1_470),
+        };
+
+        // Block with [vote(0), main(1), vote(2)]
+        let r0 = build_tx(
+            &mut tx_idx,
+            1,
+            &vote_msg,
+            Some(&vote_meta),
+            ARCHIVE_V2_TX_FLAG_HAS_METADATA | ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX,
+            &mut msg_arena,
+            &mut meta_arena,
+        );
+        let r1 = build_tx(
+            &mut tx_idx,
+            1,
+            &main_msg,
+            Some(&main_meta),
+            ARCHIVE_V2_TX_FLAG_HAS_METADATA,
+            &mut msg_arena,
+            &mut meta_arena,
+        );
+        let r2 = build_tx(
+            &mut tx_idx,
+            1,
+            &vote_msg,
+            Some(&vote_meta),
+            ARCHIVE_V2_TX_FLAG_HAS_METADATA | ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX,
+            &mut msg_arena,
+            &mut meta_arena,
+        );
+        let block = ArchiveV2HotBlockBlob {
+            header: ArchiveV2HotBlockHeader {
+                slot: 200,
+                parent_slot: 199,
+                blockhash_id: 10,
+                previous_blockhash_id: 9,
+                block_time: None,
+                block_height: None,
+                rewards: None,
+            },
+            tx_count: 3,
+            tx_rows: vec![r0, r1, r2],
+            message_bytes: msg_arena,
+            metadata_bytes: meta_arena,
+            consensus_block_id: None,
+            block_markers: vec![],
+        };
+        let mut enc = V6EncodeScratch::default();
+        let opts = V3EncodeOptions {
+            canonicalize_v3_tx_flags: true,
+            emit_v5: true,
+            key_source: Some(ks),
+            ..Default::default()
+        };
+        let s = encode_v6_frames_from_hot_block_into_scratch(&block, opts, &mut enc).unwrap();
+        let f0 = decode_v6_frame0(&enc.frame0_bytes, Some(200)).unwrap();
+        let ctx = V6BlockContext {
+            slot: 200,
+            parent_slot: 199,
+            blockhash_id: 10,
+            previous_blockhash_id: 9,
+            block_time: None,
+            block_height: None,
+            rewards_kind: s.rewards_kind,
+            has_vote_lane: true,
+            has_consensus_meta: false,
+        };
+        let mut dec = V6DecodeScratch::default();
+
+        // 1) Target ONLY main tx 1 -> passes `frame_c_bytes = None` (skips Frame C & vote tx 0)!
+        let mut out_main = crate::empty_hot_block_blob();
+        decode_v6_frames_prefix_surgical_into(
+            &f0,
+            ctx,
+            &enc.frame1a_bytes,
+            Some(&enc.frame2_bytes),
+            &enc.frame1b_bytes,
+            Some(&enc.frame3_bytes),
+            None,
+            true,
+            &[1],
+            None,
+            &mut dec,
+            &mut out_main,
+        )
+        .unwrap();
+        assert_eq!(out_main.tx_rows.len(), 2);
+        assert_eq!(out_main.tx_rows[0].signature_count, 1);
+        assert_eq!(out_main.tx_rows[0].message_len, 0);
+        let m1_got = &out_main.message_bytes[out_main.tx_rows[1].message_offset as usize
+            ..(out_main.tx_rows[1].message_offset + out_main.tx_rows[1].message_len) as usize];
+        let m1_exp = &block.message_bytes[block.tx_rows[1].message_offset as usize
+            ..(block.tx_rows[1].message_offset + block.tx_rows[1].message_len) as usize];
+        assert_eq!(m1_got, m1_exp);
+        let d1_got = &out_main.metadata_bytes[out_main.tx_rows[1].metadata_offset as usize
+            ..(out_main.tx_rows[1].metadata_offset + out_main.tx_rows[1].metadata_len) as usize];
+        let d1_exp = &block.metadata_bytes[block.tx_rows[1].metadata_offset as usize
+            ..(block.tx_rows[1].metadata_offset + block.tx_rows[1].metadata_len) as usize];
+        assert_eq!(d1_got, d1_exp);
+
+        // 2) Target ONLY vote tx 2 (the VERY LAST tx!) -> passes empty F1a/F2/F1b/F3!
+        let mut out_vote = crate::empty_hot_block_blob();
+        decode_v6_frames_prefix_surgical_into(
+            &f0,
+            ctx,
+            &[],
+            None,
+            &[],
+            None,
+            Some(&enc.frame_c_bytes),
+            true,
+            &[2],
+            None,
+            &mut dec,
+            &mut out_vote,
+        )
+        .unwrap();
+        assert_eq!(out_vote.tx_rows.len(), 3);
+        assert_eq!(out_vote.tx_rows[1].signature_count, 1);
+        assert_eq!(out_vote.tx_rows[1].message_len, 0);
+        let m2_got = &out_vote.message_bytes[out_vote.tx_rows[2].message_offset as usize
+            ..(out_vote.tx_rows[2].message_offset + out_vote.tx_rows[2].message_len) as usize];
+        let m2_exp = &block.message_bytes[block.tx_rows[2].message_offset as usize
+            ..(block.tx_rows[2].message_offset + block.tx_rows[2].message_len) as usize];
+        assert_eq!(m2_got, m2_exp);
+        let d2_got = &out_vote.metadata_bytes[out_vote.tx_rows[2].metadata_offset as usize
+            ..(out_vote.tx_rows[2].metadata_offset + out_vote.tx_rows[2].metadata_len) as usize];
+        let d2_exp = &block.metadata_bytes[block.tx_rows[2].metadata_offset as usize
+            ..(block.tx_rows[2].metadata_offset + block.tx_rows[2].metadata_len) as usize];
+        assert_eq!(d2_got, d2_exp);
     }
 }

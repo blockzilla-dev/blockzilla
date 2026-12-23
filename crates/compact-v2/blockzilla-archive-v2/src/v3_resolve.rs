@@ -1745,8 +1745,15 @@ pub const V3_BLOCK_RESOLVE_INFO_V2_HEADER_LEN: usize = 96;
 pub const V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS: u32 = 1 << 0;
 /// `[7c]` reward-only pubkeys follow `[7b]` (or `[7a]` if `K_vote == 0`) in flat `pubkeys`.
 pub const V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS: u32 = 1 << 1;
-const V3_BLOCK_RESOLVE_V2_KNOWN_FLAGS: u32 =
-    V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS | V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS;
+/// Hot-prefix pubkeys (`1 <= id <= V3_HOT_PREFIX_PUBKEY_LIMIT`) are elided from `pubkeys_raw`;
+/// only cold pubkeys (`id > 65_536`) appear in `[7a_cold][7b_cold?][7c_cold?]` order and are
+/// expanded against the immutable per-epoch `registry.bin[0..2 MiB]` dictionary.
+pub const V3_BLOCK_RESOLVE_V2_FLAG_PREFIX_ELIDED_65K: u32 = 1 << 2;
+/// Fixed hot-prefix pubkey ID cutoff (`65,536` keys = `2 MiB` of `registry.bin`).
+pub const V3_HOT_PREFIX_PUBKEY_LIMIT: u32 = 65_536;
+const V3_BLOCK_RESOLVE_V2_KNOWN_FLAGS: u32 = V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS
+    | V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS
+    | V3_BLOCK_RESOLVE_V2_FLAG_PREFIX_ELIDED_65K;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V3BlockResolveInfoV2 {
@@ -1786,6 +1793,10 @@ impl<'a> BorrowedV3BlockResolveInfoV2<'a> {
     pub const fn has_reward_pubkeys(&self) -> bool {
         (self.flags & V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS) != 0
     }
+    #[inline]
+    pub const fn is_prefix_elided_65k(&self) -> bool {
+        (self.flags & V3_BLOCK_RESOLVE_V2_FLAG_PREFIX_ELIDED_65K) != 0
+    }
     /// O(1) direct lookup by 1-based `BZV3 v6` local pubkey ID (`1..=pubkey_count`).
     #[inline]
     pub fn pubkey_by_local_id(&self, lid: u32) -> Option<[u8; 32]> {
@@ -1803,6 +1814,109 @@ impl<'a> BorrowedV3BlockResolveInfoV2<'a> {
         let off = idx.checked_mul(32)?;
         self.vote_hashes_raw.get(off..off + 32)?.try_into().ok()
     }
+}
+
+/// Expand prefix-elided `BZV3 v6` cold pubkeys (`id > prefix_limit`) together with an epoch's
+/// `registry.bin[0..min(len, prefix_limit * 32)]` hot-prefix dictionary into full flat
+/// `[7a][7b?][7c?]` raw bytes (32 B per key). Runs in O(K) with a single bulk `memcpy` per
+/// cold tail because every `[7a]`/`[7b]`/`[7c]` ID array in Frame 0 is strictly ascending.
+pub fn expand_v6_elided_pubkeys_raw(
+    f0: &crate::ArchiveV3Frame0V6,
+    include_vote_pubkeys: bool,
+    include_reward_pubkeys: bool,
+    prefix_limit: u32,
+    prefix_bytes: &[u8],
+    cold_pubkeys_raw: &[u8],
+) -> Result<Vec<u8>, String> {
+    if (cold_pubkeys_raw.len() % 32) != 0 || (prefix_bytes.len() % 32) != 0 {
+        return Err("elided pubkey or prefix dictionary buffer is not 32-byte aligned".into());
+    }
+    let sections: [&[u32]; 3] = [
+        &f0.main_pubkey_ids,
+        if include_vote_pubkeys {
+            &f0.vote_only_pubkey_ids
+        } else {
+            &[]
+        },
+        if include_reward_pubkeys {
+            &f0.reward_only_pubkey_ids
+        } else {
+            &[]
+        },
+    ];
+    let total_keys: usize = sections.iter().map(|s| s.len()).sum();
+    let total_bytes = total_keys
+        .checked_mul(32)
+        .ok_or_else(|| "expanded pubkey bytes overflow".to_string())?;
+    let mut out = Vec::with_capacity(total_bytes);
+    let mut cold_off = 0usize;
+    let prefix_count = prefix_bytes.len() / 32;
+    for ids in sections {
+        if ids.is_empty() {
+            continue;
+        }
+        let split = ids.partition_point(|&id| id <= prefix_limit);
+        let hot = &ids[..split];
+        if !hot.is_empty() {
+            let first = hot[0];
+            let last = hot[hot.len() - 1] as usize;
+            if first == 0 || last > prefix_count {
+                return Err(format!(
+                    "elided pubkey id range {first}..={last} exceeds epoch prefix dictionary ({prefix_count} keys)"
+                ));
+            }
+            for &id in hot {
+                let off = (id as usize - 1) * 32;
+                out.extend_from_slice(&prefix_bytes[off..off + 32]);
+            }
+        }
+        let cold_bytes = (ids.len() - split) * 32;
+        let cold_end = cold_off
+            .checked_add(cold_bytes)
+            .filter(|&end| end <= cold_pubkeys_raw.len())
+            .ok_or_else(|| {
+                format!(
+                    "elided cold pubkeys truncated ({} < {})",
+                    cold_pubkeys_raw.len(),
+                    cold_off + cold_bytes
+                )
+            })?;
+        out.extend_from_slice(&cold_pubkeys_raw[cold_off..cold_end]);
+        cold_off = cold_end;
+    }
+    if cold_off != cold_pubkeys_raw.len() {
+        return Err(format!(
+            "elided cold pubkeys length {} differs from Frame 0 expected {cold_off}",
+            cold_pubkeys_raw.len()
+        ));
+    }
+    debug_assert_eq!(out.len(), total_bytes);
+    Ok(out)
+}
+
+/// Typed `[u8; 32]` counterpart of [`expand_v6_elided_pubkeys_raw`].
+pub fn expand_v6_elided_pubkeys(
+    f0: &crate::ArchiveV3Frame0V6,
+    include_vote_pubkeys: bool,
+    include_reward_pubkeys: bool,
+    prefix_limit: u32,
+    prefix_bytes: &[u8],
+    cold_pubkeys_raw: &[u8],
+) -> Result<Vec<[u8; 32]>, String> {
+    let raw = expand_v6_elided_pubkeys_raw(
+        f0,
+        include_vote_pubkeys,
+        include_reward_pubkeys,
+        prefix_limit,
+        prefix_bytes,
+        cold_pubkeys_raw,
+    )?;
+    let count = raw.len() / 32;
+    let mut out = Vec::with_capacity(count);
+    for chunk in raw.chunks_exact(32) {
+        out.push(chunk.try_into().unwrap());
+    }
+    Ok(out)
 }
 
 #[inline]
@@ -2332,5 +2446,56 @@ mod v2_wire_tests {
         assert_eq!(blob_nv.signature_counts, vec![1, 2]);
         assert_eq!(blob_nv.signatures, main_sigs);
         assert!(blob_nv.vote_hashes.is_empty());
+    }
+
+    #[test]
+    fn expand_v6_elided_pubkeys_matches_full_array_and_rejects_truncation() {
+        let f0 = crate::ArchiveV3Frame0V6 {
+            slot: 345_600_100,
+            f0_flags: crate::F0_V6_FLAG_HAS_VOTE_LANE,
+            main_tx_count: 1,
+            vote_tx_count: 1,
+            max_main_id: 70_000,
+            main_pubkey_ids: vec![1, 3, 65_536, 70_000],
+            main_program_lids: vec![1],
+            block_mints: vec![],
+            max_vote_id: 80_000,
+            vote_only_pubkey_ids: vec![2, 80_000],
+            block_blockhash_ids: vec![1],
+            block_vote_refs: vec![],
+            main_sig_counts: vec![1],
+            vote_sig_counts: vec![1],
+            vote_bitmap: vec![0b10],
+            reward_only_pubkey_ids: vec![4, 90_000],
+        };
+        let mut prefix = vec![0u8; 65_536 * 32];
+        for id in [1usize, 2, 3, 4, 65_536] {
+            let off = (id - 1) * 32;
+            prefix[off..off + 4].copy_from_slice(&(id as u32).to_le_bytes());
+        }
+        let mut k70 = [0u8; 32];
+        k70[0..4].copy_from_slice(&70_000u32.to_le_bytes());
+        let mut k80 = [0u8; 32];
+        k80[0..4].copy_from_slice(&80_000u32.to_le_bytes());
+        let mut k90 = [0u8; 32];
+        k90[0..4].copy_from_slice(&90_000u32.to_le_bytes());
+        let mut cold = Vec::new();
+        cold.extend_from_slice(&k70);
+        cold.extend_from_slice(&k80);
+        cold.extend_from_slice(&k90);
+
+        let expanded = expand_v6_elided_pubkeys(&f0, true, true, 65_536, &prefix, &cold).unwrap();
+        let ids_back: Vec<u32> = expanded
+            .iter()
+            .map(|k| u32::from_le_bytes(k[0..4].try_into().unwrap()))
+            .collect();
+        assert_eq!(ids_back, vec![1, 3, 65_536, 70_000, 2, 80_000, 4, 90_000]);
+
+        // Truncated cold buffer fails closed
+        assert!(expand_v6_elided_pubkeys(&f0, true, true, 65_536, &prefix, &cold[..64]).is_err());
+        // Prefix dictionary too short for id 65_536 fails closed
+        assert!(
+            expand_v6_elided_pubkeys(&f0, true, true, 65_536, &prefix[..100 * 32], &cold).is_err()
+        );
     }
 }

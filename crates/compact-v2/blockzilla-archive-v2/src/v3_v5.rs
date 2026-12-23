@@ -603,15 +603,19 @@ impl V5TxFrame1Predict {
 }
 
 /// Tiny 512-bucket 4-byte-prefix open-chained matcher for 32-byte transaction account keys,
-/// guarded by a 256-bit (32-byte, half-cacheline) first-byte bloom filter and lazy per-tx init.
+/// guarded by a 64-byte (single L1 cacheline) two-byte bloom filter (`first_byte_mask` +
+/// `second_byte_mask`) and lazy per-tx init.
 /// Reset is strictly `O(1)` for transactions without >= 32 B CPI/log payloads, and `O(K_tx)`
-/// otherwise, with zero per-tx allocations.
+/// otherwise, with zero per-tx allocations and zero 32-byte key copying.
 pub struct V5TxKeyMatcher {
     first_byte_mask: [u64; 4],
+    second_byte_mask: [u64; 4],
     buckets: [u16; 512],
     touched_buckets: Vec<u16>,
     next: Vec<u16>,
-    keys: Vec<[u8; 32]>,
+    /// Index into `frame0_tx_keys` (`lid - 1`), or `0x8000_0000 | raw_idx` into `raw_keys`.
+    key_src: Vec<u32>,
+    raw_keys: Vec<[u8; 32]>,
     prefixes: Vec<u32>,
     initialized: bool,
 }
@@ -620,10 +624,12 @@ impl Default for V5TxKeyMatcher {
     fn default() -> Self {
         Self {
             first_byte_mask: [0u64; 4],
+            second_byte_mask: [0u64; 4],
             buckets: [u16::MAX; 512],
             touched_buckets: Vec::with_capacity(64),
             next: Vec::with_capacity(128),
-            keys: Vec::with_capacity(128),
+            key_src: Vec::with_capacity(128),
+            raw_keys: Vec::new(),
             prefixes: Vec::with_capacity(128),
             initialized: false,
         }
@@ -639,17 +645,19 @@ impl V5TxKeyMatcher {
     #[inline]
     pub fn clear(&mut self) {
         self.first_byte_mask = [0u64; 4];
+        self.second_byte_mask = [0u64; 4];
         for &b in &self.touched_buckets {
             self.buckets[b as usize] = u16::MAX;
         }
         self.touched_buckets.clear();
         self.next.clear();
-        self.keys.clear();
+        self.key_src.clear();
+        self.raw_keys.clear();
         self.prefixes.clear();
         self.initialized = false;
     }
 
-    /// O(1) lazy reset at the start of a transaction: skips all bucket clearing and key copying
+    /// O(1) lazy reset at the start of a transaction: skips all bucket clearing and key indexing
     /// when the transaction has no CPI or log payload of length >= 32 bytes (e.g. votes/transfers).
     #[inline(always)]
     pub fn reset_lazy(&mut self) {
@@ -664,7 +672,8 @@ impl V5TxKeyMatcher {
         }
     }
 
-    /// Populate from `all_keys` (local 1-based Frame 0 IDs) + pre-resolved `frame0_tx_keys`.
+    /// Populate from `all_keys` (local 1-based Frame 0 IDs) + pre-resolved `frame0_tx_keys`
+    /// without copying 32-byte keys out of `frame0_tx_keys`.
     pub fn reset_for_tx(&mut self, all_keys: &[CompactPubkey], frame0_tx_keys: &[[u8; 32]]) {
         self.clear();
         self.initialized = true;
@@ -672,28 +681,34 @@ impl V5TxKeyMatcher {
             return;
         }
         let max_k = all_keys.len().min(u16::MAX as usize - 1);
-        self.keys.reserve(max_k);
+        self.key_src.reserve(max_k);
         self.prefixes.reserve(max_k);
         self.next.reserve(max_k);
         for (idx, &lpk) in all_keys[..max_k].iter().enumerate() {
-            let key = match lpk {
+            let (key, src_tag): (&[u8; 32], u32) = match lpk {
                 CompactPubkey::Id(lid) => {
-                    let Some(&k) = lid
+                    let Some(k) = lid
                         .checked_sub(1)
                         .and_then(|i| frame0_tx_keys.get(i as usize))
                     else {
                         // Keep index alignment with `all_keys` by pushing dummy and not indexing.
-                        self.keys.push([0u8; 32]);
+                        self.key_src.push(u32::MAX);
                         self.prefixes.push(0);
                         self.next.push(u16::MAX);
                         continue;
                     };
-                    k
+                    (k, lid - 1)
                 }
-                CompactPubkey::Raw(k) => k,
+                CompactPubkey::Raw(k) => {
+                    let raw_idx = self.raw_keys.len() as u32;
+                    self.raw_keys.push(k);
+                    (&self.raw_keys[raw_idx as usize], 0x8000_0000 | raw_idx)
+                }
             };
             let b0 = key[0];
+            let b1 = key[1];
             self.first_byte_mask[(b0 >> 6) as usize] |= 1u64 << (b0 & 63);
+            self.second_byte_mask[(b1 >> 6) as usize] |= 1u64 << (b1 & 63);
             let p4 = u32::from_le_bytes(key[0..4].try_into().unwrap());
             let b = prefix_hash9(p4);
             let prev = self.buckets[b];
@@ -701,7 +716,7 @@ impl V5TxKeyMatcher {
                 self.touched_buckets.push(b as u16);
             }
             self.buckets[b] = idx as u16;
-            self.keys.push(key);
+            self.key_src.push(src_tag);
             self.prefixes.push(p4);
             self.next.push(prev);
         }
@@ -713,17 +728,29 @@ impl V5TxKeyMatcher {
     }
 
     #[inline(always)]
-    fn find_key(&self, slice32: &[u8]) -> Option<u32> {
+    fn find_key(&self, slice32: &[u8], frame0_tx_keys: &[[u8; 32]]) -> Option<u32> {
         let b0 = slice32[0];
-        if (self.first_byte_mask[(b0 >> 6) as usize] & (1u64 << (b0 & 63))) == 0 {
+        let b1 = slice32[1];
+        let hit = (self.first_byte_mask[(b0 >> 6) as usize] >> (b0 & 63))
+            & (self.second_byte_mask[(b1 >> 6) as usize] >> (b1 & 63))
+            & 1;
+        if hit == 0 {
             return None;
         }
         let p4 = u32::from_le_bytes(slice32[0..4].try_into().unwrap());
         let mut cur = self.buckets[prefix_hash9(p4)];
         while cur != u16::MAX {
             let i = cur as usize;
-            if self.prefixes[i] == p4 && &self.keys[i][..] == slice32 {
-                return Some(i as u32);
+            if self.prefixes[i] == p4 {
+                let src = self.key_src[i];
+                let cand: &[u8; 32] = if (src & 0x8000_0000) == 0 {
+                    &frame0_tx_keys[src as usize]
+                } else {
+                    &self.raw_keys[(src & 0x7FFF_FFFF) as usize]
+                };
+                if &cand[..] == slice32 {
+                    return Some(i as u32);
+                }
             }
             cur = self.next[i];
         }
@@ -838,6 +865,7 @@ fn read_slice_v5<'a>(r: &mut &'a [u8], len: usize) -> Result<&'a [u8], String> {
 pub fn encode_v5_patched_bytes(
     data: &[u8],
     matcher: &V5TxKeyMatcher,
+    frame0_tx_keys: &[[u8; 32]],
     patches: &mut Vec<(u32, u32)>,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
@@ -851,7 +879,7 @@ pub fn encode_v5_patched_bytes(
         let mut p = 0usize;
         let end = data.len() - 32;
         while p <= end {
-            if let Some(acct_idx) = matcher.find_key(&data[p..p + 32]) {
+            if let Some(acct_idx) = matcher.find_key(&data[p..p + 32], frame0_tx_keys) {
                 patches.push((p as u32, acct_idx));
                 p += 32;
             } else {
@@ -1272,7 +1300,7 @@ pub fn encode_v5_inner_instructions(
                     out.extend_from_slice(accts);
                     if data.len() >= 32 {
                         matcher.ensure_initialized(all_keys, frame0_tx_keys);
-                        encode_v5_patched_bytes(data, matcher, patches, out)?;
+                        encode_v5_patched_bytes(data, matcher, frame0_tx_keys, patches, out)?;
                     } else {
                         let shifted = (data.len() as u32) << 1;
                         write_u32_leb(out, shifted);
@@ -1674,8 +1702,63 @@ pub fn encode_v5_logs(
                             }
                         }
                     }
-                    // Complex sub-enums (System=0, ProgramLog=5, ProgramIdLog=7, ProgramPlainLog=8)
-                    0 | 5 | 7 | 8 => {
+                    // Fast zero-alloc raw-copy path for zero-pubkey `ProgramLog` / `ProgramPlainLog`
+                    // (~40-60% of all Solana log events). Falls back to full `SchemaRead` on
+                    // pubkey-carrying Token2022 variants or non-minimal historical LEB128.
+                    5 | 8 => {
+                        let after_tag = r;
+                        let mut local_nm = false;
+                        if let Some(res) =
+                            crate::v3_compact::try_skip_fast_program_log(&mut r, &mut local_nm)
+                        {
+                            res?;
+                            if !local_nm {
+                                write_u32_leb(out, ev_tag);
+                                out.extend_from_slice(&after_tag[..after_tag.len() - r.len()]);
+                                continue;
+                            }
+                        }
+                        r = before;
+                        let mut ev = <LogEvent as SchemaRead<
+                            blockzilla_primitives::BoundedHistoricalSourceWincodeLeb128Config<
+                                { 32 * 1024 * 1024 },
+                            >,
+                        >>::get(&mut r)
+                        .map_err(|e| format!("decode v5 LogEvent {ev_tag}: {e}"))?;
+                        ev.try_map_pubkeys_in_place(&mut map_pk)?;
+                        wincode::config::serialize_into(&mut *out, &ev, write_cfg)
+                            .map_err(|e| format!("encode v5 LogEvent {ev_tag}: {e}"))?;
+                    }
+                    // Fast zero-alloc path for `ProgramIdLog { program, log }`
+                    7 => {
+                        let pk = read_cpk_track_v5(&mut r, &mut nm)?;
+                        let after_pk = r;
+                        let mut local_nm = false;
+                        if let Some(res) =
+                            crate::v3_compact::try_skip_fast_program_log(&mut r, &mut local_nm)
+                        {
+                            res?;
+                            if !local_nm {
+                                let mapped = map_pk(pk)?;
+                                write_u32_leb(out, 7);
+                                write_cpk_v5(out, mapped);
+                                out.extend_from_slice(&after_pk[..after_pk.len() - r.len()]);
+                                continue;
+                            }
+                        }
+                        r = before;
+                        let mut ev = <LogEvent as SchemaRead<
+                            blockzilla_primitives::BoundedHistoricalSourceWincodeLeb128Config<
+                                { 32 * 1024 * 1024 },
+                            >,
+                        >>::get(&mut r)
+                        .map_err(|e| format!("decode v5 LogEvent {ev_tag}: {e}"))?;
+                        ev.try_map_pubkeys_in_place(&mut map_pk)?;
+                        wincode::config::serialize_into(&mut *out, &ev, write_cfg)
+                            .map_err(|e| format!("encode v5 LogEvent {ev_tag}: {e}"))?;
+                    }
+                    // System sub-enum (rare)
+                    0 => {
                         r = before;
                         let mut ev = <LogEvent as SchemaRead<
                             blockzilla_primitives::BoundedHistoricalSourceWincodeLeb128Config<
@@ -1717,7 +1800,7 @@ pub fn encode_v5_logs(
             let data_bytes = read_slice_v5(&mut r, data_bytes_len)?;
             if data_bytes.len() >= 32 {
                 matcher.ensure_initialized(all_keys, frame0_tx_keys);
-                encode_v5_patched_bytes(data_bytes, matcher, patches, out)?;
+                encode_v5_patched_bytes(data_bytes, matcher, frame0_tx_keys, patches, out)?;
             } else {
                 let shifted = (data_bytes.len() as u32) << 1;
                 write_u32_leb(out, shifted);
@@ -1969,8 +2052,57 @@ pub fn decode_v5_logs_to_wincode_with_resolver(
                             }
                         }
                     }
-                    // Complex sub-enums
-                    0 | 5 | 7 | 8 => {
+                    // Fast zero-alloc raw-copy path for zero-pubkey `ProgramLog` / `ProgramPlainLog`
+                    5 | 8 => {
+                        let after_tag = *r;
+                        let mut local_nm = false;
+                        if let Some(res) =
+                            crate::v3_compact::try_skip_fast_program_log(r, &mut local_nm)
+                        {
+                            res?;
+                            if !local_nm {
+                                write_u32_leb(out, ev_tag);
+                                out.extend_from_slice(&after_tag[..after_tag.len() - r.len()]);
+                                continue;
+                            }
+                        }
+                        *r = before;
+                        let mut ev = <LogEvent as SchemaRead<
+                            blockzilla_primitives::BoundedWincodeLeb128Config<{ 32 * 1024 * 1024 }>,
+                        >>::get(&mut *r)
+                        .map_err(|e| format!("decode v5 LogEvent {ev_tag}: {e}"))?;
+                        ev.try_map_pubkeys_in_place(&mut resolve_local)?;
+                        wincode::config::serialize_into(&mut *out, &ev, write_cfg)
+                            .map_err(|e| format!("encode v5 LogEvent {ev_tag}: {e}"))?;
+                    }
+                    // Fast zero-alloc path for `ProgramIdLog { program, log }`
+                    7 => {
+                        let lpk = read_cpk_strict_v5(r)?;
+                        let after_pk = *r;
+                        let mut local_nm = false;
+                        if let Some(res) =
+                            crate::v3_compact::try_skip_fast_program_log(r, &mut local_nm)
+                        {
+                            res?;
+                            if !local_nm {
+                                let resolved = resolve_local(lpk)?;
+                                write_u32_leb(out, 7);
+                                write_cpk_v5(out, resolved);
+                                out.extend_from_slice(&after_pk[..after_pk.len() - r.len()]);
+                                continue;
+                            }
+                        }
+                        *r = before;
+                        let mut ev = <LogEvent as SchemaRead<
+                            blockzilla_primitives::BoundedWincodeLeb128Config<{ 32 * 1024 * 1024 }>,
+                        >>::get(&mut *r)
+                        .map_err(|e| format!("decode v5 LogEvent {ev_tag}: {e}"))?;
+                        ev.try_map_pubkeys_in_place(&mut resolve_local)?;
+                        wincode::config::serialize_into(&mut *out, &ev, write_cfg)
+                            .map_err(|e| format!("encode v5 LogEvent {ev_tag}: {e}"))?;
+                    }
+                    // System sub-enum (rare)
+                    0 => {
                         *r = before;
                         let mut ev = <LogEvent as SchemaRead<
                             blockzilla_primitives::BoundedWincodeLeb128Config<{ 32 * 1024 * 1024 }>,
@@ -2416,7 +2548,40 @@ pub fn skip_v5_logs(r: &mut &[u8]) -> Result<(), String> {
                     34 | 35 => {
                         let _ = read_opt_cpk_strict_v5(r)?;
                     }
-                    0 | 5 | 7 | 8 => {
+                    5 | 8 => {
+                        let mut local_nm = false;
+                        if let Some(res) =
+                            crate::v3_compact::try_skip_fast_program_log(r, &mut local_nm)
+                        {
+                            res?;
+                            if !local_nm {
+                                continue;
+                            }
+                        }
+                        *r = before;
+                        let _ = <LogEvent as SchemaRead<
+                            blockzilla_primitives::BoundedWincodeLeb128Config<{ 32 * 1024 * 1024 }>,
+                        >>::get(&mut *r)
+                        .map_err(|e| format!("skip v5 LogEvent {ev_tag}: {e}"))?;
+                    }
+                    7 => {
+                        let _ = read_cpk_strict_v5(r)?;
+                        let mut local_nm = false;
+                        if let Some(res) =
+                            crate::v3_compact::try_skip_fast_program_log(r, &mut local_nm)
+                        {
+                            res?;
+                            if !local_nm {
+                                continue;
+                            }
+                        }
+                        *r = before;
+                        let _ = <LogEvent as SchemaRead<
+                            blockzilla_primitives::BoundedWincodeLeb128Config<{ 32 * 1024 * 1024 }>,
+                        >>::get(&mut *r)
+                        .map_err(|e| format!("skip v5 LogEvent {ev_tag}: {e}"))?;
+                    }
+                    0 => {
                         *r = before;
                         let _ = <LogEvent as SchemaRead<
                             blockzilla_primitives::BoundedWincodeLeb128Config<{ 32 * 1024 * 1024 }>,

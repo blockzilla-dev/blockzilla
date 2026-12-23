@@ -1003,6 +1003,34 @@ export class BlockDecoder {
   }
 
   /**
+   * Register an epoch's immutable 65k hot-prefix pubkey dictionary (`GET /v3/epoch/:epoch/prefix-65k.bin`)
+   * in the WASM decoder so `.bin?dict=65536` bundles expand locally with zero extra wire bytes.
+   * @param {number | bigint} epoch
+   * @param {ArrayBuffer | ArrayBufferView} prefixInput
+   */
+  registerEpochPrefix(epoch, prefixInput) {
+    const bytes = toUint8Array(prefixInput);
+    const alloc = this._writeBytes(bytes);
+    try {
+      const ok = this._exports.bz_register_epoch_prefix(BigInt(epoch), alloc.ptr, alloc.len);
+      if (ok === 0) {
+        throw new Error(`bz_register_epoch_prefix failed: ${this._lastError()}`);
+      }
+    } finally {
+      if (alloc.len > 0) this._exports.bz_free(alloc.ptr, alloc.len);
+    }
+  }
+
+  /**
+   * Returns `true` if `epoch` has a registered 65k hot-prefix pubkey dictionary.
+   * @param {number | bigint} epoch
+   * @returns {boolean}
+   */
+  hasEpochPrefix(epoch) {
+    return this._exports.bz_has_epoch_prefix(BigInt(epoch)) !== 0;
+  }
+
+  /**
    * Decompress a Zstd frame using native `node:zlib` (when available) or WASM `ruzstd`.
    * @param {ArrayBuffer | ArrayBufferView} input
    * @returns {Uint8Array}
@@ -1479,31 +1507,107 @@ export function createClient(config) {
     return decoderPromise;
   }
 
+  const defaultDict =
+    config.dict === 65536 || config.dict === '65k' || config.usePrefixDict === true ? 65536 : 0;
+
+  /** @type {Map<number, Promise<Uint8Array>>} */
+  const epochPrefixPromises = new Map();
+
   /**
-   * Build the query string for V3 v6 `.bin` Worker options (`votes`, `rewards`, `mode`, `access`, `profile`).
+   * Fetch and register an epoch's immutable 65k hot-prefix pubkey dictionary
+   * (`GET /v3/epoch/:epoch/prefix-65k.bin`, 2 MiB max, CDN-cached forever).
+   * Concurrent calls for the same epoch share a single HTTP request.
+   * @param {number | bigint} epochInput
+   * @param {{ signal?: AbortSignal, headers?: Record<string, string> }} [options]
+   * @returns {Promise<Uint8Array>}
+   */
+  async function ensureEpochPrefix(epochInput, options = {}) {
+    const epoch = Number(epochInput);
+    const existing = epochPrefixPromises.get(epoch);
+    if (existing) {
+      const bytes = await existing;
+      const decoder = await getDecoder();
+      if (!decoder.hasEpochPrefix(epoch)) {
+        decoder.registerEpochPrefix(epoch, bytes);
+      }
+      return bytes;
+    }
+    const promise = (async () => {
+      const url = `${baseUrl}/v3/epoch/${epoch}/prefix-65k.bin`;
+      const headers = { ...defaultHeaders, ...(options.headers ?? {}) };
+      const [decoder, response] = await Promise.all([
+        getDecoder(),
+        fetchImpl(url, { method: 'GET', headers, signal: options.signal }),
+      ]);
+      if (!response.ok) {
+        const body = await response.text().catch(() => '');
+        throw new BlockzillaHttpError(`GET ${url} failed with HTTP ${response.status}`, {
+          status: response.status,
+          url,
+          body,
+          headers: response.headers,
+        });
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      decoder.registerEpochPrefix(epoch, bytes);
+      return bytes;
+    })();
+    epochPrefixPromises.set(epoch, promise);
+    try {
+      return await promise;
+    } catch (err) {
+      epochPrefixPromises.delete(epoch);
+      throw err;
+    }
+  }
+
+  function effectiveDict(options) {
+    if (options.dict === 0 || options.dict === false || options.usePrefixDict === false) return 0;
+    if (options.dict === 65536 || options.dict === '65k' || options.usePrefixDict === true) {
+      return 65536;
+    }
+    return defaultDict;
+  }
+
+  /**
+   * Build the query string for V3 v6 `.bin` Worker options (`votes`, `rewards`, `mode`, `access`, `dict`, `profile`).
    * @param {{
    *   votes?: boolean,
    *   excludeVotes?: boolean,
    *   rewards?: boolean,
    *   binMode?: 'full' | 'no-votes' | 'state' | 'consensus',
    *   access?: 'include' | 'none' | 'skip',
+   *   dict?: 0 | 65536 | '65k' | false,
+   *   usePrefixDict?: boolean,
    *   profile?: boolean | '1' | 'source'
    * }} options
    */
   function buildBlockQuery(options) {
     const params = [];
     const binMode = options.binMode;
-    const excludeVotes = options.excludeVotes === true || options.votes === false;
-    if (binMode && binMode !== 'full') {
+    if (binMode) {
       params.push(`mode=${encodeURIComponent(binMode)}`);
-    } else if (excludeVotes) {
-      params.push('votes=false');
     }
-    if (options.rewards === false) {
+    if (options.excludeVotes === true || options.votes === false) {
+      params.push('votes=false');
+    } else if (options.votes === true) {
+      params.push('votes=true');
+    }
+    if (options.consensus === true) {
+      params.push('consensus=true');
+    } else if (options.consensus === false) {
+      params.push('consensus=false');
+    }
+    if (options.rewards === true) {
+      params.push('rewards=true');
+    } else if (options.rewards === false) {
       params.push('rewards=false');
     }
     if (options.access && options.access !== 'include') {
       params.push(`access=${encodeURIComponent(options.access)}`);
+    }
+    if (effectiveDict(options) === 65536) {
+      params.push('dict=65536');
     }
     if (options.profile === true || options.profile === '1') {
       params.push('profile=1');
@@ -1577,7 +1681,13 @@ export function createClient(config) {
    * }} [options]
    */
   async function openBlock(slot, options = {}) {
-    const [decoder, fetched] = await Promise.all([getDecoder(), fetchBundle(slot, options)]);
+    const useDict = effectiveDict(options) === 65536;
+    const epoch = Number(BigInt(slot) / 432000n);
+    const [decoder, fetched] = await Promise.all([
+      getDecoder(),
+      fetchBundle(slot, options),
+      useDict ? ensureEpochPrefix(epoch, options) : Promise.resolve(null),
+    ]);
     const handle = decoder.openBlock(fetched.bytes, {
       mode: options.mode,
       excludeVotes:
@@ -1650,7 +1760,13 @@ export function createClient(config) {
       binMode: options.binMode ?? (includeVotes ? 'full' : 'state'),
       rewards: options.rewards ?? false,
     };
-    const [decoder, fetched] = await Promise.all([getDecoder(), fetchBundle(slot, fetchOpts)]);
+    const useDict = effectiveDict(fetchOpts) === 65536;
+    const epoch = Number(BigInt(slot) / 432000n);
+    const [decoder, fetched] = await Promise.all([
+      getDecoder(),
+      fetchBundle(slot, fetchOpts),
+      useDict ? ensureEpochPrefix(epoch, fetchOpts) : Promise.resolve(null),
+    ]);
     const t0 = performance.now();
     const result = decoder.findV6MatchingTxs(fetched.bytes, {
       account: options.account,
@@ -1867,9 +1983,123 @@ export function createClient(config) {
     }
   }
 
+  /**
+   * Stream `1..=64` consecutive produced slots in a single HTTP request (`GET /v3/range/:start/:count.bin`),
+   * yielding each self-contained `BlockzillaGetBlockBundleV1` as soon as its bytes arrive!
+   *
+   * Automatically fetches & registers `/v3/epoch/:epoch/prefix-65k.bin` in parallel when `dict: 65536`
+   * is active. Use `headers.get('x-blockzilla-range-next-slot')` (also exposed as `item.nextSlot`) to
+   * continue seamlessly across shard/epoch boundaries.
+   *
+   * @param {number | bigint} startSlot
+   * @param {number} [count=64]
+   * @param {{
+   *   votes?: boolean,
+   *   excludeVotes?: boolean,
+   *   rewards?: boolean,
+   *   binMode?: 'full' | 'no-votes' | 'state' | 'consensus',
+   *   dict?: 0 | 65536 | '65k' | false,
+   *   usePrefixDict?: boolean,
+   *   profile?: boolean | '1' | 'source',
+   *   signal?: AbortSignal,
+   *   headers?: Record<string, string>
+   * }} [options]
+   */
+  async function* streamBlockRange(startSlot, count = 64, options = {}) {
+    const startBig = BigInt(startSlot);
+    const epoch = Number(startBig / 432000n);
+    const useDict = effectiveDict(options) === 65536;
+    const qs = buildBlockQuery(options);
+    const url = `${baseUrl}/v3/range/${startBig}/${count}.bin${qs}`;
+    const headers = { ...defaultHeaders, ...(options.headers ?? {}) };
+    const [response] = await Promise.all([
+      fetchImpl(url, { method: 'GET', headers, signal: options.signal }),
+      useDict ? ensureEpochPrefix(epoch, options) : Promise.resolve(null),
+    ]);
+    if (!response.ok) {
+      const body = await response.text().catch(() => '');
+      throw new BlockzillaHttpError(`GET ${url} failed with HTTP ${response.status}`, {
+        status: response.status,
+        url,
+        body,
+        headers: response.headers,
+      });
+    }
+    const nextSlotHdr = response.headers.get('x-blockzilla-range-next-slot');
+    const nextSlot = nextSlotHdr !== null ? Number(nextSlotHdr) : Number(startBig) + Number(count);
+    const reader = response.body.getReader();
+    let buf = new Uint8Array(0);
+    let pos = 0;
+    async function ensureBytes(need) {
+      while (buf.byteLength - pos < need) {
+        const next = await reader.read();
+        if (next.done) {
+          throw new RangeError('Unexpected EOF in BZRNG1 block range stream');
+        }
+        const chunk = next.value;
+        if (!chunk || chunk.byteLength === 0) continue;
+        const rem = buf.byteLength - pos;
+        const merged = new Uint8Array(rem + chunk.byteLength);
+        if (rem > 0) merged.set(buf.subarray(pos), 0);
+        merged.set(chunk, rem);
+        buf = merged;
+        pos = 0;
+      }
+    }
+    try {
+      await ensureBytes(8);
+      if (
+        buf[pos] !== 0x42 ||
+        buf[pos + 1] !== 0x5a ||
+        buf[pos + 2] !== 0x52 ||
+        buf[pos + 3] !== 0x4e ||
+        buf[pos + 4] !== 0x47 ||
+        buf[pos + 5] !== 0x31 ||
+        buf[pos + 6] !== 0x01 ||
+        buf[pos + 7] !== 0x00
+      ) {
+        throw new Error('Invalid BZRNG1 range stream magic header');
+      }
+      pos += 8;
+      while (true) {
+        await ensureBytes(12);
+        const dv = new DataView(buf.buffer, buf.byteOffset + pos, 12);
+        const slotBigInt = dv.getBigUint64(0, true);
+        const bundleLen = dv.getUint32(8, true);
+        pos += 12;
+        if (slotBigInt === U64_MAX_BIGINT && bundleLen === 0) {
+          return;
+        }
+        await ensureBytes(bundleLen);
+        const bundleBytes = buf.slice(pos, pos + bundleLen);
+        pos += bundleLen;
+        if (pos === buf.byteLength) {
+          buf = new Uint8Array(0);
+          pos = 0;
+        }
+        yield {
+          slot: slotBigInt <= MAX_SAFE_BIGINT ? Number(slotBigInt) : Number.NaN,
+          slotBigInt,
+          bytes: bundleBytes,
+          nextSlot,
+          headers: response.headers,
+        };
+      }
+    } finally {
+      try {
+        await reader.cancel();
+      } catch (_) {}
+      try {
+        reader.releaseLock();
+      } catch (_) {}
+    }
+  }
+
   return {
     getDecoder,
+    ensureEpochPrefix,
     fetchBundle,
+    streamBlockRange,
     fetchTxBundle,
     openBlock,
     inspectFrame0,

@@ -966,9 +966,23 @@ fn round_ms(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+fn wants_verbose_headers(req: &Request, public: bool, profile: Option<&ProfileHandle>) -> bool {
+    !public
+        || profile.is_some()
+        || req
+            .headers()
+            .get("x-blockzilla-debug")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1")
+}
+
 #[event(fetch)]
 async fn main(req: Request, env: worker::Env, ctx: worker::Context) -> Result<Response> {
     let origin_ray = req.headers().get("CF-Ray")?;
+    let public = public_get_block_enabled(optional_var(&env, "BZ_GET_BLOCK_PUBLIC").as_deref());
+    let emit_origin_ray = wants_verbose_headers(&req, public, request_profile(&req).as_ref());
     let response = route_request(req, env, ctx).await?;
     let mut response = response_with_mutable_headers(response);
     if response.status_code() >= 400 {
@@ -976,7 +990,7 @@ async fn main(req: Request, env: worker::Env, ctx: worker::Context) -> Result<Re
             .headers_mut()
             .set("Cache-Control", ERROR_CACHE_CONTROL)?;
     }
-    if let Some(origin_ray) = origin_ray {
+    if emit_origin_ray && let Some(origin_ray) = origin_ray {
         response
             .headers_mut()
             .set("X-Blockzilla-Origin-Ray", &origin_ray)?;
@@ -1119,6 +1133,7 @@ pub(super) async fn handle_direct_block_rc(
     } else {
         "compact-v2"
     };
+    let verbose_headers = wants_verbose_headers(&req, public, profile.as_ref());
     let mut response = handle_authenticated_direct_block(
         req,
         env,
@@ -1137,21 +1152,23 @@ pub(super) async fn handle_direct_block_rc(
             .headers_mut()
             .set("Access-Control-Expose-Headers", "*")?;
     }
-    add_auth_cache_headers(&mut response, auth_cache_status, auth_cache_tier)?;
-    response
-        .headers_mut()
-        .set("X-Blockzilla-Archive-Backend", archive_backend)?;
-    response
-        .headers_mut()
-        .set("X-Blockzilla-Archive-Layout", archive_layout)?;
-    response.headers_mut().set(
-        "X-Blockzilla-Zstd-Decoder",
-        if native_zstd_available() {
-            "node:zlib"
-        } else {
-            "ruzstd"
-        },
-    )?;
+    if verbose_headers {
+        add_auth_cache_headers(&mut response, auth_cache_status, auth_cache_tier)?;
+        response
+            .headers_mut()
+            .set("X-Blockzilla-Archive-Backend", archive_backend)?;
+        response
+            .headers_mut()
+            .set("X-Blockzilla-Archive-Layout", archive_layout)?;
+        response.headers_mut().set(
+            "X-Blockzilla-Zstd-Decoder",
+            if native_zstd_available() {
+                "node:zlib"
+            } else {
+                "ruzstd"
+            },
+        )?;
+    }
     Ok(response)
 }
 
@@ -1166,7 +1183,17 @@ async fn handle_v3_fast_route(
     if !public {
         return api_unauthorized_response();
     }
+    let verbose_headers = wants_verbose_headers(&req, public, profile.as_ref());
     let path = req.path();
+    if let Some(rest) = path.strip_prefix("/v3/epoch/")
+        && let Some(epoch_str) = rest.strip_suffix("/prefix-65k.bin")
+        && let Ok(epoch) = epoch_str.parse::<u64>()
+    {
+        return handle_v3_epoch_prefix_route(req, env, ctx, epoch, profile).await;
+    }
+    if let Some(rest) = path.strip_prefix("/v3/range/") {
+        return handle_v3_range_route(req, env, ctx, rest, profile).await;
+    }
     let (kind, raw_slot) = if let Some(s) = path.strip_prefix("/v3/frame0/") {
         ("frame0", s)
     } else if let Some(s) = path.strip_prefix("/v3/header/") {
@@ -1463,12 +1490,38 @@ async fn handle_v3_fast_route(
                             let main_bytes = (main_sig_count as usize).saturating_mul(64);
                             let vote_bytes = (vote_sig_count as usize).saturating_mul(64);
                             let main_end_off = main_off.saturating_add(main_bytes as u64);
+                            enum SigBuffers {
+                                Coalesced {
+                                    buf: Vec<u8>,
+                                    main_len: usize,
+                                    vote_off: usize,
+                                    vote_len: usize,
+                                },
+                                Split(Vec<u8>, Vec<u8>),
+                            }
+                            impl SigBuffers {
+                                #[inline]
+                                fn slices(&self) -> (&[u8], &[u8]) {
+                                    match self {
+                                        Self::Coalesced {
+                                            buf,
+                                            main_len,
+                                            vote_off,
+                                            vote_len,
+                                        } => (
+                                            &buf[..*main_len],
+                                            &buf[*vote_off..*vote_off + *vote_len],
+                                        ),
+                                        Self::Split(m, v) => (m.as_slice(), v.as_slice()),
+                                    }
+                                }
+                            }
                             // Coalesce `[main_sigs][C_zstd][vote_sigs]` into 1 single contiguous R2 GET
-                            // whenever `C_zstd` gap <= 64 KiB (cuts TowerBFT /v3/signatures R2 reads in half!).
+                            // whenever `C_zstd` gap <= 128 KiB, and slice zero-copy without cloning!
                             let sigs_pair_res = if main_sig_count > 0
                                 && vote_sig_count > 0
                                 && vote_off >= main_end_off
-                                && (vote_off - main_end_off) <= 64 * 1024
+                                && (vote_off - main_end_off) <= 128 * 1024
                             {
                                 let gap = (vote_off - main_end_off) as usize;
                                 let span_len =
@@ -1481,12 +1534,11 @@ async fn handle_v3_fast_route(
                                     span_len,
                                 )
                                 .await
-                                .map(|buf| {
-                                    let main_s = buf[..main_bytes].to_vec();
-                                    let vote_s = buf
-                                        [main_bytes + gap..main_bytes + gap + vote_bytes]
-                                        .to_vec();
-                                    (main_s, vote_s)
+                                .map(|buf| SigBuffers::Coalesced {
+                                    buf,
+                                    main_len: main_bytes,
+                                    vote_off: main_bytes + gap,
+                                    vote_len: vote_bytes,
                                 })
                             } else {
                                 let main_fut = async {
@@ -1517,7 +1569,9 @@ async fn handle_v3_fast_route(
                                         .await
                                     }
                                 };
-                                future::try_join(main_fut, vote_fut).await
+                                future::try_join(main_fut, vote_fut)
+                                    .await
+                                    .map(|(m, v)| SigBuffers::Split(m, v))
                             };
                             let expand_rle = |runs: &[Value]| -> Option<Vec<u8>> {
                                 let mut out = Vec::new();
@@ -1536,7 +1590,8 @@ async fn handle_v3_fast_route(
                                 Some(out)
                             };
                             match sigs_pair_res {
-                                Ok((main_sigs_raw, vote_sigs_raw)) => {
+                                Ok(sigs_bufs) => {
+                                    let (main_sigs_raw, vote_sigs_raw) = sigs_bufs.slices();
                                     if let (Ok(bitmap), Some(main_counts), Some(vote_counts)) = (
                                         URL_SAFE_NO_PAD.decode(bitmap_b64),
                                         expand_rle(main_runs),
@@ -1576,7 +1631,7 @@ async fn handle_v3_fast_route(
                                                     }
                                                     let c = usize::from(vote_counts[vi]);
                                                     vi += 1;
-                                                    (c, &vote_sigs_raw, &mut v_off)
+                                                    (c, vote_sigs_raw, &mut v_off)
                                                 } else {
                                                     if mi >= main_counts.len() {
                                                         valid = false;
@@ -1584,7 +1639,7 @@ async fn handle_v3_fast_route(
                                                     }
                                                     let c = usize::from(main_counts[mi]);
                                                     mi += 1;
-                                                    (c, &main_sigs_raw, &mut m_off)
+                                                    (c, main_sigs_raw, &mut m_off)
                                                 };
                                                 let Some(end_off) = off.checked_add(cnt * 64)
                                                 else {
@@ -1722,22 +1777,226 @@ async fn handle_v3_fast_route(
     let headers = response.headers_mut();
     headers.set("Access-Control-Allow-Origin", "*")?;
     headers.set("Access-Control-Expose-Headers", "*")?;
-    headers.set("X-Blockzilla-Archive-Backend", archive_backend_label(&env))?;
-    headers.set("X-Blockzilla-Archive-Layout", "compact-v3")?;
-    headers.set("X-Blockzilla-V3-Path", kind)?;
-    headers.set(
-        "X-Blockzilla-Zstd-Decoder",
-        if native_zstd_available() {
-            "node:zlib"
-        } else {
-            "ruzstd"
-        },
-    )?;
-    for (name, val) in source.storage_metrics.snapshot().headers() {
-        headers.set(name, &val.to_string())?;
+    if verbose_headers {
+        headers.set("X-Blockzilla-Archive-Backend", archive_backend_label(&env))?;
+        headers.set("X-Blockzilla-Archive-Layout", "compact-v3")?;
+        headers.set("X-Blockzilla-V3-Path", kind)?;
+        headers.set(
+            "X-Blockzilla-Zstd-Decoder",
+            if native_zstd_available() {
+                "node:zlib"
+            } else {
+                "ruzstd"
+            },
+        )?;
+        for (name, val) in source.storage_metrics.snapshot().headers() {
+            headers.set(name, &val.to_string())?;
+        }
     }
     source.flush_pending_cache_writes();
     Ok(response)
+}
+
+async fn handle_v3_epoch_prefix_route(
+    _req: Request,
+    env: worker::Env,
+    ctx: worker::Context,
+    epoch: u64,
+    profile: Option<ProfileHandle>,
+) -> Result<Response> {
+    let ctx = Rc::new(ctx);
+    let generation = archive_cache_generation_for_epoch(&env, epoch);
+    let cache_key = if profile.is_none() {
+        Some(format!(
+            "{CANONICAL_CACHE_ORIGIN}/__blockzilla-v3-prefix-65k/{generation}/epoch-{epoch}.bin"
+        ))
+    } else {
+        None
+    };
+    if let Some(key) = cache_key.as_deref()
+        && let Ok(Some(resp)) = Cache::default().get(key, false).await
+    {
+        let mut resp = response_with_mutable_headers(resp);
+        resp.headers_mut().set("X-Blockzilla-Cache", "HIT")?;
+        return Ok(resp);
+    }
+    let mut source = match WorkerSource::from_env(&env, profile.clone()) {
+        Ok(s) => s,
+        Err(err) => return json_error_profiled(500, "config_error", &err, profile.as_ref()),
+    };
+    if allow_index_and_auth_cache(profile.as_ref()) {
+        source.cache = Some(ArchiveCache::new(
+            CANONICAL_CACHE_ORIGIN.to_owned(),
+            generation,
+            ctx.clone(),
+        ));
+    }
+    let prefix = match stored::load_epoch_registry_prefix(&source, epoch).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return json_error_profiled(
+                404,
+                "epoch_not_found",
+                &format!("epoch {epoch} pubkey prefix is not archived"),
+                profile.as_ref(),
+            );
+        }
+        Err(err) if is_epoch_unavailable_error(&err) => {
+            return json_error_profiled(
+                404,
+                "epoch_not_found",
+                clean_epoch_unavailable_message(&err),
+                profile.as_ref(),
+            );
+        }
+        Err(err) => {
+            return json_error_profiled(502, "prefix_load_error", &err, profile.as_ref());
+        }
+    };
+    let prefix_ids = prefix.len() / 32;
+    let mut response = Response::from_bytes(prefix.to_vec())?;
+    let headers = response.headers_mut();
+    headers.set("Content-Type", "application/octet-stream")?;
+    headers.set(
+        "Cache-Control",
+        if profile.is_some() {
+            ERROR_CACHE_CONTROL
+        } else {
+            BLOCK_CACHE_CONTROL
+        },
+    )?;
+    headers.set("Access-Control-Allow-Origin", "*")?;
+    headers.set("Access-Control-Expose-Headers", "*")?;
+    headers.set("X-Blockzilla-Epoch-Prefix-Ids", &prefix_ids.to_string())?;
+    headers.set(
+        "X-Blockzilla-Cache",
+        if cache_key.is_some() {
+            "MISS"
+        } else {
+            "BYPASS"
+        },
+    )?;
+    if let Some(key) = cache_key
+        && let Ok(cached) = response.cloned()
+    {
+        ctx.wait_until(async move {
+            let _ = Cache::default().put(key, cached).await;
+        });
+    }
+    source.flush_pending_cache_writes();
+    Ok(response)
+}
+
+async fn handle_v3_range_route(
+    req: Request,
+    env: worker::Env,
+    ctx: worker::Context,
+    rest: &str,
+    profile: Option<ProfileHandle>,
+) -> Result<Response> {
+    let Some((start_str, raw_count)) = rest.split_once('/') else {
+        return json_error(400, "invalid_range", "Expected /v3/range/:start/:count.bin");
+    };
+    let count_str = raw_count.strip_suffix(".bin").unwrap_or(raw_count);
+    let (Ok(start_slot), Ok(count)) = (start_str.parse::<u64>(), count_str.parse::<u32>()) else {
+        return json_error(400, "invalid_range", "Invalid range start or count");
+    };
+    if count == 0 || count > crate::v3_resolution::V3_RANGE_MAX_COUNT {
+        return json_error(400, "invalid_range", "count must be 1..=64");
+    }
+    let include_rewards = match parse_include_rewards(&req) {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    let (include_votes, _include_consensus, bin_mode) = match parse_block_selection(&req) {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    let dict_prefix_ids = match parse_dict_prefix_ids(&req) {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    let ctx = Rc::new(ctx);
+    let epoch = epoch_for_slot(start_slot);
+    let generation = archive_cache_generation_for_epoch(&env, epoch);
+    let mut source = match WorkerSource::from_env(&env, profile.clone()) {
+        Ok(s) => s,
+        Err(err) => return json_error_profiled(500, "config_error", &err, profile.as_ref()),
+    };
+    if allow_index_and_auth_cache(profile.as_ref()) {
+        source.cache = Some(ArchiveCache::new(
+            CANONICAL_CACHE_ORIGIN.to_owned(),
+            generation,
+            ctx.clone(),
+        ));
+    }
+    let Some(config) = source.foundation_lookup.clone() else {
+        return json_error_profiled(
+            501,
+            "range_unavailable",
+            "Streaming range endpoint requires V3 resolver backend",
+            profile.as_ref(),
+        );
+    };
+    let bin_votes = match bin_mode {
+        BlockBinMode::NoVotes | BlockBinMode::StateOnly => false,
+        BlockBinMode::Full | BlockBinMode::ConsensusOnly => include_votes,
+    };
+    let bin_rewards = match bin_mode {
+        BlockBinMode::ConsensusOnly => false,
+        BlockBinMode::Full | BlockBinMode::NoVotes | BlockBinMode::StateOnly => include_rewards,
+    };
+    let bin_consensus_only = bin_mode == BlockBinMode::ConsensusOnly;
+    let has_isolate_prefix = stored::get_cached_epoch_registry_prefix(&source, epoch).is_some();
+    let req_prefix_limit = if !bin_consensus_only
+        && (dict_prefix_ids == blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT
+            || has_isolate_prefix)
+    {
+        blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT
+    } else {
+        0
+    };
+    stored::maybe_warm_registry_prefix_in_background(&source, epoch, &ctx);
+    let range = match config
+        .lookup_v3_range(
+            &source,
+            start_slot,
+            count,
+            bin_votes,
+            bin_rewards,
+            bin_consensus_only,
+            req_prefix_limit,
+        )
+        .await
+    {
+        Ok(foundation_first::V3RangeOutcome::Range(range)) => range,
+        Ok(foundation_first::V3RangeOutcome::Unavailable(_)) => {
+            return json_error_profiled(
+                404,
+                "epoch_not_found",
+                &format!("epoch {epoch} is not covered for /v3/range"),
+                profile.as_ref(),
+            );
+        }
+        Ok(foundation_first::V3RangeOutcome::TransportFailure(reason)) => {
+            return json_error_profiled(
+                502,
+                "range_transport_error",
+                &format!("resolver range lookup failed: {reason:?}"),
+                profile.as_ref(),
+            );
+        }
+        Err(err) => {
+            return json_error_profiled(502, "range_lookup_error", &err, profile.as_ref());
+        }
+    };
+    match resolution::stream_v3_range_response(&source, range, bin_mode, dict_prefix_ids).await {
+        Ok(resp) => {
+            source.flush_pending_cache_writes();
+            Ok(resp)
+        }
+        Err(err) => json_error_profiled(502, "range_stream_error", &err, profile.as_ref()),
+    }
 }
 
 fn archive_backend_label(env: &worker::Env) -> &'static str {
@@ -1789,6 +2048,7 @@ async fn handle_authenticated_direct_block(
     request_started: f64,
     public: bool,
 ) -> Result<Response> {
+    let verbose_headers = wants_verbose_headers(&req, public, profile.as_ref());
     let metrics = if public {
         None
     } else {
@@ -1908,17 +2168,20 @@ async fn handle_authenticated_direct_block(
                         client_locator.is_some(),
                     ),
                 )?;
-                response
-                    .headers_mut()
-                    .set("X-Blockzilla-Cache-Fill", "HIT")?;
-                response
-                    .headers_mut()
-                    .set("X-Blockzilla-Foundation-Result", "RESPONSE_CACHE")?;
+                if verbose_headers {
+                    response
+                        .headers_mut()
+                        .set("X-Blockzilla-Cache-Fill", "HIT")?;
+                    response
+                        .headers_mut()
+                        .set("X-Blockzilla-Foundation-Result", "RESPONSE_CACHE")?;
+                }
                 return finish_metered_response(
                     response,
                     &api_key,
                     &metrics,
-                    MeteredRequest::new(method, "ok", "hit", transport, 0, 0),
+                    MeteredRequest::new(method, "ok", "hit", transport, 0, 0)
+                        .with_verbose_headers(verbose_headers),
                     request_started,
                     profile.as_ref(),
                 );
@@ -1960,17 +2223,20 @@ async fn handle_authenticated_direct_block(
                             client_locator.is_some(),
                         ),
                     )?;
-                    response
-                        .headers_mut()
-                        .set("X-Blockzilla-Cache-Fill", "COALESCED")?;
-                    response
-                        .headers_mut()
-                        .set("X-Blockzilla-Foundation-Result", "RESPONSE_CACHE")?;
+                    if verbose_headers {
+                        response
+                            .headers_mut()
+                            .set("X-Blockzilla-Cache-Fill", "COALESCED")?;
+                        response
+                            .headers_mut()
+                            .set("X-Blockzilla-Foundation-Result", "RESPONSE_CACHE")?;
+                    }
                     return finish_metered_response(
                         response,
                         &api_key,
                         &metrics,
-                        MeteredRequest::new(method, "ok", "hit", transport, 0, 0),
+                        MeteredRequest::new(method, "ok", "hit", transport, 0, 0)
+                            .with_verbose_headers(verbose_headers),
                         request_started,
                         profile.as_ref(),
                     );
@@ -2143,6 +2409,10 @@ async fn handle_authenticated_direct_block(
             && client_locator.is_none()
             && !client_binary
             && access_mode == BlockBinAccessMode::Include
+            && !(request.format == BlockResponseFormat::Json
+                && mode == RouteBlockMode::Full
+                && !request.include_rewards
+                && request.tx_details != TransactionDetails::Full)
         {
             let route = foundation_archive::cached_route(&source, request.slot).await;
             let route_hit = route.is_some();
@@ -2156,23 +2426,50 @@ async fn handle_authenticated_direct_block(
             } else {
                 source.backend_read.mark();
                 source.storage_metrics.attempt_foundation_lookup_http();
+                let req_epoch = epoch_for_slot(request.slot);
+                let has_isolate_prefix =
+                    stored::get_cached_epoch_registry_prefix(&source, req_epoch).is_some();
                 if request.format == BlockResponseFormat::Json {
-                    future::join(
-                        config.lookup_v3_with_options(
-                            &source,
-                            request.slot,
-                            request.include_votes,
-                            request.include_rewards,
-                        ),
-                        stored::prefetch_slot_payloads(
-                            &source,
-                            request.slot,
-                            mode,
-                            request.include_rewards,
-                            request.include_votes,
-                        ),
-                    )
-                    .await
+                    let prefix_limit = if has_isolate_prefix {
+                        blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT
+                    } else {
+                        0
+                    };
+                    if request.tx_details == TransactionDetails::Full {
+                        future::join(
+                            config.lookup_v3_with_options_ex(
+                                &source,
+                                request.slot,
+                                request.include_votes,
+                                request.include_rewards,
+                                false,
+                                prefix_limit,
+                            ),
+                            stored::prefetch_slot_payloads(
+                                &source,
+                                request.slot,
+                                mode,
+                                request.include_rewards,
+                                request.include_votes,
+                                request.include_consensus,
+                            ),
+                        )
+                        .await
+                    } else {
+                        (
+                            config
+                                .lookup_v3_with_options_ex(
+                                    &source,
+                                    request.slot,
+                                    request.include_votes,
+                                    request.include_rewards,
+                                    false,
+                                    prefix_limit,
+                                )
+                                .await,
+                            None,
+                        )
+                    }
                 } else if source.stored_compact {
                     let bin_votes = match request.bin_mode {
                         BlockBinMode::NoVotes | BlockBinMode::StateOnly => false,
@@ -2185,13 +2482,23 @@ async fn handle_authenticated_direct_block(
                         }
                     };
                     let bin_consensus_only = request.bin_mode == BlockBinMode::ConsensusOnly;
+                    let prefix_limit = if !bin_consensus_only
+                        && (request.dict_prefix_ids
+                            == blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT
+                            || has_isolate_prefix)
+                    {
+                        blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT
+                    } else {
+                        0
+                    };
                     let (lookup, native_prefetch) = future::join(
-                        config.lookup_v3_with_mode(
+                        config.lookup_v3_with_options_ex(
                             &source,
                             request.slot,
                             bin_votes,
                             bin_rewards,
                             bin_consensus_only,
+                            prefix_limit,
                         ),
                         stored::prefetch_v6_bin_stream(&source, request.slot, request.bin_mode),
                     )
@@ -2249,6 +2556,11 @@ async fn handle_authenticated_direct_block(
                         }
                     ) {
                         stored::maybe_warm_dense_page_in_background(&source, request.slot, &ctx);
+                        stored::maybe_warm_registry_prefix_in_background(
+                            &source,
+                            epoch_for_slot(request.slot),
+                            &ctx,
+                        );
                     }
                     source.foundation_prepared.borrow_mut().replace(result);
                 }
@@ -2372,32 +2684,73 @@ async fn handle_authenticated_direct_block(
     let route_started = now_ms();
     let (mut response, mut outcome) = match request.format {
         BlockResponseFormat::Json => {
+            // Ultra-fast V3 zero-decode paths for `transactionDetails=none` (0 R2 GETs) and
+            // `transactionDetails=signatures` (1 R2 GET of raw sigs, 0 frame decode) when `rewards=false`.
+            let fast_txd_resp = if mode == RouteBlockMode::Full
+                && !request.include_rewards
+                && request.tx_details != TransactionDetails::Full
+                && source.foundation_prepared.borrow().is_none()
+                && json_locator.is_none()
+            {
+                render_v3_fast_tx_details_json(
+                    &source,
+                    request.slot,
+                    request.tx_details,
+                    request.include_votes,
+                )
+                .await
+            } else {
+                Ok(None)
+            };
             let buffered_profile = profile.is_some()
                 && req
                     .url()?
                     .query_pairs()
                     .any(|(key, value)| key == "profile_body" && value == "buffered");
-            let rendered = if buffered_profile {
-                render_route_block_bytes(&source, request, mode, json_locator)
-                    .await
-                    .and_then(|body| {
-                        body.map(|bytes| {
-                            let mut response = json_bytes_response_profiled(
-                                bytes,
-                                ERROR_CACHE_CONTROL,
-                                profile.as_ref(),
-                            )
-                            .map_err(|e| e.to_string())?;
-                            response
-                                .headers_mut()
-                                .set("X-Blockzilla-Body", "profile-buffered")
-                                .map_err(|e| e.to_string())?;
-                            Ok(response)
-                        })
-                        .transpose()
-                    })
-            } else {
-                render_route_block_response(&source, request, mode, json_locator).await
+            let rendered = match fast_txd_resp {
+                Ok(Some(FastTxDetailsOutcome::Found(bytes))) => {
+                    foundation_status = "V3_FRAME0";
+                    let mut resp = json_bytes_response_profiled(
+                        bytes,
+                        if profile.is_some() {
+                            ERROR_CACHE_CONTROL
+                        } else {
+                            BLOCK_CACHE_CONTROL
+                        },
+                        profile.as_ref(),
+                    )?;
+                    resp.headers_mut().set("X-Blockzilla-Body", "v3-fast-txd")?;
+                    Ok(Some(resp))
+                }
+                Ok(Some(FastTxDetailsOutcome::NotFound)) => {
+                    foundation_status = "V3_FRAME0";
+                    Ok(None)
+                }
+                Ok(None) => {
+                    if buffered_profile {
+                        render_route_block_bytes(&source, request, mode, json_locator)
+                            .await
+                            .and_then(|body| {
+                                body.map(|bytes| {
+                                    let mut response = json_bytes_response_profiled(
+                                        bytes,
+                                        ERROR_CACHE_CONTROL,
+                                        profile.as_ref(),
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    response
+                                        .headers_mut()
+                                        .set("X-Blockzilla-Body", "profile-buffered")
+                                        .map_err(|e| e.to_string())?;
+                                    Ok(response)
+                                })
+                                .transpose()
+                            })
+                    } else {
+                        render_route_block_response(&source, request, mode, json_locator).await
+                    }
+                }
+                Err(err) => Err(err),
             };
             match rendered {
                 Ok(Some(response)) => {
@@ -2458,6 +2811,7 @@ async fn handle_authenticated_direct_block(
                     &source,
                     request.slot,
                     request.bin_mode,
+                    request.dict_prefix_ids,
                     prepared,
                     &ctx,
                     &metrics,
@@ -2631,9 +2985,11 @@ async fn handle_authenticated_direct_block(
         foundation_status = "UNAVAILABLE";
     }
     let billable_backend_reads = source.billable_backend_reads();
-    response
-        .headers_mut()
-        .set("X-Blockzilla-Foundation-Result", foundation_status)?;
+    if verbose_headers {
+        response
+            .headers_mut()
+            .set("X-Blockzilla-Foundation-Result", foundation_status)?;
+    }
 
     let cache_write = if outcome == "ok"
         && response.status_code() == 200
@@ -2666,9 +3022,11 @@ async fn handle_authenticated_direct_block(
         client_locator.is_some(),
     );
     response.headers_mut().set("Cache-Control", cache_control)?;
-    response
-        .headers_mut()
-        .set("X-Blockzilla-Cache-Fill", fill_status)?;
+    if verbose_headers {
+        response
+            .headers_mut()
+            .set("X-Blockzilla-Cache-Fill", fill_status)?;
+    }
     let response = finish_metered_response(
         response,
         &api_key,
@@ -2681,7 +3039,8 @@ async fn handle_authenticated_direct_block(
             0,
             billable_backend_reads,
         )
-        .with_storage(source.storage_metrics.snapshot()),
+        .with_storage(source.storage_metrics.snapshot())
+        .with_verbose_headers(verbose_headers),
         request_started,
         profile.as_ref(),
     )?;
@@ -2934,6 +3293,16 @@ fn canonical_block_cache_key(
     if !request.include_votes {
         key.push_str("&votes=0");
     }
+    if !request.include_consensus {
+        key.push_str("&cons=0");
+    }
+    if request.format == BlockResponseFormat::Json {
+        match request.tx_details {
+            TransactionDetails::Full => {}
+            TransactionDetails::Signatures => key.push_str("&txd=signatures"),
+            TransactionDetails::None => key.push_str("&txd=none"),
+        }
+    }
     if request.format == BlockResponseFormat::Wincode {
         if !request.include_rewards {
             key.push_str("&rewards=0");
@@ -2943,6 +3312,9 @@ fn canonical_block_cache_key(
             BlockBinMode::NoVotes => key.push_str("&bmode=no-votes"),
             BlockBinMode::StateOnly => key.push_str("&bmode=state"),
             BlockBinMode::ConsensusOnly => key.push_str("&bmode=consensus"),
+        }
+        if request.dict_prefix_ids > 0 {
+            key.push_str(&format!("&dict={}", request.dict_prefix_ids));
         }
     }
     Ok(key)
@@ -3007,7 +3379,10 @@ struct BlockRequest {
     format: BlockResponseFormat,
     include_rewards: bool,
     include_votes: bool,
+    include_consensus: bool,
     bin_mode: BlockBinMode,
+    tx_details: TransactionDetails,
+    dict_prefix_ids: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3075,32 +3450,93 @@ fn parse_block_request(
         .unwrap_or_else(|_| Response::error("Unsupported encoding", 400).unwrap()));
     }
     let include_rewards = parse_include_rewards(req)?;
-    let include_votes = parse_include_votes(req)?;
-    let bin_mode = parse_bin_mode(req, include_votes)?;
+    let (include_votes, include_consensus, bin_mode) = parse_block_selection(req)?;
+    let tx_details = if format == BlockResponseFormat::Json {
+        parse_transaction_details(req)?
+    } else {
+        TransactionDetails::Full
+    };
+    let dict_prefix_ids = parse_dict_prefix_ids(req)?;
     Ok(BlockRequest {
         slot,
         format,
         include_rewards,
         include_votes,
+        include_consensus,
         bin_mode,
+        tx_details,
+        dict_prefix_ids,
     })
 }
 
-fn parse_include_votes(req: &Request) -> std::result::Result<bool, Response> {
+fn parse_transaction_details(req: &Request) -> std::result::Result<TransactionDetails, Response> {
     let url = req
         .url()
         .map_err(|_| Response::error("Invalid request URL", 400).unwrap())?;
-    let mut include_votes = true;
+    let mut details = TransactionDetails::Full;
+    for (key, value) in url.query_pairs() {
+        if key == "transactionDetails" || key == "transaction_details" {
+            details = match value.to_ascii_lowercase().as_str() {
+                "full" => TransactionDetails::Full,
+                "signatures" => TransactionDetails::Signatures,
+                "none" => TransactionDetails::None,
+                _ => {
+                    return Err(json_error(
+                        400,
+                        "invalid_transaction_details",
+                        "transactionDetails must be full, signatures, or none",
+                    )
+                    .unwrap_or_else(|_| {
+                        Response::error("Invalid transactionDetails", 400).unwrap()
+                    }));
+                }
+            };
+        }
+    }
+    Ok(details)
+}
+
+fn parse_dict_prefix_ids(req: &Request) -> std::result::Result<u32, Response> {
+    let url = req
+        .url()
+        .map_err(|_| Response::error("Invalid request URL", 400).unwrap())?;
+    let mut dict = 0u32;
+    for (key, value) in url.query_pairs() {
+        if key == "dict" {
+            dict = match value.as_ref() {
+                "" | "0" | "none" | "false" => 0,
+                "65536" | "65k" => blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT,
+                _ => {
+                    return Err(json_error(400, "invalid_dict", "dict must be 0 or 65536")
+                        .unwrap_or_else(|_| Response::error("Invalid dict", 400).unwrap()));
+                }
+            };
+        }
+    }
+    Ok(dict)
+}
+
+/// Parse lean-by-default direct `GET` selection (`votes=false`, `consensus=false`, `mode=no-votes`).
+/// Callers opt into votes/consensus via `?votes=true`, `?consensus=true`, `?mode=full`, or `?mode=consensus`.
+fn parse_block_selection(
+    req: &Request,
+) -> std::result::Result<(bool, bool, BlockBinMode), Response> {
+    let url = req
+        .url()
+        .map_err(|_| Response::error("Invalid request URL", 400).unwrap())?;
+    let mut explicit_votes: Option<bool> = None;
+    let mut explicit_consensus: Option<bool> = None;
+    let mut explicit_mode: Option<BlockBinMode> = None;
     for (key, value) in url.query_pairs() {
         if key == "votes" || key == "includeVotes" || key == "include_votes" {
-            include_votes = parse_bool_query_value(&value).ok_or_else(|| {
+            explicit_votes = Some(parse_bool_query_value(&value).ok_or_else(|| {
                 json_error(
                     400,
                     "invalid_votes",
                     "votes must be true/false, 1/0, yes/no, or on/off",
                 )
                 .unwrap_or_else(|_| Response::error("Invalid votes flag", 400).unwrap())
-            })?;
+            })?);
         } else if key == "excludeVotes" || key == "exclude_votes" {
             let ex = parse_bool_query_value(&value).ok_or_else(|| {
                 json_error(
@@ -3110,34 +3546,29 @@ fn parse_include_votes(req: &Request) -> std::result::Result<bool, Response> {
                 )
                 .unwrap_or_else(|_| Response::error("Invalid excludeVotes flag", 400).unwrap())
             })?;
-            include_votes = !ex;
-        }
-    }
-    Ok(include_votes)
-}
-
-fn parse_bin_mode(
-    req: &Request,
-    include_votes: bool,
-) -> std::result::Result<BlockBinMode, Response> {
-    let url = req
-        .url()
-        .map_err(|_| Response::error("Invalid request URL", 400).unwrap())?;
-    let mut mode = if include_votes {
-        BlockBinMode::Full
-    } else {
-        BlockBinMode::NoVotes
-    };
-    for (key, value) in url.query_pairs() {
-        if key == "mode" {
-            mode = match value.to_ascii_lowercase().as_str() {
-                "full" => {
-                    if include_votes {
-                        BlockBinMode::Full
-                    } else {
-                        BlockBinMode::NoVotes
-                    }
-                }
+            explicit_votes = Some(!ex);
+        } else if key == "consensus" || key == "includeConsensus" || key == "include_consensus" {
+            explicit_consensus = Some(parse_bool_query_value(&value).ok_or_else(|| {
+                json_error(
+                    400,
+                    "invalid_consensus",
+                    "consensus must be true/false, 1/0, yes/no, or on/off",
+                )
+                .unwrap_or_else(|_| Response::error("Invalid consensus flag", 400).unwrap())
+            })?);
+        } else if key == "excludeConsensus" || key == "exclude_consensus" {
+            let ex = parse_bool_query_value(&value).ok_or_else(|| {
+                json_error(
+                    400,
+                    "invalid_consensus",
+                    "excludeConsensus must be true/false, 1/0, yes/no, or on/off",
+                )
+                .unwrap_or_else(|_| Response::error("Invalid excludeConsensus flag", 400).unwrap())
+            })?;
+            explicit_consensus = Some(!ex);
+        } else if key == "mode" {
+            explicit_mode = Some(match value.to_ascii_lowercase().as_str() {
+                "full" => BlockBinMode::Full,
                 "state" => BlockBinMode::StateOnly,
                 "consensus" => BlockBinMode::ConsensusOnly,
                 "no-votes" | "novotes" => BlockBinMode::NoVotes,
@@ -3149,10 +3580,38 @@ fn parse_bin_mode(
                     )
                     .unwrap_or_else(|_| Response::error("Invalid mode", 400).unwrap()));
                 }
-            };
+            });
         }
     }
-    Ok(mode)
+    let default_votes = matches!(
+        explicit_mode,
+        Some(BlockBinMode::Full | BlockBinMode::ConsensusOnly)
+    );
+    let include_votes = explicit_votes.unwrap_or(default_votes);
+    let default_consensus = include_votes
+        || matches!(
+            explicit_mode,
+            Some(BlockBinMode::Full | BlockBinMode::ConsensusOnly)
+        );
+    let include_consensus = explicit_consensus.unwrap_or(default_consensus);
+    let bin_mode = match explicit_mode {
+        Some(BlockBinMode::Full) => {
+            if include_votes || include_consensus {
+                BlockBinMode::Full
+            } else {
+                BlockBinMode::NoVotes
+            }
+        }
+        Some(other) => other,
+        None => {
+            if include_votes || include_consensus {
+                BlockBinMode::Full
+            } else {
+                BlockBinMode::NoVotes
+            }
+        }
+    };
+    Ok((include_votes, include_consensus, bin_mode))
 }
 
 fn parse_slot_and_format(
@@ -3216,7 +3675,7 @@ fn parse_include_rewards(req: &Request) -> std::result::Result<bool, Response> {
     let url = req
         .url()
         .map_err(|_| Response::error("Invalid request URL", 400).unwrap())?;
-    let mut include_rewards = true;
+    let mut include_rewards = false;
     for (key, value) in url.query_pairs() {
         if key == "rewards" || key == "includeRewards" || key == "include_rewards" {
             include_rewards = parse_bool_query_value(&value).ok_or_else(|| {
@@ -3999,6 +4458,7 @@ struct MeteredRequest {
     request_bytes: usize,
     billable_backend_reads: u8,
     storage: StorageSnapshot,
+    verbose_headers: bool,
 }
 
 impl MeteredRequest {
@@ -4018,11 +4478,17 @@ impl MeteredRequest {
             request_bytes,
             billable_backend_reads: billable_backend_reads.min(1),
             storage: StorageSnapshot::default(),
+            verbose_headers: true,
         }
     }
 
     fn with_storage(mut self, storage: StorageSnapshot) -> Self {
         self.storage = storage;
+        self
+    }
+
+    fn with_verbose_headers(mut self, verbose_headers: bool) -> Self {
+        self.verbose_headers = verbose_headers;
         self
     }
 }
@@ -4036,7 +4502,8 @@ fn finish_metered_response(
     profile: Option<&ProfileHandle>,
 ) -> Result<Response> {
     let status = response.status_code();
-    if metering.cache_status == "hit" {
+    let verbose = metering.verbose_headers || profile.is_some();
+    if verbose && metering.cache_status == "hit" {
         response
             .headers_mut()
             .set("X-Blockzilla-Origin-Expected-Bytes", "0")?;
@@ -4049,15 +4516,17 @@ fn finish_metered_response(
         "X-Blockzilla-Cache",
         cache_receipt_value(metering.cache_status),
     )?;
-    response.headers_mut().set(
-        "X-Blockzilla-Billable-Reads",
-        if metrics.is_none() || metering.billable_backend_reads == 0 {
-            "0"
-        } else {
-            "1"
-        },
-    )?;
-    apply_storage_headers(&mut response, metering.storage)?;
+    if verbose {
+        response.headers_mut().set(
+            "X-Blockzilla-Billable-Reads",
+            if metrics.is_none() || metering.billable_backend_reads == 0 {
+                "0"
+            } else {
+                "1"
+            },
+        )?;
+        apply_storage_headers(&mut response, metering.storage)?;
+    }
     if status >= 400 {
         response
             .headers_mut()
@@ -4241,9 +4710,325 @@ async fn json_stream_response_checked(
         .map_err(|e| e.to_string())
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TransactionDetails {
     Full,
+    Signatures,
+    None,
+}
+
+enum FastTxDetailsOutcome {
+    Found(Vec<u8>),
+    NotFound,
+}
+
+/// Ultra-fast V3 zero-decode renderer for `transactionDetails=none` (0 R2 GETs) and
+/// `transactionDetails=signatures` (1 R2 GET of raw signatures, 0 frame decode) when `rewards=false`.
+/// Emits 100% Solana RPC compatible JSON (`id: 1`).
+async fn render_v3_fast_tx_details_json(
+    source: &WorkerSource,
+    slot: u64,
+    tx_details: TransactionDetails,
+    include_votes: bool,
+) -> std::result::Result<Option<FastTxDetailsOutcome>, String> {
+    let Some(cfg) = source.foundation_lookup.as_ref() else {
+        return Ok(None);
+    };
+    let need_sigs = tx_details == TransactionDetails::Signatures;
+    match cfg.lookup_frame0(source, slot, None, None, need_sigs).await {
+        foundation_first::Frame0Lookup::NotFound => Ok(Some(FastTxDetailsOutcome::NotFound)),
+        foundation_first::Frame0Lookup::Unavailable => Ok(None),
+        foundation_first::Frame0Lookup::Found(raw) => {
+            let Ok(parsed) = serde_json::from_slice::<Value>(&raw) else {
+                return Ok(None);
+            };
+            let Some(r) = parsed.get("result") else {
+                return Ok(None);
+            };
+            let (Some(bh), Some(prev_bh), Some(parent_slot)) = (
+                r.get("blockhash").and_then(Value::as_str),
+                r.get("previousBlockhash").and_then(Value::as_str),
+                r.get("parentSlot").and_then(Value::as_u64),
+            ) else {
+                return Ok(None);
+            };
+            if tx_details == TransactionDetails::None {
+                let mut w = JsonByteWriter::with_capacity_unindexed(320);
+                w.raw(b"{\"jsonrpc\":\"2.0\",\"result\":{\"blockHeight\":");
+                w.option_u64(r.get("blockHeight").and_then(Value::as_u64));
+                w.raw(b",\"blockTime\":");
+                w.option_i64(r.get("blockTime").and_then(Value::as_i64));
+                w.raw(b",\"blockhash\":\"");
+                w.raw(bh.as_bytes());
+                w.raw(b"\",\"parentSlot\":");
+                w.u64(parent_slot);
+                w.raw(b",\"previousBlockhash\":\"");
+                w.raw(prev_bh.as_bytes());
+                w.raw(b"\"},\"id\":1}");
+                return Ok(Some(FastTxDetailsOutcome::Found(w.into_inner())));
+            }
+            let epoch = slot / SLOTS_PER_EPOCH;
+            let blocks_file = r
+                .get("blocksFile")
+                .and_then(Value::as_str)
+                .unwrap_or(crate::v3_resolution::V3_BLOCKS_SHORT_NAME);
+            // BZV3 v6 (separate main + vote signature spans)
+            if let (
+                Some(main_off),
+                Some(vote_off),
+                Some(main_sig_count),
+                Some(vote_sig_count),
+                Some(main_runs),
+                Some(vote_runs),
+                Some(bitmap_b64),
+            ) = (
+                r.get("mainSignaturesOffset").and_then(Value::as_u64),
+                r.get("voteSignaturesOffset").and_then(Value::as_u64),
+                r.get("mainSigCount").and_then(Value::as_u64),
+                r.get("voteSigCount").and_then(Value::as_u64),
+                r.get("mainSigCountsRle").and_then(Value::as_array),
+                r.get("voteSigCountsRle").and_then(Value::as_array),
+                r.get("voteBitmapBase64").and_then(Value::as_str),
+            ) {
+                let eff_vote_count = if include_votes { vote_sig_count } else { 0 };
+                let main_bytes = (main_sig_count as usize).saturating_mul(64);
+                let vote_bytes = (eff_vote_count as usize).saturating_mul(64);
+                let main_end_off = main_off.saturating_add(main_bytes as u64);
+                let (main_sigs_raw, vote_sigs_raw) = if main_sig_count > 0
+                    && eff_vote_count > 0
+                    && vote_off >= main_end_off
+                    && (vote_off - main_end_off) <= 64 * 1024
+                {
+                    let gap = (vote_off - main_end_off) as usize;
+                    let span_len = main_bytes.saturating_add(gap).saturating_add(vote_bytes);
+                    let buf = stored::read_inline_bytes_range(
+                        source,
+                        epoch,
+                        blocks_file,
+                        main_off,
+                        span_len,
+                    )
+                    .await?;
+                    (
+                        buf[..main_bytes].to_vec(),
+                        buf[main_bytes + gap..main_bytes + gap + vote_bytes].to_vec(),
+                    )
+                } else {
+                    let main_fut = async {
+                        if main_sig_count == 0 {
+                            Ok(Vec::new())
+                        } else {
+                            stored::read_inline_signatures_range(
+                                source,
+                                epoch,
+                                blocks_file,
+                                main_off,
+                                main_sig_count as u32,
+                            )
+                            .await
+                        }
+                    };
+                    let vote_fut = async {
+                        if eff_vote_count == 0 {
+                            Ok(Vec::new())
+                        } else {
+                            stored::read_inline_signatures_range(
+                                source,
+                                epoch,
+                                blocks_file,
+                                vote_off,
+                                eff_vote_count as u32,
+                            )
+                            .await
+                        }
+                    };
+                    future::try_join(main_fut, vote_fut).await?
+                };
+                let expand_rle = |runs: &[Value]| -> Option<Vec<u8>> {
+                    let mut out = Vec::new();
+                    for pair in runs {
+                        let arr = pair.as_array()?;
+                        if arr.len() != 2 {
+                            return None;
+                        }
+                        let run_len = usize::try_from(arr[0].as_u64()?).ok()?;
+                        let cnt = u8::try_from(arr[1].as_u64()?).ok()?;
+                        if out.len().saturating_add(run_len) > 262_144 {
+                            return None;
+                        }
+                        out.resize(out.len() + run_len, cnt);
+                    }
+                    Some(out)
+                };
+                let Some(main_counts) = expand_rle(main_runs) else {
+                    return Ok(None);
+                };
+                if !include_votes || vote_sig_count == 0 {
+                    let mut w =
+                        JsonByteWriter::with_capacity_unindexed(main_counts.len() * 92 + 320);
+                    w.raw(b"{\"jsonrpc\":\"2.0\",\"result\":{\"blockHeight\":");
+                    w.option_u64(r.get("blockHeight").and_then(Value::as_u64));
+                    w.raw(b",\"blockTime\":");
+                    w.option_i64(r.get("blockTime").and_then(Value::as_i64));
+                    w.raw(b",\"blockhash\":\"");
+                    w.raw(bh.as_bytes());
+                    w.raw(b"\",\"parentSlot\":");
+                    w.u64(parent_slot);
+                    w.raw(b",\"previousBlockhash\":\"");
+                    w.raw(prev_bh.as_bytes());
+                    w.raw(b"\",\"signatures\":[");
+                    let mut m_off = 0usize;
+                    let mut first = true;
+                    for &cnt in &main_counts {
+                        let c = usize::from(cnt);
+                        let end = m_off + c * 64;
+                        if end > main_sigs_raw.len() {
+                            return Ok(None);
+                        }
+                        if c > 0 {
+                            if !first {
+                                w.raw(b",");
+                            }
+                            first = false;
+                            let sig: &[u8; 64] =
+                                main_sigs_raw[m_off..m_off + 64].try_into().unwrap();
+                            w.base58_64(sig);
+                        }
+                        m_off = end;
+                    }
+                    w.raw(b"]},\"id\":1}");
+                    return Ok(Some(FastTxDetailsOutcome::Found(w.into_inner())));
+                }
+                let (Ok(bitmap), Some(vote_counts)) =
+                    (URL_SAFE_NO_PAD.decode(bitmap_b64), expand_rle(vote_runs))
+                else {
+                    return Ok(None);
+                };
+                let total_txs = main_counts.len() + vote_counts.len();
+                if bitmap.len() != total_txs.div_ceil(8) {
+                    return Ok(None);
+                }
+                let mut w = JsonByteWriter::with_capacity_unindexed(total_txs * 92 + 320);
+                w.raw(b"{\"jsonrpc\":\"2.0\",\"result\":{\"blockHeight\":");
+                w.option_u64(r.get("blockHeight").and_then(Value::as_u64));
+                w.raw(b",\"blockTime\":");
+                w.option_i64(r.get("blockTime").and_then(Value::as_i64));
+                w.raw(b",\"blockhash\":\"");
+                w.raw(bh.as_bytes());
+                w.raw(b"\",\"parentSlot\":");
+                w.u64(parent_slot);
+                w.raw(b",\"previousBlockhash\":\"");
+                w.raw(prev_bh.as_bytes());
+                w.raw(b"\",\"signatures\":[");
+                let (mut mi, mut vi) = (0usize, 0usize);
+                let (mut m_off, mut v_off) = (0usize, 0usize);
+                let mut first = true;
+                for ti in 0..total_txs {
+                    let is_vote = ((bitmap[ti >> 3] >> (ti & 7)) & 1) != 0;
+                    let (cnt, sigs_buf, off) = if is_vote {
+                        if vi >= vote_counts.len() {
+                            return Ok(None);
+                        }
+                        let c = usize::from(vote_counts[vi]);
+                        vi += 1;
+                        (c, &vote_sigs_raw, &mut v_off)
+                    } else {
+                        if mi >= main_counts.len() {
+                            return Ok(None);
+                        }
+                        let c = usize::from(main_counts[mi]);
+                        mi += 1;
+                        (c, &main_sigs_raw, &mut m_off)
+                    };
+                    let Some(end_off) = off.checked_add(cnt * 64) else {
+                        return Ok(None);
+                    };
+                    if end_off > sigs_buf.len() {
+                        return Ok(None);
+                    }
+                    if cnt > 0 {
+                        if !first {
+                            w.raw(b",");
+                        }
+                        first = false;
+                        let sig: &[u8; 64] = sigs_buf[*off..*off + 64].try_into().unwrap();
+                        w.base58_64(sig);
+                    }
+                    *off = end_off;
+                }
+                if mi == main_counts.len()
+                    && vi == vote_counts.len()
+                    && m_off == main_sigs_raw.len()
+                    && v_off == vote_sigs_raw.len()
+                {
+                    w.raw(b"]},\"id\":1}");
+                    return Ok(Some(FastTxDetailsOutcome::Found(w.into_inner())));
+                }
+                return Ok(None);
+            }
+            // BZV3 v4/v5 (single signature span — only exact when include_votes == true)
+            if include_votes
+                && let (Some(first_sig_ord), Some(sig_count), Some(runs)) = (
+                    r.get("firstSignatureOrdinal").and_then(Value::as_u64),
+                    r.get("signatureCount").and_then(Value::as_u64),
+                    r.get("signatureCountsRle").and_then(Value::as_array),
+                )
+            {
+                let sigs_raw = if let Some(inline_off) =
+                    r.get("inlineSignaturesOffset").and_then(Value::as_u64)
+                {
+                    stored::read_inline_signatures_range(
+                        source,
+                        epoch,
+                        blocks_file,
+                        inline_off,
+                        sig_count as u32,
+                    )
+                    .await?
+                } else {
+                    stored::read_signatures_range(source, epoch, first_sig_ord, sig_count as u32)
+                        .await?
+                };
+                let tx_count = r.get("txCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let mut w = JsonByteWriter::with_capacity_unindexed(tx_count * 92 + 320);
+                w.raw(b"{\"jsonrpc\":\"2.0\",\"result\":{\"blockHeight\":");
+                w.option_u64(r.get("blockHeight").and_then(Value::as_u64));
+                w.raw(b",\"blockTime\":");
+                w.option_i64(r.get("blockTime").and_then(Value::as_i64));
+                w.raw(b",\"blockhash\":\"");
+                w.raw(bh.as_bytes());
+                w.raw(b"\",\"parentSlot\":");
+                w.u64(parent_slot);
+                w.raw(b",\"previousBlockhash\":\"");
+                w.raw(prev_bh.as_bytes());
+                w.raw(b"\",\"signatures\":[");
+                let mut off = 0usize;
+                let mut first = true;
+                for pair in runs {
+                    if let Some(arr) = pair.as_array()
+                        && arr.len() == 2
+                        && let (Some(run_len), Some(cnt)) = (arr[0].as_u64(), arr[1].as_u64())
+                    {
+                        let cnt_usize = cnt as usize;
+                        for _ in 0..run_len {
+                            if cnt_usize > 0 && off + 64 <= sigs_raw.len() {
+                                if !first {
+                                    w.raw(b",");
+                                }
+                                first = false;
+                                let sig: &[u8; 64] = sigs_raw[off..off + 64].try_into().unwrap();
+                                w.base58_64(sig);
+                            }
+                            off += cnt_usize * 64;
+                        }
+                    }
+                }
+                w.raw(b"]},\"id\":1}");
+                return Ok(Some(FastTxDetailsOutcome::Found(w.into_inner())));
+            }
+            Ok(None)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4287,6 +5072,8 @@ async fn render_route_block_bytes(
         locator,
         request.include_rewards,
         request.include_votes,
+        request.include_consensus,
+        request.tx_details,
         mode,
     )
     .await?
@@ -4294,7 +5081,7 @@ async fn render_route_block_bytes(
         return Ok(None);
     };
     let config = GetBlockConfig {
-        transaction_details: TransactionDetails::Full,
+        transaction_details: request.tx_details,
         rewards: request.include_rewards,
     };
     let full_access = block
@@ -4335,6 +5122,8 @@ async fn render_route_block_response(
         locator,
         request.include_rewards,
         request.include_votes,
+        request.include_consensus,
+        request.tx_details,
         mode,
     )
     .await?
@@ -4342,7 +5131,7 @@ async fn render_route_block_response(
         return Ok(None);
     };
     let config = GetBlockConfig {
-        transaction_details: TransactionDetails::Full,
+        transaction_details: request.tx_details,
         rewards: request.include_rewards,
     };
     let body = stream_route_block_success_body(source.clone(), Value::from(1), block, config, mode);
@@ -4511,12 +5300,15 @@ fn materialize_v3_frames_for_tx(fetched: &mut FetchedHotBlock) -> std::result::R
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_direct_json_block(
     source: &WorkerSource,
     slot: u64,
     locator: Option<&str>,
     include_rewards: bool,
     include_votes: bool,
+    include_consensus: bool,
+    tx_details: TransactionDetails,
     mode: RouteBlockMode,
 ) -> std::result::Result<Option<FetchedHotBlock>, String> {
     let prepared = source.foundation_prepared.borrow_mut().take();
@@ -4580,6 +5372,8 @@ async fn fetch_direct_json_block(
                     mode,
                     include_rewards,
                     include_votes,
+                    include_consensus,
+                    tx_details,
                 )
                 .await?
             }
@@ -4615,6 +5409,7 @@ async fn fetch_direct_json_block(
                         slot,
                         access_mode,
                         include_votes,
+                        include_consensus,
                     )
                     .await
                 }
@@ -4624,6 +5419,7 @@ async fn fetch_direct_json_block(
                         slot,
                         access_mode,
                         include_votes,
+                        include_consensus,
                     )
                     .await
                 }
@@ -4638,6 +5434,7 @@ async fn foundation_binary_response(
     source: &WorkerSource,
     slot: u64,
     bin_mode: BlockBinMode,
+    dict_prefix_ids: u32,
     prepared: foundation_first::Outcome,
     ctx: &Rc<worker::Context>,
     metrics: &Option<AnalyticsEngineDataset>,
@@ -4654,7 +5451,14 @@ async fn foundation_binary_response(
             resolution::binary_response_checked(source, slot, checked, ctx, metrics, key).await
         }
         foundation_first::Outcome::V3Resolution { resolution } => {
-            resolution::binary_response_v3_checked(source, slot, resolution, bin_mode).await
+            resolution::binary_response_v3_checked(
+                source,
+                slot,
+                resolution,
+                bin_mode,
+                dict_prefix_ids,
+            )
+            .await
         }
         foundation_first::Outcome::Complete {
             response,
@@ -5912,6 +6716,7 @@ pub(super) fn with_v6_scratch<T>(
 /// plus optional separate `c_zstd` slice (eliminating any full-block copy to append Frame C),
 /// respecting canonical empty-frame elision (`len == 0` => empty `Vec`, zero zstd decode).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_v6_frames_raw(
     frames: &[u8],
     f0_raw_len: usize,
@@ -5923,6 +6728,53 @@ pub(super) fn decode_v6_frames_raw(
     c_zstd: &[u8],
     max_window_bytes: usize,
     max_decoded_bytes: usize,
+    decode_f2: bool,
+    decode_f1b: bool,
+    decode_f3: bool,
+    decode_c: bool,
+) -> std::result::Result<
+    (
+        usize,
+        Vec<u8>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+    ),
+    String,
+> {
+    decode_v6_frames_raw_ex(
+        frames,
+        f0_raw_len,
+        f0_end,
+        f1a_len,
+        f2_len,
+        f1b_len,
+        f3_len,
+        c_zstd,
+        max_window_bytes,
+        max_decoded_bytes,
+        true,
+        decode_f2,
+        decode_f1b,
+        decode_f3,
+        decode_c,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_v6_frames_raw_ex(
+    frames: &[u8],
+    f0_raw_len: usize,
+    f0_end: usize,
+    f1a_len: u32,
+    f2_len: u32,
+    f1b_len: u32,
+    f3_len: u32,
+    c_zstd: &[u8],
+    max_window_bytes: usize,
+    max_decoded_bytes: usize,
+    decode_f1a: bool,
     decode_f2: bool,
     decode_f1b: bool,
     decode_f3: bool,
@@ -5976,7 +6828,11 @@ pub(super) fn decode_v6_frames_raw(
         Ok(raw)
     };
 
-    let f1a_raw = dec_one(&frames[o_f1a..o_f2], "F1a")?;
+    let f1a_raw = if decode_f1a {
+        dec_one(&frames[o_f1a..o_f2], "F1a")?
+    } else {
+        Vec::new()
+    };
     let f2_raw = if decode_f2 {
         Some(dec_one(&frames[o_f2..o_f1b], "F2")?)
     } else {
@@ -10918,6 +11774,157 @@ impl WorkerSource {
         Ok(size)
     }
 
+    /// Single-GET prefix fetch (`0..min(size, max_len)`) with Cloudflare PoP `Cache::default()`
+    /// caching and `X-BZ-Object-Size` tracking. Collapses `HEAD + GET` into 1 R2/S3 GET on miss
+    /// and 0 backend calls on PoP hit.
+    async fn get_optional_prefix_cached(
+        &self,
+        path: &str,
+        max_len: usize,
+    ) -> std::result::Result<Option<(u64, Vec<u8>)>, String> {
+        if max_len == 0 {
+            return Ok(Some((0, Vec::new())));
+        }
+        let cache_key = (max_len <= MAX_CACHED_RANGE_BYTES)
+            .then(|| self.range_cache_key(&format!("opt-prefix-v1\0{path}"), 0, max_len))
+            .flatten();
+        if let Some(key) = &cache_key {
+            let started = now_ms();
+            if let Ok(Some(mut resp)) = Cache::default().get(key.clone(), false).await {
+                if resp.status_code() == 200
+                    && let Some(total) = resp
+                        .headers()
+                        .get("X-BZ-Object-Size")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.parse::<u64>().ok())
+                {
+                    let expected = usize::try_from(total).unwrap_or(max_len).min(max_len);
+                    if let Ok(bytes) = resp.bytes().await
+                        && bytes.len() == expected
+                    {
+                        self.storage_metrics.edge_hit();
+                        self.remember_object_size(path, total);
+                        self.record_elapsed(
+                            "edge_cache",
+                            started,
+                            bytes.len() as u64,
+                            format!("{path} [0..{expected})"),
+                            Some(200),
+                        );
+                        return Ok(Some((total, bytes)));
+                    }
+                }
+            }
+        }
+        let started = now_ms();
+        let detail = range_fetch_detail(path, 0, max_len);
+        self.backend_read.mark();
+        let fetched = match &self.backend {
+            ArchiveBackend::R2 { bucket, binding } => {
+                self.storage_metrics.attempt_get(StorageBackend::R2);
+                let object = bucket
+                    .get(path.trim_start_matches('/'))
+                    .range(R2Range::OffsetWithLength {
+                        offset: 0,
+                        length: max_len as u64,
+                    })
+                    .execute()
+                    .await
+                    .map_err(|err| format!("R2 GET {path} via {binding} {detail}: {err}"))?;
+                let Some(object) = object else {
+                    self.storage_metrics
+                        .complete_get(StorageBackend::R2, 0, false);
+                    self.record_elapsed("r2_other", started, 0, detail, Some(404));
+                    return Ok(None);
+                };
+                let total = object.size();
+                self.remember_object_size(path, total);
+                let bytes = match object.body() {
+                    Some(body) => body
+                        .bytes()
+                        .await
+                        .map_err(|err| format!("read R2 GET {path} via {binding}: {err}"))?,
+                    None => Vec::new(),
+                };
+                self.storage_metrics
+                    .complete_get(StorageBackend::R2, bytes.len(), true);
+                self.record_elapsed("r2_other", started, bytes.len() as u64, detail, Some(206));
+                (total, bytes)
+            }
+            ArchiveBackend::S3(source) => {
+                let range = s3_range_header(0, max_len)?;
+                let (url, headers) = source.signed_get(path, Some(&range))?;
+                let request = request_with_headers(&url, headers)
+                    .map_err(|err| format!("build S3 GET {path} {range}: {err}"))?;
+                self.storage_metrics.attempt_get(StorageBackend::S3);
+                let mut response = Fetch::Request(request)
+                    .send()
+                    .await
+                    .map_err(|err| format!("S3 GET {path} {range}: {err}"))?;
+                let ttfb_ms = (now_ms() - started).max(0.0);
+                let status = response.status_code();
+                if status == 404 {
+                    self.storage_metrics
+                        .complete_get(StorageBackend::S3, 0, false);
+                    let full_detail =
+                        s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
+                    self.record_elapsed("s3_other", started, 0, full_detail, Some(404));
+                    return Ok(None);
+                }
+                if status == 416 {
+                    self.storage_metrics
+                        .complete_get(StorageBackend::S3, 0, true);
+                    let full_detail =
+                        s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
+                    self.record_elapsed("s3_other", started, 0, full_detail, Some(416));
+                    return Ok(Some((0, Vec::new())));
+                }
+                if status != 206 {
+                    let full_detail =
+                        s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
+                    self.record_elapsed("s3_other", started, 0, full_detail, Some(status));
+                    return Err(format!(
+                        "S3 GET {path} returned HTTP {status} for {range}; an exact partial response is required"
+                    ));
+                }
+                let content_range = response
+                    .headers()
+                    .get("Content-Range")
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| "S3 partial response is missing Content-Range".to_string())?;
+                let (expected_len, total) = parse_prefix_content_range(&content_range, max_len)?;
+                self.remember_object_size(path, total);
+                let full_detail = s3_response_detail(&detail, response.headers(), Some(ttfb_ms));
+                let bytes = response
+                    .bytes()
+                    .await
+                    .map_err(|err| format!("read S3 GET {path} {range}: {err}"))?;
+                let ok_len = bytes.len() == expected_len;
+                self.storage_metrics
+                    .complete_get(StorageBackend::S3, bytes.len(), ok_len);
+                self.record_elapsed(
+                    "s3_other",
+                    started,
+                    bytes.len() as u64,
+                    full_detail,
+                    Some(206),
+                );
+                if !ok_len {
+                    return Err(format!(
+                        "S3 GET {path} returned {} bytes, expected {expected_len}",
+                        bytes.len()
+                    ));
+                }
+                (total, bytes)
+            }
+        };
+        if let Some(key) = cache_key {
+            self.cache_bytes_with_size(key, &fetched.1, Some(fetched.0));
+        }
+        Ok(Some(fetched))
+    }
+
     async fn get_optional_marker(
         &self,
         path: &str,
@@ -11078,6 +12085,15 @@ impl WorkerSource {
                 Ok(Some((total, bytes)))
             }
         }
+    }
+
+    fn cached_object_size_ram(&self, path: &str) -> Option<u64> {
+        if let Some(&size) = self.object_sizes.borrow().get(path) {
+            return Some(size);
+        }
+        self.cache
+            .as_ref()
+            .and_then(|c| get_cached_object_size(&c.generation, path))
     }
 
     fn remember_object_size(&self, path: &str, size: u64) {
@@ -11454,7 +12470,10 @@ impl WorkerSource {
                     Some(response.status_code()),
                 );
                 if response.status_code() != 206 {
-                    return Err(format!("S3 prefetch returned HTTP {}", response.status_code()));
+                    return Err(format!(
+                        "S3 prefetch returned HTTP {}",
+                        response.status_code()
+                    ));
                 }
                 let hdrs = response.headers();
                 if hdrs
@@ -11675,6 +12694,13 @@ impl WorkerSource {
     }
 }
 
+thread_local! {
+    /// Isolate-wide daily AWS SigV4 derived signing key cache (keyed by date, region, access key).
+    /// Eliminates 4 chained HMAC-SHA256 derivations on every S3 HTTP Range GET.
+    static S3_DAILY_SIGNING_KEY: RefCell<Option<([u8; 8], String, String, [u8; 32])>> =
+        const { RefCell::new(None) };
+}
+
 impl S3Source {
     fn new(
         endpoint: String,
@@ -11732,8 +12758,25 @@ impl S3Source {
         {
             return key;
         }
-        let date_str = core::str::from_utf8(date).expect("ascii YYYYMMDD");
-        let key = signing_key(&self.secret_key, date_str, &self.region);
+        let cached_tl = S3_DAILY_SIGNING_KEY.with(|cell| {
+            cell.borrow().as_ref().and_then(|(d, reg, ak, k)| {
+                if d == date && reg == &self.region && ak == &self.access_key {
+                    Some(*k)
+                } else {
+                    None
+                }
+            })
+        });
+        let key = if let Some(k) = cached_tl {
+            k
+        } else {
+            let date_str = core::str::from_utf8(date).expect("ascii YYYYMMDD");
+            let k = signing_key(&self.secret_key, date_str, &self.region);
+            S3_DAILY_SIGNING_KEY.with(|cell| {
+                *cell.borrow_mut() = Some((*date, self.region.clone(), self.access_key.clone(), k));
+            });
+            k
+        };
         *self.cached_signing_key.borrow_mut() = Some((*date, key));
         key
     }
@@ -11823,6 +12866,9 @@ impl S3Source {
             .map_err(|err| err.to_string())?;
         headers
             .set("authorization", &authorization)
+            .map_err(|err| err.to_string())?;
+        headers
+            .set("accept-encoding", "identity")
             .map_err(|err| err.to_string())?;
         if let Some(range) = range {
             headers.set("range", range).map_err(|err| err.to_string())?;

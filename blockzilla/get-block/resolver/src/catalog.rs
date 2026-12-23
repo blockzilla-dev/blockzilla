@@ -319,7 +319,10 @@ impl ReadOnlyMmap {
         const CHUNK: usize = 4 * 1024 * 1024;
         while off < len {
             let n = (len - off).min(CHUNK);
-            if file.read_exact_at(&mut dst[off..off + n], off as u64).is_err() {
+            if file
+                .read_exact_at(&mut dst[off..off + n], off as u64)
+                .is_err()
+            {
                 unsafe {
                     let _ = libc::munmap(ptr, len);
                 }
@@ -2669,11 +2672,18 @@ impl Catalog {
         if !f0.data.is_ram_pinned() {
             return false;
         }
-        if !epoch.files.get(epoch.index_name).is_some_and(PinnedFile::is_ram_pinned) {
+        if !epoch
+            .files
+            .get(epoch.index_name)
+            .is_some_and(PinnedFile::is_ram_pinned)
+        {
             return false;
         }
         if !epoch.files.get(KEYS).is_some_and(PinnedFile::is_ram_pinned)
-            || !epoch.files.get(HASHES).is_some_and(PinnedFile::is_ram_pinned)
+            || !epoch
+                .files
+                .get(HASHES)
+                .is_some_and(PinnedFile::is_ram_pinned)
         {
             return false;
         }
@@ -3124,6 +3134,23 @@ impl Catalog {
         include_rewards: bool,
         consensus_only: bool,
     ) -> Result<Option<ResolvedV3Wire>> {
+        self.resolve_v3_slot_direct_wire_with_prefix(
+            slot,
+            include_votes,
+            include_rewards,
+            consensus_only,
+            0,
+        )
+    }
+
+    pub fn resolve_v3_slot_direct_wire_with_prefix(
+        &self,
+        slot: u64,
+        include_votes: bool,
+        include_rewards: bool,
+        consensus_only: bool,
+        prefix_limit: u32,
+    ) -> Result<Option<ResolvedV3Wire>> {
         thread_local! {
             static TLS_V6_F0: RefCell<ArchiveV3Frame0V6> = RefCell::new(ArchiveV3Frame0V6::default());
         }
@@ -3161,6 +3188,7 @@ impl Catalog {
                 locator_bytes,
                 pread_calls: resolved.pread_calls,
                 pread_bytes: resolved.pread_bytes,
+                prefix_limit: 0,
             }));
         };
         if !header.frame0_v6() {
@@ -3191,6 +3219,7 @@ impl Catalog {
                 locator_bytes,
                 pread_calls: resolved.pread_calls,
                 pread_bytes: resolved.pread_bytes,
+                prefix_limit: 0,
             }));
         }
         let Some((prev_row, mut row)) = epoch
@@ -3199,8 +3228,7 @@ impl Catalog {
         else {
             return Ok(None);
         };
-        let Some(v3_row) =
-            HotIndex::read_dense_v3_row_raw(epoch.index_pinned()?, header, slot)?
+        let Some(v3_row) = HotIndex::read_dense_v3_row_raw(epoch.index_pinned()?, header, slot)?
         else {
             return Ok(None);
         };
@@ -3228,21 +3256,31 @@ impl Catalog {
                         && f0.has_vote_lane()
                         && v3_row.rewards_kind != SLOT_INDEX_V3_REWARDS_NONE
                         && !f0.vote_only_pubkey_ids.is_empty()));
-            let total_pubkey_ids = if consensus_only {
-                0
+            let eff_prefix_limit = if consensus_only { 0 } else { prefix_limit };
+            fn cold_slice(ids: &[u32], limit: u32) -> &[u32] {
+                if limit == 0 {
+                    ids
+                } else {
+                    let split = ids.partition_point(|&id| id <= limit);
+                    &ids[split..]
+                }
+            }
+            let main_cold = if consensus_only {
+                &[][..]
             } else {
-                f0.main_pubkey_ids.len()
-                    + if eff_include_vote_pubkeys {
-                        f0.vote_only_pubkey_ids.len()
-                    } else {
-                        0
-                    }
-                    + if eff_include_rewards {
-                        f0.reward_only_pubkey_ids.len()
-                    } else {
-                        0
-                    }
+                cold_slice(&f0.main_pubkey_ids, eff_prefix_limit)
             };
+            let vote_cold = if eff_include_vote_pubkeys {
+                cold_slice(&f0.vote_only_pubkey_ids, eff_prefix_limit)
+            } else {
+                &[][..]
+            };
+            let rew_cold = if eff_include_rewards {
+                cold_slice(&f0.reward_only_pubkey_ids, eff_prefix_limit)
+            } else {
+                &[][..]
+            };
+            let total_pubkey_ids = main_cold.len() + vote_cold.len() + rew_cold.len();
             if total_pubkey_ids > MAX_FAMILY_IDS
                 || f0.total_tx_count() as usize > MAX_TRANSACTIONS
                 || total_pubkey_ids
@@ -3325,14 +3363,16 @@ impl Catalog {
                 signatures: pending.signatures,
             };
             let locator_bytes = locator.wincode_bytes().map_err(|e| anyhow!(e))?;
-            let refs_sha256 = compute_v6_refs_sha256_from_frame0_ex(
-                &f0,
-                &ctx,
-                eff_include_votes,
-                eff_include_vote_pubkeys,
-                eff_include_rewards,
-                consensus_only,
-            );
+            let refs_sha256 =
+                blockzilla_get_block::v3_resolution::compute_v6_refs_sha256_from_frame0_with_prefix(
+                    &f0,
+                    &ctx,
+                    eff_include_votes,
+                    eff_include_vote_pubkeys,
+                    eff_include_rewards,
+                    consensus_only,
+                    eff_prefix_limit,
+                );
             let bh_count = if consensus_only {
                 0
             } else {
@@ -3381,19 +3421,7 @@ impl Catalog {
                     .files
                     .get(KEYS)
                     .context("pubkey registry table missing")?;
-                let id_slices: [&[u32]; 3] = [
-                    &f0.main_pubkey_ids,
-                    if eff_include_vote_pubkeys {
-                        &f0.vote_only_pubkey_ids
-                    } else {
-                        &[]
-                    },
-                    if eff_include_rewards {
-                        &f0.reward_only_pubkey_ids
-                    } else {
-                        &[]
-                    },
-                ];
+                let id_slices: [&[u32]; 3] = [main_cold, vote_cold, rew_cold];
                 if let Some(keys_slice) = keys_file.as_slice() {
                     let key_len = keys_slice.len();
                     let keys_ptr = keys_slice.as_ptr();
@@ -3520,8 +3548,125 @@ impl Catalog {
                 locator_bytes,
                 pread_calls,
                 pread_bytes,
+                prefix_limit: eff_prefix_limit,
             }))
         })
+    }
+
+    /// Resolve `1..=64` consecutive slots within a single `BZV3 v6` epoch and `blocks-NNN.zstd`
+    /// shard into a single `BZR2` batch wire payload so the Worker can serve `/v3/range/:start/:count.bin`
+    /// using 1 `bz-2` RTT + 1 contiguous R2 range GET!
+    pub fn resolve_v3_slot_range_wire(
+        &self,
+        start_slot: u64,
+        count: u32,
+        include_votes: bool,
+        include_rewards: bool,
+        consensus_only: bool,
+        prefix_limit: u32,
+    ) -> Result<Option<crate::ResolvedV3RangeWire>> {
+        use blockzilla_get_block::v3_resolution::{
+            V3_RANGE_MAX_COUNT, V3_RANGE_MAX_R2_BYTES, V3_RANGE_MAX_RES_BYTES,
+            V3_RANGE_RESOLUTION_MAGIC,
+        };
+        let count = count.clamp(1, V3_RANGE_MAX_COUNT);
+        let epoch_num = start_slot / SLOTS;
+        let Some(epoch) = self.get_epoch(epoch_num)? else {
+            return Ok(None);
+        };
+        if epoch.frame0.is_none() {
+            return Ok(None);
+        }
+        let Some(header) = epoch.index.dense_v3_header() else {
+            return Ok(None);
+        };
+        if !header.frame0_v6() {
+            return Ok(None);
+        }
+        let epoch_end_slot = (epoch_num + 1).saturating_mul(SLOTS);
+        let end_slot = start_slot
+            .saturating_add(u64::from(count))
+            .min(epoch_end_slot);
+
+        let mut out = Vec::with_capacity(64 * 1024);
+        out.extend_from_slice(V3_RANGE_RESOLUTION_MAGIC);
+        out.extend_from_slice(&0u64.to_le_bytes()); // backpatched next_slot
+        out.extend_from_slice(&0u32.to_le_bytes()); // backpatched entry_count
+
+        let mut next_slot = start_slot;
+        let mut entry_count = 0u32;
+        let mut first_shard: Option<Option<u16>> = None;
+        let mut span_start: Option<u64> = None;
+        let mut total_calls = 0u64;
+        let mut total_bytes = 0u64;
+        let eff_prefix = if consensus_only { 0 } else { prefix_limit };
+
+        let index_pinned = epoch.index_pinned()?;
+        for slot in start_slot..end_slot {
+            let Some(v3_row) = HotIndex::read_dense_v3_row_raw(index_pinned, header, slot)? else {
+                // Skipped slot — advances `next_slot` without adding an entry.
+                next_slot = slot + 1;
+                continue;
+            };
+            let shard_id = v3_row.shard_id(header);
+            if let Some(expected_shard) = first_shard
+                && expected_shard != shard_id
+            {
+                // Crossed a `blocks-NNN.zstd` shard boundary — stop cleanly so R2 stays 1 GET.
+                next_slot = slot;
+                break;
+            }
+            let slot_off = v3_row.byte_offset(header);
+            let slot_len = u64::from(v3_row.compressed_len_for(header).map_err(|e| anyhow!(e))?);
+            let slot_end = slot_off.saturating_add(slot_len);
+            if let Some(s) = span_start
+                && slot_end.saturating_sub(s) > V3_RANGE_MAX_R2_BYTES
+                && entry_count > 0
+            {
+                next_slot = slot;
+                break;
+            }
+            let Some(wire) = self.resolve_v3_slot_direct_wire_with_prefix(
+                slot,
+                include_votes,
+                include_rewards,
+                consensus_only,
+                eff_prefix,
+            )?
+            else {
+                // Oversized sentinel slot: stop before it if we already have entries, else skip.
+                if entry_count > 0 {
+                    next_slot = slot;
+                    break;
+                }
+                return Ok(None);
+            };
+            if out.len() + 12 + wire.body.len() > V3_RANGE_MAX_RES_BYTES && entry_count > 0 {
+                next_slot = slot;
+                break;
+            }
+            if first_shard.is_none() {
+                first_shard = Some(shard_id);
+                span_start = Some(slot_off);
+            }
+            out.extend_from_slice(&slot.to_le_bytes());
+            out.extend_from_slice(&(wire.body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&wire.body);
+            entry_count += 1;
+            next_slot = slot + 1;
+            total_calls += wire.pread_calls;
+            total_bytes += wire.pread_bytes;
+        }
+        out[8..16].copy_from_slice(&next_slot.to_le_bytes());
+        out[16..20].copy_from_slice(&entry_count.to_le_bytes());
+        Ok(Some(crate::ResolvedV3RangeWire {
+            body: out,
+            next_slot,
+            entry_count,
+            pread_calls: total_calls,
+            pread_bytes: total_bytes,
+            prefix_limit: eff_prefix,
+        }))
     }
 
     pub fn resolve_v3_slot_direct_with_options_ex(
@@ -7051,13 +7196,14 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(direct.body, expected_wire);
-                let raw = blockzilla_get_block::v3_resolution::V3SlotResolutionV2Raw::decode_checked(
-                    direct.body,
-                    "compact-v3",
-                    "v6-test",
-                    SLOTS,
-                )
-                .unwrap();
+                let raw =
+                    blockzilla_get_block::v3_resolution::V3SlotResolutionV2Raw::decode_checked(
+                        direct.body,
+                        "compact-v3",
+                        "v6-test",
+                        SLOTS,
+                    )
+                    .unwrap();
                 raw.verify_against_frame0_v6(&f0).unwrap();
                 assert_eq!(raw.to_owned_v2(), res);
             }

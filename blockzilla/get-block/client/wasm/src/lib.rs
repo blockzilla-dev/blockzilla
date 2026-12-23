@@ -18,14 +18,16 @@ use std::io::Read;
 use blockzilla_archive_v2::{
     ARCHIVE_V3_REWARD_COUNT_DEFERRED, ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY,
     ArchiveV2BlockAccessBlob, ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader,
-    ArchiveV3Frame0Header, V3_STORED_FRAMES_HEADER_LEN, V3_STORED_FRAMES_V2_HEADER_LEN,
-    V3DecodeScratch, V3KeySource, V6BlockContext, V6DecodeScratch, V6F1aScanScratch,
-    decode_v3_block_resolve_info_borrowed, decode_v3_block_resolve_info_v2_borrowed,
-    decode_v3_concat_uncompressed_with_scratch, decode_v3_frame0, decode_v3_frame0_prefix,
-    decode_v3_frame0_with_context, decode_v3_frames_to_hot_block_with_keys_and_scratch,
-    decode_v3_stored_frames_header, decode_v3_stored_frames_header_ex,
-    decode_v3_stored_frames_v2_header, decode_v6_frame_c_consensus_only, decode_v6_frame0,
-    decode_v6_frames_selective_into, find_v6_f1a_matching_txs, find_v6_frame_c_matching_vote_txs,
+    ArchiveV3Frame0Header, ArchiveV3Frame0V6, BorrowedV3BlockResolveInfoV2,
+    V3_BLOCK_RESOLVE_V2_FLAG_PREFIX_ELIDED_65K, V3_HOT_PREFIX_PUBKEY_LIMIT,
+    V3_STORED_FRAMES_HEADER_LEN, V3_STORED_FRAMES_V2_HEADER_LEN, V3DecodeScratch, V3KeySource,
+    V6BlockContext, V6DecodeScratch, V6F1aScanScratch, decode_v3_block_resolve_info_borrowed,
+    decode_v3_block_resolve_info_v2_borrowed, decode_v3_concat_uncompressed_with_scratch,
+    decode_v3_frame0, decode_v3_frame0_prefix, decode_v3_frame0_with_context,
+    decode_v3_frames_to_hot_block_with_keys_and_scratch, decode_v3_stored_frames_header,
+    decode_v3_stored_frames_header_ex, decode_v3_stored_frames_v2_header,
+    decode_v6_frame_c_consensus_only, decode_v6_frame0, decode_v6_frames_selective_into,
+    expand_v6_elided_pubkeys_raw, find_v6_f1a_matching_txs, find_v6_frame_c_matching_vote_txs,
     is_v3_block_resolve_info, is_v3_block_resolve_info_v2, is_v3_frame0, is_v3_stored_frames,
     is_v3_stored_frames_v2,
 };
@@ -35,6 +37,9 @@ use serde::Deserialize;
 
 const MAX_DECODED_BLOCK_BYTES: usize = 96 * 1024 * 1024;
 const MAX_RETAINED_ZSTD_BLOCK_BYTES: usize = 2 * 1024 * 1024;
+const SLOTS_PER_EPOCH: u64 = 432_000;
+const MAX_REGISTERED_EPOCH_PREFIXES: usize = 16;
+const MAX_EPOCH_PREFIX_BYTES: usize = (V3_HOT_PREFIX_PUBKEY_LIMIT as usize) * 32;
 
 thread_local! {
     static REUSABLE_ZSTD_DECODER: RefCell<Option<ruzstd::decoding::FrameDecoder>> =
@@ -44,6 +49,35 @@ thread_local! {
     static LAST_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static NEXT_HANDLE: RefCell<u32> = const { RefCell::new(1) };
     static OPEN_BLOCKS: RefCell<BTreeMap<u32, OpenedBlock>> = const { RefCell::new(BTreeMap::new()) };
+    static EPOCH_PREFIX_DICTS: RefCell<BTreeMap<u64, Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+fn resolve_v6_pubkeys_cow<'a>(
+    slot: u64,
+    f0: &ArchiveV3Frame0V6,
+    resolve: &BorrowedV3BlockResolveInfoV2<'a>,
+) -> Result<Cow<'a, [u8]>, String> {
+    if !resolve.is_prefix_elided_65k() {
+        return Ok(Cow::Borrowed(resolve.pubkeys_raw));
+    }
+    let epoch = slot / SLOTS_PER_EPOCH;
+    EPOCH_PREFIX_DICTS.with(|cell| {
+        let map = cell.borrow();
+        let prefix = map.get(&epoch).ok_or_else(|| {
+            format!(
+                "epoch {epoch} 65k prefix dictionary not registered (fetch /v3/epoch/{epoch}/prefix-65k.bin and call registerEpochPrefix)"
+            )
+        })?;
+        expand_v6_elided_pubkeys_raw(
+            f0,
+            resolve.has_vote_pubkeys(),
+            resolve.has_reward_pubkeys(),
+            V3_HOT_PREFIX_PUBKEY_LIMIT,
+            prefix,
+            resolve.pubkeys_raw,
+        )
+        .map(Cow::Owned)
+    })
 }
 
 fn set_error(msg: impl Into<String>) {
@@ -195,6 +229,41 @@ pub extern "C" fn bz_free(ptr: *mut u8, len: usize) {
             let _ = Vec::from_raw_parts(ptr, 0, len);
         }
     }
+}
+
+/// Register an immutable per-epoch 65k hot-prefix pubkey dictionary (`registry.bin[0..2 MiB]`)
+/// for decoding `.bin?dict=65536` (`V3_BLOCK_RESOLVE_V2_FLAG_PREFIX_ELIDED_65K`) bundles.
+/// Returns `1` on success, `0` on error (`bz_last_error`).
+#[unsafe(no_mangle)]
+pub extern "C" fn bz_register_epoch_prefix(epoch: u64, ptr: *const u8, len: usize) -> u32 {
+    clear_error();
+    if (len % 32) != 0 || len > MAX_EPOCH_PREFIX_BYTES {
+        set_error(format!(
+            "invalid epoch {epoch} prefix dictionary length {len} (must be <= {MAX_EPOCH_PREFIX_BYTES} and 32-byte aligned)"
+        ));
+        return 0;
+    }
+    let slice = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    EPOCH_PREFIX_DICTS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() >= MAX_REGISTERED_EPOCH_PREFIXES && !map.contains_key(&epoch) {
+            if let Some(&oldest) = map.keys().next() {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(epoch, slice.to_vec());
+    });
+    1
+}
+
+/// Returns `1` if `epoch` has a registered 65k prefix dictionary, else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn bz_has_epoch_prefix(epoch: u64) -> u32 {
+    EPOCH_PREFIX_DICTS.with(|cell| u32::from(cell.borrow().contains_key(&epoch)))
 }
 
 /// Returns packed `(ptr, len)` pointing directly to the internal error buffer (do NOT `bz_free`).
@@ -592,6 +661,13 @@ fn open_v6_stored_frames<'a>(
 
     let f0_raw = dec_slice(&frames[..o_f1a], "F0")?;
     let f0 = decode_v6_frame0(&f0_raw, Some(expected_slot))?;
+    let expanded_pks_cow = resolve_v6_pubkeys_cow(hdr.slot, &f0, &resolve)?;
+    let resolve = BorrowedV3BlockResolveInfoV2 {
+        flags: resolve.flags & !V3_BLOCK_RESOLVE_V2_FLAG_PREFIX_ELIDED_65K,
+        pubkey_count: expanded_pks_cow.len() / 32,
+        pubkeys_raw: expanded_pks_cow.as_ref(),
+        ..resolve
+    };
     let eff_votes = include_votes_req && !hdr.is_partial_no_votes() && f0.has_vote_lane();
     let eff_discard_rewards = discard_rewards || !resolve.has_reward_pubkeys();
 
@@ -1080,6 +1156,7 @@ pub extern "C" fn bz_v3_match_frame0(
                 return Err("BZV3FRM2 Frame-0 filter requires BZV3RSV2 resolve info".into());
             }
             let resolve = decode_v3_block_resolve_info_v2_borrowed(access_raw)?;
+            let expanded_pks = resolve_v6_pubkeys_cow(hdr.slot, &f0, &resolve)?;
             let k_main = f0.main_pubkey_ids.len();
             let k_vote = if resolve.has_vote_pubkeys() {
                 f0.vote_only_pubkey_ids.len()
@@ -1090,8 +1167,8 @@ pub extern "C" fn bz_v3_match_frame0(
                 let mut raw_pk = [0u8; 32];
                 five8::decode_32(b58, &mut raw_pk)
                     .map_err(|e| format!("invalid base58 pubkey {b58}: {e:?}"))?;
-                let pos = resolve
-                    .pubkeys_raw
+                let pos = expanded_pks
+                    .as_ref()
                     .chunks_exact(32)
                     .position(|c| c == raw_pk)
                     .map(|idx| {
@@ -1359,14 +1436,15 @@ fn find_v6_matching_txs_json(
         access_slice
     };
     let resolve = decode_v3_block_resolve_info_v2_borrowed(access_raw)?;
+    let expanded_pks = resolve_v6_pubkeys_cow(hdr.slot, &f0, &resolve)?;
     let k_main = f0.main_pubkey_ids.len();
     let k_vote = if resolve.has_vote_pubkeys() {
         f0.vote_only_pubkey_ids.len()
     } else {
         0
     };
-    let Some(pos) = resolve
-        .pubkeys_raw
+    let Some(pos) = expanded_pks
+        .as_ref()
         .chunks_exact(32)
         .position(|c| c == target_pk)
     else {

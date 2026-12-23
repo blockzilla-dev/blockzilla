@@ -9,6 +9,10 @@ description = "Block-local Compact V2 ID resolution from an immutable index mirr
 
 [workspace]
 
+[features]
+default = []
+zstd-thin-lto = ["zstd/thin-lto"]
+
 [dependencies]
 anyhow = "1.0.104"
 axum = { version = "0.8.9", features = ["http1", "json", "tokio"] }

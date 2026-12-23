@@ -14794,7 +14794,10 @@ fn decode_tok_override_state_resolved(
 /// Returns `None` (rewinding `*r`) for pubkey-carrying variants (`Token2022::ErrorHarvestingFrom*`)
 /// or any unrecognized/corrupt discriminant so callers fall back to authoritative `SchemaRead`.
 #[inline(always)]
-fn try_skip_fast_program_log(r: &mut &[u8], nm: &mut bool) -> Option<Result<(), String>> {
+pub(crate) fn try_skip_fast_program_log(
+    r: &mut &[u8],
+    nm: &mut bool,
+) -> Option<Result<(), String>> {
     let saved = *r;
     let mut local_nm = false;
     let pl_tag = match read_u32_track(r, &mut local_nm) {

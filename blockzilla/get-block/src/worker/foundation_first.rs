@@ -11,7 +11,10 @@ use super::*;
 pub(super) use crate::foundation_protocol::PendingLocatorV1;
 use crate::foundation_protocol::ResolveRequestV1;
 use crate::slot_resolution::{self, CheckedResolution, LocatorV1};
-use crate::v3_resolution::{AnyV3SlotResolutionRaw, V3_RESOLUTION_CONTENT_TYPE};
+use crate::v3_resolution::{
+    AnyV3SlotResolutionRaw, V3_RANGE_MAX_COUNT, V3_RANGE_MAX_RES_BYTES,
+    V3_RANGE_RESOLUTION_CONTENT_TYPE, V3_RESOLUTION_CONTENT_TYPE, V3SlotRangeResolutionRaw,
+};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::time::Duration;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -95,6 +98,12 @@ pub(super) enum Outcome {
     NotCached {
         source: Option<PendingLocatorV1>,
     },
+    Unavailable(Unavailable),
+    TransportFailure(TransportFailure),
+}
+
+pub(super) enum V3RangeOutcome {
+    Range(V3SlotRangeResolutionRaw),
     Unavailable(Unavailable),
     TransportFailure(TransportFailure),
 }
@@ -207,6 +216,7 @@ enum Metadata {
         locator: LocatorV1,
         length: usize,
         digest: [u8; 32],
+        prefix_limit: u32,
     },
     Unavailable {
         length: usize,
@@ -426,6 +436,26 @@ impl Config {
         include_rewards: bool,
         consensus_only: bool,
     ) -> std::result::Result<Outcome, String> {
+        self.lookup_v3_with_options_ex(
+            source,
+            slot,
+            include_votes,
+            include_rewards,
+            consensus_only,
+            0,
+        )
+        .await
+    }
+
+    pub(super) async fn lookup_v3_with_options_ex(
+        &self,
+        source: &WorkerSource,
+        slot: u64,
+        include_votes: bool,
+        include_rewards: bool,
+        consensus_only: bool,
+        prefix_limit: u32,
+    ) -> std::result::Result<Outcome, String> {
         let (mut url, mut headers) = self.plan(slot, read_mode(source))?;
         if !include_votes || !include_rewards || consensus_only {
             let mut sep = if url.contains('?') { '&' } else { '?' };
@@ -449,8 +479,210 @@ impl Config {
                 "{V3_RESOLUTION_CONTENT_TYPE}, {BUNDLE_TYPE}, {RESOLUTION_TYPE}, application/json"
             );
         }
+        if prefix_limit > 0 {
+            headers.push(("X-BZ-Prefix-Ids", prefix_limit.to_string()));
+        }
         self.execute(source, slot, url, headers, None, None, "lookup")
             .await
+    }
+
+    /// Batch-resolve `1..=64` consecutive V3 v6 slots from `bz-2 GET /v1/block-range/{start}/{count}`
+    /// in a single HTTP/2 RTT (`BZR2\x01\x00\x00\x00`), verifying SHA-256 and `X-BZ-Foundation-Prefix-Ids`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn lookup_v3_range(
+        &self,
+        source: &WorkerSource,
+        start_slot: u64,
+        count: u32,
+        include_votes: bool,
+        include_rewards: bool,
+        consensus_only: bool,
+        prefix_limit: u32,
+    ) -> std::result::Result<V3RangeOutcome, String> {
+        if source.archive_prefix != self.prefix {
+            return Err("Foundation lookup source differs from configuration".into());
+        }
+        if start_slot > MAX_SAFE_INTEGER || count == 0 || count > V3_RANGE_MAX_COUNT {
+            return Err("Foundation range parameters out of bounds".into());
+        }
+        let mut url = self.endpoint.clone();
+        url.set_path(&format!("/v1/block-range/{start_slot}/{count}"));
+        {
+            let mut qp = url.query_pairs_mut();
+            if !include_votes {
+                qp.append_pair("votes", "false");
+            }
+            if !include_rewards {
+                qp.append_pair("rewards", "false");
+            }
+            if consensus_only {
+                qp.append_pair("mode", "consensus");
+            }
+        }
+        let headers = Headers::new();
+        for (name, value) in [
+            ("Authorization", format!("Bearer {}", self.secret)),
+            ("Accept", V3_RANGE_RESOLUTION_CONTENT_TYPE.to_string()),
+            ("Accept-Encoding", "identity".into()),
+            ("Cache-Control", "no-store".into()),
+            ("X-BZ-Foundation-Protocol", PROTOCOL.into()),
+            ("X-BZ-Foundation-Generation", self.generation.clone()),
+            ("X-BZ-Foundation-Source-Prefix", self.prefix.clone()),
+        ] {
+            headers
+                .set(name, &value)
+                .map_err(|_| "invalid Foundation range headers")?;
+        }
+        if prefix_limit > 0 {
+            headers
+                .set("X-BZ-Prefix-Ids", &prefix_limit.to_string())
+                .map_err(|_| "invalid Foundation prefix header")?;
+        }
+        let mut init = RequestInit::new();
+        init.with_method(Method::Get)
+            .with_headers(headers)
+            .with_redirect(worker::RequestRedirect::Manual);
+        let request = Request::new_with_init(url.as_str(), &init)
+            .map_err(|_| "invalid Foundation range request")?;
+        let controller = web_sys::AbortController::new()
+            .map_err(|_| "cannot create Foundation range cancellation")?;
+        let signal = worker::AbortSignal::from(controller.signal());
+        let started = now_ms();
+        let transport = Fetch::Request(request);
+        let fetch = transport.send_with_signal(&signal);
+        let fetched = future::select(
+            Box::pin(fetch),
+            Box::pin(worker::Delay::from(Duration::from_millis(
+                self.body_timeout_ms.into(),
+            ))),
+        )
+        .await;
+        let response = match fetched {
+            future::Either::Left((Ok(response), _)) => response,
+            future::Either::Left((Err(_), _)) => {
+                controller.abort();
+                return Ok(V3RangeOutcome::TransportFailure(TransportFailure::Network));
+            }
+            future::Either::Right(_) => {
+                controller.abort();
+                return Ok(V3RangeOutcome::TransportFailure(
+                    TransportFailure::HeaderTimeout,
+                ));
+            }
+        };
+        let status = response.status_code();
+        source.record_elapsed(
+            "foundation_range_headers",
+            started,
+            0,
+            "bz2_block_range",
+            Some(status),
+        );
+        let rh = response.headers();
+        let tagged = rh
+            .get("X-BZ-Foundation-Result")
+            .map_err(|_| "invalid Foundation range headers")?;
+        if let Some(failure) = server_failure(status, tagged.as_deref()) {
+            controller.abort();
+            return Ok(V3RangeOutcome::TransportFailure(failure));
+        }
+        if rh.get("X-BZ-Foundation-Protocol").ok().flatten().as_deref() != Some(PROTOCOL)
+            || rh
+                .get("X-BZ-Foundation-Generation")
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(self.generation.as_str())
+            || rh
+                .get("X-BZ-Foundation-Source-Prefix")
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(self.prefix.as_str())
+        {
+            controller.abort();
+            return Err("Foundation range protocol or source identity differs".into());
+        }
+        let result_tag = tagged.ok_or("missing X-BZ-Foundation-Result")?;
+        let expected_sha = digest(
+            &rh.get("X-BZ-Foundation-SHA256")
+                .ok()
+                .flatten()
+                .ok_or("missing X-BZ-Foundation-SHA256")?,
+        )?;
+        let content_len = rh
+            .get("Content-Length")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0 && n <= V3_RANGE_MAX_RES_BYTES)
+            .ok_or("invalid Foundation range Content-Length")?;
+        let resp_prefix_limit = match rh
+            .get("X-BZ-Foundation-Prefix-Ids")
+            .ok()
+            .flatten()
+            .as_deref()
+        {
+            None | Some("0") => 0u32,
+            Some("65536") => blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT,
+            Some(_) => {
+                controller.abort();
+                return Err("invalid Foundation range X-BZ-Foundation-Prefix-Ids".into());
+            }
+        };
+        if resp_prefix_limit != 0 && resp_prefix_limit != prefix_limit {
+            controller.abort();
+            return Err("Foundation range prefix-ids differs from requested limit".into());
+        }
+        let mut response =
+            match bounded_response(response, content_len, self.body_timeout_ms, &controller) {
+                Ok(r) => r,
+                Err(err) => {
+                    controller.abort();
+                    return Err(err);
+                }
+            };
+        let bytes = match response.bytes().await {
+            Ok(b) => b,
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("BZ_FOUNDATION_BODY_TIMEOUT") {
+                    return Ok(V3RangeOutcome::TransportFailure(
+                        TransportFailure::BodyTimeout,
+                    ));
+                }
+                return Ok(V3RangeOutcome::TransportFailure(
+                    TransportFailure::BodyNetwork,
+                ));
+            }
+        };
+        if bytes.len() != content_len || native_hash::sha256(&bytes).await? != expected_sha {
+            return Err("Foundation range body differs from its SHA256 or length".into());
+        }
+        if result_tag == "unavailable" {
+            return Ok(V3RangeOutcome::Unavailable(validate_unavailable(
+                status, start_slot, &bytes,
+            )?));
+        }
+        if status != 200 || result_tag != "range" {
+            return Err("Foundation range returned unexpected status or result tag".into());
+        }
+        let decoded = V3SlotRangeResolutionRaw::decode_checked(
+            &bytes,
+            &self.prefix,
+            &self.generation,
+            start_slot,
+            count,
+            resp_prefix_limit,
+        )?;
+        source.record_elapsed(
+            "foundation_range_body",
+            started,
+            bytes.len() as u64,
+            format!("entries={}", decoded.entries.len()),
+            Some(status),
+        );
+        Ok(V3RangeOutcome::Range(decoded))
     }
 
     /// Ultra-fast binary batch lookup of `(pubkey_ids, blockhash_ids, vote_ids)` directly
@@ -593,8 +825,74 @@ impl Config {
         Some((pks, bhs, vts))
     }
 
-    /// Ultra-fast inline `mmap` read of the 256-row `archive-v2-blocks.index` page covering `slot`
-    /// (`GET /v1/index-page/{slot}`, `BZIP` v1 binary payload: `32 B` header + `page_rows * 52 B`).
+    fn parse_bzip_index_page(bytes: &[u8]) -> Option<FetchedIndexPage> {
+        if bytes.len() < 32 || &bytes[0..4] != b"BZIP" {
+            return None;
+        }
+        let version = bytes[4];
+        let message_schema = bytes[5];
+        let metadata_schema = bytes[6];
+        let flags = bytes[7];
+        match version {
+            1 => {
+                let row_count = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                let blocks_bytes = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+                let page_start = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+                let page_rows = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
+                let expected_len = 32usize.checked_add((page_rows as usize).checked_mul(52)?)?;
+                if bytes.len() != expected_len {
+                    return None;
+                }
+                Some(FetchedIndexPage::V1 {
+                    message_schema,
+                    metadata_schema,
+                    flags,
+                    row_count,
+                    blocks_bytes,
+                    page_start,
+                    page_rows,
+                    raw_rows: bytes[32..].to_vec(),
+                })
+            }
+            2 => {
+                if bytes.len() < 32 + crate::slot_index::SLOT_INDEX_HEADER_LEN {
+                    return None;
+                }
+                let prev_produced_slot = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                let blocks_bytes = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+                let page_start = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as u64;
+                let page_slots = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
+                let hdr_end = 32 + crate::slot_index::SLOT_INDEX_HEADER_LEN;
+                let crate::slot_index::AnySlotIndexHeader::V3(header) =
+                    crate::slot_index::parse_any_header(&bytes[32..hdr_end]).ok()?
+                else {
+                    return None;
+                };
+                let expected_len =
+                    hdr_end.checked_add(page_slots.checked_mul(header.row_len())?)?;
+                if bytes.len() != expected_len {
+                    return None;
+                }
+                if header.blocks_bytes != blocks_bytes {
+                    return None;
+                }
+                Some(FetchedIndexPage::V2DenseV3 {
+                    message_schema,
+                    metadata_schema,
+                    flags,
+                    prev_produced_slot,
+                    page_start,
+                    header,
+                    raw_rows: bytes[hdr_end..].to_vec(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Ultra-fast inline `mmap` read of the index page covering `slot` (`BZIP` v1 or v2 binary
+    /// payload), backed by Cloudflare PoP `Cache::default()` so repeat lookups across isolates in
+    /// the same PoP hit Edge Cache (`~1-2 ms`, 0 `bz-2` HTTP calls).
     /// Returns `None` on uncovered epochs or transport errors so callers fall back cleanly to R2/S3.
     pub(super) async fn fetch_index_page(
         &self,
@@ -603,6 +901,40 @@ impl Config {
     ) -> Option<FetchedIndexPage> {
         if source.archive_prefix != self.prefix {
             return None;
+        }
+        let edge_key = if source.use_dense_slot_index {
+            let epoch = slot / SLOTS_PER_EPOCH;
+            let page_bucket = ((slot % SLOTS_PER_EPOCH) / 1024) * 1024;
+            source.range_cache_key(
+                &format!("foundation-bzip-v2\0{}\0e{epoch}", self.cache_identity()),
+                page_bucket,
+                1024,
+            )
+        } else {
+            source.range_cache_key(
+                &format!("foundation-bzip-v1\0{}", self.cache_identity()),
+                slot,
+                0,
+            )
+        };
+        if let Some(key) = &edge_key {
+            let started = now_ms();
+            if let Ok(Some(mut cached)) = Cache::default().get(key.clone(), false).await
+                && cached.status_code() == 200
+                && let Ok(bytes) = cached.bytes().await
+                && bytes.len() <= 256 * 1024
+                && let Some(page) = Self::parse_bzip_index_page(&bytes)
+            {
+                source.storage_metrics.edge_hit();
+                source.record_elapsed(
+                    "foundation_index_page",
+                    started,
+                    bytes.len() as u64,
+                    "edge_cache_hit",
+                    Some(200),
+                );
+                return Some(page);
+            }
         }
         let mut url = self.endpoint.clone();
         url.set_path(&format!("/v1/index-page/{slot}"));
@@ -680,72 +1012,18 @@ impl Config {
         let Ok(bytes) = response.bytes().await else {
             return None;
         };
-        if bytes.len() < 32 || &bytes[0..4] != b"BZIP" {
-            return None;
+        let page = Self::parse_bzip_index_page(&bytes)?;
+        if let Some(key) = edge_key
+            && bytes.len() <= 256 * 1024
+        {
+            source.cache_bytes(key, &bytes);
         }
-        let version = bytes[4];
-        let message_schema = bytes[5];
-        let metadata_schema = bytes[6];
-        let flags = bytes[7];
-        match version {
-            1 => {
-                let row_count = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-                let blocks_bytes = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
-                let page_start = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
-                let page_rows = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
-                let expected_len = 32usize.checked_add((page_rows as usize).checked_mul(52)?)?;
-                if bytes.len() != expected_len {
-                    return None;
-                }
-                Some(FetchedIndexPage::V1 {
-                    message_schema,
-                    metadata_schema,
-                    flags,
-                    row_count,
-                    blocks_bytes,
-                    page_start,
-                    page_rows,
-                    raw_rows: bytes[32..].to_vec(),
-                })
-            }
-            2 => {
-                if bytes.len() < 32 + crate::slot_index::SLOT_INDEX_HEADER_LEN {
-                    return None;
-                }
-                let prev_produced_slot = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-                let blocks_bytes = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
-                let page_start = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as u64;
-                let page_slots = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
-                let hdr_end = 32 + crate::slot_index::SLOT_INDEX_HEADER_LEN;
-                let crate::slot_index::AnySlotIndexHeader::V3(header) =
-                    crate::slot_index::parse_any_header(&bytes[32..hdr_end]).ok()?
-                else {
-                    return None;
-                };
-                let expected_len =
-                    hdr_end.checked_add(page_slots.checked_mul(header.row_len())?)?;
-                if bytes.len() != expected_len {
-                    return None;
-                }
-                if header.blocks_bytes != blocks_bytes {
-                    return None;
-                }
-                Some(FetchedIndexPage::V2DenseV3 {
-                    message_schema,
-                    metadata_schema,
-                    flags,
-                    prev_produced_slot,
-                    page_start,
-                    header,
-                    raw_rows: bytes[hdr_end..].to_vec(),
-                })
-            }
-            _ => None,
-        }
+        Some(page)
     }
 
     /// Zero-R2 Frame 0 metadata + optional exact MPHF `?pubkey=` / `?program=` / `?signatures=1` lookup
-    /// via `GET /v1/frame0/{slot}` backed by `mmap`ped `frame0.{index,zstd}` on the resolver.
+    /// via `GET /v1/frame0/{slot}` backed by `mmap`ped `frame0.{index,zstd}` on the resolver and
+    /// Cloudflare PoP `Cache::default()` for immutable verified responses.
     pub(super) async fn lookup_frame0(
         &self,
         source: &WorkerSource,
@@ -756,6 +1034,40 @@ impl Config {
     ) -> Frame0Lookup {
         if source.archive_prefix != self.prefix || slot > MAX_SAFE_INTEGER {
             return Frame0Lookup::Unavailable;
+        }
+        let edge_key = {
+            let mut key_tag = format!("foundation-frame0-v1\0{}", self.cache_identity());
+            if let Some(pk) = pubkey {
+                key_tag.push_str("\0pk=");
+                key_tag.push_str(pk);
+            }
+            if let Some(pg) = program {
+                key_tag.push_str("\0pg=");
+                key_tag.push_str(pg);
+            }
+            if include_signatures {
+                key_tag.push_str("\0sigs=1");
+            }
+            source.range_cache_key(&key_tag, slot, 0)
+        };
+        if let Some(key) = &edge_key {
+            let started = now_ms();
+            if let Ok(Some(mut cached)) = Cache::default().get(key.clone(), false).await
+                && cached.status_code() == 200
+                && let Ok(bytes) = cached.bytes().await
+                && !bytes.is_empty()
+                && bytes.len() <= 2 * 1024 * 1024
+            {
+                source.storage_metrics.edge_hit();
+                source.record_elapsed(
+                    "foundation_frame0",
+                    started,
+                    bytes.len() as u64,
+                    "edge_cache_hit",
+                    Some(200),
+                );
+                return Frame0Lookup::Found(bytes);
+            }
         }
         let mut url = self.endpoint.clone();
         url.set_path(&format!("/v1/frame0/{slot}"));
@@ -878,6 +1190,11 @@ impl Config {
         };
         if actual_sha != expected_sha {
             return Frame0Lookup::Unavailable;
+        }
+        if let Some(key) = edge_key
+            && bytes.len() <= 512 * 1024
+        {
+            source.cache_bytes(key, &bytes);
         }
         Frame0Lookup::Found(bytes)
     }
@@ -1150,6 +1467,11 @@ impl Config {
         if source.archive_prefix != self.prefix {
             return Err("Foundation lookup source differs from configuration".into());
         }
+        let requested_prefix_limit = plan
+            .iter()
+            .find(|(name, _)| *name == "X-BZ-Prefix-Ids")
+            .and_then(|(_, value)| value.parse::<u32>().ok())
+            .unwrap_or(0);
         let headers = Headers::new();
         for (name, value) in plan {
             headers
@@ -1278,15 +1600,18 @@ impl Config {
             Ok(value) => value,
             Err(error) => return body_error(&error.to_string()),
         };
-        let (digest, locator, is_v3_packed) = match &metadata {
+        let (digest, locator, is_v3_packed, resp_prefix_limit) = match &metadata {
             Metadata::Resolution {
                 digest, locator, ..
-            } => (*digest, Some(locator), false),
+            } => (*digest, Some(locator), false, 0),
             Metadata::V3Resolution {
-                digest, locator, ..
-            } => (*digest, Some(locator), true),
+                digest,
+                locator,
+                prefix_limit,
+                ..
+            } => (*digest, Some(locator), true, *prefix_limit),
             Metadata::Unavailable { digest, .. } | Metadata::NotCached { digest, .. } => {
-                (*digest, None, false)
+                (*digest, None, false, 0)
             }
             Metadata::Complete { .. } => unreachable!(),
         };
@@ -1295,12 +1620,18 @@ impl Config {
         }
         if let Some(locator) = locator {
             if is_v3_packed {
+                if resp_prefix_limit != 0 && resp_prefix_limit != requested_prefix_limit {
+                    return Err(
+                        "Foundation V3 resolution prefix-ids differs from requested limit".into(),
+                    );
+                }
                 let v3_len = bytes.len() as u64;
-                let v3_res = AnyV3SlotResolutionRaw::decode_checked(
+                let v3_res = AnyV3SlotResolutionRaw::decode_checked_with_prefix(
                     bytes,
                     &self.prefix,
                     &self.generation,
                     slot,
+                    resp_prefix_limit,
                 )?;
                 if v3_res.locator() != locator {
                     return Err("Foundation V3 resolution differs from its locator header".into());
@@ -1486,10 +1817,18 @@ impl Config {
                     && (16..=slot_resolution::MAX_RESOLUTION_BYTES).contains(&length)
                     && required(&mut get, "X-BZ-Foundation-Signatures")? == "archive" =>
             {
+                let prefix_limit = match get("X-BZ-Foundation-Prefix-Ids").as_deref() {
+                    None | Some("0") => 0u32,
+                    Some("65536") => blockzilla_archive_v2::V3_HOT_PREFIX_PUBKEY_LIMIT,
+                    Some(_) => {
+                        return Err("invalid Foundation X-BZ-Foundation-Prefix-Ids header".into());
+                    }
+                };
                 Ok(Metadata::V3Resolution {
                     locator,
                     length,
                     digest,
+                    prefix_limit,
                 })
             }
             "resolution"
