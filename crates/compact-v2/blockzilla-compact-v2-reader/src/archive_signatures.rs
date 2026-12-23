@@ -22,11 +22,10 @@ use crate::{
         Ed25519BatchItem, Ed25519BatchScratch, ValidatorPointCache, verify_ed25519_batch,
     },
     signed_message::{
-        MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS, ResolvedAddressTableLookup, SignedInstruction,
-        SignedInstructionCandidates, SignedMessage, SignedMessageCandidates, SignedMessageError,
+        ResolvedAddressTableLookup, SignedInstruction, SignedMessage, SignedMessageError,
         SignedMessageVersion, SignedTransactionConfig, VoteHashRegistry, VoteHashResolver,
-        reconstruct_instruction_data_candidates, select_signed_message_candidate_ed25519,
-        serialize_signed_message,
+        reconstruct_instruction_data_canonical, serialize_signed_message,
+        verify_ed25519_signatures,
     },
 };
 
@@ -296,7 +295,6 @@ fn verify_signature_block<S: RangeSource>(
     worker.batch_wire.clear();
     worker.batch_checks.clear();
     let mut signature_cursor = 0usize;
-    let mut all_unambiguous = true;
     let mut report = SignatureBlockReport::default();
 
     for row in block.tx_rows() {
@@ -351,51 +349,44 @@ fn verify_signature_block<S: RangeSource>(
                 ))
             })?;
 
-        if all_unambiguous {
-            if let Some(wire) = try_serialize_unambiguous(
-                reader,
-                &mut worker.registry,
-                blockhashes,
-                vote_hashes,
-                &message,
-            )
-            .map_err(|error| {
-                ArchiveSignatureError::Invalid(format!("verify {}: {error}", context()))
-            })? {
-                let wire_start = worker.batch_wire.len();
-                let wire_len = wire.len();
-                worker.batch_wire.extend_from_slice(&wire);
-                let required = usize::from(header.num_required_signatures);
-                let (_, account_keys, _, _) = message_parts(&message);
-                let signer_refs = account_keys.get(..required).ok_or_else(|| {
-                    ArchiveSignatureError::Invalid(format!(
-                        "verify {}: {}",
-                        context(),
-                        SignedMessageError::RequiredSignaturesExceedStaticKeys {
-                            required: header.num_required_signatures,
-                            static_keys: account_keys.len(),
-                        }
-                    ))
-                })?;
-                for (s_idx, key_ref) in signer_refs.iter().enumerate() {
-                    let reg_id = match key_ref {
-                        CompactPubkey::Id(id) => Some(*id),
-                        CompactPubkey::Raw(_) => None,
-                    };
-                    let pubkey = worker.registry.resolve(reader, key_ref)?;
-                    worker.batch_checks.push(SignatureBatchCheck {
-                        wire_start,
-                        wire_len,
-                        sig_offset: signature_cursor + s_idx * SIGNATURE_BYTES,
-                        pubkey,
-                        reg_id,
-                    });
+        let wire = serialize_canonical_message(
+            reader,
+            &mut worker.registry,
+            blockhashes,
+            vote_hashes,
+            &message,
+        )
+        .map_err(|error| {
+            ArchiveSignatureError::Invalid(format!("verify {}: {error}", context()))
+        })?;
+        let wire_start = worker.batch_wire.len();
+        let wire_len = wire.len();
+        worker.batch_wire.extend_from_slice(&wire);
+        let required = usize::from(header.num_required_signatures);
+        let (_, account_keys, _, _) = message_parts(&message);
+        let signer_refs = account_keys.get(..required).ok_or_else(|| {
+            ArchiveSignatureError::Invalid(format!(
+                "verify {}: {}",
+                context(),
+                SignedMessageError::RequiredSignaturesExceedStaticKeys {
+                    required: header.num_required_signatures,
+                    static_keys: account_keys.len(),
                 }
-            } else {
-                all_unambiguous = false;
-                worker.batch_wire.clear();
-                worker.batch_checks.clear();
-            }
+            ))
+        })?;
+        for (s_idx, key_ref) in signer_refs.iter().enumerate() {
+            let reg_id = match key_ref {
+                CompactPubkey::Id(id) => Some(*id),
+                CompactPubkey::Raw(_) => None,
+            };
+            let pubkey = worker.registry.resolve(reader, key_ref)?;
+            worker.batch_checks.push(SignatureBatchCheck {
+                wire_start,
+                wire_len,
+                sig_offset: signature_cursor + s_idx * SIGNATURE_BYTES,
+                pubkey,
+                reg_id,
+            });
         }
 
         signature_cursor = signature_end;
@@ -421,7 +412,7 @@ fn verify_signature_block<S: RangeSource>(
         )));
     }
 
-    if all_unambiguous && !worker.batch_checks.is_empty() {
+    if !worker.batch_checks.is_empty() {
         let sig_buf = &worker.signature_bytes;
         let wire_buf = &worker.batch_wire;
         let batch_ok = verify_ed25519_batch(
@@ -444,7 +435,7 @@ fn verify_signature_block<S: RangeSource>(
         }
     }
 
-    // Fallback: strict per-tx candidate verification & exact error reporting.
+    // Fallback: strict per-tx canonical verification for exact error reporting when the batch fails.
     signature_cursor = 0;
     for row in block.tx_rows() {
         let context = || {
@@ -487,24 +478,21 @@ fn verify_signature_block<S: RangeSource>(
     Ok(report)
 }
 
-fn try_serialize_unambiguous<S: RangeSource>(
+fn serialize_canonical_message<S: RangeSource>(
     reader: &ArchiveReader<S>,
     registry: &mut RegistryCache,
     blockhashes: &BlockhashResolver,
     vote_hashes: Option<&VoteHashRegistry>,
     payload: &ArchiveV2HotMessagePayload,
-) -> SignatureResult<Option<Vec<u8>>> {
+) -> SignatureResult<Vec<u8>> {
     let (header, account_keys, recent_blockhash, instructions) = message_parts(payload);
     let mut ix_data = Vec::with_capacity(instructions.len());
     for instruction in instructions {
-        let mut cands = reconstruct_instruction_data_candidates(
+        let bytes = reconstruct_instruction_data_canonical(
             &instruction.data,
             vote_hashes.map(|resolver| resolver as &dyn VoteHashResolver),
         )?;
-        if cands.len() != 1 {
-            return Ok(None);
-        }
-        ix_data.push((instruction, cands.pop().unwrap().bytes));
+        ix_data.push((instruction, bytes));
     }
     let static_account_keys = account_keys
         .iter()
@@ -559,7 +547,7 @@ fn try_serialize_unambiguous<S: RangeSource>(
         recent_blockhash,
         instructions: &signed_ixs,
     })?;
-    Ok(Some(wire))
+    Ok(wire)
 }
 
 fn verify_message<S: RangeSource>(
@@ -570,74 +558,27 @@ fn verify_message<S: RangeSource>(
     payload: &ArchiveV2HotMessagePayload,
     signatures: &[[u8; 64]],
 ) -> SignatureResult<()> {
-    let (header, account_keys, recent_blockhash, instructions) = message_parts(payload);
-    let static_account_keys = account_keys
+    let (header, account_keys, _, _) = message_parts(payload);
+    let required = usize::from(header.num_required_signatures);
+    if signatures.len() != required {
+        return Err(SignedMessageError::RequiredSignatureCountMismatch {
+            required,
+            signatures: signatures.len(),
+        }
+        .into());
+    }
+    let signer_refs = account_keys.get(..required).ok_or(
+        SignedMessageError::RequiredSignaturesExceedStaticKeys {
+            required: header.num_required_signatures,
+            static_keys: account_keys.len(),
+        },
+    )?;
+    let signer_pubkeys = signer_refs
         .iter()
         .map(|reference| registry.resolve(reader, reference))
         .collect::<SignatureResult<Vec<_>>>()?;
-    let recent_blockhash = match recent_blockhash {
-        OwnedCompactRecentBlockhash::Id(id) => blockhashes.resolve(*id)?,
-        OwnedCompactRecentBlockhash::Nonce(hash) => *hash,
-    };
-    let instruction_candidates = instructions
-        .iter()
-        .map(|instruction| {
-            reconstruct_instruction_data_candidates(
-                &instruction.data,
-                vote_hashes.map(|resolver| resolver as &dyn VoteHashResolver),
-            )
-            .map(|candidates| (instruction, candidates))
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let candidate_views = instruction_candidates
-        .iter()
-        .map(|(instruction, candidates)| SignedInstructionCandidates {
-            program_id_index: instruction.program_id_index,
-            accounts: &instruction.accounts,
-            data_candidates: candidates,
-        })
-        .collect::<Vec<_>>();
-    let resolved_lookups = match payload {
-        ArchiveV2HotMessagePayload::Legacy(_) | ArchiveV2HotMessagePayload::V1(_) => Vec::new(),
-        ArchiveV2HotMessagePayload::V0(message) => message
-            .address_table_lookups
-            .iter()
-            .map(|lookup| {
-                registry
-                    .resolve(reader, &lookup.account_key)
-                    .map(|account_key| ResolvedAddressTableLookup {
-                        account_key,
-                        writable_indexes: &lookup.writable_indexes,
-                        readonly_indexes: &lookup.readonly_indexes,
-                    })
-            })
-            .collect::<SignatureResult<Vec<_>>>()?,
-    };
-    let version = match payload {
-        ArchiveV2HotMessagePayload::Legacy(_) => SignedMessageVersion::Legacy,
-        ArchiveV2HotMessagePayload::V0(_) => SignedMessageVersion::V0 {
-            address_table_lookups: &resolved_lookups,
-        },
-        ArchiveV2HotMessagePayload::V1(message) => SignedMessageVersion::V1 {
-            config: SignedTransactionConfig {
-                priority_fee: message.config.priority_fee,
-                compute_unit_limit: message.config.compute_unit_limit,
-                loaded_accounts_data_size_limit: message.config.loaded_accounts_data_size_limit,
-                heap_size: message.config.heap_size,
-            },
-        },
-    };
-    select_signed_message_candidate_ed25519(
-        &SignedMessageCandidates {
-            version,
-            header: *header,
-            static_account_keys: &static_account_keys,
-            recent_blockhash,
-            instructions: &candidate_views,
-        },
-        MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS,
-        signatures,
-    )?;
+    let wire = serialize_canonical_message(reader, registry, blockhashes, vote_hashes, payload)?;
+    verify_ed25519_signatures(&wire, &signer_pubkeys, signatures)?;
     Ok(())
 }
 

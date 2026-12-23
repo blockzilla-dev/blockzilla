@@ -58,6 +58,12 @@ pub trait RangeSource: Send + Sync {
         }
         self.read_range(object, 0, length)
     }
+
+    /// Return a cloned local file handle for zero-syscall mmap access when backed by a pinned
+    /// local directory source. Remote and synthetic sources return `Ok(None)`.
+    fn pinned_file_clone(&self, _object: &str) -> SourceResult<Option<File>> {
+        Ok(None)
+    }
 }
 
 impl<T: RangeSource + ?Sized> RangeSource for Arc<T> {
@@ -77,6 +83,10 @@ impl<T: RangeSource + ?Sized> RangeSource for Arc<T> {
         destination: &mut Vec<u8>,
     ) -> SourceResult<()> {
         (**self).read_range_into(object, offset, length, destination)
+    }
+
+    fn pinned_file_clone(&self, object: &str) -> SourceResult<Option<File>> {
+        (**self).pinned_file_clone(object)
     }
 }
 
@@ -125,6 +135,18 @@ impl RangeSource for LocalRangeSource {
         let mut bytes = Vec::new();
         self.read_range_into(object, offset, length, &mut bytes)?;
         Ok(bytes)
+    }
+
+    fn pinned_file_clone(&self, object: &str) -> SourceResult<Option<File>> {
+        let path = self.path(object)?;
+        match File::open(&path) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(SourceError::Io {
+                object: object.to_owned(),
+                source,
+            }),
+        }
     }
 
     fn read_range_into(
@@ -703,6 +725,20 @@ impl RangeSource for PinnedLocalRangeSource {
         let mut bytes = Vec::new();
         self.read_range_into(object, offset, length, &mut bytes)?;
         Ok(bytes)
+    }
+
+    fn pinned_file_clone(&self, object: &str) -> SourceResult<Option<File>> {
+        match self.pinned_file(object)? {
+            Some(pinned) => pinned
+                .file
+                .try_clone()
+                .map(Some)
+                .map_err(|source| SourceError::Io {
+                    object: object.to_owned(),
+                    source,
+                }),
+            None => Ok(None),
+        }
     }
 
     fn read_range_into(

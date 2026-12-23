@@ -7,7 +7,6 @@
 use crate::format::{HashSidecarWriter, IdMapMeta, IdMapWriter};
 use anyhow::{Context, Result, bail, ensure};
 use blockzilla_archive_v2::ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK;
-use blockzilla_compact::OwnedCompactRecentBlockhash;
 use blockzilla_compact_v2_reader::{
     ArchiveIdentity, ArchiveReader, BlockhashResolver, BorrowedDecodedBlock,
     COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE, COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_FILE,
@@ -21,15 +20,8 @@ use blockzilla_compact_v2_reader::{
     advise_file_dontneed_range, advise_file_sequential, detect_compact_v2_message_schema,
     detect_compact_v2_metadata_schema,
     manifest::{BLOCKS_FILE, GENESIS_BIN_FILE, SIGNATURES_FILE},
-    signed_message::{
-        MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS, ResolvedAddressTableLookup,
-        SignedInstructionCandidates, SignedMessageCandidates, SignedMessageVersion,
-        SignedTransactionConfig, reconstruct_instruction_data_candidates,
-        select_signed_message_candidate_ed25519,
-    },
     stream_compact_v2_signed_message, verify_ed25519_batch_with_mode, verify_ed25519_single_strict,
 };
-use blockzilla_primitives::CompactPubkey;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -141,9 +133,6 @@ pub struct NasIndexReport {
     pub tx_per_sec: f64,
     pub compressed_mb_per_sec: f64,
     pub uncompressed_mb_per_sec: f64,
-    pub ambiguous_tower_syncs: u64,
-    #[serde(default)]
-    pub historical_tower_syncs: u64,
     pub ed25519_batches_ok: u64,
     pub ed25519_batches_fallback: u64,
     pub ed25519_verified: u64,
@@ -169,18 +158,12 @@ pub struct NasIndexReport {
 struct PendingSigCheck {
     group_block_idx: u16,
     tx_idx: u32,
-    raw_msg_start: usize,
-    raw_msg_len: usize,
-    group_sig_start: usize,
-    sig_count: u8,
     sig_index: u8,
     group_sig_offset: usize,
     wire_start: usize,
     wire_len: usize,
     signer: [u8; 32],
     signer_reg_id: Option<u32>,
-    had_tower_sync: bool,
-    predicted_historical: bool,
 }
 
 const SHA256_STAGE_BUF_LEN: usize = 2048;
@@ -305,14 +288,6 @@ impl WorkerHasher {
     }
 
     #[inline(always)]
-    fn algo(&self) -> MessageHashAlgo {
-        match self {
-            Self::Blake3(_) => MessageHashAlgo::Blake3,
-            Self::Sha256(_) => MessageHashAlgo::Sha256,
-        }
-    }
-
-    #[inline(always)]
     fn clear_pending(&mut self) {
         if let Self::Blake3(b) = self {
             b.clear_pending();
@@ -338,11 +313,6 @@ impl WorkerHasher {
         if let Self::Blake3(b) = self {
             b.flush(emit);
         }
-    }
-
-    #[inline(always)]
-    fn hash_single(&self, wire: &[u8]) -> MessageHash32 {
-        self.algo().hash_message(wire)
     }
 }
 
@@ -411,14 +381,10 @@ struct WorkerScratch {
     stream: SignedMessageStreamScratch,
     point_cache: ValidatorPointCache,
     batch_scratch: Ed25519BatchScratch,
-    prefer_historical: bool,
-    expect_tower_sync: bool,
     group_block_idx: u16,
     pending: Vec<PendingSigCheck>,
     batch_wire_buf: Vec<u8>,
-    group_raw_msg_buf: Vec<u8>,
     group_sig_buf: Vec<u8>,
-    fallback_wire_buf: Vec<u8>,
     sig_io_ns: u64,
 }
 
@@ -435,14 +401,10 @@ impl WorkerScratch {
             stream: SignedMessageStreamScratch::default(),
             point_cache: ValidatorPointCache::new(registry_entries),
             batch_scratch: Ed25519BatchScratch::default(),
-            prefer_historical: false,
-            expect_tower_sync: false,
             group_block_idx: 0,
             pending: Vec::with_capacity(ed25519_batch_size.saturating_mul(2)),
             batch_wire_buf: Vec::with_capacity(ed25519_batch_size * 512),
-            group_raw_msg_buf: Vec::with_capacity(ed25519_batch_size * 256),
             group_sig_buf: Vec::with_capacity(ed25519_batch_size * 128),
-            fallback_wire_buf: Vec::with_capacity(2048),
             sig_io_ns: 0,
         }
     }
@@ -464,8 +426,6 @@ struct BlockOutput {
     null_hashes: Vec<MessageHash32>,
     null_digest_prefix: Option<blake3::Hasher>,
     block_digest: [u8; 32],
-    ambiguous_tower_syncs: u64,
-    historical_tower_syncs: u64,
     ed25519_batches_ok: u64,
     ed25519_batches_fallback: u64,
     ed25519_verified: u64,
@@ -519,8 +479,6 @@ impl BlockOutput {
             },
             null_digest_prefix: None,
             block_digest: [0u8; 32],
-            ambiguous_tower_syncs: 0,
-            historical_tower_syncs: 0,
             ed25519_batches_ok: 0,
             ed25519_batches_fallback: 0,
             ed25519_verified: 0,
@@ -831,8 +789,6 @@ fn run_nas_epoch_indexer_inner(
     let mut agg_txs = 0u64;
     let mut agg_sig_bytes = 0u64;
     let mut agg_uncompressed_bytes = 0u64;
-    let mut agg_ambiguous = 0u64;
-    let mut agg_historical_ts = 0u64;
     let mut agg_batches_ok = 0u64;
     let mut agg_batches_fb = 0u64;
     let mut agg_ed_verified = 0u64;
@@ -864,8 +820,6 @@ fn run_nas_epoch_indexer_inner(
             agg_txs += u64::from(out.tx_count);
             agg_sig_bytes += out.sig_len;
             agg_uncompressed_bytes += out.uncompressed_bytes;
-            agg_ambiguous += out.ambiguous_tower_syncs;
-            agg_historical_ts += out.historical_tower_syncs;
             agg_batches_ok += out.ed25519_batches_ok;
             agg_batches_fb += out.ed25519_batches_fallback;
             agg_ed_verified += out.ed25519_verified;
@@ -1164,8 +1118,6 @@ fn run_nas_epoch_indexer_inner(
         tx_per_sec: agg_txs as f64 / elapsed_sec,
         compressed_mb_per_sec: (total_compressed_bytes as f64 / (1024.0 * 1024.0)) / elapsed_sec,
         uncompressed_mb_per_sec: (agg_uncompressed_bytes as f64 / (1024.0 * 1024.0)) / elapsed_sec,
-        ambiguous_tower_syncs: agg_ambiguous,
-        historical_tower_syncs: agg_historical_ts,
         ed25519_batches_ok: agg_batches_ok,
         ed25519_batches_fallback: agg_batches_fb,
         ed25519_verified: agg_ed_verified,
@@ -1407,20 +1359,6 @@ fn write_tx_hash(
     }
 }
 
-#[inline]
-fn record_group_pending_raw_and_sigs(
-    group_raw_msg_buf: &mut Vec<u8>,
-    group_sig_buf: &mut Vec<u8>,
-    msg_slice: &[u8],
-    sig_slice: &[u8],
-) -> (usize, usize) {
-    let raw_msg_start = group_raw_msg_buf.len();
-    group_raw_msg_buf.extend_from_slice(msg_slice);
-    let group_sig_start = group_sig_buf.len();
-    group_sig_buf.extend_from_slice(sig_slice);
-    (raw_msg_start, group_sig_start)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn process_borrowed_block<S: RangeSource>(
     reader: &ArchiveReader<S>,
@@ -1513,12 +1451,9 @@ fn process_borrowed_block<S: RangeSource>(
     let mut sig_ordinal_cursor = block.index_row.first_signature_ordinal;
     let vote_dyn: Option<&dyn VoteHashResolver> = vote_hashes.map(|v| v as &dyn VoteHashResolver);
     let schema = reader.message_schema();
-    let canonical_tower_sync = reader.tower_sync_canonical();
     let group_block_idx = worker.group_block_idx;
 
     let mut sig_cursor = 0usize;
-    let mut ambiguous_tower_syncs = 0u64;
-    let mut multi_ed25519_verified = 0u64;
     let mut v1_transactions = 0u64;
 
     let block_t0 = Instant::now();
@@ -1587,451 +1522,100 @@ fn process_borrowed_block<S: RangeSource>(
         let msg_slice = tx.message_bytes;
 
         if !verify_all_ed25519 {
-            if canonical_tower_sync {
-                let stream_outcome = stream_and_hash_message(
-                    &mut worker.hasher,
-                    schema,
-                    msg_slice,
-                    registry,
-                    blockhashes,
-                    vote_dyn,
-                    SignedMessageStreamMode::CanonicalTowerSync,
-                    &mut worker.stream,
-                    row.tx_index,
-                    |tag, h| {
-                        write_tx_hash(
-                            out,
-                            tag as usize,
-                            h,
-                            wants_96,
-                            wants_32,
-                            wants_index,
-                            wants_full_index,
-                            is_null,
-                        );
-                    },
-                )?;
-                match stream_outcome {
-                    SignedMessageStreamOutcome::Emitted {
-                        num_required_signatures,
-                        is_v1,
-                        ..
-                    } => {
-                        ensure!(
-                            num_required_signatures == row.signature_count,
-                            "signature count mismatch at slot {slot} tx {}",
-                            row.tx_index
-                        );
-                        if is_v1 {
-                            v1_transactions += 1;
-                        }
-                    }
-                    _ => {
-                        anyhow::bail!(
-                            "unexpected non-Emitted outcome in CanonicalTowerSync mode at slot {slot} tx {}",
-                            row.tx_index
-                        );
-                    }
-                }
-            } else if !worker.expect_tower_sync {
-                let stream_outcome = stream_and_hash_message(
-                    &mut worker.hasher,
-                    schema,
-                    msg_slice,
-                    registry,
-                    blockhashes,
-                    vote_dyn,
-                    SignedMessageStreamMode::FastUnambiguous,
-                    &mut worker.stream,
-                    row.tx_index,
-                    |tag, h| {
-                        write_tx_hash(
-                            out,
-                            tag as usize,
-                            h,
-                            wants_96,
-                            wants_32,
-                            wants_index,
-                            wants_full_index,
-                            is_null,
-                        );
-                    },
-                )?;
-                match stream_outcome {
-                    SignedMessageStreamOutcome::Emitted { is_v1, .. } => {
-                        if is_v1 {
-                            v1_transactions += 1;
-                        }
-                    }
-                    SignedMessageStreamOutcome::NeedsTowerSync => {
-                        worker.expect_tower_sync = true;
-                        ambiguous_tower_syncs += 1;
-                        ensure_block_sigs_loaded(
-                            sigs_file,
-                            worker,
-                            sig_offset,
-                            sig_len_usize,
-                            &mut block_sigs_loaded,
-                        )?;
-                        let predicted_historical = worker.prefer_historical;
-                        let wire_start = worker.batch_wire_buf.len();
-                        match stream_compact_v2_signed_message(
-                            schema,
-                            msg_slice,
-                            registry,
-                            blockhashes,
-                            vote_dyn,
-                            SignedMessageStreamMode::SingleTowerSync {
-                                historical: predicted_historical,
-                            },
-                            false,
-                            &mut worker.stream,
-                            &mut worker.batch_wire_buf,
-                        )? {
-                            SignedMessageStreamOutcome::Emitted {
-                                first_signer,
-                                first_signer_registry_id,
-                                num_required_signatures,
-                                is_v1,
-                                ..
-                            } => {
-                                ensure!(
-                                    num_required_signatures == row.signature_count,
-                                    "signature count mismatch at slot {slot} tx {}",
-                                    row.tx_index
-                                );
-                                if is_v1 {
-                                    v1_transactions += 1;
-                                }
-                                let wire_len = worker.batch_wire_buf.len() - wire_start;
-                                let (raw_msg_start, group_sig_start) =
-                                    record_group_pending_raw_and_sigs(
-                                        &mut worker.group_raw_msg_buf,
-                                        &mut worker.group_sig_buf,
-                                        msg_slice,
-                                        &worker.sig_buf[sig_cursor..sig_end],
-                                    );
-                                worker.hasher.push_message_bytes(
-                                    row.tx_index,
-                                    &worker.batch_wire_buf[wire_start..wire_start + wire_len],
-                                    |tag, h| {
-                                        write_tx_hash(
-                                            out,
-                                            tag as usize,
-                                            h,
-                                            wants_96,
-                                            wants_32,
-                                            wants_index,
-                                            wants_full_index,
-                                            is_null,
-                                        );
-                                    },
-                                );
-                                worker.pending.push(PendingSigCheck {
-                                    group_block_idx,
-                                    tx_idx: row.tx_index,
-                                    raw_msg_start,
-                                    raw_msg_len: msg_slice.len(),
-                                    group_sig_start,
-                                    sig_count: row.signature_count,
-                                    sig_index: 0,
-                                    group_sig_offset: group_sig_start,
-                                    wire_start,
-                                    wire_len,
-                                    signer: first_signer,
-                                    signer_reg_id: first_signer_registry_id,
-                                    had_tower_sync: true,
-                                    predicted_historical,
-                                });
-                            }
-                            SignedMessageStreamOutcome::MultiTowerSync => {
-                                worker.batch_wire_buf.truncate(wire_start);
-                                let sigs_slice: Vec<[u8; 64]> = worker.sig_buf[sig_cursor..sig_end]
-                                    .chunks_exact(64)
-                                    .map(|c| c.try_into().unwrap())
-                                    .collect();
-                                let wire = slow_multi_candidate_verify(
-                                    reader,
-                                    msg_slice,
-                                    registry,
-                                    blockhashes,
-                                    vote_dyn,
-                                    &sigs_slice,
-                                )?;
-                                let hash = worker.hasher.hash_single(&wire);
-                                write_tx_hash(
-                                    out,
-                                    tx_usize,
-                                    hash,
-                                    wants_96,
-                                    wants_32,
-                                    wants_index,
-                                    wants_full_index,
-                                    is_null,
-                                );
-                                multi_ed25519_verified += 1;
-                            }
-                            SignedMessageStreamOutcome::NeedsTowerSync => unreachable!(),
-                        }
-                    }
-                    SignedMessageStreamOutcome::MultiTowerSync => unreachable!(),
-                }
-            } else {
-                let predicted_historical = worker.prefer_historical;
-                let wire_start = worker.batch_wire_buf.len();
-                match stream_compact_v2_signed_message(
-                    schema,
-                    msg_slice,
-                    registry,
-                    blockhashes,
-                    vote_dyn,
-                    SignedMessageStreamMode::SingleTowerSync {
-                        historical: predicted_historical,
-                    },
-                    false,
-                    &mut worker.stream,
-                    &mut worker.batch_wire_buf,
-                )? {
-                    SignedMessageStreamOutcome::Emitted {
-                        first_signer,
-                        first_signer_registry_id,
-                        num_required_signatures,
-                        had_tower_sync,
-                        is_v1,
-                    } => {
-                        let wire_len = worker.batch_wire_buf.len() - wire_start;
-                        if is_v1 {
-                            v1_transactions += 1;
-                        }
-                        if had_tower_sync {
-                            ensure!(
-                                num_required_signatures == row.signature_count,
-                                "signature count mismatch at slot {slot} tx {}",
-                                row.tx_index
-                            );
-                            ambiguous_tower_syncs += 1;
-                            ensure_block_sigs_loaded(
-                                sigs_file,
-                                worker,
-                                sig_offset,
-                                sig_len_usize,
-                                &mut block_sigs_loaded,
-                            )?;
-                            let (raw_msg_start, group_sig_start) =
-                                record_group_pending_raw_and_sigs(
-                                    &mut worker.group_raw_msg_buf,
-                                    &mut worker.group_sig_buf,
-                                    msg_slice,
-                                    &worker.sig_buf[sig_cursor..sig_end],
-                                );
-                            worker.hasher.push_message_bytes(
-                                row.tx_index,
-                                &worker.batch_wire_buf[wire_start..wire_start + wire_len],
-                                |tag, h| {
-                                    write_tx_hash(
-                                        out,
-                                        tag as usize,
-                                        h,
-                                        wants_96,
-                                        wants_32,
-                                        wants_index,
-                                        wants_full_index,
-                                        is_null,
-                                    );
-                                },
-                            );
-                            worker.pending.push(PendingSigCheck {
-                                group_block_idx,
-                                tx_idx: row.tx_index,
-                                raw_msg_start,
-                                raw_msg_len: msg_slice.len(),
-                                group_sig_start,
-                                sig_count: row.signature_count,
-                                sig_index: 0,
-                                group_sig_offset: group_sig_start,
-                                wire_start,
-                                wire_len,
-                                signer: first_signer,
-                                signer_reg_id: first_signer_registry_id,
-                                had_tower_sync: true,
-                                predicted_historical,
-                            });
-                        } else {
-                            worker.hasher.push_message_bytes(
-                                row.tx_index,
-                                &worker.batch_wire_buf[wire_start..wire_start + wire_len],
-                                |tag, h| {
-                                    write_tx_hash(
-                                        out,
-                                        tag as usize,
-                                        h,
-                                        wants_96,
-                                        wants_32,
-                                        wants_index,
-                                        wants_full_index,
-                                        is_null,
-                                    );
-                                },
-                            );
-                            worker.batch_wire_buf.truncate(wire_start);
-                        }
-                    }
-                    SignedMessageStreamOutcome::MultiTowerSync => {
-                        eprintln!(
-                            "MULTI_TOWER_SYNC_FALLBACK epoch={} slot={} tx_index={}",
-                            slot / SLOTS_PER_EPOCH,
-                            slot,
-                            row.tx_index
-                        );
-                        worker.batch_wire_buf.truncate(wire_start);
-                        ambiguous_tower_syncs += 1;
-                        ensure_block_sigs_loaded(
-                            sigs_file,
-                            worker,
-                            sig_offset,
-                            sig_len_usize,
-                            &mut block_sigs_loaded,
-                        )?;
-                        let sigs_slice: Vec<[u8; 64]> = worker.sig_buf[sig_cursor..sig_end]
-                            .chunks_exact(64)
-                            .map(|c| c.try_into().unwrap())
-                            .collect();
-                        let wire = slow_multi_candidate_verify(
-                            reader,
-                            msg_slice,
-                            registry,
-                            blockhashes,
-                            vote_dyn,
-                            &sigs_slice,
-                        )?;
-                        let hash = worker.hasher.hash_single(&wire);
-                        write_tx_hash(
-                            out,
-                            tx_usize,
-                            hash,
-                            wants_96,
-                            wants_32,
-                            wants_index,
-                            wants_full_index,
-                            is_null,
-                        );
-                        multi_ed25519_verified += 1;
-                    }
-                    SignedMessageStreamOutcome::NeedsTowerSync => unreachable!(),
-                }
-            }
-        } else {
-            let predicted_historical = worker.prefer_historical;
-            let wire_start = worker.batch_wire_buf.len();
-            match stream_compact_v2_signed_message(
+            let SignedMessageStreamOutcome::Emitted {
+                num_required_signatures,
+                is_v1,
+                ..
+            } = stream_and_hash_message(
+                &mut worker.hasher,
                 schema,
                 msg_slice,
                 registry,
                 blockhashes,
                 vote_dyn,
-                SignedMessageStreamMode::SingleTowerSync {
-                    historical: predicted_historical,
-                },
-                true,
+                SignedMessageStreamMode::CanonicalTowerSync,
                 &mut worker.stream,
-                &mut worker.batch_wire_buf,
-            )? {
-                SignedMessageStreamOutcome::Emitted {
-                    num_required_signatures,
-                    had_tower_sync,
-                    is_v1,
-                    ..
-                } => {
-                    ensure!(
-                        num_required_signatures == row.signature_count,
-                        "signature count mismatch at slot {slot} tx {}",
-                        row.tx_index
-                    );
-                    if had_tower_sync {
-                        ambiguous_tower_syncs += 1;
-                    }
-                    if is_v1 {
-                        v1_transactions += 1;
-                    }
-                    let wire_len = worker.batch_wire_buf.len() - wire_start;
-                    let (raw_msg_start, group_sig_start) = record_group_pending_raw_and_sigs(
-                        &mut worker.group_raw_msg_buf,
-                        &mut worker.group_sig_buf,
-                        msg_slice,
-                        &worker.sig_buf[sig_cursor..sig_end],
-                    );
-                    worker.hasher.push_message_bytes(
-                        row.tx_index,
-                        &worker.batch_wire_buf[wire_start..wire_start + wire_len],
-                        |tag, h| {
-                            write_tx_hash(
-                                out,
-                                tag as usize,
-                                h,
-                                wants_96,
-                                wants_32,
-                                wants_index,
-                                wants_full_index,
-                                is_null,
-                            );
-                        },
-                    );
-                    let signers = worker.stream.captured_signers();
-                    ensure!(signers.len() == sc, "captured signers count mismatch");
-                    for (s_idx, &(signer, signer_reg_id)) in signers.iter().enumerate() {
-                        worker.pending.push(PendingSigCheck {
-                            group_block_idx,
-                            tx_idx: row.tx_index,
-                            raw_msg_start,
-                            raw_msg_len: msg_slice.len(),
-                            group_sig_start,
-                            sig_count: row.signature_count,
-                            sig_index: s_idx as u8,
-                            group_sig_offset: group_sig_start + s_idx * 64,
-                            wire_start,
-                            wire_len,
-                            signer,
-                            signer_reg_id,
-                            had_tower_sync,
-                            predicted_historical,
-                        });
-                    }
-                }
-                SignedMessageStreamOutcome::MultiTowerSync => {
-                    eprintln!(
-                        "MULTI_TOWER_SYNC_FALLBACK epoch={} slot={} tx_index={}",
-                        slot / SLOTS_PER_EPOCH,
-                        slot,
-                        row.tx_index
-                    );
-                    worker.batch_wire_buf.truncate(wire_start);
-                    ambiguous_tower_syncs += 1;
-                    let sigs_slice: Vec<[u8; 64]> = worker.sig_buf[sig_cursor..sig_end]
-                        .chunks_exact(64)
-                        .map(|c| c.try_into().unwrap())
-                        .collect();
-                    let wire = slow_multi_candidate_verify(
-                        reader,
-                        msg_slice,
-                        registry,
-                        blockhashes,
-                        vote_dyn,
-                        &sigs_slice,
-                    )?;
-                    let hash = worker.hasher.hash_single(&wire);
+                row.tx_index,
+                |tag, h| {
                     write_tx_hash(
                         out,
-                        tx_usize,
-                        hash,
+                        tag as usize,
+                        h,
                         wants_96,
                         wants_32,
                         wants_index,
                         wants_full_index,
                         is_null,
                     );
-                    multi_ed25519_verified += sc as u64;
-                }
-                SignedMessageStreamOutcome::NeedsTowerSync => unreachable!(),
+                },
+            )?;
+            ensure!(
+                num_required_signatures == row.signature_count,
+                "signature count mismatch at slot {slot} tx {}",
+                row.tx_index
+            );
+            if is_v1 {
+                v1_transactions += 1;
+            }
+        } else {
+            let wire_start = worker.batch_wire_buf.len();
+            let SignedMessageStreamOutcome::Emitted {
+                num_required_signatures,
+                is_v1,
+                ..
+            } = stream_compact_v2_signed_message(
+                schema,
+                msg_slice,
+                registry,
+                blockhashes,
+                vote_dyn,
+                SignedMessageStreamMode::CanonicalTowerSync,
+                true,
+                &mut worker.stream,
+                &mut worker.batch_wire_buf,
+            )?;
+            ensure!(
+                num_required_signatures == row.signature_count,
+                "signature count mismatch at slot {slot} tx {}",
+                row.tx_index
+            );
+            if is_v1 {
+                v1_transactions += 1;
+            }
+            let wire_len = worker.batch_wire_buf.len() - wire_start;
+            let group_sig_start = worker.group_sig_buf.len();
+            worker
+                .group_sig_buf
+                .extend_from_slice(&worker.sig_buf[sig_cursor..sig_end]);
+            worker.hasher.push_message_bytes(
+                row.tx_index,
+                &worker.batch_wire_buf[wire_start..wire_start + wire_len],
+                |tag, h| {
+                    write_tx_hash(
+                        out,
+                        tag as usize,
+                        h,
+                        wants_96,
+                        wants_32,
+                        wants_index,
+                        wants_full_index,
+                        is_null,
+                    );
+                },
+            );
+            let signers = worker.stream.captured_signers();
+            ensure!(signers.len() == sc, "captured signers count mismatch");
+            for (s_idx, &(signer, signer_reg_id)) in signers.iter().enumerate() {
+                worker.pending.push(PendingSigCheck {
+                    group_block_idx,
+                    tx_idx: row.tx_index,
+                    sig_index: s_idx as u8,
+                    group_sig_offset: group_sig_start + s_idx * 64,
+                    wire_start,
+                    wire_len,
+                    signer,
+                    signer_reg_id,
+                });
             }
         }
 
@@ -2055,9 +1639,6 @@ fn process_borrowed_block<S: RangeSource>(
         sig_cursor == sig_len_usize,
         "unused signature bytes at slot {slot}"
     );
-    if !verify_all_ed25519 && ambiguous_tower_syncs == 0 {
-        worker.expect_tower_sync = false;
-    }
 
     let total_loop_ns = block_t0.elapsed().as_nanos() as u64;
     let parse_hash_ns = total_loop_ns.saturating_sub(worker.sig_io_ns);
@@ -2067,11 +1648,9 @@ fn process_borrowed_block<S: RangeSource>(
     } else {
         0
     };
-    out.ambiguous_tower_syncs = ambiguous_tower_syncs;
-    out.historical_tower_syncs = 0;
     out.ed25519_batches_ok = 0;
     out.ed25519_batches_fallback = 0;
-    out.ed25519_verified = multi_ed25519_verified;
+    out.ed25519_verified = 0;
     out.v1_transactions = v1_transactions;
     out.sig_io_ns = worker.sig_io_ns;
     out.parse_hash_ns = parse_hash_ns;
@@ -2082,18 +1661,18 @@ fn process_borrowed_block<S: RangeSource>(
 
 #[allow(clippy::too_many_arguments)]
 fn flush_group_blocks<S: RangeSource>(
-    reader: &ArchiveReader<S>,
+    _reader: &ArchiveReader<S>,
     worker: &mut WorkerScratch,
     group: &mut [BlockOutput],
-    registry: &MmapPubkeyRegistry,
-    blockhashes: &BlockhashResolver,
-    vote_dyn: Option<&dyn VoteHashResolver>,
+    _registry: &MmapPubkeyRegistry,
+    _blockhashes: &BlockhashResolver,
+    _vote_dyn: Option<&dyn VoteHashResolver>,
     ed25519_batch_size: usize,
     verify_all_ed25519: bool,
-    wants_96: bool,
-    wants_32: bool,
-    wants_index: bool,
-    wants_full_index: bool,
+    _wants_96: bool,
+    _wants_32: bool,
+    _wants_index: bool,
+    _wants_full_index: bool,
     is_null: bool,
 ) -> Result<()> {
     let total = worker.pending.len();
@@ -2110,7 +1689,6 @@ fn flush_group_blocks<S: RangeSource>(
         let mut ok_batches = 0u64;
         let mut fb_batches = 0u64;
         let mut verified_sigs = 0u64;
-        let mut hist_ts_count = 0u64;
         let mut cursor = 0usize;
 
         while cursor < total {
@@ -2140,148 +1718,26 @@ fn flush_group_blocks<S: RangeSource>(
                 &mut worker.batch_scratch,
                 z_mode,
             ) {
-                if worker.prefer_historical {
-                    for p in &worker.pending[cursor..end] {
-                        if p.had_tower_sync && p.predicted_historical && p.sig_index == 0 {
-                            let slot = group[usize::from(p.group_block_idx)].slot;
-                            hist_ts_count += 1;
-                            eprintln!(
-                                "HISTORICAL_TOWER_SYNC epoch={} slot={} tx_index={}",
-                                slot / SLOTS_PER_EPOCH,
-                                slot,
-                                p.tx_idx
-                            );
-                        }
-                    }
-                }
                 ok_batches += 1;
                 verified_sigs += chunk_len as u64;
                 cursor = end;
                 continue;
             }
 
-            // Batch failed: fall back to strict per-item verification & alternate TowerSync form.
-            let schema = reader.message_schema();
-            let mut flipped_to_hist = 0usize;
-            let mut flipped_to_canon = 0usize;
-            let mut last_alt_tx: Option<(u16, u32, Vec<u8>)> = None;
-
-            for idx in cursor..end {
-                let p = &worker.pending[idx];
+            // Batch failed: run strict per-item check to report exact failing (slot, tx, signer).
+            for p in &worker.pending[cursor..end] {
                 let slot = group[usize::from(p.group_block_idx)].slot;
                 let cur_wire = &worker.batch_wire_buf[p.wire_start..p.wire_start + p.wire_len];
                 let sig: &[u8; 64] = worker.group_sig_buf
                     [p.group_sig_offset..p.group_sig_offset + 64]
                     .try_into()
                     .expect("checked 64B signature");
-                if let Some((alt_blk, alt_tx_idx, alt_wire)) = &last_alt_tx
-                    && *alt_blk == p.group_block_idx
-                    && *alt_tx_idx == p.tx_idx
-                    && p.sig_index > 0
-                {
-                    ensure!(
-                        verify_ed25519_single_strict(&p.signer, sig, alt_wire),
-                        "Ed25519 signature verification failed on alternate TowerSync at slot {slot} tx {} signer {}",
-                        p.tx_idx,
-                        p.sig_index
-                    );
-                    continue;
-                }
-                if verify_ed25519_single_strict(&p.signer, sig, cur_wire) {
-                    if p.had_tower_sync && p.predicted_historical && p.sig_index == 0 {
-                        hist_ts_count += 1;
-                        eprintln!(
-                            "HISTORICAL_TOWER_SYNC epoch={} slot={} tx_index={}",
-                            slot / SLOTS_PER_EPOCH,
-                            slot,
-                            p.tx_idx
-                        );
-                    }
-                    continue;
-                }
                 ensure!(
-                    p.had_tower_sync && p.sig_index == 0,
+                    verify_ed25519_single_strict(&p.signer, sig, cur_wire),
                     "Ed25519 signature verification failed at slot {slot} tx {} signer {}",
                     p.tx_idx,
                     p.sig_index
                 );
-                let alt_hist = !p.predicted_historical;
-                let msg_slice =
-                    &worker.group_raw_msg_buf[p.raw_msg_start..p.raw_msg_start + p.raw_msg_len];
-                worker.fallback_wire_buf.clear();
-                let chosen_wire = match stream_compact_v2_signed_message(
-                    schema,
-                    msg_slice,
-                    registry,
-                    blockhashes,
-                    vote_dyn,
-                    SignedMessageStreamMode::SingleTowerSync {
-                        historical: alt_hist,
-                    },
-                    false,
-                    &mut worker.stream,
-                    &mut worker.fallback_wire_buf,
-                )? {
-                    SignedMessageStreamOutcome::Emitted { .. }
-                        if verify_ed25519_single_strict(
-                            &p.signer,
-                            sig,
-                            &worker.fallback_wire_buf,
-                        ) =>
-                    {
-                        if alt_hist {
-                            hist_ts_count += 1;
-                            flipped_to_hist += 1;
-                            eprintln!(
-                                "HISTORICAL_TOWER_SYNC epoch={} slot={} tx_index={}",
-                                slot / SLOTS_PER_EPOCH,
-                                slot,
-                                p.tx_idx
-                            );
-                        } else {
-                            flipped_to_canon += 1;
-                        }
-                        worker.fallback_wire_buf.clone()
-                    }
-                    _ => {
-                        eprintln!(
-                            "MULTI_TOWER_SYNC_FALLBACK epoch={} slot={} tx_index={}",
-                            slot / SLOTS_PER_EPOCH,
-                            slot,
-                            p.tx_idx
-                        );
-                        let sigs_slice: Vec<[u8; 64]> = worker.group_sig_buf
-                            [p.group_sig_start..p.group_sig_start + usize::from(p.sig_count) * 64]
-                            .chunks_exact(64)
-                            .map(|c| c.try_into().unwrap())
-                            .collect();
-                        slow_multi_candidate_verify(
-                            reader,
-                            msg_slice,
-                            registry,
-                            blockhashes,
-                            vote_dyn,
-                            &sigs_slice,
-                        )?
-                    }
-                };
-                let alt_hash = worker.hasher.hash_single(&chosen_wire);
-                write_tx_hash(
-                    &mut group[usize::from(p.group_block_idx)],
-                    p.tx_idx as usize,
-                    alt_hash,
-                    wants_96,
-                    wants_32,
-                    wants_index,
-                    wants_full_index,
-                    is_null,
-                );
-                last_alt_tx = Some((p.group_block_idx, p.tx_idx, chosen_wire));
-            }
-            if flipped_to_hist > chunk_len / 2 {
-                worker.prefer_historical = true;
-            } else if flipped_to_canon > chunk_len / 2 {
-                worker.prefer_historical = false;
             }
             fb_batches += 1;
             verified_sigs += chunk_len as u64;
@@ -2293,7 +1749,6 @@ fn flush_group_blocks<S: RangeSource>(
             first.ed25519_batches_ok += ok_batches;
             first.ed25519_batches_fallback += fb_batches;
             first.ed25519_verified += verified_sigs;
-            first.historical_tower_syncs += hist_ts_count;
         }
     }
 
@@ -2308,119 +1763,9 @@ fn flush_group_blocks<S: RangeSource>(
 
     worker.pending.clear();
     worker.batch_wire_buf.clear();
-    worker.group_raw_msg_buf.clear();
     worker.group_sig_buf.clear();
     worker.group_block_idx = 0;
     Ok(())
-}
-
-#[cold]
-fn slow_multi_candidate_verify<S: RangeSource>(
-    reader: &ArchiveReader<S>,
-    msg_slice: &[u8],
-    registry: &MmapPubkeyRegistry,
-    blockhashes: &BlockhashResolver,
-    vote_dyn: Option<&dyn VoteHashResolver>,
-    tx_sigs: &[[u8; 64]],
-) -> Result<Vec<u8>> {
-    let payload = reader.decode_message(msg_slice)?;
-    let (header, account_keys, recent_blockhash, instructions, lookups, config) = match &payload {
-        blockzilla_archive_v2::ArchiveV2HotMessagePayload::Legacy(m) => (
-            m.header,
-            &m.account_keys,
-            &m.recent_blockhash,
-            &m.instructions,
-            None,
-            None,
-        ),
-        blockzilla_archive_v2::ArchiveV2HotMessagePayload::V0(m) => (
-            m.header,
-            &m.account_keys,
-            &m.recent_blockhash,
-            &m.instructions,
-            Some(&m.address_table_lookups),
-            None,
-        ),
-        blockzilla_archive_v2::ArchiveV2HotMessagePayload::V1(m) => (
-            m.header,
-            &m.account_keys,
-            &m.recent_blockhash,
-            &m.instructions,
-            None,
-            Some(m.config),
-        ),
-    };
-
-    let resolve_k = |k: &CompactPubkey| -> Result<[u8; 32]> {
-        match k {
-            CompactPubkey::Raw(v) => Ok(*v),
-            CompactPubkey::Id(id) => registry
-                .resolve_id(*id)
-                .copied()
-                .with_context(|| format!("registry id {id} out of range")),
-        }
-    };
-
-    let static_keys: Vec<[u8; 32]> = account_keys.iter().map(resolve_k).collect::<Result<_>>()?;
-    let blockhash = match recent_blockhash {
-        OwnedCompactRecentBlockhash::Id(id) => blockhashes.resolve(*id)?,
-        OwnedCompactRecentBlockhash::Nonce(h) => *h,
-    };
-    let lookup_storage = lookups
-        .map(|ls| {
-            ls.iter()
-                .map(|l| {
-                    Ok(ResolvedAddressTableLookup {
-                        account_key: resolve_k(&l.account_key)?,
-                        writable_indexes: &l.writable_indexes,
-                        readonly_indexes: &l.readonly_indexes,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()
-        })
-        .transpose()?;
-    let version = if let Some(cfg) = config {
-        SignedMessageVersion::V1 {
-            config: SignedTransactionConfig {
-                priority_fee: cfg.priority_fee,
-                compute_unit_limit: cfg.compute_unit_limit,
-                loaded_accounts_data_size_limit: cfg.loaded_accounts_data_size_limit,
-                heap_size: cfg.heap_size,
-            },
-        }
-    } else if let Some(ls) = &lookup_storage {
-        SignedMessageVersion::V0 {
-            address_table_lookups: ls,
-        }
-    } else {
-        SignedMessageVersion::Legacy
-    };
-
-    let mut ix_candidates = Vec::with_capacity(instructions.len());
-    for ix in instructions {
-        ix_candidates.push(reconstruct_instruction_data_candidates(&ix.data, vote_dyn)?);
-    }
-    let cand_refs: Vec<SignedInstructionCandidates<'_>> = instructions
-        .iter()
-        .zip(&ix_candidates)
-        .map(|(ix, cands)| SignedInstructionCandidates {
-            program_id_index: ix.program_id_index,
-            accounts: &ix.accounts,
-            data_candidates: cands,
-        })
-        .collect();
-    let selected = select_signed_message_candidate_ed25519(
-        &SignedMessageCandidates {
-            version,
-            header,
-            static_account_keys: &static_keys,
-            recent_blockhash: blockhash,
-            instructions: &cand_refs,
-        },
-        MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS,
-        tx_sigs,
-    )?;
-    Ok(selected.signed_message)
 }
 
 #[inline]

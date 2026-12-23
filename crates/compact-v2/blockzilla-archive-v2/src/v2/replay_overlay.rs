@@ -21,6 +21,7 @@ pub const REPLAY_METADATA_OVERLAY_HEADER_LEN: u16 = 12;
 
 /// Provenance identifying the deterministic replay run that produced an overlay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+#[serde(deny_unknown_fields)]
 pub struct ReplayOverlayProvenance {
     pub replay_git_rev: String,
     pub opening_snapshot_blake3: String,

@@ -558,7 +558,6 @@ pub(super) async fn fetch_v3_checked_block_mode(
         access: Some(FetchedAccess::Full(access)),
         message_schema: MessageSchema::Current,
         metadata_schema: MetadataSchema::Current,
-        tower_sync_canonical: true,
     })
 }
 
@@ -2073,7 +2072,6 @@ fn assemble_fetched_block_v3(
         access: Some(FetchedAccess::Full(access)),
         message_schema: MessageSchema::Current,
         metadata_schema: MetadataSchema::Current,
-        tower_sync_canonical: true,
     })
 }
 
@@ -2149,7 +2147,6 @@ fn assemble_fetched_block(
         } else {
             MetadataSchema::Legacy
         },
-        tower_sync_canonical: false,
     })
 }
 
@@ -2778,7 +2775,11 @@ pub(super) async fn binary_response_v3_checked(
 
     let f0_zlen_u32 =
         u32::try_from(f0_zlen).map_err(|_| "Frame 0 length exceeds u32".to_string())?;
-    let hdr = blockzilla_archive_v2::encode_v3_stored_frames_header(&f0_ctx, f0_zlen_u32);
+    let hdr = blockzilla_archive_v2::encode_v3_stored_frames_header_ex(
+        &f0_ctx,
+        f0_zlen_u32,
+        resolution.incomplete_metadata,
+    );
     let mut stored_frames =
         Vec::with_capacity(blockzilla_archive_v2::V3_STORED_FRAMES_HEADER_LEN + compressed.len());
     stored_frames.extend_from_slice(&hdr);

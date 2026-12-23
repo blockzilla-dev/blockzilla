@@ -14,7 +14,7 @@ use std::{
     collections::BinaryHeap,
     fmt,
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::sync_channel,
     },
@@ -53,24 +53,42 @@ use crate::{
     reader::parse_and_validate_index,
 };
 
+/// Maximum uncompressed block/frame allocation permitted by the firehose reader (`B9`).
+const MAX_FIREHOSE_BLOCK_BYTES: usize = 256 * 1024 * 1024;
+
 /// Resolve Frame 0 transaction pubkeys for BZV3 v5 Frame 3 decoding over HTTP,
 /// caching the hot 2 MiB `registry.bin` prefix (`65,536` keys) across all workers
-/// and coalescing cold ID runs.
+/// and coalescing cold ID runs. Failed reads are never cached (`B10`).
 fn resolve_firehose_v3_frame0_pubkeys(
     http: &HttpRangeSource,
     registry_entries: u32,
-    prefix_cache: &OnceLock<Vec<u8>>,
+    prefix_cache: &Mutex<Option<Arc<[u8]>>>,
     frame0: &ArchiveV3Frame0Header,
 ) -> Result<Vec<[u8; 32]>, SourceError> {
     const HOT_PREFIX_KEYS: usize = 65_536;
-    let prefix = prefix_cache.get_or_init(|| {
-        let entries = (registry_entries as usize).min(HOT_PREFIX_KEYS);
-        if entries == 0 {
-            return Vec::new();
+    let prefix: Arc<[u8]> = {
+        let cached = prefix_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(p) = cached {
+            p
+        } else {
+            let entries = (registry_entries as usize).min(HOT_PREFIX_KEYS);
+            let loaded: Arc<[u8]> = if entries == 0 {
+                Arc::from([])
+            } else {
+                Arc::from(http.read_range(REGISTRY_FILE, 0, entries * 32)?)
+            };
+            let mut guard = prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_ref() {
+                Arc::clone(existing)
+            } else {
+                *guard = Some(Arc::clone(&loaded));
+                loaded
+            }
         }
-        http.read_range(REGISTRY_FILE, 0, entries * 32)
-            .unwrap_or_default()
-    });
+    };
     let prefix_entries = prefix.len() / 32;
     let ids = &frame0.block_pubkey_ids;
     let mut out = Vec::with_capacity(ids.len() + frame0.block_pubkey_raws.len());
@@ -1147,10 +1165,21 @@ fn decompress_zstd_frame_into(
     slot: u64,
     label: &str,
 ) -> Result<usize, SourceError> {
+    let _ = fallback_cap;
     let expected = match zstd::zstd_safe::get_frame_content_size(compressed) {
         Ok(Some(n)) => usize::try_from(n)
-            .map_err(|_| SourceError::Protocol(format!("slot {slot} {label} size overflow")))?,
-        Ok(None) => fallback_cap.max(64 * 1024),
+            .ok()
+            .filter(|&sz| sz <= MAX_FIREHOSE_BLOCK_BYTES)
+            .ok_or_else(|| {
+                SourceError::Protocol(format!(
+                    "slot {slot} {label} uncompressed size exceeds {MAX_FIREHOSE_BLOCK_BYTES}"
+                ))
+            })?,
+        Ok(None) => {
+            return Err(SourceError::Protocol(format!(
+                "slot {slot} {label} zstd frame is missing required content size"
+            )));
+        }
         Err(_) => {
             return Err(SourceError::Protocol(format!(
                 "slot {slot} {label} zstd content size header error"
@@ -1164,6 +1193,129 @@ fn decompress_zstd_frame_into(
     decompressor
         .decompress_to_buffer(compressed, out)
         .map_err(|e| SourceError::Protocol(format!("slot {slot} {label} decomp: {e}")))
+}
+
+fn decompress_v3_frame1_into(
+    decompressor: &mut zstd::bulk::Decompressor<'static>,
+    f0: &ArchiveV3Frame0Header,
+    compressed: &[u8],
+    out: &mut Vec<u8>,
+    fallback_cap: usize,
+    slot: u64,
+    f1a_only: bool,
+) -> Result<usize, SourceError> {
+    if !f0.is_v5() {
+        return decompress_zstd_frame_into(
+            decompressor,
+            compressed,
+            out,
+            fallback_cap,
+            slot,
+            "V3 frame1",
+        );
+    }
+    let f1a_zlen = f0.frame1a_compressed_len as usize;
+    if f1a_zlen == 0 || f1a_zlen >= compressed.len() {
+        return Err(SourceError::Protocol(format!(
+            "slot {slot} V3 v5 invalid frame1a_compressed_len {f1a_zlen} for f1_len {}",
+            compressed.len()
+        )));
+    }
+    let f1a_z = &compressed[..f1a_zlen];
+    let actual_f1a = zstd::zstd_safe::find_frame_compressed_size(compressed).map_err(|code| {
+        SourceError::Protocol(format!(
+            "slot {slot} V3 frame1a zstd header error: {}",
+            zstd::zstd_safe::get_error_name(code)
+        ))
+    })?;
+    if actual_f1a == compressed.len() {
+        return Err(SourceError::Protocol(format!(
+            "slot {slot} V3 v5 Frame 1 is a single unsplit zstd frame (legacy unpublished pre-split v5 layout is unsupported)"
+        )));
+    }
+    if actual_f1a != f1a_zlen {
+        return Err(SourceError::Protocol(format!(
+            "slot {slot} V3 v5 F1a zstd length {actual_f1a} != Frame 0 frame1a_compressed_len {f1a_zlen}"
+        )));
+    }
+    if f1a_only {
+        return decompress_zstd_frame_into(
+            decompressor,
+            f1a_z,
+            out,
+            fallback_cap,
+            slot,
+            "V3 frame1a",
+        );
+    }
+    let f1b_z = &compressed[f1a_zlen..];
+    let actual_f1b = zstd::zstd_safe::find_frame_compressed_size(f1b_z).map_err(|code| {
+        SourceError::Protocol(format!(
+            "slot {slot} V3 frame1b zstd header error: {}",
+            zstd::zstd_safe::get_error_name(code)
+        ))
+    })?;
+    if f1a_zlen + actual_f1b != compressed.len() {
+        return Err(SourceError::Protocol(format!(
+            "slot {slot} V3 v5 split Frame 1 trailing bytes: f1a({f1a_zlen}) + f1b({actual_f1b}) != f1({})",
+            compressed.len()
+        )));
+    }
+    let f1a_unc = match zstd::zstd_safe::get_frame_content_size(f1a_z) {
+        Ok(Some(n)) => usize::try_from(n)
+            .ok()
+            .filter(|&sz| sz <= MAX_FIREHOSE_BLOCK_BYTES)
+            .ok_or_else(|| {
+                SourceError::Protocol(format!(
+                    "slot {slot} V3 frame1a uncompressed size exceeds {MAX_FIREHOSE_BLOCK_BYTES}"
+                ))
+            })?,
+        Ok(None) => {
+            return Err(SourceError::Protocol(format!(
+                "slot {slot} V3 frame1a zstd frame is missing required content size"
+            )));
+        }
+        Err(_) => {
+            return Err(SourceError::Protocol(format!(
+                "slot {slot} V3 frame1a zstd content size header error"
+            )));
+        }
+    };
+    let f1b_unc = match zstd::zstd_safe::get_frame_content_size(f1b_z) {
+        Ok(Some(n)) => usize::try_from(n)
+            .ok()
+            .filter(|&sz| sz <= MAX_FIREHOSE_BLOCK_BYTES)
+            .ok_or_else(|| {
+                SourceError::Protocol(format!(
+                    "slot {slot} V3 frame1b uncompressed size exceeds {MAX_FIREHOSE_BLOCK_BYTES}"
+                ))
+            })?,
+        Ok(None) => {
+            return Err(SourceError::Protocol(format!(
+                "slot {slot} V3 frame1b zstd frame is missing required content size"
+            )));
+        }
+        Err(_) => {
+            return Err(SourceError::Protocol(format!(
+                "slot {slot} V3 frame1b zstd content size header error"
+            )));
+        }
+    };
+    let expected = f1a_unc
+        .checked_add(f1b_unc)
+        .filter(|&sum| sum <= MAX_FIREHOSE_BLOCK_BYTES)
+        .ok_or_else(|| {
+            SourceError::Protocol(format!(
+                "slot {slot} V3 frame1 uncompressed size exceeds {MAX_FIREHOSE_BLOCK_BYTES}"
+            ))
+        })?;
+    out.clear();
+    if out.capacity() < expected {
+        out.reserve_exact(expected);
+    }
+    decompressor
+        .decompress_to_buffer(compressed, out)
+        .map_err(|e| SourceError::Protocol(format!("slot {slot} V3 frame1 decomp: {e}")))
 }
 
 fn header_from_v3_frame0(f0: &ArchiveV3Frame0Header) -> ArchiveV2HotBlockHeader {
@@ -1766,6 +1918,7 @@ where
                 block_time: None,
                 block_height: None,
                 tx_count: row.tx_count,
+                frame1a_compressed_len: 0,
                 reward_count: 0,
                 has_rewards_envelope: false,
                 slot_stored_lens: [0; 3],
@@ -1914,7 +2067,7 @@ where
     let decode_queue_ref = &decode_queue;
     let ordered_ref = &ordered_slots;
     let http_ref = &http;
-    let reg_prefix_cache: OnceLock<Vec<u8>> = OnceLock::new();
+    let reg_prefix_cache: Mutex<Option<Arc<[u8]>>> = Mutex::new(None);
     let reg_prefix_ref = &reg_prefix_cache;
     let setup_ref = &setup;
     let slot_offsets_v3_ref = slot_offsets_v3.as_ref();
@@ -2098,13 +2251,16 @@ where
                                         );
                                         let include_trace =
                                             matches!(decode_level, FirehoseDecodeLevel::Full);
-                                        let f1_raw_len = decompress_zstd_frame_into(
+                                        let f1a_only = v3_direct_count
+                                            && matches!(decode_level, FirehoseDecodeLevel::Block);
+                                        let f1_raw_len = decompress_v3_frame1_into(
                                             &mut decompressor,
+                                            &v3_f0,
                                             &frame[o1..o2],
                                             &mut v3_f1_buf,
                                             16 * 1024 * 1024,
                                             row.slot,
-                                            "V3 frame1",
+                                            f1a_only,
                                         )?;
                                         let (f2_slice, f2_raw_len) = if include_state {
                                             let n = decompress_zstd_frame_into(
@@ -2357,13 +2513,19 @@ where
                                                 f0_raw_len as u64,
                                             )
                                         } else {
-                                            let f1_raw_len = decompress_zstd_frame_into(
+                                            let f1a_only = v3_direct_count
+                                                && matches!(
+                                                    decode_level,
+                                                    FirehoseDecodeLevel::Block
+                                                );
+                                            let f1_raw_len = decompress_v3_frame1_into(
                                                 &mut decompressor,
+                                                &v3_f0,
                                                 &frame[o1..o2],
                                                 &mut v3_f1_buf,
                                                 unc_len,
                                                 row.slot,
-                                                "V3 frame1",
+                                                f1a_only,
                                             )?;
                                             let f2_slice = if include_state {
                                                 let f2_raw_len = decompress_zstd_frame_into(

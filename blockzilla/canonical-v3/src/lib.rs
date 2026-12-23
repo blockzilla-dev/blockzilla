@@ -19,7 +19,6 @@ pub use car_repair::{
     log_line_needs_car_repair,
 };
 pub use upgrade::{
-    HistoricalTowerSyncCoord, RegistryOrderMode, SourceMessageSchemaOverride, UpgradeOptions,
-    UpgradeReport, upgrade_epoch,
+    RegistryOrderMode, SourceMessageSchemaOverride, UpgradeOptions, UpgradeReport, upgrade_epoch,
 };
 pub use verify::{SealOptions, SealReport, VerifyOptions, VerifyReport, seal_epoch, verify_epoch};

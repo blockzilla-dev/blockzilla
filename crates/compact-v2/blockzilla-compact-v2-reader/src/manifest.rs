@@ -64,6 +64,8 @@ pub struct GenerationManifest {
     pub converter_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_stride: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_rules: Option<String>,
     pub files: Vec<GenerationFile>,
 }
 
@@ -137,6 +139,7 @@ impl GenerationManifest {
             seed: self.seed.clone(),
             converter_version: self.converter_version.clone(),
             verify_stride: self.verify_stride,
+            encoder_rules: self.encoder_rules.clone(),
             files: self
                 .files
                 .iter()
@@ -170,6 +173,7 @@ impl GenerationManifest {
             || self.source_v2_digest.is_some()
             || self.seed.is_some()
             || self.converter_version.is_some()
+            || self.encoder_rules.is_some()
             || self.verify_stride.is_some()
         {
             return Err(Error::InvalidManifest(
@@ -523,6 +527,7 @@ mod tests {
             source_v2_digest: None,
             seed: None,
             converter_version: None,
+            encoder_rules: None,
             verify_stride: None,
             files: vec![
                 GenerationFile {
@@ -568,6 +573,7 @@ mod tests {
             source_v2_digest: None,
             seed: None,
             converter_version: None,
+            encoder_rules: None,
             verify_stride: None,
             files: vec![GenerationFile {
                 name: GENERATION_MANIFEST_FILE.into(),
@@ -607,6 +613,7 @@ mod tests {
             source_v2_digest: None,
             seed: None,
             converter_version: None,
+            encoder_rules: None,
             verify_stride: None,
             files,
         };

@@ -4,9 +4,7 @@
 //! blockhashes, vote refs) and Frame 1 (per-tx signature counts) — completely skipping Frames 2 & 3!
 
 use anyhow::{Context, Result, anyhow, ensure};
-use blockzilla_archive_v2::{
-    decode_v3_frame0, is_v3_frame0, read_archive_v2_hot_block_index_file,
-};
+use blockzilla_archive_v2::{decode_v3_frame0, is_v3_frame0, read_archive_v2_hot_block_index_file};
 use blockzilla_get_block::slot_references;
 use blockzilla_resolution_service::slot_refs::{
     SLOT_REFS_DATA, SLOT_REFS_INDEX, SlotRefsIndexRow, encode_frame, encode_index_header,
@@ -137,8 +135,8 @@ fn main() -> Result<()> {
         let slice = &index.rows[batch_start..batch_end];
         let chunk_len = slice.len().div_ceil(threads);
 
-        let wave_results: Vec<Result<Vec<(Vec<u8>, u32, usize, bool)>>> =
-            std::thread::scope(|scope| {
+        let wave_results: Vec<Result<Vec<(Vec<u8>, u32, usize, bool)>>> = std::thread::scope(
+            |scope| {
                 let mut handles = Vec::new();
                 for sub in slice.chunks(chunk_len) {
                     let bf = Arc::clone(&blocks_file);
@@ -193,7 +191,9 @@ fn main() -> Result<()> {
                                         "V3 4-frame compressed length mismatch slot {}",
                                         row.slot
                                     );
-                                    // Decompress ONLY Frame 1 (signature counts) — skip Frames 2 & 3!
+                                    // Legacy early-V3 (v2/v3) path (`B7`): decompress ONLY Frame 1
+                                    // for signature counts — skip Frames 2 & 3! Definitive V3 (v4/v5)
+                                    // uses `BZSLOF3!` + `frame0.zstd`.
                                     let f1_slice = &raw_comp[f0_zlen..f0_zlen + f1_len];
                                     let f1_zlen =
                                         zstd::zstd_safe::find_frame_compressed_size(f1_slice)
@@ -276,7 +276,8 @@ fn main() -> Result<()> {
                     .into_iter()
                     .map(|h| h.join().expect("worker thread panicked"))
                     .collect()
-            });
+            },
+        );
 
         for part in wave_results {
             for (comp, uncomp_len, pk_count, is_v3) in part? {
@@ -313,7 +314,10 @@ fn main() -> Result<()> {
     drop(data_writer);
 
     let mut idx_writer = BufWriter::with_capacity(4 * 1024 * 1024, File::create(&idx_tmp)?);
-    idx_writer.write_all(&encode_index_header(u32::try_from(total_rows)?, data_offset))?;
+    idx_writer.write_all(&encode_index_header(
+        u32::try_from(total_rows)?,
+        data_offset,
+    ))?;
     for row in &index_rows {
         idx_writer.write_all(&encode_index_row(*row))?;
     }

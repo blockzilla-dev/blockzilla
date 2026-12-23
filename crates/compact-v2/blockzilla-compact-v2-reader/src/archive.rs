@@ -2251,11 +2251,15 @@ fn scan_v3_account_txs_inner<S: RangeSource>(
         let mut touched_slots: Vec<usize> = Vec::new();
         let mut sig_offset_in_block = 0usize;
 
+        let fetch_f2 = options.include_token_balances
+            || !reader
+                .slot_offsets_v3()
+                .is_some_and(|s| s.header.frame0_v5());
         let (slot, block_time) = reader
             .visit_v3_block_tx_accounts_borrowed(
                 row_idx,
                 scan_mode,
-                true,
+                fetch_f2,
                 |f0, tx| {
                     let cur_sig_offset = sig_offset_in_block;
                     sig_offset_in_block =

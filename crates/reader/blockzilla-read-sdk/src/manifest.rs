@@ -65,6 +65,8 @@ pub struct GenerationManifest {
     pub converter_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_stride: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_rules: Option<String>,
     pub files: Vec<GenerationFile>,
 }
 
@@ -138,6 +140,7 @@ impl GenerationManifest {
             seed: self.seed.clone(),
             converter_version: self.converter_version.clone(),
             verify_stride: self.verify_stride,
+            encoder_rules: self.encoder_rules.clone(),
             files: self
                 .files
                 .iter()
@@ -171,6 +174,7 @@ impl GenerationManifest {
             || self.source_v2_digest.is_some()
             || self.seed.is_some()
             || self.converter_version.is_some()
+            || self.encoder_rules.is_some()
             || self.verify_stride.is_some()
         {
             return Err(Error::InvalidManifest(
@@ -320,6 +324,7 @@ pub struct TrustedGenerationIdentity {
 pub(crate) fn synthesize_trusted_manifest(
     identity: TrustedGenerationIdentity,
     metadata_wire_profile: ArchiveV2MetadataWireProfile,
+    definitive_v3_header: Option<&blockzilla_archive_v2::ArchiveV3SlotOffsetsHeader>,
     files: Vec<(String, u64)>,
 ) -> Result<GenerationManifest> {
     let wire_profile = identity.wire_profile;
@@ -332,24 +337,56 @@ pub(crate) fn synthesize_trusted_manifest(
         })
         .collect();
     let placeholder = "0".repeat(64);
-    let mut manifest = GenerationManifest {
-        schema_version: GENERATION_MANIFEST_SCHEMA_VERSION,
-        format_version: None,
-        cluster_id: identity.cluster_id,
-        epoch: identity.epoch,
-        generation_id: identity.generation_id,
-        generation_digest: placeholder,
-        slots_per_epoch: identity.slots_per_epoch,
-        complete: true,
-        zstd_level: None,
-        registry_order: None,
-        tower_sync_canonical: None,
-        replay_metadata_provenance: None,
-        source_v2_digest: None,
-        seed: None,
-        converter_version: None,
-        verify_stride: None,
-        files,
+    let mut manifest = if let Some(so_hdr) = definitive_v3_header {
+        GenerationManifest {
+            schema_version:
+                blockzilla_archive_v2::ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION,
+            format_version: Some(ARCHIVE_V3_GENERATION_FORMAT_VERSION),
+            cluster_id: identity.cluster_id,
+            epoch: identity.epoch,
+            generation_id: identity.generation_id,
+            generation_digest: placeholder,
+            slots_per_epoch: identity.slots_per_epoch,
+            complete: true,
+            zstd_level: Some(i32::from(so_hdr.zstd_level)),
+            registry_order: Some(
+                if so_hdr.first_seen_registry() {
+                    blockzilla_archive_v2::ARCHIVE_V3_REGISTRY_ORDER_FIRST_SEEN
+                } else {
+                    blockzilla_archive_v2::ARCHIVE_V3_REGISTRY_ORDER_USAGE_SORTED
+                }
+                .to_owned(),
+            ),
+            tower_sync_canonical: Some(true),
+            replay_metadata_provenance: None,
+            source_v2_digest: None,
+            seed: None,
+            converter_version: None,
+            encoder_rules: None,
+            verify_stride: None,
+            files,
+        }
+    } else {
+        GenerationManifest {
+            schema_version: GENERATION_MANIFEST_SCHEMA_VERSION,
+            format_version: None,
+            cluster_id: identity.cluster_id,
+            epoch: identity.epoch,
+            generation_id: identity.generation_id,
+            generation_digest: placeholder,
+            slots_per_epoch: identity.slots_per_epoch,
+            complete: true,
+            zstd_level: None,
+            registry_order: None,
+            tower_sync_canonical: None,
+            replay_metadata_provenance: None,
+            source_v2_digest: None,
+            seed: None,
+            converter_version: None,
+            encoder_rules: None,
+            verify_stride: None,
+            files,
+        }
     };
     manifest.generation_digest = compute_generation_digest(&manifest)?;
     Ok(manifest)
@@ -478,6 +515,7 @@ mod tests {
             source_v2_digest: None,
             seed: None,
             converter_version: None,
+            encoder_rules: None,
             verify_stride: None,
             files: vec![
                 GenerationFile {
@@ -523,6 +561,7 @@ mod tests {
             source_v2_digest: None,
             seed: None,
             converter_version: None,
+            encoder_rules: None,
             verify_stride: None,
             files: vec![GenerationFile {
                 name: GENERATION_MANIFEST_FILE.into(),
@@ -562,6 +601,7 @@ mod tests {
             source_v2_digest: None,
             seed: None,
             converter_version: None,
+            encoder_rules: None,
             verify_stride: None,
             files,
         };

@@ -27,7 +27,7 @@ use thiserror::Error;
 
 use crate::{
     BlockhashResolver, BlockhashResolverError, SignedMessageError, VoteHashResolver,
-    reconstruct_instruction_data_candidates,
+    reconstruct_instruction_data_canonical,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,14 +290,18 @@ pub fn hot_block_payload_bytes<'a>(
 
     if flags == ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD {
         let mut offset = 0usize;
-        for frame_idx in 0..4 {
-            let rem = slice
-                .get(offset..)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| HotBlockDecodeError::ZstdFrame {
+        let mut frame_count = 0usize;
+        while offset < slice.len() {
+            if frame_count >= 4 {
+                return Err(HotBlockDecodeError::ZstdFrame {
                     slot: row.slot,
-                    message: format!("truncated 4-frame V3 block before frame {frame_idx}"),
-                })?;
+                    message: format!(
+                        "legacy V3 payload contains more than 4 zstd frames in {} bytes",
+                        slice.len()
+                    ),
+                });
+            }
+            let rem = &slice[offset..];
             let flen = zstd::zstd_safe::find_frame_compressed_size(rem).map_err(|code| {
                 HotBlockDecodeError::ZstdFrame {
                     slot: row.slot,
@@ -308,15 +312,15 @@ pub fn hot_block_payload_bytes<'a>(
                 .checked_add(flen)
                 .ok_or_else(|| HotBlockDecodeError::ZstdFrame {
                     slot: row.slot,
-                    message: "4-frame V3 frame offset overflow".into(),
+                    message: "V3 frame offset overflow".into(),
                 })?;
+            frame_count += 1;
         }
-        if offset != slice.len() {
+        if frame_count != 4 {
             return Err(HotBlockDecodeError::ZstdFrame {
                 slot: row.slot,
                 message: format!(
-                    "4-frame V3 payload consumes {offset} bytes; index row contains {} bytes",
-                    slice.len()
+                    "legacy V3 payload has {frame_count} zstd frames (expected 4; v5 split Frame 1 requires Definitive V3 slot_offsets.bin)"
                 ),
             });
         }
@@ -444,18 +448,15 @@ pub fn resolve_hot_blockhash(
     }
 }
 
-/// Reconstruct raw instruction bytes for unambiguous instructions (`Raw`, `UnknownSystem`,
-/// `UnknownVote`, `ComputeBudget`, `System`, or `Vote*` when unambiguous or with `vote_hashes`).
-/// Returns `Ok(None)` when reconstruction requires missing vote context or is ambiguous.
+/// Reconstruct canonical raw instruction bytes (`Raw`, `UnknownSystem`, `UnknownVote`,
+/// `ComputeBudget`, `System`, and typed `Vote*` instructions). Returns `Ok(None)` only when
+/// vote-hash reconstruction requires a missing `vote_hash_registry.bin` sidecar.
 pub fn try_reconstruct_hot_instruction_bytes(
     data: &ArchiveV2HotInstructionData,
     vote_hashes: Option<&dyn VoteHashResolver>,
 ) -> Result<Option<Vec<u8>>, HotBlockDecodeError> {
-    match reconstruct_instruction_data_candidates(data, vote_hashes) {
-        Ok(mut candidates) if candidates.len() == 1 => {
-            Ok(Some(candidates.pop().expect("checked").bytes.into_owned()))
-        }
-        Ok(_) => Ok(None),
+    match reconstruct_instruction_data_canonical(data, vote_hashes) {
+        Ok(bytes) => Ok(Some(bytes.into_owned())),
         Err(SignedMessageError::MissingVoteHashResolver { .. }) if vote_hashes.is_none() => {
             Ok(None)
         }

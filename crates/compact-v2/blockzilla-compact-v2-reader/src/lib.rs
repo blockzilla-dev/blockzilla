@@ -8,6 +8,7 @@ mod account_references;
 #[cfg(feature = "http")]
 pub mod archive;
 pub mod archive_integrity;
+#[cfg(feature = "ed25519")]
 pub mod archive_signatures;
 pub mod blake3_batch;
 pub mod blockhash;
@@ -15,8 +16,9 @@ mod compact_query;
 pub mod count_projection;
 mod cursor;
 pub mod descriptor;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "ed25519", target_arch = "x86_64"))]
 pub mod ed25519_avx2;
+#[cfg(feature = "ed25519")]
 pub mod ed25519_batch;
 mod error;
 mod finalized_block;
@@ -38,9 +40,11 @@ pub mod query_keys;
 mod reader;
 mod registry_filter_cache;
 pub mod retained_poh;
+#[cfg(feature = "ed25519")]
 mod signed_message_ed25519;
 mod signed_message_wire;
 pub mod signed_message {
+    #[cfg(feature = "ed25519")]
     pub use crate::signed_message_ed25519::*;
     pub use crate::signed_message_wire::*;
 }
@@ -51,6 +55,7 @@ pub mod token_events;
 mod transaction_lookup;
 
 pub use account_references::CompactV2AccountReferences;
+#[cfg(feature = "ed25519")]
 pub use archive_signatures::{
     ArchiveSignatureConfig, ArchiveSignatureError, ArchiveSignatureReport, SignatureResult,
     verify_archive_v2_signatures,
@@ -87,6 +92,7 @@ pub use descriptor::{
     ArchiveDescriptor, ArchiveIdentity, ArchiveObject, ArchiveSourceBinding,
     COMPACT_V2_OPTIONAL_OBJECTS, COMPACT_V2_REQUIRED_OBJECTS, mainnet_identity_for_slot,
 };
+#[cfg(feature = "ed25519")]
 pub use ed25519_batch::{
     Ed25519BatchItem, Ed25519BatchScratch, Ed25519BatchZMode, MAX_DENSE_CACHE_ENTRIES,
     ValidatorPointCache, verify_ed25519_batch, verify_ed25519_batch_with_mode,
@@ -167,9 +173,10 @@ pub use signed_message::{
     VoteHashKind, VoteHashRegistry, VoteHashResolver, reconstruct_canonical_instruction_data_into,
     reconstruct_instruction_data, reconstruct_instruction_data_candidates,
     reconstruct_instruction_data_canonical, select_signed_message_candidate,
-    select_signed_message_candidate_ed25519, serialize_signed_message,
-    serialize_signed_message_into, verify_ed25519_signatures,
+    serialize_signed_message, serialize_signed_message_into,
 };
+#[cfg(feature = "ed25519")]
+pub use signed_message::{select_signed_message_candidate_ed25519, verify_ed25519_signatures};
 pub use signed_message_stream::{
     SignedMessageSink, SignedMessageStreamError, SignedMessageStreamMode,
     SignedMessageStreamOutcome, SignedMessageStreamResult, SignedMessageStreamScratch,

@@ -4476,12 +4476,11 @@ pub(crate) fn load_blockhash_registry_plain(path: &Path) -> Result<Vec<[u8; 32]>
 #[cfg(test)]
 mod vote_parser_tests {
     use super::*;
-    use blockzilla_compact_v2_reader::signed_message::{
-        InstructionDataEncoding, reconstruct_instruction_data_candidates,
-    };
+    use blockzilla_compact_v2_reader::signed_message::reconstruct_instruction_data_candidates;
 
     fn round_trip_compact(expected: ArchiveV2HotInstructionData) {
         let candidates = reconstruct_instruction_data_candidates(&expected, None).unwrap();
+        assert_eq!(candidates.len(), 1);
         let bytes = candidates[0].bytes.as_ref();
         let slot_to_block_id = GxHashMap::with_hasher(GxBuildHasher::default());
         let mut vote_hashes = VoteHashRegistryBuilder::default();
@@ -4568,21 +4567,30 @@ mod vote_parser_tests {
             switch_proof_hash: ArchiveV2VoteHashRef::Raw([0x99; 32]),
         };
         let candidates = reconstruct_instruction_data_candidates(&expected, None).unwrap();
-        let historical = candidates
-            .iter()
-            .find(|c| c.encoding == InstructionDataEncoding::VoteTowerHistorical)
-            .expect("historical TowerSync candidate");
+        assert_eq!(candidates.len(), 1);
+        // Synthesize a legacy bincode historical TowerSyncSwitch payload (u64 vec len,
+        // (u64 slot, u32 conf) lockouts, Option<u64> root, bank hash, Option<i64> ts,
+        // block_id hash, switch_proof hash) and confirm the parser keeps it verbatim as UnknownVote.
+        let mut historical = Vec::new();
+        historical.extend_from_slice(&15u32.to_le_bytes());
+        historical.extend_from_slice(&1u64.to_le_bytes());
+        historical.extend_from_slice(&507u64.to_le_bytes());
+        historical.extend_from_slice(&2u32.to_le_bytes());
+        historical.push(1);
+        historical.extend_from_slice(&500u64.to_le_bytes());
+        historical.extend_from_slice(&[0x77; 32]);
+        historical.push(1);
+        historical.extend_from_slice(&12345i64.to_le_bytes());
+        historical.extend_from_slice(&[0x88; 32]);
+        historical.extend_from_slice(&[0x99; 32]);
         let slot_to_block_id = GxHashMap::with_hasher(GxBuildHasher::default());
         let mut vote_hashes = VoteHashRegistryBuilder::default();
-        let parsed = parse_hot_vote_instruction_data(
-            historical.bytes.as_ref(),
-            &slot_to_block_id,
-            &mut vote_hashes,
-        )
-        .unwrap();
+        let parsed =
+            parse_hot_vote_instruction_data(&historical, &slot_to_block_id, &mut vote_hashes)
+                .unwrap();
         assert!(matches!(
             parsed,
-            ArchiveV2HotInstructionData::UnknownVote(ref raw) if raw == historical.bytes.as_ref()
+            ArchiveV2HotInstructionData::UnknownVote(ref raw) if raw == &historical
         ));
         assert_eq!(vote_hashes.bank_hash_raw, 0);
         assert_eq!(vote_hashes.block_id_raw, 0);

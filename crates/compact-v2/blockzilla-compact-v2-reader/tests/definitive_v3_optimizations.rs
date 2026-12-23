@@ -31,21 +31,24 @@ use std::{
 
 use blockzilla_archive_v2::{
     ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE, ARCHIVE_V2_PUBKEY_REGISTRY_FILE,
-    ARCHIVE_V2_TX_FLAG_HAS_ERROR, ARCHIVE_V2_TX_FLAG_HAS_INNER_IX, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
-    ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES, ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO,
-    ARCHIVE_V3_SLOT_OFFSETS_FILE, ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO,
-    ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3, ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD,
+    ARCHIVE_V2_TX_FLAG_HAS_ERROR, ARCHIVE_V2_TX_FLAG_HAS_INNER_IX,
+    ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
+    ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES, ARCHIVE_V2_TX_FLAG_MESSAGE_V0,
+    ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO, ARCHIVE_V3_SLOT_OFFSETS_FILE,
+    ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO, ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3,
+    ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD,
     ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY, ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V4,
-    ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES, ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS,
-    ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN, ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE,
-    ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN, ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader,
-    ArchiveV2HotInstruction, ArchiveV2HotInstructionData, ArchiveV2HotLegacyMessage,
-    ArchiveV2HotMessagePayload, ArchiveV2HotTxRow, ArchiveV3BlockhashRegistryHeader,
-    ArchiveV3SlotOffsetsHeader, ArchiveV3SlotOffsetsRow, FRAME0_SIDECAR_DATA, V3EncodeOptions,
-    V3EncodeScratch, V3Frame0BlockFilter, archive_v3_blocks_shard_file_name,
-    encode_frame0_v3_header, encode_merged_blockhash_registry_v3, encode_slot_offsets_v3_header,
-    encode_slot_offsets_v3_row, encode_v3_frames_from_hot_block_into_scratch,
-    frame0_v3_data_offset, parse_slot_offsets_v3_file, slot_offsets_v3_row_offset,
+    ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V5, ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES,
+    ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS, ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN,
+    ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE, ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN, ArchiveV2HotBlockBlob,
+    ArchiveV2HotBlockHeader, ArchiveV2HotInstruction, ArchiveV2HotInstructionData,
+    ArchiveV2HotLegacyMessage, ArchiveV2HotMessagePayload, ArchiveV2HotTxRow,
+    ArchiveV2HotV0Message, ArchiveV3BlockhashRegistryHeader, ArchiveV3SlotOffsetsHeader,
+    ArchiveV3SlotOffsetsRow, FRAME0_SIDECAR_DATA, V3EncodeOptions, V3EncodeScratch,
+    V3Frame0BlockFilter, V3KeySource, archive_v3_blocks_shard_file_name, encode_frame0_v3_header,
+    encode_merged_blockhash_registry_v3, encode_slot_offsets_v3_header, encode_slot_offsets_v3_row,
+    encode_v3_frames_from_hot_block_into_scratch, frame0_v3_data_offset,
+    parse_slot_offsets_v3_file, slot_offsets_v3_row_offset,
 };
 use blockzilla_compact::{
     CompactInnerInstruction, CompactInnerInstructions, CompactMessageHeader, CompactMetaV1,
@@ -1466,5 +1469,368 @@ fn i11_visit_v3_block_tx_accounts_allows_reentrant_reads_and_partial_reads_verif
     assert!(
         err_visit.to_string().contains("signature count mismatch"),
         "unexpected error: {err_visit}"
+    );
+}
+
+#[test]
+fn v5_1b_2f_streaming_tx_account_scanner_reads_only_f0_and_f1a_and_decodes_full_blocks() {
+    use blockzilla_compact::OwnedCompactAddressTableLookup;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    let registry_keys = [
+        WALLET_A,   // 1
+        WALLET_B,   // 2
+        PROG_ALPHA, // 3
+        PROG_BETA,  // 4
+        MINT_X,     // 5
+        OWNER_1,    // 6
+        DEST_1,     // 7
+        WALLET_C,   // 8
+    ];
+    let mut reg_bytes = Vec::with_capacity(registry_keys.len() * 32);
+    for k in &registry_keys {
+        reg_bytes.extend_from_slice(k);
+    }
+    fs::write(root.join(ARCHIVE_V2_PUBKEY_REGISTRY_FILE), &reg_bytes).unwrap();
+
+    let base_time = 1_750_000_000i64;
+    let base_height = 350_000_000u64;
+
+    // Build a V0 message with ALT lookup + large instruction data so F1b >> F1a.
+    let v0_msg_bytes = {
+        let msg = ArchiveV2HotMessagePayload::V0(ArchiveV2HotV0Message {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![CompactPubkey::Id(1), CompactPubkey::Id(3)],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(0),
+            instructions: vec![ArchiveV2HotInstruction {
+                program_id_index: 1,
+                accounts: vec![0, 2, 3],
+                data: ArchiveV2HotInstructionData::Raw(vec![0xAB; 512]),
+            }],
+            address_table_lookups: vec![OwnedCompactAddressTableLookup {
+                account_key: CompactPubkey::Id(8),
+                writable_indexes: vec![0],
+                readonly_indexes: vec![1],
+            }],
+        });
+        wincode::config::serialize(&msg, wincode_leb128_config()).unwrap()
+    };
+    let v0_meta_bytes = {
+        let meta = CompactMetaV1 {
+            err: None,
+            fee: 5_000,
+            pre_balances: vec![1_000_000; 4],
+            post_balances: vec![995_000, 1_000_000, 1_000_000, 1_000_000],
+            inner_instructions: Some(Vec::new()),
+            logs: None,
+            pre_token_balances: Vec::new(),
+            post_token_balances: Vec::new(),
+            rewards: Vec::new(),
+            loaded_writable_addresses: vec![CompactPubkey::Id(7)], // DEST_1
+            loaded_readonly_addresses: vec![CompactPubkey::Id(6)], // OWNER_1
+            return_data: None,
+            compute_units_consumed: Some(2_500),
+            cost_units: None,
+        };
+        wincode::config::serialize(&meta, wincode_leb128_config()).unwrap()
+    };
+
+    // Block 0: tx 0 legacy + tx 1 V0 ALT (with loaded_writable=DEST_1, loaded_readonly=OWNER_1)
+    let mut b0 = build_block_blob(
+        FIRST_SLOT,
+        FIRST_SLOT - 1,
+        0,
+        base_time,
+        base_height,
+        vec![TxSpec {
+            sig_count: 1,
+            failed: false,
+            has_inner: true,
+            has_token_balances: false,
+            msg: make_legacy_msg(1, &[2, 3], 1, 0),
+            meta: make_meta(false, 2, Vec::new(), Vec::new()),
+        }],
+    );
+    let msg_off = b0.message_bytes.len() as u32;
+    b0.message_bytes.extend_from_slice(&v0_msg_bytes);
+    let meta_off = b0.metadata_bytes.len() as u32;
+    b0.metadata_bytes.extend_from_slice(&v0_meta_bytes);
+    b0.tx_rows.push(ArchiveV2HotTxRow {
+        tx_index: 1,
+        flags: ARCHIVE_V2_TX_FLAG_MESSAGE_V0
+            | ARCHIVE_V2_TX_FLAG_HAS_METADATA
+            | ARCHIVE_V2_TX_FLAG_HAS_INNER_IX
+            | ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES,
+        message_offset: msg_off,
+        message_len: v0_msg_bytes.len() as u32,
+        metadata_offset: meta_off,
+        metadata_len: v0_meta_bytes.len() as u32,
+        signature_count: 1,
+        reserved: [0; 3],
+    });
+    b0.tx_count = 2;
+
+    // Block 1: token balance (owner=OWNER_1, mint=MINT_X) + bulky instruction data
+    let b1 = build_block_blob(
+        FIRST_SLOT + 1,
+        FIRST_SLOT,
+        1,
+        base_time + 1,
+        base_height + 1,
+        vec![TxSpec {
+            sig_count: 1,
+            failed: false,
+            has_inner: true,
+            has_token_balances: true,
+            msg: {
+                let msg = ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+                    header: CompactMessageHeader {
+                        num_required_signatures: 1,
+                        num_readonly_signed_accounts: 0,
+                        num_readonly_unsigned_accounts: 1,
+                    },
+                    account_keys: vec![
+                        CompactPubkey::Id(2),
+                        CompactPubkey::Id(7),
+                        CompactPubkey::Id(4),
+                    ],
+                    recent_blockhash: OwnedCompactRecentBlockhash::Id(1),
+                    instructions: vec![ArchiveV2HotInstruction {
+                        program_id_index: 2,
+                        accounts: vec![0, 1],
+                        data: ArchiveV2HotInstructionData::Raw(vec![0xCD; 512]),
+                    }],
+                });
+                wincode::config::serialize(&msg, wincode_leb128_config()).unwrap()
+            },
+            meta: make_meta(
+                false,
+                3,
+                Vec::new(),
+                vec![CompactTokenBalance {
+                    account_index: 1,
+                    mint: Some(CompactPubkey::Id(5)),
+                    owner: Some(CompactPubkey::Id(6)),
+                    program_id: Some(CompactPubkey::Id(4)),
+                    amount: 500_000,
+                    decimals: 6,
+                }],
+            ),
+        }],
+    );
+
+    let orig_blocks = [b0, b1];
+    let sigs_per_block = [vec![[0xA0; 64], [0xA1; 64]], vec![[0xB0; 64]]];
+    let mut shard0 = Vec::new();
+    let mut so_rows = Vec::new();
+    let mut lens = Vec::new(); // (f0_zlen, f1a_zlen, f1b_zlen, f2_zlen, f3_zlen)
+    let mut enc_scratch = V3EncodeScratch::default();
+    let encode_opts = V3EncodeOptions {
+        emit_v5: true,
+        key_source: Some(V3KeySource::PostRemapRegistry(&reg_bytes)),
+        ..Default::default()
+    };
+
+    for (block_id, (block, sigs)) in orig_blocks.iter().zip(sigs_per_block.iter()).enumerate() {
+        encode_v3_frames_from_hot_block_into_scratch(block, encode_opts, &mut enc_scratch).unwrap();
+        let f1a_z = compress_zstd(enc_scratch.frame1a_bytes());
+        let f1b_z = compress_zstd(enc_scratch.frame1b_bytes());
+        let f0_raw = enc_scratch
+            .encode_frame0_v5_with_f1a_len_into_buf(f1a_z.len() as u32)
+            .unwrap();
+        let f0_z = compress_zstd(f0_raw);
+        let f2_z = compress_zstd(&enc_scratch.frame2_bytes);
+        let f3_z = compress_zstd(&enc_scratch.frame3_bytes);
+        let f1_total_z = (f1a_z.len() + f1b_z.len()) as u32;
+
+        let off = shard0.len() as u32;
+        shard0.extend_from_slice(&f0_z);
+        shard0.extend_from_slice(&f1a_z);
+        shard0.extend_from_slice(&f1b_z);
+        shard0.extend_from_slice(&f2_z);
+        shard0.extend_from_slice(&f3_z);
+        for sig in sigs {
+            shard0.extend_from_slice(sig);
+        }
+        so_rows.push((
+            block.header.slot,
+            ArchiveV3SlotOffsetsRow {
+                block_id: block_id as u32,
+                compressed_offset: ArchiveV3SlotOffsetsRow::pack_sharded_offset(0, off).unwrap(),
+                block_time_delta: (block.header.block_time.unwrap() - base_time) as i32,
+                f0_len: f0_z.len() as u32,
+                f1_len: f1_total_z,
+                f2_len: f2_z.len() as u32,
+                f3_len: f3_z.len() as u32,
+                signature_count: sigs.len() as u32,
+                rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE,
+                row_flags: 0,
+            },
+        ));
+        lens.push((f0_z.len(), f1a_z.len(), f1b_z.len(), f2_z.len(), f3_z.len()));
+    }
+    fs::write(root.join(archive_v3_blocks_shard_file_name(0)), &shard0).unwrap();
+
+    let so_hdr = ArchiveV3SlotOffsetsHeader {
+        flags: ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3
+            | ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD
+            | ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES
+            | ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V5
+            | ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO
+            | ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY
+            | ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS,
+        epoch: EPOCH as u32,
+        slot_count: SLOTS_PER_EPOCH as u32,
+        first_slot: FIRST_SLOT,
+        block_count: so_rows.len() as u32,
+        registry_pubkey_count: registry_keys.len() as u32,
+        blocks_bytes: shard0.len() as u64,
+        prev_last_slot_delta: 1,
+        first_block_height_block_id: 0,
+        first_block_height: base_height,
+        base_block_time: base_time,
+        blockhash_tail_count: 1,
+        vote_hash_row_len: 0,
+        zstd_level: 3,
+        shard_count: 1,
+        build_id: [0u8; 16],
+        registry_sha256_prefix: [0u8; 8],
+        blockhash_registry_sha256_prefix: [0u8; 8],
+        vote_hash_registry_sha256_prefix: [0u8; 8],
+    };
+    let mut so_file = vec![0u8; so_hdr.file_len().unwrap() as usize];
+    so_file[..ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN]
+        .copy_from_slice(&encode_slot_offsets_v3_header(&so_hdr).unwrap());
+    for (slot, row) in &so_rows {
+        let pos = slot_offsets_v3_row_offset(&so_hdr, *slot).unwrap() as usize;
+        so_file[pos..pos + ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN]
+            .copy_from_slice(&encode_slot_offsets_v3_row(row).unwrap());
+    }
+    fs::write(root.join(ARCHIVE_V3_SLOT_OFFSETS_FILE), &so_file).unwrap();
+
+    let bhr_bytes = encode_merged_blockhash_registry_v3(
+        &ArchiveV3BlockhashRegistryHeader {
+            flags: ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO,
+            epoch: EPOCH,
+            tail_count: 1,
+            prev_last_slot: FIRST_SLOT - 1,
+        },
+        &[[0x01; 32]],
+        &[[0x10; 32], [0x20; 32]],
+        SLOTS_PER_EPOCH,
+    )
+    .unwrap();
+    fs::write(root.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE), &bhr_bytes).unwrap();
+
+    let reader = open_counting_reader(root);
+    let _ = reader.source().take_reads();
+
+    // 1. AccountsOnly on v5 (`1b-2F`): reads ONLY F0 + F1a (ZERO bytes of F1b, F2, F3, sigs!),
+    //    AND still resolves V0 LUT loaded_writable + loaded_readonly + outer_program_indices!
+    let mut saw_v0_lut_writable = false;
+    let mut saw_v0_lut_readonly = false;
+    let mut saw_outer_prog = false;
+    let f0 = reader
+        .visit_v3_block_tx_accounts(0, V3TxAccountScanMode::AccountsOnly, true, |f0, tx| {
+            if tx.tx_index == 1 {
+                saw_v0_lut_writable = tx
+                    .loaded_writable
+                    .iter()
+                    .any(|&pk| f0.resolve_local_cpk(pk).unwrap() == CompactPubkey::Id(7));
+                saw_v0_lut_readonly = tx
+                    .loaded_readonly
+                    .iter()
+                    .any(|&pk| f0.resolve_local_cpk(pk).unwrap() == CompactPubkey::Id(6));
+                saw_outer_prog = tx.outer_program_indices == [1];
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(f0.is_v5());
+    assert_eq!(f0.frame1a_compressed_len as usize, lens[0].1);
+    assert!(saw_v0_lut_writable && saw_v0_lut_readonly && saw_outer_prog);
+    let reads_f0_f1a = reader.source().take_reads();
+    let total_f0_f1a: usize = reads_f0_f1a.iter().map(|r| r.2).sum();
+    assert_eq!(
+        total_f0_f1a,
+        lens[0].0 + lens[0].1,
+        "v5 AccountsOnly MUST read ONLY f0_len + f1a_len (zero F1b/F2/F3/sigs)"
+    );
+
+    // 2. WithTokenBalances on v5 (`1b-2F`): reads ONLY F0 + F1a + F2 (ZERO bytes of F1b or F3!)
+    let mut saw_owner = false;
+    let mut saw_mint = false;
+    reader
+        .visit_v3_block_tx_accounts(1, V3TxAccountScanMode::WithTokenBalances, true, |f0, tx| {
+            saw_owner |= tx
+                .token_owners
+                .iter()
+                .any(|&pk| f0.resolve_local_cpk(pk).unwrap() == CompactPubkey::Id(6));
+            saw_mint |= tx
+                .token_mints
+                .iter()
+                .any(|&pk| f0.resolve_local_cpk(pk).unwrap() == CompactPubkey::Id(5));
+            Ok(())
+        })
+        .unwrap();
+    assert!(saw_owner && saw_mint);
+    let reads_f0_f1a_f2 = reader.source().take_reads();
+    let total_f0_f1a_f2: usize = reads_f0_f1a_f2.iter().map(|r| r.2).sum();
+    assert_eq!(
+        total_f0_f1a_f2,
+        lens[1].0 + lens[1].1 + lens[1].3,
+        "v5 WithTokenBalances MUST read ONLY f0_len + f1a_len + f2_len (skipping F1b & F3!)"
+    );
+
+    // 3. Full block decode, selective read_block_frames, read_block_with_signatures, and
+    //    CompactV2Archive::scan_v3_account_txs all work seamlessly on v5 split Frame 1!
+    for (idx, orig) in orig_blocks.iter().enumerate() {
+        let dec = reader.read_block(idx).unwrap();
+        assert_eq!(dec.block.header.slot, orig.header.slot);
+        assert_eq!(dec.block.tx_count, orig.tx_count);
+        assert_eq!(dec.block.message_bytes, orig.message_bytes);
+        assert_eq!(dec.block.metadata_bytes, orig.metadata_bytes);
+
+        let led = reader
+            .read_block_frames(idx, V3FrameMode::LedgerOnly)
+            .unwrap();
+        assert_eq!(led.block.message_bytes, orig.message_bytes);
+
+        let (dec_s, sigs) = reader.read_block_with_signatures(idx).unwrap();
+        assert_eq!(dec_s.block.message_bytes, orig.message_bytes);
+        assert_eq!(sigs, sigs_per_block[idx]);
+    }
+
+    let canon = root.canonicalize().unwrap();
+    let desc = CompactV2LocalDescriptor::mainnet(EPOCH, "test-v5-1b-2f").unwrap();
+    let archive = CompactV2Archive::open_local(&canon, desc).unwrap();
+    let mut lut_hits = Vec::new();
+    archive
+        .scan_v3_account_txs(
+            &[DEST_1],
+            None,
+            V3AccountTxScanOptions {
+                include_token_balances: false,
+                include_primary_signatures: true,
+                workers: 2,
+            },
+            |hit| {
+                lut_hits.push(hit);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(
+        lut_hits.iter().any(|h| h.slot == FIRST_SLOT
+            && h.tx_index == 1
+            && h.roles.contains(V3AccountTxRoles::LOADED_WRITABLE)
+            && h.primary_signature == Some([0xA1; 64])),
+        "scan_v3_account_txs (include_token_balances=false) MUST discover V0 LUT accounts from F1a alone! hits={lut_hits:?}"
     );
 }

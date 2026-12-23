@@ -849,7 +849,6 @@ pub struct MessageScratch<'de> {
     pub instructions: Vec<ScratchInstruction<'de>>,
     pub lockouts: Vec<ArchiveV2VoteLockoutOffset>,
     pub lookups: Vec<ScratchLookup<'de>>,
-    pub has_ambiguous_tower_sync: bool,
 }
 
 impl Default for MessageScratch<'_> {
@@ -867,7 +866,6 @@ impl Default for MessageScratch<'_> {
             instructions: Vec::with_capacity(16),
             lockouts: Vec::with_capacity(64),
             lookups: Vec::with_capacity(8),
-            has_ambiguous_tower_sync: false,
         }
     }
 }
@@ -886,7 +884,6 @@ impl<'de> MessageScratch<'de> {
         self.lockouts.clear();
         self.lookups.clear();
         self.config = None;
-        self.has_ambiguous_tower_sync = false;
 
         let variant = read_u32(r)?;
         self.kind = match variant {
@@ -943,7 +940,6 @@ impl<'de> MessageScratch<'de> {
                     }
                 }
                 7 => {
-                    self.has_ambiguous_tower_sync = true;
                     let update = read_vote_update_into(r, &mut self.lockouts)?;
                     let block_id_hash = read_vote_hash_ref(r)?;
                     ScratchIxData::VoteTowerSync {
@@ -952,7 +948,6 @@ impl<'de> MessageScratch<'de> {
                     }
                 }
                 8 => {
-                    self.has_ambiguous_tower_sync = true;
                     let update = read_vote_update_into(r, &mut self.lockouts)?;
                     let block_id_hash = read_vote_hash_ref(r)?;
                     let switch_proof_hash = read_vote_hash_ref(r)?;
@@ -990,6 +985,190 @@ impl<'de> MessageScratch<'de> {
             }
         }
 
+        Ok(())
+    }
+
+    /// Decode the `F1b` body of a `BZV3 v5` split Frame 1 transaction into `self`.
+    /// Callers must already have populated `self.kind`, `self.header`, `self.account_keys`,
+    /// and (for V0) `self.lookups` from `F1a`, passing `outer_progs` (length == `ix_count`)
+    /// and the `F1a` fee/CU metadata (`F3` / `P4`).
+    ///
+    /// Strictly verifies that `F1a` tag bits (`has_limit`, `has_price`, `cu_class`) and
+    /// `cb_ix_count` match the decoded `F1b` instructions (`A1` point 10).
+    pub fn decode_v5_split_body(
+        &mut self,
+        outer_progs: &[u8],
+        fee_meta: crate::v3_v5::V5F1aFeeMeta,
+        r: &mut &'de [u8],
+    ) -> Result<(), String> {
+        self.instructions.clear();
+        self.lockouts.clear();
+        self.config = None;
+
+        if self.kind == MessageKind::V1 {
+            // `A1` point 5: `F1a` holds `compute_unit_limit` & `priority_fee`; `F1b` carries a
+            // 1-byte mask (`bit 0 = loaded_accounts_data_size_limit`, `bit 1 = heap_size`) plus
+            // the present LEB128 `u32` values.
+            let rem_mask = read_u8(r)?;
+            if (rem_mask & !0x03) != 0 {
+                return Err(format!(
+                    "decode BZV3 v5 V1 remaining config mask {rem_mask:#x} has nonzero reserved bits"
+                ));
+            }
+            let loaded_accounts_data_size_limit = if (rem_mask & 0x01) != 0 {
+                Some(read_u32(r)?)
+            } else {
+                None
+            };
+            let heap_size = if (rem_mask & 0x02) != 0 {
+                Some(read_u32(r)?)
+            } else {
+                None
+            };
+            self.config = Some(CompactTransactionConfig {
+                priority_fee: fee_meta.price,
+                compute_unit_limit: fee_meta.limit,
+                loaded_accounts_data_size_limit,
+                heap_size,
+            });
+        }
+
+        self.recent_blockhash = read_recent_blockhash(r)?;
+
+        let ix_count = outer_progs.len();
+        self.instructions.reserve(ix_count.min(1024));
+        let mut seen_first_limit = false;
+        let mut seen_first_price = false;
+        let mut cb_ix_count = 0u32;
+        let mut non_cb_ix_count = 0u32;
+        let mut vote_ix_count = 0u32;
+        let mut system_ix_count = 0u32;
+        let is_v1 = self.kind == MessageKind::V1;
+
+        for &program_id_index in outer_progs {
+            let accounts = read_byte_slice(r)?;
+            let data_tag = read_u32(r)?;
+            let data = match data_tag {
+                0 => {
+                    non_cb_ix_count += 1;
+                    ScratchIxData::Raw(read_byte_slice(r)?)
+                }
+                1 => {
+                    non_cb_ix_count += 1;
+                    ScratchIxData::UnknownSystem(read_byte_slice(r)?)
+                }
+                2 => {
+                    non_cb_ix_count += 1;
+                    ScratchIxData::UnknownVote(read_byte_slice(r)?)
+                }
+                3 => {
+                    cb_ix_count += 1;
+                    let cb = match read_u32(r)? {
+                        0 => ArchiveV2ComputeBudgetInstructionData::Unused,
+                        1 => ArchiveV2ComputeBudgetInstructionData::RequestHeapFrame(read_u32(r)?),
+                        2 => {
+                            if !is_v1 && !seen_first_limit {
+                                let lim = fee_meta.limit.ok_or_else(|| {
+                                    "BZV3 v5 F1b has SetComputeUnitLimit without F1a has_limit bit"
+                                        .to_string()
+                                })?;
+                                seen_first_limit = true;
+                                ArchiveV2ComputeBudgetInstructionData::SetComputeUnitLimit(lim)
+                            } else {
+                                ArchiveV2ComputeBudgetInstructionData::SetComputeUnitLimit(
+                                    read_u32(r)?,
+                                )
+                            }
+                        }
+                        3 => {
+                            if !is_v1 && !seen_first_price {
+                                let price = fee_meta.price.ok_or_else(|| {
+                                    "BZV3 v5 F1b has SetComputeUnitPrice without F1a has_price bit"
+                                        .to_string()
+                                })?;
+                                seen_first_price = true;
+                                ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(price)
+                            } else {
+                                ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(
+                                    read_u64(r)?,
+                                )
+                            }
+                        }
+                        4 => ArchiveV2ComputeBudgetInstructionData::SetLoadedAccountsDataSizeLimit(
+                            read_u32(r)?,
+                        ),
+                        other => {
+                            return Err(format!("invalid compute budget variant {other}"));
+                        }
+                    };
+                    ScratchIxData::ComputeBudget(cb)
+                }
+                4 => {
+                    non_cb_ix_count += 1;
+                    system_ix_count += 1;
+                    ScratchIxData::System(read_val::<ArchiveV2SystemInstructionData>(r)?)
+                }
+                5 => {
+                    non_cb_ix_count += 1;
+                    vote_ix_count += 1;
+                    ScratchIxData::VoteCompactUpdateVoteState(read_vote_update_into(
+                        r,
+                        &mut self.lockouts,
+                    )?)
+                }
+                6 => {
+                    non_cb_ix_count += 1;
+                    vote_ix_count += 1;
+                    let update = read_vote_update_into(r, &mut self.lockouts)?;
+                    let switch_proof_hash = read_vote_hash_ref(r)?;
+                    ScratchIxData::VoteCompactUpdateVoteStateSwitch {
+                        update,
+                        switch_proof_hash,
+                    }
+                }
+                7 => {
+                    non_cb_ix_count += 1;
+                    vote_ix_count += 1;
+                    let update = read_vote_update_into(r, &mut self.lockouts)?;
+                    let block_id_hash = read_vote_hash_ref(r)?;
+                    ScratchIxData::VoteTowerSync {
+                        update,
+                        block_id_hash,
+                    }
+                }
+                8 => {
+                    non_cb_ix_count += 1;
+                    vote_ix_count += 1;
+                    let update = read_vote_update_into(r, &mut self.lockouts)?;
+                    let block_id_hash = read_vote_hash_ref(r)?;
+                    let switch_proof_hash = read_vote_hash_ref(r)?;
+                    ScratchIxData::VoteTowerSyncSwitch {
+                        update,
+                        block_id_hash,
+                        switch_proof_hash,
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "decode BZV3 v5 split message body: invalid instruction data variant {other}"
+                    ));
+                }
+            };
+            self.instructions.push(ScratchInstruction {
+                program_id_index,
+                accounts,
+                data,
+            });
+        }
+
+        fee_meta.verify_against_f1b(
+            seen_first_limit,
+            seen_first_price,
+            cb_ix_count,
+            non_cb_ix_count,
+            vote_ix_count,
+            system_ix_count,
+        )?;
         Ok(())
     }
 }

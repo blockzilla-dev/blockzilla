@@ -3,7 +3,7 @@ use std::{
     io::Read,
     ops::Range,
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
@@ -57,7 +57,8 @@ use blockzilla_archive_v2::{
     frame0_v3_expected_file_len, is_frame0_v3, is_merged_blockhash_registry_v3,
     is_prev_blockhash_tail_v3, is_v3_frame0_v5, is_valid_archive_v3_zstd_level,
     parse_slot_offsets_v3_file, slot_offsets_v3_shard_lengths,
-    v3_frame0_matches_filter_raw_with_scratch, visit_v3_block_tx_accounts_with_scratch,
+    v3_frame0_matches_filter_raw_for_slot_with_scratch,
+    visit_v3_block_tx_accounts_from_f1a_only_with_scratch, visit_v3_block_tx_accounts_with_scratch,
 };
 use blockzilla_compact::CompactMetaV1;
 use blockzilla_primitives::{CompactPubkey, wincode_leb128_config};
@@ -1256,10 +1257,10 @@ pub struct ArchiveReader<S> {
     source_kind: ArchiveReaderSourceKind,
     options: OpenOptions,
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
-    cached_mphf_index: OnceLock<Option<blockzilla_registry::CompactMphfIndex>>,
-    cached_registry_prefix: OnceLock<Vec<u8>>,
+    cached_mphf_index: Mutex<Option<Arc<blockzilla_registry::CompactMphfIndex>>>,
+    cached_registry_prefix: Mutex<Option<Arc<[u8]>>>,
     #[cfg(not(target_arch = "wasm32"))]
-    cached_registry_mmap: OnceLock<Option<MmapPubkeyRegistry>>,
+    cached_registry_mmap: Mutex<Option<Arc<MmapPubkeyRegistry>>>,
 }
 
 impl<S: RangeSource> ArchiveReader<S> {
@@ -1318,10 +1319,10 @@ impl<S: RangeSource> ArchiveReader<S> {
             source_kind: ArchiveReaderSourceKind::OperatorTrusted,
             options,
             #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
-            cached_mphf_index: OnceLock::new(),
-            cached_registry_prefix: OnceLock::new(),
+            cached_mphf_index: Mutex::new(None),
+            cached_registry_prefix: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
-            cached_registry_mmap: OnceLock::new(),
+            cached_registry_mmap: Mutex::new(None),
         })
     }
 
@@ -1379,10 +1380,10 @@ impl<S: RangeSource> ArchiveReader<S> {
             source_kind: ArchiveReaderSourceKind::PublishedManifest,
             options,
             #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
-            cached_mphf_index: OnceLock::new(),
-            cached_registry_prefix: OnceLock::new(),
+            cached_mphf_index: Mutex::new(None),
+            cached_registry_prefix: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
-            cached_registry_mmap: OnceLock::new(),
+            cached_registry_mmap: Mutex::new(None),
         })
     }
 
@@ -1536,10 +1537,10 @@ impl<S: RangeSource> ArchiveReader<S> {
             source_kind: ArchiveReaderSourceKind::OperatorTrusted,
             options,
             #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
-            cached_mphf_index: OnceLock::new(),
-            cached_registry_prefix: OnceLock::new(),
+            cached_mphf_index: Mutex::new(None),
+            cached_registry_prefix: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
-            cached_registry_mmap: OnceLock::new(),
+            cached_registry_mmap: Mutex::new(None),
         })
     }
 
@@ -1610,10 +1611,10 @@ impl<S: RangeSource> ArchiveReader<S> {
             source_kind: ArchiveReaderSourceKind::ObjectSetBound,
             options,
             #[cfg(all(not(target_arch = "wasm32"), feature = "native-registry"))]
-            cached_mphf_index: OnceLock::new(),
-            cached_registry_prefix: OnceLock::new(),
+            cached_mphf_index: Mutex::new(None),
+            cached_registry_prefix: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
-            cached_registry_mmap: OnceLock::new(),
+            cached_registry_mmap: Mutex::new(None),
         })
     }
 
@@ -1930,8 +1931,11 @@ impl<S: RangeSource> ArchiveReader<S> {
         Ok(Some(f0))
     }
 
+    /// All mainnet Compact V2 and Canonical V3 archives now store `VoteTowerSync*`
+    /// exclusively in the canonical wire form (the two historical mainnet votes in
+    /// epochs 935 and 947 were patched to verbatim `UnknownVote` payloads).
     pub const fn tower_sync_canonical(&self) -> bool {
-        self.is_canonical_v3()
+        true
     }
 
     pub const fn has_replay_backfilled_metadata(&self) -> bool {
@@ -2263,15 +2267,34 @@ impl<S: RangeSource> ArchiveReader<S> {
             source: &self.source,
             len: mphf_len,
         };
-        let cached = self.cached_mphf_index.get_or_init(|| {
-            let idx = blockzilla_registry::CompactMphfIndex::open(&adapter).ok()?;
-            if idx.len() != self.registry_entries as usize {
-                return None;
+        // `B10`: never cache failed MPHF opens for the lifetime of the reader.
+        let mphf: Arc<blockzilla_registry::CompactMphfIndex> = {
+            let existing = self
+                .cached_mphf_index
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(idx) = existing {
+                idx
+            } else {
+                let Ok(idx) = blockzilla_registry::CompactMphfIndex::open(&adapter) else {
+                    return Ok(None);
+                };
+                if idx.len() != self.registry_entries as usize {
+                    return Ok(None);
+                }
+                let arc = Arc::new(idx);
+                let mut guard = self
+                    .cached_mphf_index
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(prev) = guard.as_ref() {
+                    Arc::clone(prev)
+                } else {
+                    *guard = Some(Arc::clone(&arc));
+                    arc
+                }
             }
-            Some(idx)
-        });
-        let Some(mphf) = cached.as_ref() else {
-            return Ok(None);
         };
 
         let mut resolved_ids = HashMap::with_capacity(raw_pubkeys.len());
@@ -3243,12 +3266,6 @@ impl<S: RangeSource> ArchiveReader<S> {
                         f0_z,
                         self.options.max_block_bytes,
                     )?;
-                    let f1_unc = zstd_frame_exact_content_size(
-                        entry.slot,
-                        1,
-                        f1_z,
-                        self.options.max_block_bytes,
-                    )?;
                     let f2_unc = zstd_frame_exact_content_size(
                         entry.slot,
                         2,
@@ -3259,6 +3276,28 @@ impl<S: RangeSource> ArchiveReader<S> {
                         entry.slot,
                         3,
                         f3_z,
+                        self.options.max_block_bytes,
+                    )?;
+                    TlsDecodeState::decompress_into_vec(
+                        decompressor,
+                        f0_buf,
+                        entry.slot,
+                        f0_z,
+                        f0_unc,
+                    )?;
+                    decode_v3_frame0_into_with_context(f0_buf, Some(ctx), f0_header).map_err(
+                        |message| Error::DecodeBlock {
+                            slot: entry.slot,
+                            message,
+                        },
+                    )?;
+                    let (f1_unc, _) = zstd_v3_frame1_exact_content_size(
+                        entry.slot,
+                        f1_z,
+                        f0_header.is_v5(),
+                        f0_header
+                            .is_v5()
+                            .then_some(f0_header.frame1a_compressed_len),
                         self.options.max_block_bytes,
                     )?;
                     let total_unc = f0_unc
@@ -3273,19 +3312,6 @@ impl<S: RangeSource> ArchiveReader<S> {
                                 self.options.max_block_bytes
                             ),
                         })?;
-                    TlsDecodeState::decompress_into_vec(
-                        decompressor,
-                        f0_buf,
-                        entry.slot,
-                        f0_z,
-                        f0_unc,
-                    )?;
-                    decode_v3_frame0_into_with_context(f0_buf, Some(ctx), f0_header).map_err(
-                        |message| Error::DecodeBlock {
-                            slot: entry.slot,
-                            message,
-                        },
-                    )?;
                     TlsDecodeState::decompress_into_vec(
                         decompressor,
                         f1_buf,
@@ -3577,12 +3603,6 @@ impl<S: RangeSource> ArchiveReader<S> {
                     f0_z,
                     self.options.max_block_bytes,
                 )?;
-                let f1_unc = zstd_frame_exact_content_size(
-                    entry.slot,
-                    1,
-                    f1_z,
-                    self.options.max_block_bytes,
-                )?;
                 let f2_unc = match f2_z {
                     Some(s) => zstd_frame_exact_content_size(
                         entry.slot,
@@ -3606,6 +3626,15 @@ impl<S: RangeSource> ArchiveReader<S> {
                     },
                 )?;
                 validate_v3_frame0_sig_count(entry.slot, f0_header, entry.row.signature_count)?;
+                let (f1_unc, _) = zstd_v3_frame1_exact_content_size(
+                    entry.slot,
+                    f1_z,
+                    f0_header.is_v5(),
+                    f0_header
+                        .is_v5()
+                        .then_some(f0_header.frame1a_compressed_len),
+                    self.options.max_block_bytes,
+                )?;
                 TlsDecodeState::decompress_into_vec(
                     decompressor,
                     f1_buf,
@@ -3686,12 +3715,13 @@ impl<S: RangeSource> ArchiveReader<S> {
             let f0_len = entry.row.f0_len as usize;
             let f1_len = entry.row.f1_len as usize;
             let f2_len = entry.row.f2_len as usize;
-            let fetch_len = f0_len + f1_len + if fetch_frame2 { f2_len } else { 0 };
+            let base_offset = entry.row.byte_offset(&slot_index.header);
             let obj = archive_v3_blocks_file_name(entry.row.shard_id(&slot_index.header));
             let ctx = entry
                 .row
                 .to_frame0_context(&slot_index.header, entry.slot, entry.parent_slot)
                 .map_err(Error::InvalidIndex)?;
+            let is_v5_epoch = slot_index.header.frame0_v5();
             return with_tls_decode_state(|state| -> Result<R> {
                 let TlsDecodeState {
                     decompressor,
@@ -3703,78 +3733,183 @@ impl<S: RangeSource> ArchiveReader<S> {
                     v3_tx_acct_scratch,
                     ..
                 } = state;
-                self.source.read_range_into(
-                    &obj,
-                    entry.row.byte_offset(&slot_index.header),
-                    fetch_len,
-                    compressed_buf,
-                )?;
-                let f0_z = &compressed_buf[..f0_len];
-                let f1_z = &compressed_buf[f0_len..f0_len + f1_len];
-                let f2_z = fetch_frame2.then(|| &compressed_buf[f0_len + f1_len..fetch_len]);
-                let f0_unc = zstd_frame_exact_content_size(
-                    entry.slot,
-                    0,
-                    f0_z,
-                    self.options.max_block_bytes,
-                )?;
-                let f1_unc = zstd_frame_exact_content_size(
-                    entry.slot,
-                    1,
-                    f1_z,
-                    self.options.max_block_bytes,
-                )?;
-                let f2_unc = match f2_z {
-                    Some(s) => zstd_frame_exact_content_size(
+                let f2_slice = if is_v5_epoch {
+                    // `1b-2F`: read Frame 0 -> read ONLY F1a (per-tx static + LUT accounts +
+                    // outer programs, skipping F1b instructions completely!), and read Frame 2
+                    // ONLY for `WithTokenBalances`.
+                    let need_f2 = fetch_frame2 && mode == V3TxAccountScanMode::WithTokenBalances;
+                    self.source
+                        .read_range_into(&obj, base_offset, f0_len, compressed_buf)?;
+                    let f0_unc = zstd_frame_exact_content_size(
                         entry.slot,
-                        2,
-                        s,
+                        0,
+                        compressed_buf,
                         self.options.max_block_bytes,
-                    )?,
-                    None => 0,
-                };
-                TlsDecodeState::decompress_into_vec(
-                    decompressor,
-                    f0_buf,
-                    entry.slot,
-                    f0_z,
-                    f0_unc,
-                )?;
-                decode_v3_frame0_into_with_context(f0_buf, Some(ctx), f0_header).map_err(
-                    |message| Error::DecodeBlock {
-                        slot: entry.slot,
-                        message,
-                    },
-                )?;
-                validate_v3_frame0_sig_count(entry.slot, f0_header, entry.row.signature_count)?;
-                TlsDecodeState::decompress_into_vec(
-                    decompressor,
-                    f1_buf,
-                    entry.slot,
-                    f1_z,
-                    f1_unc,
-                )?;
-                let f2_slice = match f2_z {
-                    Some(s) => {
+                    )?;
+                    TlsDecodeState::decompress_into_vec(
+                        decompressor,
+                        f0_buf,
+                        entry.slot,
+                        compressed_buf,
+                        f0_unc,
+                    )?;
+                    decode_v3_frame0_into_with_context(f0_buf, Some(ctx), f0_header).map_err(
+                        |message| Error::DecodeBlock {
+                            slot: entry.slot,
+                            message,
+                        },
+                    )?;
+                    validate_v3_frame0_sig_count(entry.slot, f0_header, entry.row.signature_count)?;
+                    let f1a_zlen = f0_header.frame1a_compressed_len as usize;
+                    if f1a_zlen == 0 || f1a_zlen >= f1_len {
+                        return Err(Error::InvalidBlock {
+                            slot: entry.slot,
+                            message: format!(
+                                "Definitive V3 v5 invalid frame1a_compressed_len {f1a_zlen} for f1_len {f1_len}"
+                            ),
+                        });
+                    }
+                    self.source.read_range_into(
+                        &obj,
+                        base_offset + f0_len as u64,
+                        f1a_zlen,
+                        compressed_buf,
+                    )?;
+                    let actual_f1a = zstd::zstd_safe::find_frame_compressed_size(compressed_buf)
+                        .map_err(|code| Error::DecodeBlock {
+                            slot: entry.slot,
+                            message: format!(
+                                "invalid Definitive V3 v5 F1a zstd frame: {}",
+                                zstd::zstd_safe::get_error_name(code)
+                            ),
+                        })?;
+                    if actual_f1a != f1a_zlen {
+                        return Err(Error::InvalidBlock {
+                            slot: entry.slot,
+                            message: format!(
+                                "Definitive V3 v5 F1a zstd length {actual_f1a} != frame1a_compressed_len {f1a_zlen}"
+                            ),
+                        });
+                    }
+                    let f1a_unc = zstd_frame_exact_content_size(
+                        entry.slot,
+                        1,
+                        compressed_buf,
+                        self.options.max_block_bytes,
+                    )?;
+                    TlsDecodeState::decompress_into_vec(
+                        decompressor,
+                        f1_buf,
+                        entry.slot,
+                        compressed_buf,
+                        f1a_unc,
+                    )?;
+                    if need_f2 {
+                        self.source.read_range_into(
+                            &obj,
+                            base_offset + (f0_len + f1_len) as u64,
+                            f2_len,
+                            compressed_buf,
+                        )?;
+                        let f2_unc = zstd_frame_exact_content_size(
+                            entry.slot,
+                            2,
+                            compressed_buf,
+                            self.options.max_block_bytes,
+                        )?;
                         TlsDecodeState::decompress_into_vec(
                             decompressor,
                             f2_buf,
                             entry.slot,
-                            s,
+                            compressed_buf,
                             f2_unc,
                         )?;
                         Some(f2_buf.as_slice())
+                    } else {
+                        None
                     }
-                    None => None,
+                } else {
+                    let fetch_len = f0_len + f1_len + if fetch_frame2 { f2_len } else { 0 };
+                    self.source
+                        .read_range_into(&obj, base_offset, fetch_len, compressed_buf)?;
+                    let f0_z = &compressed_buf[..f0_len];
+                    let f1_z = &compressed_buf[f0_len..f0_len + f1_len];
+                    let f2_z = fetch_frame2.then(|| &compressed_buf[f0_len + f1_len..fetch_len]);
+                    let f0_unc = zstd_frame_exact_content_size(
+                        entry.slot,
+                        0,
+                        f0_z,
+                        self.options.max_block_bytes,
+                    )?;
+                    let f1_unc = zstd_frame_exact_content_size(
+                        entry.slot,
+                        1,
+                        f1_z,
+                        self.options.max_block_bytes,
+                    )?;
+                    let f2_unc = match f2_z {
+                        Some(s) => zstd_frame_exact_content_size(
+                            entry.slot,
+                            2,
+                            s,
+                            self.options.max_block_bytes,
+                        )?,
+                        None => 0,
+                    };
+                    TlsDecodeState::decompress_into_vec(
+                        decompressor,
+                        f0_buf,
+                        entry.slot,
+                        f0_z,
+                        f0_unc,
+                    )?;
+                    decode_v3_frame0_into_with_context(f0_buf, Some(ctx), f0_header).map_err(
+                        |message| Error::DecodeBlock {
+                            slot: entry.slot,
+                            message,
+                        },
+                    )?;
+                    validate_v3_frame0_sig_count(entry.slot, f0_header, entry.row.signature_count)?;
+                    TlsDecodeState::decompress_into_vec(
+                        decompressor,
+                        f1_buf,
+                        entry.slot,
+                        f1_z,
+                        f1_unc,
+                    )?;
+                    match f2_z {
+                        Some(s) => {
+                            TlsDecodeState::decompress_into_vec(
+                                decompressor,
+                                f2_buf,
+                                entry.slot,
+                                s,
+                                f2_unc,
+                            )?;
+                            Some(f2_buf.as_slice())
+                        }
+                        None => None,
+                    }
                 };
-                visit_v3_block_tx_accounts_with_scratch(
-                    f0_header,
-                    f1_buf,
-                    f2_slice,
-                    mode,
-                    v3_tx_acct_scratch,
-                    |tx| on_tx(f0_header, tx).map_err(VisitErr::Reader),
-                )
+                if is_v5_epoch {
+                    visit_v3_block_tx_accounts_from_f1a_only_with_scratch(
+                        f0_header,
+                        f1_buf,
+                        f2_slice,
+                        mode,
+                        v3_tx_acct_scratch,
+                        |tx| on_tx(f0_header, tx).map_err(VisitErr::Reader),
+                    )
+                } else {
+                    visit_v3_block_tx_accounts_with_scratch(
+                        f0_header,
+                        f1_buf,
+                        f2_slice,
+                        mode,
+                        v3_tx_acct_scratch,
+                        |tx| on_tx(f0_header, tx).map_err(VisitErr::Reader),
+                    )
+                }
                 .map_err(|err| match err {
                     VisitErr::Decode(message) => Error::DecodeBlock {
                         slot: entry.slot,
@@ -3904,7 +4039,31 @@ impl<S: RangeSource> ArchiveReader<S> {
         validate_v3_frame0_sig_count(row.slot, &f0, row.signature_count)?;
         let f1_len = f0.slot_stored_lens[0] as usize;
         let f2_len = f0.slot_stored_lens[1] as usize;
-        let tail_len = f1_len + if fetch_frame2 { f2_len } else { 0 };
+        let is_v5 = f0.is_v5();
+        let need_f2 = if is_v5 {
+            fetch_frame2 && mode == V3TxAccountScanMode::WithTokenBalances
+        } else {
+            fetch_frame2
+        };
+        let f1_read_len = if is_v5 {
+            let f1a = f0.frame1a_compressed_len as usize;
+            if f1a == 0 || f1a >= f1_len {
+                return Err(Error::InvalidBlock {
+                    slot: row.slot,
+                    message: format!(
+                        "V3 v5 invalid frame1a_compressed_len {f1a} for f1_len {f1_len}"
+                    ),
+                });
+            }
+            f1a
+        } else {
+            f1_len
+        };
+        let tail_len = if need_f2 {
+            f1_len + f2_len
+        } else {
+            f1_read_len
+        };
         let needed_end = f0_zlen
             .checked_add(tail_len)
             .ok_or(Error::Overflow("v3 frame tail"))?;
@@ -3927,8 +4086,8 @@ impl<S: RangeSource> ArchiveReader<S> {
             )?;
             tail_owned.as_slice()
         };
-        let f1_z = &tail[..f1_len];
-        let f2_z = fetch_frame2.then(|| &tail[f1_len..f1_len + f2_len]);
+        let f1_z = &tail[..f1_read_len];
+        let f2_z = need_f2.then(|| &tail[f1_len..f1_len + f2_len]);
         let f1_unc =
             zstd_frame_exact_content_size(row.slot, 1, f1_z, self.options.max_block_bytes)?;
         let f2_unc = match f2_z {
@@ -3951,14 +4110,25 @@ impl<S: RangeSource> ArchiveReader<S> {
                 }
                 None => None,
             };
-            visit_v3_block_tx_accounts_with_scratch(
-                &f0,
-                f1_buf,
-                f2_slice,
-                mode,
-                v3_tx_acct_scratch,
-                |tx| on_tx(&f0, tx).map_err(VisitErr::Reader),
-            )
+            if is_v5 {
+                visit_v3_block_tx_accounts_from_f1a_only_with_scratch(
+                    &f0,
+                    f1_buf,
+                    f2_slice,
+                    mode,
+                    v3_tx_acct_scratch,
+                    |tx| on_tx(&f0, tx).map_err(VisitErr::Reader),
+                )
+            } else {
+                visit_v3_block_tx_accounts_with_scratch(
+                    &f0,
+                    f1_buf,
+                    f2_slice,
+                    mode,
+                    v3_tx_acct_scratch,
+                    |tx| on_tx(&f0, tx).map_err(VisitErr::Reader),
+                )
+            }
             .map_err(|err| match err {
                 VisitErr::Decode(message) => Error::DecodeBlock {
                     slot: row.slot,
@@ -4120,8 +4290,9 @@ impl<S: RangeSource> ArchiveReader<S> {
                         f0_z,
                         f0_unc,
                     )?;
-                    let hit = v3_frame0_matches_filter_raw_with_scratch(
+                    let hit = v3_frame0_matches_filter_raw_for_slot_with_scratch(
                         f0_buf,
+                        Some(entry.slot),
                         filter,
                         f0_pubkey_scratch,
                         f0_header,
@@ -4184,8 +4355,9 @@ impl<S: RangeSource> ArchiveReader<S> {
                         compressed_buf,
                         f0_unc,
                     )?;
-                    let hit = v3_frame0_matches_filter_raw_with_scratch(
+                    let hit = v3_frame0_matches_filter_raw_for_slot_with_scratch(
                         f0_buf,
+                        Some(entry.slot),
                         filter,
                         f0_pubkey_scratch,
                         f0_header,
@@ -4369,16 +4541,20 @@ impl<S: RangeSource> ArchiveReader<S> {
                                             f0_z,
                                             f0_unc,
                                         )?;
-                                        let hit = v3_frame0_matches_filter_raw_with_scratch(
-                                            f0_buf,
-                                            filter,
-                                            f0_pubkey_scratch,
-                                            f0_header,
-                                        )
-                                        .map_err(|message| Error::DecodeBlock {
-                                            slot: entry.slot,
-                                            message,
-                                        })?;
+                                        let hit =
+                                            v3_frame0_matches_filter_raw_for_slot_with_scratch(
+                                                f0_buf,
+                                                Some(entry.slot),
+                                                filter,
+                                                f0_pubkey_scratch,
+                                                f0_header,
+                                            )
+                                            .map_err(
+                                                |message| Error::DecodeBlock {
+                                                    slot: entry.slot,
+                                                    message,
+                                                },
+                                            )?;
                                         if hit {
                                             local_matched.push(row_number);
                                         }
@@ -4449,7 +4625,7 @@ impl<S: RangeSource> ArchiveReader<S> {
         &self,
         row: &ArchiveV2HotBlockIndexRow,
         compressed: &'a [u8],
-    ) -> Result<(&'a [u8], usize, Option<[u32; 3]>)> {
+    ) -> Result<(&'a [u8], usize, Option<[u32; 3]>, Option<u32>)> {
         if let Some(slot_index) = &self.slot_offsets_v3 {
             let entry = slot_index
                 .entries
@@ -4491,8 +4667,10 @@ impl<S: RangeSource> ArchiveReader<S> {
                 entry.row.f2_len as usize,
                 entry.row.f3_len as usize,
             ];
+            let is_v5_epoch = slot_index.header.frame0_v5();
             let mut offset = 0usize;
             let mut total_uncompressed = 0usize;
+            let mut measured_f1a_zlen = None;
             for (frame_idx, &declared_len) in declared_lens.iter().enumerate() {
                 let rem = frames_compressed
                     .get(offset..)
@@ -4500,31 +4678,49 @@ impl<S: RangeSource> ArchiveReader<S> {
                         slot: row.slot,
                         message: format!("truncated Definitive V3 frame {frame_idx}"),
                     })?;
-                let actual_len =
-                    zstd::zstd_safe::find_frame_compressed_size(rem).map_err(|code| {
-                        Error::DecodeBlock {
-                            slot: row.slot,
-                            message: format!(
-                                "invalid Definitive V3 zstd frame {frame_idx}: {}",
-                                zstd::zstd_safe::get_error_name(code)
-                            ),
-                        }
-                    })?;
-                if actual_len != declared_len {
-                    return Err(Error::InvalidBlock {
+                let frame_uncompressed = if frame_idx == 1 && is_v5_epoch {
+                    let f1_slice = rem.get(..declared_len).ok_or_else(|| Error::InvalidBlock {
                         slot: row.slot,
                         message: format!(
-                            "Definitive V3 zstd frame {frame_idx} length {actual_len} != slot_offsets length {declared_len}"
+                            "truncated Definitive V3 v5 Frame 1 (need {declared_len}, have {})",
+                            rem.len()
                         ),
-                    });
-                }
-                let frame_slice = &rem[..actual_len];
-                let frame_uncompressed = zstd_frame_exact_content_size(
-                    row.slot,
-                    frame_idx,
-                    frame_slice,
-                    self.options.max_block_bytes,
-                )?;
+                    })?;
+                    let (unc, f1a_zlen) = zstd_v3_frame1_exact_content_size(
+                        row.slot,
+                        f1_slice,
+                        true,
+                        None,
+                        self.options.max_block_bytes,
+                    )?;
+                    measured_f1a_zlen = f1a_zlen;
+                    unc
+                } else {
+                    let actual_len =
+                        zstd::zstd_safe::find_frame_compressed_size(rem).map_err(|code| {
+                            Error::DecodeBlock {
+                                slot: row.slot,
+                                message: format!(
+                                    "invalid Definitive V3 zstd frame {frame_idx}: {}",
+                                    zstd::zstd_safe::get_error_name(code)
+                                ),
+                            }
+                        })?;
+                    if actual_len != declared_len {
+                        return Err(Error::InvalidBlock {
+                            slot: row.slot,
+                            message: format!(
+                                "Definitive V3 zstd frame {frame_idx} length {actual_len} != slot_offsets length {declared_len}"
+                            ),
+                        });
+                    }
+                    zstd_frame_exact_content_size(
+                        row.slot,
+                        frame_idx,
+                        &rem[..actual_len],
+                        self.options.max_block_bytes,
+                    )?
+                };
                 total_uncompressed = total_uncompressed
                     .checked_add(frame_uncompressed)
                     .filter(|&sum| sum <= self.options.max_block_bytes)
@@ -4535,7 +4731,7 @@ impl<S: RangeSource> ArchiveReader<S> {
                             self.options.max_block_bytes
                         ),
                     })?;
-                offset += actual_len;
+                offset += declared_len;
             }
             if offset != frames_len {
                 return Err(Error::InvalidBlock {
@@ -4549,6 +4745,7 @@ impl<S: RangeSource> ArchiveReader<S> {
                 frames_compressed,
                 total_uncompressed,
                 Some(entry.row.slot_stored_lens()),
+                measured_f1a_zlen,
             ));
         }
         let expected_slot_lens =
@@ -4557,6 +4754,7 @@ impl<S: RangeSource> ArchiveReader<S> {
             compressed,
             row.uncompressed_len as usize,
             expected_slot_lens,
+            None,
         ))
     }
 
@@ -4565,7 +4763,7 @@ impl<S: RangeSource> ArchiveReader<S> {
         row: ArchiveV2HotBlockIndexRow,
         compressed: &[u8],
     ) -> Result<DecodedBlock> {
-        let (frames_compressed, expected_length, expected_slot_lens) =
+        let (frames_compressed, expected_length, expected_slot_lens, expected_f1a_zlen) =
             self.prepare_compressed_frames(&row, compressed)?;
         with_tls_decode_state(|state| {
             if state.decompressor.is_none() {
@@ -4606,6 +4804,7 @@ impl<S: RangeSource> ArchiveReader<S> {
                 buf,
                 expected_length,
                 expected_slot_lens,
+                expected_f1a_zlen,
                 v3_scratch,
             )
         })
@@ -4619,7 +4818,7 @@ impl<S: RangeSource> ArchiveReader<S> {
         decompressed: &mut Vec<u8>,
         v3_scratch: &mut V3DecodeScratch,
     ) -> Result<DecodedBlock> {
-        let (frames_compressed, expected_length, expected_slot_lens) =
+        let (frames_compressed, expected_length, expected_slot_lens, expected_f1a_zlen) =
             self.prepare_compressed_frames(&row, compressed)?;
         decompressed.clear();
         if decompressed.capacity() < expected_length {
@@ -4647,6 +4846,7 @@ impl<S: RangeSource> ArchiveReader<S> {
             decompressed,
             expected_length,
             expected_slot_lens,
+            expected_f1a_zlen,
             v3_scratch,
         )
     }
@@ -4660,7 +4860,7 @@ impl<S: RangeSource> ArchiveReader<S> {
         v3_scratch: &mut V3DecodeScratch,
         discard_rewards: bool,
     ) -> Result<BorrowedDecodedBlock<'a>> {
-        let (frames_compressed, expected_length, expected_slot_lens) =
+        let (frames_compressed, expected_length, expected_slot_lens, expected_f1a_zlen) =
             self.prepare_compressed_frames(&row, compressed)?;
         let inline_signatures = self
             .slot_offsets_v3
@@ -4690,6 +4890,7 @@ impl<S: RangeSource> ArchiveReader<S> {
             decompressed,
             expected_length,
             expected_slot_lens,
+            expected_f1a_zlen,
             v3_scratch,
             discard_rewards,
         )?;
@@ -4709,6 +4910,7 @@ impl<S: RangeSource> ArchiveReader<S> {
             bytes,
             row.uncompressed_len as usize,
             None,
+            None,
             &mut scratch,
         )
     }
@@ -4726,6 +4928,7 @@ impl<S: RangeSource> ArchiveReader<S> {
             bytes,
             row.uncompressed_len as usize,
             None,
+            None,
             &mut scratch,
             discard_rewards,
         )
@@ -4737,6 +4940,7 @@ impl<S: RangeSource> ArchiveReader<S> {
         bytes: &[u8],
         expected_length: usize,
         expected_slot_lens: Option<[u32; 3]>,
+        expected_f1a_zlen: Option<u32>,
         v3_scratch: &mut V3DecodeScratch,
     ) -> Result<DecodedBlock> {
         if bytes.len() != expected_length {
@@ -4779,6 +4983,18 @@ impl<S: RangeSource> ArchiveReader<S> {
                     message: format!(
                         "V3 Frame 0 slot_stored_lens {:?} != compressed frame lengths {:?}",
                         frame0.slot_stored_lens, expected_lens
+                    ),
+                });
+            }
+            if let Some(actual_f1a) = expected_f1a_zlen
+                && frame0.is_v5()
+                && frame0.frame1a_compressed_len != actual_f1a
+            {
+                return Err(Error::InvalidBlock {
+                    slot: row.slot,
+                    message: format!(
+                        "Definitive V3 v5 F1a zstd length {actual_f1a} != Frame 0 frame1a_compressed_len {}",
+                        frame0.frame1a_compressed_len
                     ),
                 });
             }
@@ -4830,6 +5046,7 @@ impl<S: RangeSource> ArchiveReader<S> {
         bytes: &'a [u8],
         expected_length: usize,
         expected_slot_lens: Option<[u32; 3]>,
+        expected_f1a_zlen: Option<u32>,
         v3_scratch: &mut V3DecodeScratch,
         discard_rewards: bool,
     ) -> Result<BorrowedDecodedBlock<'a>> {
@@ -4876,6 +5093,18 @@ impl<S: RangeSource> ArchiveReader<S> {
                     ),
                 });
             }
+            if let Some(actual_f1a) = expected_f1a_zlen
+                && frame0.is_v5()
+                && frame0.frame1a_compressed_len != actual_f1a
+            {
+                return Err(Error::InvalidBlock {
+                    slot: row.slot,
+                    message: format!(
+                        "Definitive V3 v5 F1a zstd length {actual_f1a} != Frame 0 frame1a_compressed_len {}",
+                        frame0.frame1a_compressed_len
+                    ),
+                });
+            }
             if discard_rewards {
                 block.header.rewards = None;
             }
@@ -4899,6 +5128,18 @@ impl<S: RangeSource> ArchiveReader<S> {
                     message: format!(
                         "V3 Frame 0 slot_stored_lens {:?} != compressed frame lengths {:?}",
                         frame0.slot_stored_lens, expected_lens
+                    ),
+                });
+            }
+            if let Some(actual_f1a) = expected_f1a_zlen
+                && frame0.is_v5()
+                && frame0.frame1a_compressed_len != actual_f1a
+            {
+                return Err(Error::InvalidBlock {
+                    slot: row.slot,
+                    message: format!(
+                        "Definitive V3 v5 F1a zstd length {actual_f1a} != Frame 0 frame1a_compressed_len {}",
+                        frame0.frame1a_compressed_len
                     ),
                 });
             }
@@ -5310,6 +5551,87 @@ fn zstd_frame_exact_content_size(
     Ok(size)
 }
 
+fn zstd_v3_frame1_exact_content_size(
+    slot: u64,
+    f1_z: &[u8],
+    is_v5: bool,
+    expected_f1a_zlen: Option<u32>,
+    max_block_bytes: usize,
+) -> Result<(usize, Option<u32>)> {
+    if !is_v5 {
+        return Ok((
+            zstd_frame_exact_content_size(slot, 1, f1_z, max_block_bytes)?,
+            None,
+        ));
+    }
+    let f1a_zlen =
+        zstd::zstd_safe::find_frame_compressed_size(f1_z).map_err(|code| Error::DecodeBlock {
+            slot,
+            message: format!(
+                "invalid Definitive V3 v5 F1a zstd frame: {}",
+                zstd::zstd_safe::get_error_name(code)
+            ),
+        })?;
+    if f1a_zlen == f1_z.len() {
+        return Err(Error::InvalidBlock {
+            slot,
+            message: format!(
+                "Definitive V3 v5 Frame 1 is a single unsplit zstd frame ({f1a_zlen} bytes); legacy unpublished pre-split v5 layout is unsupported"
+            ),
+        });
+    }
+    if let Some(exp) = expected_f1a_zlen
+        && f1a_zlen != exp as usize
+    {
+        return Err(Error::InvalidBlock {
+            slot,
+            message: format!(
+                "Definitive V3 v5 F1a zstd length {f1a_zlen} != Frame 0 frame1a_compressed_len {exp}"
+            ),
+        });
+    }
+    if f1a_zlen == 0 || f1a_zlen >= f1_z.len() {
+        return Err(Error::InvalidBlock {
+            slot,
+            message: format!(
+                "Definitive V3 v5 split Frame 1 invalid F1a length {f1a_zlen} for f1_len {}",
+                f1_z.len()
+            ),
+        });
+    }
+    let f1b_z = &f1_z[f1a_zlen..];
+    let f1b_zlen =
+        zstd::zstd_safe::find_frame_compressed_size(f1b_z).map_err(|code| Error::DecodeBlock {
+            slot,
+            message: format!(
+                "invalid Definitive V3 v5 F1b zstd frame: {}",
+                zstd::zstd_safe::get_error_name(code)
+            ),
+        })?;
+    if f1a_zlen + f1b_zlen != f1_z.len() {
+        return Err(Error::InvalidBlock {
+            slot,
+            message: format!(
+                "Definitive V3 v5 split Frame 1 trailing bytes: f1a({f1a_zlen}) + f1b({f1b_zlen}) != f1({})",
+                f1_z.len()
+            ),
+        });
+    }
+    let f1a_unc = zstd_frame_exact_content_size(slot, 1, &f1_z[..f1a_zlen], max_block_bytes)?;
+    let f1b_unc = zstd_frame_exact_content_size(slot, 1, f1b_z, max_block_bytes)?;
+    let total = f1a_unc
+        .checked_add(f1b_unc)
+        .filter(|&sum| sum <= max_block_bytes)
+        .ok_or_else(|| Error::InvalidBlock {
+            slot,
+            message: format!(
+                "Definitive V3 v5 split Frame 1 uncompressed size exceeds max_block_bytes ({max_block_bytes})"
+            ),
+        })?;
+    let f1a_u32 = u32::try_from(f1a_zlen).map_err(|_| Error::Overflow("V3 v5 F1a zstd len"))?;
+    Ok((total, Some(f1a_u32)))
+}
+
 fn validate_exact_zstd_frame(
     row: &ArchiveV2HotBlockIndexRow,
     compressed: &[u8],
@@ -5350,19 +5672,23 @@ fn validate_exact_zstd_frame(
 
     let mut offset = 0usize;
     let mut lens = [0u32; 4];
-    for (frame_idx, slot) in lens.iter_mut().enumerate() {
-        let rem = compressed
-            .get(offset..)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::InvalidBlock {
+    let mut frame_count = 0usize;
+    while offset < compressed.len() {
+        if frame_count >= 4 {
+            return Err(Error::InvalidBlock {
                 slot: row.slot,
-                message: format!("truncated 4-frame V3 block before zstd frame {frame_idx}"),
-            })?;
+                message: format!(
+                    "legacy V3 block contains more than 4 zstd frames in {} bytes",
+                    compressed.len()
+                ),
+            });
+        }
+        let rem = &compressed[offset..];
         let frame_len = zstd::zstd_safe::find_frame_compressed_size(rem).map_err(|error_code| {
             Error::DecodeBlock {
                 slot: row.slot,
                 message: format!(
-                    "invalid V3 zstd frame {frame_idx}: {}",
+                    "invalid V3 zstd frame {frame_count}: {}",
                     zstd::zstd_safe::get_error_name(error_code)
                 ),
             }
@@ -5373,22 +5699,23 @@ fn validate_exact_zstd_frame(
         if next_offset > compressed.len() {
             return Err(Error::InvalidBlock {
                 slot: row.slot,
-                message: format!("V3 zstd frame {frame_idx} exceeds row compressed_len"),
+                message: format!("V3 zstd frame {frame_count} exceeds row compressed_len"),
             });
         }
-        *slot = u32::try_from(frame_len).map_err(|_| Error::Overflow("V3 zstd frame len"))?;
+        lens[frame_count] =
+            u32::try_from(frame_len).map_err(|_| Error::Overflow("V3 zstd frame len"))?;
+        frame_count += 1;
         offset = next_offset;
     }
-    if offset != compressed.len() {
-        return Err(Error::InvalidBlock {
+    match frame_count {
+        4 => Ok(Some([lens[1], lens[2], lens[3]])),
+        _ => Err(Error::InvalidBlock {
             slot: row.slot,
             message: format!(
-                "4-frame V3 block consumes {offset} bytes, but the index row contains {} bytes",
-                compressed.len()
+                "legacy V3 block has {frame_count} zstd frames (expected 4; v5 split Frame 1 requires Definitive V3 slot_offsets.bin)"
             ),
-        });
+        }),
     }
-    Ok(Some([lens[1], lens[2], lens[3]]))
 }
 
 fn validate_ordered_parallel_config(config: OrderedParallelBlockConfig) -> Result<()> {
@@ -6359,17 +6686,65 @@ impl<T> OrderedParallelWorker<T> {
 }
 
 impl<S: RangeSource> ArchiveReader<S> {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn get_or_init_local_registry_mmap(&self) -> Option<Arc<MmapPubkeyRegistry>> {
+        // `N9` + `N15`: use pure `MADV_RANDOM` (no multi-GiB read-ahead), only map pinned local
+        // descriptors (`local_file_clone` is `None` for unpinned/remote sources), and never cache
+        // transient I/O errors for the reader's lifetime.
+        let existing = self
+            .cached_registry_mmap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if existing.is_some() {
+            return existing;
+        }
+        let file = self.source.local_file_clone(REGISTRY_FILE).ok()??;
+        let reg =
+            MmapPubkeyRegistry::open_from_file_random_access(file, self.registry_entries).ok()?;
+        let arc = Arc::new(reg);
+        let mut guard = self
+            .cached_registry_mmap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.as_ref() {
+            Some(Arc::clone(prev))
+        } else {
+            *guard = Some(Arc::clone(&arc));
+            Some(arc)
+        }
+    }
+
     fn resolve_v3_frame0_pubkeys(&self, frame0: &ArchiveV3Frame0Header) -> Result<Vec<[u8; 32]>> {
         const HOT_PREFIX_KEYS: usize = 65_536;
-        let prefix = self.cached_registry_prefix.get_or_init(|| {
-            let entries = (self.registry_entries as usize).min(HOT_PREFIX_KEYS);
-            if entries == 0 {
-                return Vec::new();
+        // `B10`: never cache failed prefix reads; propagate transient errors and retry cleanly.
+        let prefix: Arc<[u8]> = {
+            let cached = self
+                .cached_registry_prefix
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(p) = cached {
+                p
+            } else {
+                let entries = (self.registry_entries as usize).min(HOT_PREFIX_KEYS);
+                let loaded: Arc<[u8]> = if entries == 0 {
+                    Arc::from([])
+                } else {
+                    Arc::from(self.source.read_range(REGISTRY_FILE, 0, entries * 32)?)
+                };
+                let mut guard = self
+                    .cached_registry_prefix
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = guard.as_ref() {
+                    Arc::clone(existing)
+                } else {
+                    *guard = Some(Arc::clone(&loaded));
+                    loaded
+                }
             }
-            self.source
-                .read_range(REGISTRY_FILE, 0, entries * 32)
-                .unwrap_or_default()
-        });
+        };
         let prefix_entries = prefix.len() / 32;
         let ids = &frame0.block_pubkey_ids;
         let mut out = Vec::with_capacity(ids.len() + frame0.block_pubkey_raws.len());
@@ -6428,7 +6803,7 @@ impl<S: RangeSource> ArchiveReader<S> {
     ) -> Result<ArchiveV2HotBlockBlob> {
         if f0_header.format_version == ARCHIVE_V3_FRAME0_VERSION_V5 && f3_slice.is_some() {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(Some(reg)) = self.cached_registry_mmap.get() {
+            if let Some(reg) = self.get_or_init_local_registry_mmap() {
                 return decode_v3_frames_to_hot_block_with_keys_and_scratch(
                     f0_header,
                     f1_buf,
@@ -6467,7 +6842,7 @@ impl<S: RangeSource> ArchiveReader<S> {
     ) -> Result<(ArchiveV3Frame0Header, ArchiveV2HotBlockBlob)> {
         if is_v3_frame0_v5(bytes) && include_trace {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(Some(reg)) = self.cached_registry_mmap.get() {
+            if let Some(reg) = self.get_or_init_local_registry_mmap() {
                 return decode_v3_concat_uncompressed_with_keys_and_scratch(
                     bytes,
                     ctx,
@@ -6534,14 +6909,19 @@ impl ArchiveReader<PinnedLocalRangeSource> {
         )
     }
 
-    /// Pre-populate the cached local `registry.bin` mmap for zero-syscall BZV3 v5 Frame 3 decoding.
+    /// Pre-populate the cached local `registry.bin` mmap (with bounded read-ahead budget) for
+    /// zero-syscall BZV3 v5 Frame 3 decoding.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn prime_mmap_registry(&self) {
-        let _ = self.cached_registry_mmap.get_or_init(|| {
-            self.open_mmap_pubkey_registry_staged(None, u64::MAX, false)
-                .ok()
-                .map(|(reg, _)| reg)
-        });
+        let mut guard = self
+            .cached_registry_mmap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none()
+            && let Ok((reg, _)) = self.open_mmap_pubkey_registry_staged(None, u64::MAX, false)
+        {
+            *guard = Some(Arc::new(reg));
+        }
     }
 }
 
@@ -12182,6 +12562,7 @@ mod tests {
             source_v2_digest: None,
             seed: None,
             converter_version: None,
+            encoder_rules: None,
             verify_stride: None,
             files: vec![file],
         };
@@ -12298,6 +12679,7 @@ mod tests {
             source_v2_digest: None,
             seed: None,
             converter_version: None,
+            encoder_rules: None,
             verify_stride: None,
             files,
         };

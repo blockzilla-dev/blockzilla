@@ -15,11 +15,12 @@ use std::collections::BTreeMap;
 use std::io::Read;
 
 use blockzilla_archive_v2::{
-    ArchiveV2BlockAccessBlob, ArchiveV3Frame0Header, V3DecodeScratch, V3KeySource,
-    V3_STORED_FRAMES_HEADER_LEN, decode_v3_block_resolve_info_borrowed,
-    decode_v3_concat_uncompressed_with_scratch, decode_v3_frame0, decode_v3_frame0_prefix,
-    decode_v3_frame0_with_context, decode_v3_frames_to_hot_block_with_keys_and_scratch,
-    decode_v3_stored_frames_header, is_v3_block_resolve_info, is_v3_frame0, is_v3_stored_frames,
+    ARCHIVE_V3_REWARD_COUNT_DEFERRED, ArchiveV2BlockAccessBlob, ArchiveV3Frame0Header,
+    V3_STORED_FRAMES_HEADER_LEN, V3DecodeScratch, V3KeySource,
+    decode_v3_block_resolve_info_borrowed, decode_v3_concat_uncompressed_with_scratch,
+    decode_v3_frame0, decode_v3_frame0_prefix, decode_v3_frame0_with_context,
+    decode_v3_frames_to_hot_block_with_keys_and_scratch, decode_v3_stored_frames_header,
+    decode_v3_stored_frames_header_ex, is_v3_block_resolve_info, is_v3_frame0, is_v3_stored_frames,
 };
 use blockzilla_primitives::{CompactPubkey, historical_source_wincode_leb128_config};
 use render::{FilterOptions, OpenedBlock};
@@ -118,24 +119,30 @@ fn decode_zstd_reusable(compressed: &[u8]) -> Result<Vec<u8>, String> {
     frame_decoder.set_max_window_size(MAX_DECODED_BLOCK_BYTES as u64);
 
     let decoded = {
-        let mut decoder = ruzstd::decoding::StreamingDecoder::new_with_decoder(
-            compressed,
-            &mut frame_decoder,
-        )
-        .map_err(|err| format!("zstd init: {err}"))?;
+        let mut decoder =
+            ruzstd::decoding::StreamingDecoder::new_with_decoder(compressed, &mut frame_decoder)
+                .map_err(|err| format!("zstd init: {err}"))?;
         let content_size = usize::try_from(decoder.decoder.content_size()).unwrap_or(0);
         if content_size > MAX_DECODED_BLOCK_BYTES {
-            return Err(format!("decoded block exceeds {MAX_DECODED_BLOCK_BYTES} bytes"));
+            return Err(format!(
+                "decoded block exceeds {MAX_DECODED_BLOCK_BYTES} bytes"
+            ));
         }
         let hint = content_size.min(MAX_DECODED_BLOCK_BYTES);
-        let mut out = Vec::with_capacity(if hint > 0 { hint + 64 } else { compressed.len() * 4 });
+        let mut out = Vec::with_capacity(if hint > 0 {
+            hint + 64
+        } else {
+            compressed.len() * 4
+        });
         decoder
             .by_ref()
             .take((MAX_DECODED_BLOCK_BYTES + 1) as u64)
             .read_to_end(&mut out)
             .map_err(|err| format!("zstd read: {err}"))?;
         if out.len() > MAX_DECODED_BLOCK_BYTES {
-            return Err(format!("decoded block exceeds {MAX_DECODED_BLOCK_BYTES} bytes"));
+            return Err(format!(
+                "decoded block exceeds {MAX_DECODED_BLOCK_BYTES} bytes"
+            ));
         }
         // `I1`: Verify zstd frame content checksum whenever present.
         if let Some(expected) = decoder.decoder.get_checksum_from_data()
@@ -339,6 +346,36 @@ fn decode_v3_resolve_or_access(
     }
 }
 
+fn decode_v3_frame1_reusable(
+    f0: &ArchiveV3Frame0Header,
+    f1_slice: &[u8],
+) -> Result<Vec<u8>, String> {
+    if !f0.is_v5() {
+        let (f1_raw, consumed) = decode_one_zstd_frame_reusable(f1_slice)?;
+        if consumed != f1_slice.len() {
+            return Err("V3 Frame 1 zstd length mismatch".into());
+        }
+        return Ok(f1_raw);
+    }
+    let f1a_zlen = f0.frame1a_compressed_len as usize;
+    if f1a_zlen == 0 || f1a_zlen >= f1_slice.len() {
+        return Err(format!(
+            "BZV3 v5 requires split Frame 1 (F1a + F1b); invalid frame1a_compressed_len {f1a_zlen} for f1_len {} (legacy single-frame v5 layout is unsupported)",
+            f1_slice.len()
+        ));
+    }
+    let (mut f1_raw, c1a) = decode_one_zstd_frame_reusable(&f1_slice[..f1a_zlen])?;
+    if c1a != f1a_zlen {
+        return Err("V3 v5 F1a zstd length mismatch".into());
+    }
+    let (f1b_raw, c1b) = decode_one_zstd_frame_reusable(&f1_slice[f1a_zlen..])?;
+    if c1b != f1_slice.len() - f1a_zlen {
+        return Err("V3 v5 F1b zstd length mismatch".into());
+    }
+    f1_raw.extend_from_slice(&f1b_raw);
+    Ok(f1_raw)
+}
+
 fn open_v3_stored_frames(
     expected_slot: u64,
     hot_slice: &[u8],
@@ -357,7 +394,7 @@ fn open_v3_stored_frames(
         return Err("BZV3FRM1 Frame 0 zstd length mismatch".into());
     }
     let f0 = decode_v3_frame0_with_context(&f0_raw, Some(ctx))?;
-    let (f1_raw, _) = decode_one_zstd_frame_reusable(&frames[o1..o2])?;
+    let f1_raw = decode_v3_frame1_reusable(&f0, &frames[o1..o2])?;
     let f2_raw = if include_state {
         Some(decode_one_zstd_frame_reusable(&frames[o2..o3])?.0)
     } else {
@@ -434,7 +471,7 @@ fn open_v3_zstd_frames(
         ));
     }
 
-    let (f1_raw, _) = decode_one_zstd_frame_reusable(&hot_slice[o1..o2])?;
+    let f1_raw = decode_v3_frame1_reusable(&f0, &hot_slice[o1..o2])?;
     let f2_raw = if include_state {
         Some(decode_one_zstd_frame_reusable(&hot_slice[o2..o3])?.0)
     } else {
@@ -496,14 +533,19 @@ pub extern "C" fn bz_v3_inspect_frame0(
     clear_error();
     let hot_slice = unsafe { std::slice::from_raw_parts(hot_ptr, hot_len) };
     let res: Result<Vec<u8>, String> = (|| {
-        let (f0, f0_zlen) = if is_v3_stored_frames(hot_slice) {
-            let (ctx, [f0_zlen, _, _, _]) = decode_v3_stored_frames_header(hot_slice)?;
+        let (f0, f0_zlen, incomplete_metadata) = if is_v3_stored_frames(hot_slice) {
+            let (ctx, [f0_zlen, _, _, _], incomplete) =
+                decode_v3_stored_frames_header_ex(hot_slice)?;
             let frames = &hot_slice[V3_STORED_FRAMES_HEADER_LEN..];
             let (raw, consumed) = decode_one_zstd_frame_reusable(&frames[..f0_zlen as usize])?;
             if consumed != f0_zlen as usize {
                 return Err("BZV3FRM1 Frame 0 zstd length mismatch".into());
             }
-            (decode_v3_frame0_with_context(&raw, Some(ctx))?, consumed)
+            (
+                decode_v3_frame0_with_context(&raw, Some(ctx))?,
+                consumed,
+                incomplete,
+            )
         } else {
             let (f0_raw_owned, f0_zlen) = if hot_is_zstd != 0 {
                 let (raw, zlen) = decode_one_zstd_frame_reusable(hot_slice)?;
@@ -521,7 +563,7 @@ pub extern "C" fn bz_v3_inspect_frame0(
             } else {
                 decode_v3_frame0_prefix(&mut cursor)?
             };
-            (f0, f0_zlen)
+            (f0, f0_zlen, false)
         };
         let bt = match f0.block_time {
             Some(v) => v.to_string(),
@@ -531,14 +573,21 @@ pub extern "C" fn bz_v3_inspect_frame0(
             Some(v) => v.to_string(),
             None => "null".to_string(),
         };
+        // `X12`: `ARCHIVE_V3_REWARD_COUNT_DEFERRED` (`u32::MAX`) means exact count lives in Frame 2.
+        let rc = if f0.reward_count == ARCHIVE_V3_REWARD_COUNT_DEFERRED {
+            "null".to_string()
+        } else {
+            f0.reward_count.to_string()
+        };
         let json = format!(
-            "{{\"isV3\":true,\"slot\":{},\"parentSlot\":{},\"blockTime\":{},\"blockHeight\":{},\"txCount\":{},\"rewardCount\":{},\"f0CompressedLen\":{},\"slotStoredLens\":[{},{},{}],\"pubkeyCount\":{},\"programCount\":{},\"mintCount\":{},\"blockhashCount\":{},\"voteRefCount\":{}}}",
+            "{{\"isV3\":true,\"slot\":{},\"parentSlot\":{},\"blockTime\":{},\"blockHeight\":{},\"txCount\":{},\"rewardCount\":{},\"incompleteMetadata\":{},\"f0CompressedLen\":{},\"slotStoredLens\":[{},{},{}],\"pubkeyCount\":{},\"programCount\":{},\"mintCount\":{},\"blockhashCount\":{},\"voteRefCount\":{}}}",
             f0.slot,
             f0.parent_slot,
             bt,
             bh,
             f0.tx_count,
-            f0.reward_count,
+            rc,
+            incomplete_metadata,
             f0_zlen,
             f0.slot_stored_lens[0],
             f0.slot_stored_lens[1],
@@ -600,7 +649,12 @@ pub extern "C" fn bz_v3_match_frame0(
         }
 
         let f0 = if is_v3_stored_frames(hot_slice) {
-            let (ctx, [f0_zlen, _, _, _]) = decode_v3_stored_frames_header(hot_slice)?;
+            let (ctx, [f0_zlen, _, _, _], incomplete) =
+                decode_v3_stored_frames_header_ex(hot_slice)?;
+            // `X13`: never skip a block marked with incomplete metadata/CPI at Frame 0.
+            if incomplete {
+                return Ok(true);
+            }
             let frames = &hot_slice[V3_STORED_FRAMES_HEADER_LEN..];
             let (raw, consumed) = decode_one_zstd_frame_reusable(&frames[..f0_zlen as usize])?;
             if consumed != f0_zlen as usize {
@@ -687,7 +741,8 @@ pub extern "C" fn bz_v3_match_frame0(
             let mut hit = false;
             for b58 in &opts.accounts {
                 let (id_opt, raw) = lookup_pk(b58)?;
-                if id_opt.is_some_and(|id| f0.contains_pubkey_id(id)) || f0.contains_pubkey_raw(&raw)
+                if id_opt.is_some_and(|id| f0.contains_pubkey_id(id))
+                    || f0.contains_pubkey_raw(&raw)
                 {
                     hit = true;
                     break;
@@ -808,11 +863,7 @@ pub extern "C" fn bz_render_tx_json(handle: u32, tx_index: u32, flags: u32) -> u
 
 /// Filter all transactions in-WASM using a JSON `FilterOptions` config and return only matches.
 #[unsafe(no_mangle)]
-pub extern "C" fn bz_filter_txs_json(
-    handle: u32,
-    opts_ptr: *const u8,
-    opts_len: usize,
-) -> u64 {
+pub extern "C" fn bz_filter_txs_json(handle: u32, opts_ptr: *const u8, opts_len: usize) -> u64 {
     clear_error();
     let opts_slice = unsafe { std::slice::from_raw_parts(opts_ptr, opts_len) };
     let options: FilterOptions = match serde_json::from_slice(opts_slice) {
@@ -871,9 +922,10 @@ mod tests {
         ArchiveV2HotV0Message, ArchiveV2HotV1Message,
     };
     use blockzilla_compact::{
-        CompactInnerInstruction, CompactInnerInstructions, CompactInstructionError, CompactMetaV1,
-        CompactMessageHeader, CompactReward, CompactTokenBalance, CompactTransactionConfig,
-        CompactTransactionError, OwnedCompactAddressTableLookup, OwnedCompactRecentBlockhash,
+        CompactInnerInstruction, CompactInnerInstructions, CompactInstructionError,
+        CompactMessageHeader, CompactMetaV1, CompactReward, CompactTokenBalance,
+        CompactTransactionConfig, CompactTransactionError, OwnedCompactAddressTableLookup,
+        OwnedCompactRecentBlockhash,
     };
     use blockzilla_primitives::{CompactPubkey, historical_source_wincode_leb128_config};
 
@@ -1012,8 +1064,9 @@ mod tests {
         .enumerate()
         {
             let msg_off = message_bytes.len() as u32;
-            let enc_msg = wincode::config::serialize(&msg, historical_source_wincode_leb128_config())
-                .unwrap();
+            let enc_msg =
+                wincode::config::serialize(&msg, historical_source_wincode_leb128_config())
+                    .unwrap();
             message_bytes.extend_from_slice(&enc_msg);
             let meta_off = metadata_bytes.len() as u32;
             let mut flags = 0u32;
@@ -1070,14 +1123,35 @@ mod tests {
             signature_counts: vec![1, 1, 1],
             signatures: [vec![0x11u8; 64], vec![0x22u8; 64], vec![0x33u8; 64]].concat(),
             pubkeys: vec![
-                ArchiveV2BlockAccessPubkey { id: 1, pubkey: payer },
-                ArchiveV2BlockAccessPubkey { id: 2, pubkey: program_a },
-                ArchiveV2BlockAccessPubkey { id: 3, pubkey: program_b },
-                ArchiveV2BlockAccessPubkey { id: 4, pubkey: alt_key },
-                ArchiveV2BlockAccessPubkey { id: 5, pubkey: loaded_w },
-                ArchiveV2BlockAccessPubkey { id: 6, pubkey: loaded_r },
+                ArchiveV2BlockAccessPubkey {
+                    id: 1,
+                    pubkey: payer,
+                },
+                ArchiveV2BlockAccessPubkey {
+                    id: 2,
+                    pubkey: program_a,
+                },
+                ArchiveV2BlockAccessPubkey {
+                    id: 3,
+                    pubkey: program_b,
+                },
+                ArchiveV2BlockAccessPubkey {
+                    id: 4,
+                    pubkey: alt_key,
+                },
+                ArchiveV2BlockAccessPubkey {
+                    id: 5,
+                    pubkey: loaded_w,
+                },
+                ArchiveV2BlockAccessPubkey {
+                    id: 6,
+                    pubkey: loaded_r,
+                },
             ],
-            blockhashes: vec![ArchiveV2BlockAccessBlockhash { id: 1, blockhash: bh }],
+            blockhashes: vec![ArchiveV2BlockAccessBlockhash {
+                id: 1,
+                blockhash: bh,
+            }],
             vote_hashes: vec![],
         };
         let access_bytes =
@@ -1114,8 +1188,7 @@ mod tests {
             42
         );
         assert_eq!(
-            rpc["result"]["transactions"][1]["meta"]["preTokenBalances"][0]["uiTokenAmount"]
-                ["uiAmountString"],
+            rpc["result"]["transactions"][1]["meta"]["preTokenBalances"][0]["uiTokenAmount"]["uiAmountString"],
             "0.1"
         );
 

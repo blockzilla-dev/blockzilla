@@ -23,12 +23,14 @@ use blockzilla_archive_v2::{
     ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK, ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE,
     ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO, ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN,
     ARCHIVE_V3_BLOCKS_FILE, ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE,
-    ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION, ARCHIVE_V3_FRAME0_VERSION_V5,
-    ARCHIVE_V3_GENERATION_FORMAT_VERSION, ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD,
-    ARCHIVE_V3_HOT_INDEX_VERSION, ARCHIVE_V3_REGISTRY_ORDER_FIRST_SEEN,
-    ARCHIVE_V3_REGISTRY_ORDER_USAGE_SORTED, ARCHIVE_V3_REWARD_COUNT_DEFERRED,
-    ARCHIVE_V3_SLOT_OFFSETS_FILE, ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO,
-    ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3, ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD,
+    ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION,
+    ARCHIVE_V3_ENCODER_RULES_V5_DEFINITIVE, ARCHIVE_V3_FRAME0_VERSION_V4,
+    ARCHIVE_V3_FRAME0_VERSION_V5, ARCHIVE_V3_GENERATION_FORMAT_VERSION,
+    ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD, ARCHIVE_V3_HOT_INDEX_VERSION,
+    ARCHIVE_V3_REGISTRY_ORDER_FIRST_SEEN, ARCHIVE_V3_REGISTRY_ORDER_USAGE_SORTED,
+    ARCHIVE_V3_REWARD_COUNT_DEFERRED, ARCHIVE_V3_SLOT_OFFSETS_FILE,
+    ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO, ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3,
+    ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD,
     ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY, ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V5,
     ARCHIVE_V3_SLOT_OFFSETS_FLAG_HAS_REPLAY_BACKFILLED_METADATA,
     ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES, ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS,
@@ -42,55 +44,56 @@ use blockzilla_archive_v2::{
     ARCHIVE_V3_VOTE_HASH_ROW_LEN_BANK_ONLY, ARCHIVE_V3_VOTE_HASH_ROW_LEN_DUAL,
     ARCHIVE_V3_ZSTD_LEVEL, ArchiveV2GenerationFile, ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader,
     ArchiveV2HotBlockIndexRow, ArchiveV2HotInstruction, ArchiveV2HotInstructionData,
-    ArchiveV2HotMessagePayload, ArchiveV2HotMetaRecord, ArchiveV2HotTxRow,
-    ArchiveV2WireReferenceClass, ArchiveV2WireRewriteLimits, ArchiveV2WireRewriteVisitor,
-    ArchiveV3BlockhashRegistryHeader, ArchiveV3Frame0Context, ArchiveV3GenerationManifest,
-    ArchiveV3PohWriter, ArchiveV3SeedProvenance, ArchiveV3ShreddingWriter,
-    ArchiveV3SlotOffsetsEntry, ArchiveV3SlotOffsetsHeader, ArchiveV3SlotOffsetsRow,
-    ArchiveV3VoteHashRegistryHeader, BorrowedArchiveV2HotBlockBlob, CAR_SLOT_META_FILE,
-    FRAME0_SIDECAR_DATA, PohRecordSchema, ReplayMetadataOverlayReader, ReplayMetadataOverlayRecord,
-    ReplayOverlayProvenance, V3BlockPrescan, V3DecodeScratch, V3EncodeOptions, V3EncodeScratch,
-    V3KeyScanScratch, V3KeySource, V3PubkeyIdRemap, V3PubkeyRemap,
+    ArchiveV2HotMessagePayload, ArchiveV2HotMetaRecord, ArchiveV2HotTxRow, ArchiveV2VoteHashRef,
+    ArchiveV2VoteStateUpdate, ArchiveV2WireReferenceClass, ArchiveV2WireRewriteLimits,
+    ArchiveV2WireRewriteVisitor, ArchiveV3BlockhashRegistryHeader, ArchiveV3Frame0Context,
+    ArchiveV3GenerationManifest, ArchiveV3PohWriter, ArchiveV3SeedProvenance,
+    ArchiveV3ShreddingWriter, ArchiveV3SlotOffsetsEntry, ArchiveV3SlotOffsetsHeader,
+    ArchiveV3SlotOffsetsRow, ArchiveV3VoteHashRegistryHeader, BorrowedArchiveV2HotBlockBlob,
+    CAR_SLOT_META_FILE, CanonicalVoteHashSlot, FRAME0_SIDECAR_DATA, PohRecordSchema,
+    ReplayMetadataOverlayReader, ReplayMetadataOverlayRecord, ReplayOverlayProvenance,
+    V3BlockPrescan, V3CompactIxProgramKeys, V3DecodeScratch, V3EncodeOptions, V3EncodeScratch,
+    V3Frame0VerifyScratch, V3KeyScanScratch, V3KeySource, V3PubkeyIdRemap, V3PubkeyRemap,
     WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY,
     WINCODE_ARCHIVE_V3_FLAG_HAS_REPLAY_BACKFILLED_METADATA, WINCODE_ARCHIVE_V3_VERSION,
     WincodeArchiveV2Genesis, WincodeArchiveV2Header, WincodeArchiveV2PohRecord,
     WincodeArchiveV2PohRecordLegacyNoSignatureCount, WincodeArchiveV2ShreddingRecord,
-    archive_v3_blocks_shard_file_name, compute_archive_v3_generation_digest,
-    decode_archive_v2_historical_source_metadata_owned, decode_merged_blockhash_registry_header_v3,
-    decode_poh_v3_header, decode_prev_blockhash_tail_v3, decode_shredding_v3_header,
+    archive_v3_blocks_shard_file_name, compact_hot_message_raw_instructions_in_place,
+    compute_archive_v3_generation_digest, decode_archive_v2_historical_source_metadata_owned,
+    decode_merged_blockhash_registry_header_v3, decode_poh_v3_header,
+    decode_prev_blockhash_tail_v3, decode_shredding_v3_header,
+    decode_v3_concat_uncompressed_into_with_keys_and_scratch,
     decode_v3_concat_uncompressed_with_context_and_scratch,
     decode_v3_concat_uncompressed_with_keys_and_scratch, decode_v3_frame0,
     decode_v3_frame1_has_block_markers, decode_vote_hash_registry_header_v2,
     decode_vote_hash_row_v2, definitive_v3_nas_required_files_for_shards,
     deserialize_archive_v2_hot_block_blob, deserialize_archive_v2_hot_block_blob_borrowed_current,
     deserialize_archive_v2_poh_record_with_schema, deserialize_archive_v3_hot_block_blob,
-    encode_frame0_v3_header_with_build_id, encode_merged_blockhash_registry_v3,
-    encode_slot_offsets_v3_header, encode_slot_offsets_v3_row,
+    empty_hot_block_blob, encode_frame0_v3_header_with_build_id,
+    encode_merged_blockhash_registry_v3, encode_slot_offsets_v3_header, encode_slot_offsets_v3_row,
     encode_v3_frames_from_hot_block_into_scratch,
     encode_v3_frames_from_prescanned_v2_blob_into_scratch,
     encode_v3_frames_from_v2_blob_into_scratch, encode_vote_hash_registry_header_v2,
     encode_vote_hash_row_v2, frame0_v3_data_offset, frame0_v3_expected_file_len,
-    hot_block_has_incomplete_metadata, is_merged_blockhash_registry_v3, is_poh_v3_header,
-    is_prev_blockhash_tail_v3, is_shredding_v3_header, is_v3_frame0,
-    is_valid_archive_v3_zstd_level, is_vote_hash_registry_v2, parse_slot_offsets_v3_file,
-    read_archive_hot_block_index_file_with_version, rewrite_archive_v2_current_metadata_wire,
+    hot_block_empty_logs_and_inner_ix_gaps, hot_block_has_incomplete_metadata,
+    is_merged_blockhash_registry_v3, is_poh_v3_header, is_prev_blockhash_tail_v3,
+    is_shredding_v3_header, is_v3_frame0, is_valid_archive_v3_zstd_level, is_vote_hash_registry_v2,
+    parse_slot_offsets_v3_file, read_archive_hot_block_index_file_with_version,
+    render_canonical_hot_instruction_data_into, rewrite_archive_v2_current_metadata_wire,
     rewrite_archive_v2_hot_message_wire, scan_v2_blob_pubkeys_ordered,
     scan_v2_blob_pubkeys_ordered_with_prescan, serialize_archive_v3_hot_block_blob,
-    slot_offsets_v3_shard_lengths, verify_v3_frame0_filters_against_block,
+    slot_offsets_v3_shard_lengths, try_compact_canonical_vote_instruction_data_raw_hashes,
+    verify_v3_frame0_filters_against_block_with_scratch,
+    wire_message_equal_with_remap_and_bh_shift_ex, wire_metadata_equal_with_remap,
 };
 use blockzilla_compact::{CompactMetaV1, OwnedCompactRecentBlockhash};
 use blockzilla_compact_v2_reader::{
-    BlockhashResolver, COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE,
-    COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_FILE, COMPACT_V2_MAY24_MESSAGE_SCHEMA_MARKER_FILE,
-    CompactV2MessageSchema, InstructionDataEncoding, MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS,
-    MmapPubkeyRegistry, PreviousBlockhashTail, PreviousBlockhashTailSchema,
-    ResolvedAddressTableLookup, SignedInstructionCandidates, SignedMessageCandidates,
-    SignedMessageVersion, SignedTransactionConfig, VoteHashRegistry, VoteHashResolver,
+    COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE, COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_FILE,
+    COMPACT_V2_MAY24_MESSAGE_SCHEMA_MARKER_FILE, CompactV2MessageSchema, MmapPubkeyRegistry,
     advise_file_dontneed_range, advise_file_sequential, decode_compact_v2_message,
-    reconstruct_instruction_data_candidates, select_signed_message_candidate_ed25519,
 };
 use blockzilla_primitives::{
-    CompactPubkey,
+    CompactPubkey, VOTE_PROGRAM_ID,
     framed::{read_u32_varint, write_u32_varint},
     historical_source_wincode_leb128_config, wincode_leb128_config,
 };
@@ -108,6 +111,10 @@ const MAINNET_EMPTY_LOGS_AS_ABSENT_EPOCHS: [u64; 7] = [150, 151, 152, 154, 155, 
 /// Mainnet epoch whose V2 source contains empty CPI lists (`Some([])`) despite missing CPI
 /// records (`I3`/`I6`).
 const MAINNET_EMPTY_INNER_IX_AS_ABSENT_EPOCHS: [u64; 1] = [157];
+/// Mainnet epochs with partial-epoch gaps where missing logs and CPI data were stored as empty
+/// lists (`Some([])`) (`D2`): blocks whose transactions all have empty/absent logs and inner
+/// instructions are treated as absent during replay merge and tagged with row bit 27 (`I6`).
+const MAINNET_PARTIAL_GAP_EPOCHS: [u64; 3] = [148, 156, 158];
 
 /// Hardcoded per-epoch source message grammar table (`I5.4`): avoids silent reliance on
 /// marker files that are absent in historical mainnet V2 directories.
@@ -182,7 +189,7 @@ const HISTORICAL_GENESIS_TAG: u8 = 4;
 const DONTNEED_FLUSH_BYTES: u64 = 64 << 20;
 const READ_CHUNK_TARGET_BYTES: usize = 16 << 20;
 const READ_CHUNK_MAX_BLOCKS: usize = 256;
-const WORK_SLICE_BLOCKS: usize = 4;
+const WORK_SLICE_BLOCKS: usize = 16;
 const READER_POOL_BUFFERS: usize = 4;
 const WRITER_BUF_CAPACITY: usize = 16 << 20;
 const SIDECAR_BUF_CAPACITY: usize = 4 << 20;
@@ -211,13 +218,6 @@ pub enum RegistryOrderMode {
     FirstSeen,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct HistoricalTowerSyncCoord {
-    pub slot: u64,
-    pub tx_index: u32,
-    pub instruction_index: Option<usize>,
-}
-
 #[derive(Debug, Clone)]
 pub struct UpgradeOptions {
     pub source: PathBuf,
@@ -226,11 +226,6 @@ pub struct UpgradeOptions {
     pub slots_per_epoch: Option<u64>,
     pub prev_epoch_dir: Option<PathBuf>,
     pub genesis_bin: Option<PathBuf>,
-    pub historical_tower_sync_coords: Vec<HistoricalTowerSyncCoord>,
-    /// True when the caller explicitly supplied `--historical-tower-sync-coords <FILE>` (even if empty,
-    /// meaning "checked, none found") — required for mainnet epochs `749..=1064` unless auto-detect is on (`I5.5`).
-    pub historical_tower_sync_coords_checked: bool,
-    pub auto_detect_historical_tower_sync: bool,
     pub external_poh: Option<PathBuf>,
     pub external_shredding: Option<PathBuf>,
     pub replay_metadata_overlay: Option<PathBuf>,
@@ -284,9 +279,6 @@ impl Default for UpgradeOptions {
             slots_per_epoch: None,
             prev_epoch_dir: None,
             genesis_bin: None,
-            historical_tower_sync_coords: Vec::new(),
-            historical_tower_sync_coords_checked: false,
-            auto_detect_historical_tower_sync: false,
             external_poh: None,
             external_shredding: None,
             replay_metadata_overlay: None,
@@ -331,7 +323,6 @@ pub struct UpgradeReport {
     pub fast_path_one_pass: bool,
     pub inline_verified_blocks: u64,
     pub manifest_deferred: bool,
-    pub historical_tower_syncs_rewritten: u64,
     pub replay_overlay_records_merged: u64,
     pub replay_metadata_txs: u64,
     pub replay_inner_ix_txs: u64,
@@ -394,6 +385,11 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             "--emit-frame0-dir must be distinct from --target (pass --emit-frame0 to write frame0.zstd inside --target)"
         );
     }
+    // `N11`: fail closed instead of producing an unsealable directory.
+    ensure!(
+        !(options.defer_manifest && options.replay_metadata_overlay.is_some()),
+        "--defer-manifest cannot be combined with --replay-metadata-overlay because `seal` cannot infer replay provenance (N11)"
+    );
 
     let slots_per_epoch = options.slots_per_epoch.unwrap_or(432_000);
     ensure!(slots_per_epoch > 0, "slots_per_epoch must be positive");
@@ -679,13 +675,6 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
     };
 
     let src_vote_hash_path = options.source.join(ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE);
-    let vote_hash_len = if src_vote_hash_path.exists() {
-        std::fs::metadata(&src_vote_hash_path)
-            .with_context(|| format!("stat {}", src_vote_hash_path.display()))?
-            .len()
-    } else {
-        0
-    };
 
     // Prepare target-volume staging dir (for atomic rename + O(1) hardlinks) and optional NVMe work dir.
     let target_parent = options
@@ -808,20 +797,6 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         .join(COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_FILE)
         .exists();
 
-    // I5.5: For mainnet epochs 749..=1064 (historical TowerSync window), fail closed unless
-    // the caller supplied a checked coords file (empty = checked, none found) or auto-detect.
-    if options.cluster_id == "mainnet-beta"
-        && (749..=1064).contains(&epoch)
-        && !options.historical_tower_sync_coords_checked
-        && !options.auto_detect_historical_tower_sync
-    {
-        bail!(
-            "mainnet epoch {epoch} is in historical TowerSync window 749..=1064; \
-             supply --historical-tower-sync-coords <FILE> (an empty file means checked, none found) \
-             or --auto-detect-historical-tower-sync"
-        );
-    }
-
     // I3: Load optional BZCARR01 CAR repair overlay (commission_bps + trailing log whitespace).
     let car_repair_overlay: Option<CarRepairOverlay> = match &options.car_repair_overlay {
         Some(path) => {
@@ -857,13 +832,19 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
     };
     let has_replay_overlay = options.replay_metadata_overlay.is_some();
 
-    // I3/I6: Per-epoch historical gap flags for mainnet.
+    // I3/I6/D2/G3/G4: Per-epoch historical gap policy for mainnet.
     let treat_empty_logs_as_absent = options.cluster_id == "mainnet-beta"
         && MAINNET_EMPTY_LOGS_AS_ABSENT_EPOCHS.contains(&epoch);
     let treat_empty_inner_ix_as_absent = options.cluster_id == "mainnet-beta"
         && MAINNET_EMPTY_INNER_IX_AS_ABSENT_EPOCHS.contains(&epoch);
-    let force_epoch_incomplete_metadata =
-        options.cluster_id == "mainnet-beta" && epoch == 157 && !has_replay_overlay;
+    let mark_partial_gap_incomplete =
+        options.cluster_id == "mainnet-beta" && MAINNET_PARTIAL_GAP_EPOCHS.contains(&epoch);
+    let gap_policy = EpochGapPolicy {
+        treat_empty_logs_as_absent,
+        treat_empty_inner_ix_as_absent,
+        mark_partial_gap_incomplete,
+        mark_absent_logs_incomplete: treat_empty_logs_as_absent,
+    };
 
     // I5.6: Compute deterministic source V2 digest for manifest provenance.
     let source_v2_digest =
@@ -876,12 +857,6 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         u32::try_from(src_registry_entries).context("source registry entries overflow u32")?,
     )?;
     let src_reg_keys: &[[u8; 32]] = src_reg_mmap.as_keys_slice();
-
-    let explicit_coords: HashMap<(u64, u32), Option<usize>> = options
-        .historical_tower_sync_coords
-        .iter()
-        .map(|c| ((c.slot, c.tx_index), c.instruction_index))
-        .collect();
 
     // Validate PoH & shredding sidecar availability up front before spending time converting blocks.
     let src_poh = options
@@ -916,9 +891,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
     let base_fast_eligible = src_msg_schema == CompactV2MessageSchema::Current
         && overlay_provenance.is_none()
         && !has_replay_overlay
-        && car_repair_overlay.is_none()
-        && !options.auto_detect_historical_tower_sync
-        && explicit_coords.is_empty();
+        && car_repair_overlay.is_none();
     // Note: when source MPHF is legacy v2 (8B tags), rebuild as compact v3 (1B tags, `O8`)
     // rather than hardlinking the bloated v2 MPHF.
     let src_mphf_is_compact_v3 = src_mphf_path.exists()
@@ -964,8 +937,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
 
     let first_seen_fast_eligible = effective_order == RegistryOrderMode::FirstSeen
         && overlay_provenance.is_none()
-        && !has_replay_overlay
-        && !options.auto_detect_historical_tower_sync;
+        && !has_replay_overlay;
     let use_1pass_first_seen = !can_preserve_registry && first_seen_fast_eligible;
     let use_fast_2pass_sorted = !can_preserve_registry
         && !use_1pass_first_seen
@@ -980,7 +952,9 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         0
     };
 
-    let compute_blocks_sha = !options.defer_manifest;
+    // `X15`: always hash emitted block shards inline so `build_id` is 100% content-addressed
+    // and identical whether `--defer-manifest` is passed or not.
+    let compute_blocks_sha = true;
     let emit_frame0_in_target = options.emit_frame0;
     let mut frame0_writer = if emit_frame0_in_target {
         Some(Frame0V3SidecarWriter::create(
@@ -997,7 +971,6 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
 
     let mut total_transactions = 0u64;
     let mut inline_verified_blocks = 0u64;
-    let mut historical_tower_syncs_rewritten = 0u64;
     let mut replay_overlay_records_merged = 0u64;
     let mut replay_metadata_txs = 0u64;
     let mut replay_inner_ix_txs = 0u64;
@@ -1012,6 +985,17 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
     let mut shredding_done = false;
     let mut early_v3_spliced = false;
     let mut precomputed_hashes: HashMap<String, (u64, String)> = HashMap::new();
+
+    // `G1`: load source `vote_hash_registry.bin` rows (if present) and initialize the canonical
+    // `(block, tx, ix)` first-hash-wins `vote_hash_registry.bin` builder used across all V3 paths.
+    let src_vote_rows = load_source_vote_hash_rows(&src_vote_hash_path, epoch, block_count)?;
+    let vote_src_id = lookup_source_program_id(
+        &src_mphf_path,
+        &src_reg_path,
+        src_reg_keys,
+        &VOTE_PROGRAM_ID,
+    );
+    let mut vote_hash_builder = CanonicalVoteHashBuilder::new(epoch, slots_per_epoch, &src_rows);
 
     if use_early_v3_splice {
         // ===================================================================
@@ -1086,6 +1070,18 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             (new_bh_len, new_bh_sha.clone()),
         );
 
+        let vote_overrides_per_block = collect_epoch_vote_hash_plan(
+            threads,
+            &src_blocks,
+            &src_rows,
+            src_slot_offsets.as_ref(),
+            is_src_v3,
+            is_src_compact_v3,
+            src_reg_keys,
+            &src_vote_rows,
+            vote_src_id,
+            &mut vote_hash_builder,
+        )?;
         let stats = run_parallel_encode_pipeline(
             epoch,
             threads,
@@ -1104,6 +1100,9 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             bh_shift,
             effective_verify_stride,
             compute_blocks_sha,
+            gap_policy,
+            &src_vote_rows,
+            vote_overrides_per_block.as_deref(),
             V3PubkeyRemap::default(),
             src_reg_keys,
             Some(src_reg_keys),
@@ -1171,20 +1170,6 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             Vec::new()
         };
 
-        let vote_hash_registry_opt = if !explicit_coords.is_empty() && vote_hash_len > 0 {
-            let vote_hash_bytes = std::fs::read(&src_vote_hash_path)?;
-            Some(VoteHashRegistry::from_bytes(&vote_hash_bytes)?)
-        } else {
-            None
-        };
-        let mut explicit_coords_by_slot: HashMap<u64, HashMap<u32, Option<usize>>> = HashMap::new();
-        for (&(slot, tx_idx), &ix_opt) in &explicit_coords {
-            explicit_coords_by_slot
-                .entry(slot)
-                .or_default()
-                .insert(tx_idx, ix_opt);
-        }
-
         let out_shred_path = work_stage.join(ARCHIVE_V2_SHREDDING_FILE);
         let (fs_reg_entries, stats) = run_1pass_first_seen_pipeline(
             epoch,
@@ -1209,13 +1194,15 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             is_src_compact_v3,
             src_msg_schema,
             src_has_legacy_meta_marker,
-            &explicit_coords_by_slot,
-            vote_hash_registry_opt.as_ref(),
             car_repair_overlay.as_ref(),
             options.zstd_level,
             bh_shift,
             effective_verify_stride,
             compute_blocks_sha,
+            gap_policy,
+            vote_src_id,
+            &src_vote_rows,
+            &mut vote_hash_builder,
             &mut slot_records,
             frame0_writer.as_mut(),
         )?;
@@ -1224,7 +1211,6 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         emitted_blocks = stats.emitted_blocks;
         total_transactions = stats.total_transactions;
         inline_verified_blocks = stats.inline_verified_blocks;
-        historical_tower_syncs_rewritten = stats.historical_tower_syncs_rewritten;
         any_vote_refs = stats.any_vote_refs;
     } else if use_fast_2pass_sorted {
         // ===================================================================
@@ -1404,6 +1390,18 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             &new_reg_path,
             u32::try_from(registry_entries).context("new registry entries overflow u32")?,
         )?;
+        let vote_overrides_per_block = collect_epoch_vote_hash_plan(
+            threads,
+            &src_blocks,
+            &src_rows,
+            src_slot_offsets.as_ref(),
+            is_src_v3,
+            is_src_compact_v3,
+            src_reg_keys,
+            &src_vote_rows,
+            vote_src_id,
+            &mut vote_hash_builder,
+        )?;
         // Pass 2: Full 3-stage parallel pipeline with zero-copy pubkey remap!
         let stats = run_parallel_encode_pipeline(
             epoch,
@@ -1423,6 +1421,9 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             bh_shift,
             effective_verify_stride,
             compute_blocks_sha,
+            gap_policy,
+            &src_vote_rows,
+            vote_overrides_per_block.as_deref(),
             remap,
             src_reg_keys,
             Some(new_reg_mmap.as_keys_slice()),
@@ -1437,7 +1438,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         any_vote_refs = stats.any_vote_refs;
     } else {
         // ===================================================================
-        // PATH 4: LEGACY COLD 2-PASS FALLBACK (auto-detect TowerSync / replay overlay / CAR repair)
+        // PATH 4: LEGACY COLD 2-PASS FALLBACK (replay overlay / CAR repair / May24 / LegacyMeta)
         // Honors BOTH `FirstSeen` (+ Top-N seed) and `UsageSorted`; outputs Definitive V3 v5!
         // ===================================================================
         let want_first_seen = effective_order == RegistryOrderMode::FirstSeen;
@@ -1466,30 +1467,10 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         } else {
             None
         };
-        let vote_hash_registry = if vote_hash_len == 0 {
-            None
-        } else {
-            let vote_hash_bytes = std::fs::read(&src_vote_hash_path)?;
-            Some(VoteHashRegistry::from_bytes(&vote_hash_bytes)?)
-        };
 
-        let bh_resolver = BlockhashResolver::from_bytes_for_epoch(
-            &new_bh_raw,
-            PreviousBlockhashTail {
-                schema: PreviousBlockhashTailSchema::CurrentHashAndSlot,
-                entries: Vec::new(),
-            },
-            Some(epoch),
-            slots_per_epoch,
-        )?;
-
-        // Pass 1: stream all source blocks to detect historical TowerSync coords and collect exact pubkey counts.
+        // Pass 1: stream all source blocks to collect exact pubkey counts / first-seen order.
         let mut p1_open_blk_shard: Option<u16> = None;
         let mut p1_blocks_file: Option<BufReader<File>> = None;
-        let mut p1_open_sig_shard: Option<u16> = None;
-        let mut p1_sigs_file: Option<File> = None;
-        let mut detected_historical_ixs: HashMap<(u64, u32), HashMap<usize, Vec<u8>>> =
-            HashMap::new();
         let mut src_id_counts: Vec<u64> = vec![0u64; src_registry.len()];
         let mut src_id_seen: Vec<u8> = vec![0u8; src_registry.len()];
         let mut extra_key_counts: HashMap<[u8; 32], u64> = HashMap::new();
@@ -1604,12 +1585,9 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                     }
                 }
             }
-            let (sig_shard, mut sig_cursor, _) = sig_layout.entries[block_idx];
-            if p1_open_sig_shard != Some(sig_shard) || p1_sigs_file.is_none() {
-                p1_sigs_file = Some(File::open(&sig_layout.paths[sig_shard as usize])?);
-                p1_open_sig_shard = Some(sig_shard);
-            }
-            let sigs_file = p1_sigs_file.as_mut().expect("p1 sigs file");
+            let (block_empty_logs_absent, block_empty_inner_absent) = gap_policy
+                .block_empty_as_absent(&blob)
+                .map_err(anyhow::Error::msg)?;
 
             for tx in &blob.tx_rows {
                 ensure!(
@@ -1631,30 +1609,9 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                     "metadata",
                 )?;
 
-                let sig_len = usize::from(tx.signature_count) * 64;
-                let tx_sig_offset = sig_cursor;
-                sig_cursor += sig_len as u64;
-
-                // Normalize message into Current schema + shift recent_blockhash + rewrite historical TowerSync.
-                let msg = normalize_message_for_pass(
-                    msg_slice,
-                    src_msg_schema,
-                    bh_shift,
-                    row.slot,
-                    tx.tx_index,
-                    &src_registry,
-                    &bh_resolver,
-                    vote_hash_registry
-                        .as_ref()
-                        .map(|r| r as &dyn VoteHashResolver),
-                    sigs_file,
-                    tx_sig_offset,
-                    sig_len,
-                    &explicit_coords,
-                    options.auto_detect_historical_tower_sync,
-                    &mut detected_historical_ixs,
-                    &mut historical_tower_syncs_rewritten,
-                )?;
+                // Normalize message into Current schema + shift recent_blockhash.
+                let mut msg = decode_compact_v2_message(src_msg_schema, msg_slice)?;
+                shift_recent_blockhash(&mut msg, bh_shift);
 
                 let raw_msg_bytes = wincode::config::serialize(&msg, wincode_leb128_config())?;
                 let mut count_visitor = KeyCountVisitor {
@@ -1690,8 +1647,8 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                     overlay_rec.as_ref(),
                     row.slot,
                     tx.tx_index,
-                    treat_empty_logs_as_absent,
-                    treat_empty_inner_ix_as_absent,
+                    block_empty_logs_absent,
+                    block_empty_inner_absent,
                 )?;
                 if let Some(meta) = merged_meta_opt {
                     let raw_meta_bytes =
@@ -1733,7 +1690,6 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             advise_file_dontneed_range(bf.get_ref(), p1_last_evict, p1_cur_off - p1_last_evict);
         }
         drop(p1_blocks_file);
-        drop(p1_sigs_file);
 
         let sorted_keys: Vec<([u8; 32], u64)> = if let Some(track) = first_seen_track {
             track.into_entries()
@@ -1812,6 +1768,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         let mut decomp = zstd::bulk::Decompressor::new()?;
         let mut enc_scratch = V3EncodeScratch::default();
         let mut dec_scratch = V3DecodeScratch::default();
+        let mut f0_verify_scratch = V3Frame0VerifyScratch::default();
         let mut verify_buf = Vec::with_capacity(2 << 20);
         let mut compressed_blob = Vec::with_capacity(512 << 10);
         let mut sig_counts_scratch = Vec::with_capacity(4096);
@@ -1896,6 +1853,9 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             let mut new_msg_bytes = Vec::with_capacity(blob.message_bytes.len());
             let mut new_meta_bytes = Vec::with_capacity(blob.metadata_bytes.len());
             sig_counts_scratch.clear();
+            let (p2_empty_logs_absent, p2_empty_inner_absent) = gap_policy
+                .block_empty_as_absent(&blob)
+                .map_err(anyhow::Error::msg)?;
 
             for tx in &blob.tx_rows {
                 sig_counts_scratch.push(tx.signature_count);
@@ -1914,13 +1874,20 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
 
                 let mut msg = decode_compact_v2_message(src_msg_schema, msg_slice)?;
                 shift_recent_blockhash(&mut msg, bh_shift);
-                if let Some(ix_map) = detected_historical_ixs.get(&(src_row.slot, tx.tx_index)) {
-                    let ixs = msg_instructions_mut(&mut msg);
-                    for (ix_idx, raw_hist) in ix_map {
-                        ixs[*ix_idx].data =
-                            ArchiveV2HotInstructionData::UnknownVote(raw_hist.clone());
-                    }
-                }
+                let src_msg_for_verify = msg.clone();
+                let _ = compact_hot_message_raw_instructions_in_place(&mut msg, |pk| {
+                    resolve_src_pubkey(&src_registry, &pk).map_err(|e| e.to_string())
+                })
+                .map_err(anyhow::Error::msg)?;
+                let _ = vote_hash_builder.canonicalize_message(&mut msg, &src_vote_rows)?;
+                verify_canonical_message_instructions_against_source(
+                    &src_msg_for_verify,
+                    &msg,
+                    &src_vote_rows,
+                    &vote_hash_builder.rows,
+                    src_row.slot,
+                    tx.tx_index,
+                )?;
                 let current_msg = wincode::config::serialize(&msg, wincode_leb128_config())?;
                 let mut remap_visitor = KeyRemapVisitor {
                     src_registry: &src_registry,
@@ -1957,8 +1924,8 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                     overlay_rec.as_ref(),
                     src_row.slot,
                     tx.tx_index,
-                    treat_empty_logs_as_absent,
-                    treat_empty_inner_ix_as_absent,
+                    p2_empty_logs_absent,
+                    p2_empty_inner_absent,
                 )?;
                 if has_compact_vote {
                     new_flags |= ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX;
@@ -2047,11 +2014,13 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             let (cmeta, has_incomplete_meta, has_vote_refs) = compress_hot_block_v3_into(
                 &new_blob,
                 should_verify,
+                gap_policy,
                 Some(V3KeySource::PostRemapRegistry(keys_as_bytes(&keys_only))),
                 &mut comp,
                 &mut decomp,
                 &mut enc_scratch,
                 &mut dec_scratch,
+                &mut f0_verify_scratch,
                 &mut verify_buf,
                 &mut compressed_blob,
             )?;
@@ -2117,13 +2086,6 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         None => (0, 0),
     };
 
-    // I6: Mark epoch 157 blocks as incomplete metadata when not backfilled by replay.
-    if force_epoch_incomplete_metadata {
-        for rec in &mut slot_records {
-            rec.has_incomplete_metadata = true;
-        }
-    }
-
     let t_tail_sidecars = Instant::now();
     let mut alloc_snap = crate::profile::alloc_snapshot();
 
@@ -2179,14 +2141,23 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         frame0_writer.take()
     };
 
-    // Compact `vote_hash_registry.bin` into cacheline-aligned `BZVHR002` (32 B or 64 B), or omit if empty!
-    let (vote_hash_row_len, vote_hash_sha_opt) = compact_vote_hash_registry_v2(
-        &src_vote_hash_path,
-        &work_stage.join(ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE),
-        epoch,
-        block_count,
-        build_id,
-    )?;
+    // `G1`: write canonical `BZVHR002` `vote_hash_registry.bin` constructed in deterministic
+    // `(block, tx, ix)` order (or copy/compact on the legacy Early-V3 splice path).
+    let (vote_hash_row_len, vote_hash_sha_opt) = if early_v3_spliced {
+        compact_vote_hash_registry_v2(
+            &src_vote_hash_path,
+            &work_stage.join(ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE),
+            epoch,
+            block_count,
+            build_id,
+        )?
+    } else {
+        vote_hash_builder.write_bzvhr002(
+            &work_stage.join(ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE),
+            epoch,
+            build_id,
+        )?
+    };
     // I5.2: Fail closed when any block in the epoch has Frame 0 vote hash references
     // but `vote_hash_registry.bin` is absent or empty!
     ensure!(
@@ -2207,32 +2178,47 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
     let mut bh_sha_prefix = [0u8; 8];
     bh_sha_prefix.copy_from_slice(&new_bh_sha_bytes[..8]);
 
-    // Preserve replay provenance metadata if present on source V3 manifest.
+    // Preserve replay provenance metadata if present on source V3 manifest (`X10`: fail closed
+    // rather than setting header bit 6 without a manifest provenance object).
     let preserved_overlay_provenance = if src_has_replay_flag && overlay_provenance.is_none() {
         let def_manifest_path = options
             .source
             .join(ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE);
         let leg_manifest_path = options.source.join(ARCHIVE_V2_GENERATION_MANIFEST_FILE);
         let src_manifest_path = if def_manifest_path.exists() {
-            Some(def_manifest_path)
+            def_manifest_path
         } else if leg_manifest_path.exists() {
-            Some(leg_manifest_path)
+            leg_manifest_path
         } else {
-            None
+            bail!(
+                "source V3 archive has HAS_REPLAY_BACKFILLED_METADATA flag set, but no readable manifest exists to preserve replay_metadata_provenance (X10)"
+            );
         };
-        src_manifest_path.and_then(|p| {
-            std::fs::read_to_string(&p)
-                .ok()
-                .and_then(|s| serde_json::from_str::<ArchiveV3GenerationManifest>(&s).ok())
-                .and_then(|m| m.replay_metadata_provenance)
-        })
+        let manifest_str = std::fs::read_to_string(&src_manifest_path).with_context(|| {
+            format!(
+                "read source V3 manifest {} to preserve replay_metadata_provenance (X10)",
+                src_manifest_path.display()
+            )
+        })?;
+        let parsed: ArchiveV3GenerationManifest = serde_json::from_str(&manifest_str)
+            .with_context(|| {
+                format!(
+                    "parse source V3 manifest {} to preserve replay_metadata_provenance (X10)",
+                    src_manifest_path.display()
+                )
+            })?;
+        let prov = parsed.replay_metadata_provenance.ok_or_else(|| {
+            anyhow::anyhow!(
+                "source V3 archive has HAS_REPLAY_BACKFILLED_METADATA flag set, but {} is missing replay_metadata_provenance (X10)",
+                src_manifest_path.display()
+            )
+        })?;
+        Some(prov)
     } else {
         None
     };
     let effective_overlay_provenance = overlay_provenance.or(preserved_overlay_provenance);
-    let replay_used = replay_overlay_records_merged > 0
-        || effective_overlay_provenance.is_some()
-        || src_has_replay_flag;
+    let replay_used = replay_overlay_records_merged > 0 || effective_overlay_provenance.is_some();
 
     // Write Definitive V3 `BZSLOF3!` `slot_offsets.bin` (computes SHA-256 inline!).
     let (_so_hdr, so_len, so_sha) = write_slot_offsets_v3_file(
@@ -2380,6 +2366,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             seed: seed_provenance,
             converter_version: Some(converter_version),
             verify_stride: Some(effective_verify_stride),
+            encoder_rules: Some(ARCHIVE_V3_ENCODER_RULES_V5_DEFINITIVE.to_owned()),
             files: manifest_files,
         };
         manifest.generation_digest = compute_archive_v3_generation_digest(&manifest)?;
@@ -2466,7 +2453,6 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         fast_path_one_pass: used_fast_one_pass,
         inline_verified_blocks,
         manifest_deferred: options.defer_manifest,
-        historical_tower_syncs_rewritten,
         replay_overlay_records_merged,
         replay_metadata_txs,
         replay_inner_ix_txs,
@@ -2560,6 +2546,7 @@ struct SlotOffsetsBlockRecord {
 /// enabled — eliminating intermediate `z1/z2/z3` temporary buffers and ~62 GiB/epoch of `memcpy`.
 struct DirectZstdCompressor {
     cctx: zstd::zstd_safe::CCtx<'static>,
+    f1a_zstd_buf: Vec<u8>,
 }
 
 impl DirectZstdCompressor {
@@ -2579,7 +2566,25 @@ impl DirectZstdCompressor {
                     zstd::zstd_safe::get_error_name(code)
                 )
             })?;
-        Ok(Self { cctx })
+        Ok(Self {
+            cctx,
+            f1a_zstd_buf: Vec::with_capacity(64 * 1024),
+        })
+    }
+
+    #[inline]
+    fn compress_into_f1a_buf(&mut self, src: &[u8]) -> Result<usize> {
+        let bound = zstd::zstd_safe::compress_bound(src.len());
+        self.f1a_zstd_buf.clear();
+        self.f1a_zstd_buf.reserve(bound);
+        let mut cursor = std::io::Cursor::new(&mut self.f1a_zstd_buf);
+        let written = self.cctx.compress2(&mut cursor, src).map_err(|code| {
+            anyhow::anyhow!(
+                "zstd compress2 (F1a) failed: {}",
+                zstd::zstd_safe::get_error_name(code)
+            )
+        })?;
+        Ok(written)
     }
 
     #[inline]
@@ -3686,6 +3691,902 @@ fn compact_vote_hash_registry_v2(
     Ok((row_len as u8, Some((expected_len, sha))))
 }
 
+/// Per-epoch historical gap policy (`G3` + `G4`).
+#[derive(Clone, Copy, Default)]
+struct EpochGapPolicy {
+    treat_empty_logs_as_absent: bool,
+    treat_empty_inner_ix_as_absent: bool,
+    mark_partial_gap_incomplete: bool,
+    mark_absent_logs_incomplete: bool,
+}
+
+impl EpochGapPolicy {
+    #[inline]
+    const fn needs_block_gap_normalization(self) -> bool {
+        self.treat_empty_logs_as_absent
+            || self.treat_empty_inner_ix_as_absent
+            || self.mark_partial_gap_incomplete
+    }
+
+    /// Compute `(empty_logs_as_absent, empty_inner_ix_as_absent)` for one source block.
+    ///
+    /// For mainnet partial-gap epochs (`148, 156, 158`), decouples the two checks (`G3` refined):
+    /// - If `tx_count > 0` and the block has zero log lines, empty `logs` become `None`.
+    /// - Empty `inner_instructions` become `None` ONLY if the block ALSO has zero inner
+    ///   instructions across all transactions (never corrupting genuine empty CPIs on a block
+    ///   that recorded CPIs).
+    fn block_empty_as_absent(self, blob: &ArchiveV2HotBlockBlob) -> Result<(bool, bool), String> {
+        if self.mark_partial_gap_incomplete {
+            let (logs_empty, inner_empty) = hot_block_empty_logs_and_inner_ix_gaps(blob)?;
+            Ok((
+                self.treat_empty_logs_as_absent || logs_empty,
+                self.treat_empty_inner_ix_as_absent || (logs_empty && inner_empty),
+            ))
+        } else {
+            Ok((
+                self.treat_empty_logs_as_absent,
+                self.treat_empty_inner_ix_as_absent,
+            ))
+        }
+    }
+}
+
+/// One compact vote instruction extracted in `(tx, ix)` order during Stage 2 / pre-scan (`G1`).
+#[derive(Clone, Copy)]
+struct ScannedVoteIx {
+    last_slot: Option<u64>,
+    bank_hash: [u8; 32],
+    src_bank_ref: ArchiveV2VoteHashRef,
+    block_id_hash: Option<[u8; 32]>,
+    src_block_id_ref: Option<ArchiveV2VoteHashRef>,
+    from_raw: bool,
+}
+
+/// Canonical `G1` per-vote-instruction hash reference assignment + resolved 32-byte ground truth
+/// for parallel `N2` verification in Stage 3 without locking `CanonicalVoteHashBuilder`.
+#[derive(Clone, Copy)]
+struct CanonicalVoteOverride {
+    bank_ref: ArchiveV2VoteHashRef,
+    bank_hash: [u8; 32],
+    block_id_ref: Option<ArchiveV2VoteHashRef>,
+    block_id_hash: Option<[u8; 32]>,
+}
+
+/// Deterministic `(block, tx, ix)` first-hash-wins `vote_hash_registry.bin` builder (`G1`),
+/// matching `blockzilla/cli/src/archive_v2.rs:2297-2360` byte-for-byte across all V2 writers.
+struct CanonicalVoteHashBuilder {
+    first_slot: u64,
+    slots_per_epoch: u64,
+    slot_to_block_id: Vec<u32>,
+    rows: Vec<(Option<[u8; 32]>, Option<[u8; 32]>)>,
+}
+
+impl CanonicalVoteHashBuilder {
+    fn new(epoch: u64, slots_per_epoch: u64, all_rows: &[ArchiveV2HotBlockIndexRow]) -> Self {
+        let first_slot = epoch.saturating_mul(slots_per_epoch);
+        let mut slot_to_block_id = vec![u32::MAX; slots_per_epoch as usize];
+        for row in all_rows {
+            if let Some(rel) = row.slot.checked_sub(first_slot)
+                && (rel as usize) < slot_to_block_id.len()
+            {
+                slot_to_block_id[rel as usize] = row.block_id;
+            }
+        }
+        Self {
+            first_slot,
+            slots_per_epoch,
+            slot_to_block_id,
+            rows: vec![(None, None); all_rows.len()],
+        }
+    }
+
+    #[inline]
+    fn block_id_for_slot(&self, slot: Option<u64>) -> Option<u32> {
+        let s = slot?;
+        let rel = s.checked_sub(self.first_slot)?;
+        if rel >= self.slots_per_epoch {
+            return None;
+        }
+        let bid = self.slot_to_block_id[rel as usize];
+        (bid != u32::MAX).then_some(bid)
+    }
+
+    #[inline]
+    fn ref_bank_hash(&mut self, slot: Option<u64>, hash: [u8; 32]) -> ArchiveV2VoteHashRef {
+        if hash == [0u8; 32] {
+            return ArchiveV2VoteHashRef::Zero;
+        }
+        let Some(block_id) = self.block_id_for_slot(slot) else {
+            return ArchiveV2VoteHashRef::Raw(hash);
+        };
+        let row = &mut self.rows[block_id as usize];
+        if let Some(existing) = row.0 {
+            if existing != hash {
+                return ArchiveV2VoteHashRef::Raw(hash);
+            }
+        } else {
+            row.0 = Some(hash);
+        }
+        ArchiveV2VoteHashRef::Block(block_id)
+    }
+
+    #[inline]
+    fn ref_block_id_hash(&mut self, slot: Option<u64>, hash: [u8; 32]) -> ArchiveV2VoteHashRef {
+        if hash == [0u8; 32] {
+            return ArchiveV2VoteHashRef::Zero;
+        }
+        let Some(block_id) = self.block_id_for_slot(slot) else {
+            return ArchiveV2VoteHashRef::Raw(hash);
+        };
+        let row = &mut self.rows[block_id as usize];
+        if let Some(existing) = row.1 {
+            if existing != hash {
+                return ArchiveV2VoteHashRef::Raw(hash);
+            }
+        } else {
+            row.1 = Some(hash);
+        }
+        ArchiveV2VoteHashRef::Block(block_id)
+    }
+
+    #[inline]
+    fn ref_aux_hash(hash: [u8; 32]) -> ArchiveV2VoteHashRef {
+        if hash == [0u8; 32] {
+            ArchiveV2VoteHashRef::Zero
+        } else {
+            ArchiveV2VoteHashRef::Raw(hash)
+        }
+    }
+
+    /// Process one block's extracted votes in strict `(tx, ix)` order. Returns `true` iff any
+    /// vote instruction in the block requires rewriting (either compacted from `Raw` or its
+    /// canonical `VoteHashRef` differs from the source wire representation).
+    fn process_block_votes(
+        &mut self,
+        scanned: &[ScannedVoteIx],
+        overrides_out: &mut Vec<CanonicalVoteOverride>,
+    ) -> bool {
+        overrides_out.clear();
+        if scanned.is_empty() {
+            return false;
+        }
+        overrides_out.reserve(scanned.len());
+        let mut changed = false;
+        for e in scanned {
+            let bank_ref = self.ref_bank_hash(e.last_slot, e.bank_hash);
+            let block_id_ref = e
+                .block_id_hash
+                .map(|h| self.ref_block_id_hash(e.last_slot, h));
+            if e.from_raw || bank_ref != e.src_bank_ref || block_id_ref != e.src_block_id_ref {
+                changed = true;
+            }
+            overrides_out.push(CanonicalVoteOverride {
+                bank_ref,
+                bank_hash: e.bank_hash,
+                block_id_ref,
+                block_id_hash: e.block_id_hash,
+            });
+        }
+        if !changed {
+            overrides_out.clear();
+        }
+        changed
+    }
+
+    fn canonicalize_message(
+        &mut self,
+        msg: &mut ArchiveV2HotMessagePayload,
+        src_rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
+    ) -> Result<bool> {
+        let ixs = match msg {
+            ArchiveV2HotMessagePayload::Legacy(m) => &mut m.instructions[..],
+            ArchiveV2HotMessagePayload::V0(m) => &mut m.instructions[..],
+            ArchiveV2HotMessagePayload::V1(m) => &mut m.instructions[..],
+        };
+        let mut changed = false;
+        for ix in ixs.iter_mut() {
+            match &mut ix.data {
+                ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(u) => {
+                    let (last_slot, bank) = resolve_vote_update_bank_hash(u, src_rows)?;
+                    let new_ref = self.ref_bank_hash(last_slot, bank);
+                    if u.hash != new_ref {
+                        u.hash = new_ref;
+                        changed = true;
+                    }
+                }
+                ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch {
+                    update,
+                    switch_proof_hash,
+                } => {
+                    let (last_slot, bank) = resolve_vote_update_bank_hash(update, src_rows)?;
+                    let new_ref = self.ref_bank_hash(last_slot, bank);
+                    if update.hash != new_ref {
+                        update.hash = new_ref;
+                        changed = true;
+                    }
+                    let sw = resolve_aux_vote_hash(*switch_proof_hash)?;
+                    let new_sw = Self::ref_aux_hash(sw);
+                    if *switch_proof_hash != new_sw {
+                        *switch_proof_hash = new_sw;
+                        changed = true;
+                    }
+                }
+                ArchiveV2HotInstructionData::VoteTowerSync(t) => {
+                    let (last_slot, bank) = resolve_vote_update_bank_hash(&t.update, src_rows)?;
+                    let new_bank = self.ref_bank_hash(last_slot, bank);
+                    if t.update.hash != new_bank {
+                        t.update.hash = new_bank;
+                        changed = true;
+                    }
+                    let bid = resolve_vote_hash_with_rows(
+                        t.block_id_hash,
+                        CanonicalVoteHashSlot::BlockId,
+                        src_rows,
+                    )?;
+                    let new_bid = self.ref_block_id_hash(last_slot, bid);
+                    if t.block_id_hash != new_bid {
+                        t.block_id_hash = new_bid;
+                        changed = true;
+                    }
+                }
+                ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
+                    tower,
+                    switch_proof_hash,
+                } => {
+                    let (last_slot, bank) = resolve_vote_update_bank_hash(&tower.update, src_rows)?;
+                    let new_bank = self.ref_bank_hash(last_slot, bank);
+                    if tower.update.hash != new_bank {
+                        tower.update.hash = new_bank;
+                        changed = true;
+                    }
+                    let bid = resolve_vote_hash_with_rows(
+                        tower.block_id_hash,
+                        CanonicalVoteHashSlot::BlockId,
+                        src_rows,
+                    )?;
+                    let new_bid = self.ref_block_id_hash(last_slot, bid);
+                    if tower.block_id_hash != new_bid {
+                        tower.block_id_hash = new_bid;
+                        changed = true;
+                    }
+                    let sw = resolve_aux_vote_hash(*switch_proof_hash)?;
+                    let new_sw = Self::ref_aux_hash(sw);
+                    if *switch_proof_hash != new_sw {
+                        *switch_proof_hash = new_sw;
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(changed)
+    }
+
+    fn write_bzvhr002(
+        &self,
+        dst_path: &Path,
+        epoch: u64,
+        build_id: [u8; 16],
+    ) -> Result<(u8, Option<(u64, String)>)> {
+        let any_bank = self.rows.iter().any(|r| r.0.is_some());
+        let any_block_id = self.rows.iter().any(|r| r.1.is_some());
+        if !any_bank && !any_block_id {
+            return Ok((0, None));
+        }
+        let epoch_u32 = u32::try_from(epoch).context("epoch overflows u32")?;
+        let block_count_u32 = u32::try_from(self.rows.len())
+            .context("vote_hash_registry block_count overflows u32")?;
+        let row_len = if any_block_id {
+            ARCHIVE_V3_VOTE_HASH_ROW_LEN_DUAL
+        } else {
+            ARCHIVE_V3_VOTE_HASH_ROW_LEN_BANK_ONLY
+        };
+        let hdr = ArchiveV3VoteHashRegistryHeader {
+            epoch: epoch_u32,
+            block_count: block_count_u32,
+            row_len,
+            build_id,
+        };
+        let hdr_bytes = encode_vote_hash_registry_header_v2(&hdr)?;
+        let expected_len = hdr
+            .expected_file_bytes()
+            .context("BZVHR002 file size overflow")?;
+        let mut out = Vec::with_capacity(expected_len as usize);
+        out.extend_from_slice(&hdr_bytes);
+        for &(bank, bid) in &self.rows {
+            encode_vote_hash_row_v2(bank, bid, row_len, &mut out).map_err(anyhow::Error::msg)?;
+        }
+        ensure!(
+            out.len() as u64 == expected_len,
+            "BZVHR002 encoded {} bytes != expected {expected_len}",
+            out.len()
+        );
+        let sha = hex::encode(Sha256::digest(&out));
+        std::fs::write(dst_path, &out).with_context(|| format!("write {}", dst_path.display()))?;
+        Ok((row_len as u8, Some((expected_len, sha))))
+    }
+}
+
+fn load_source_vote_hash_rows(
+    src_path: &Path,
+    epoch: u64,
+    block_count: u64,
+) -> Result<Vec<(Option<[u8; 32]>, Option<[u8; 32]>)>> {
+    if !src_path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read(src_path).with_context(|| format!("read {}", src_path.display()))?;
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let epoch_u32 = u32::try_from(epoch).context("epoch overflows u32")?;
+    let block_count_u32 = u32::try_from(block_count).context("block_count overflows u32")?;
+    let mut rows = Vec::with_capacity(block_count as usize);
+    if is_vote_hash_registry_v2(&raw) {
+        let hdr = decode_vote_hash_registry_header_v2(&raw, Some(epoch_u32))?;
+        ensure!(
+            hdr.block_count == block_count_u32,
+            "source BZVHR002 block_count {} != {block_count}",
+            hdr.block_count
+        );
+        ensure!(
+            hdr.expected_file_bytes() == Some(raw.len() as u64),
+            "source BZVHR002 length {} mismatches header",
+            raw.len()
+        );
+        for chunk in
+            raw[ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN..].chunks_exact(usize::from(hdr.row_len))
+        {
+            rows.push(decode_vote_hash_row_v2(chunk, hdr.row_len).map_err(anyhow::Error::msg)?);
+        }
+    } else {
+        ensure!(
+            raw.len().is_multiple_of(65),
+            "source legacy vote_hash_registry.bin length {} is not a multiple of 65",
+            raw.len()
+        );
+        let n = (raw.len() / 65) as u64;
+        ensure!(
+            n == block_count,
+            "source legacy vote_hash_registry.bin has {n} rows, expected {block_count}"
+        );
+        for (idx, chunk) in raw.chunks_exact(65).enumerate() {
+            let flags = chunk[0];
+            ensure!(
+                flags & !0b11 == 0,
+                "source vote_hash_registry.bin row {idx} has unknown flags {flags:#04x}"
+            );
+            let bank = (flags & 1 != 0).then(|| {
+                let mut h = [0u8; 32];
+                h.copy_from_slice(&chunk[1..33]);
+                h
+            });
+            let bid = (flags & 2 != 0).then(|| {
+                let mut h = [0u8; 32];
+                h.copy_from_slice(&chunk[33..65]);
+                h
+            });
+            rows.push((bank, bid));
+        }
+    }
+    Ok(rows)
+}
+
+fn lookup_source_program_id(
+    src_mphf_path: &Path,
+    src_reg_path: &Path,
+    src_reg_keys: &[[u8; 32]],
+    target_key: &[u8; 32],
+) -> Option<u32> {
+    if src_reg_keys.len() <= 2_000_000 {
+        return src_reg_keys
+            .iter()
+            .position(|k| k == target_key)
+            .map(|i| (i + 1) as u32);
+    }
+    if src_mphf_path.exists()
+        && let Ok(mphf) = FileBackedKeyIndex::load(src_mphf_path)
+        && let Ok(reg_file) = File::open(src_reg_path)
+        && let Ok(Some(id)) = mphf.lookup_verified(&reg_file, target_key)
+    {
+        return Some(id);
+    }
+    src_reg_keys
+        .iter()
+        .position(|k| k == target_key)
+        .map(|i| (i + 1) as u32)
+}
+
+#[inline]
+fn resolve_vote_hash_with_rows(
+    href: ArchiveV2VoteHashRef,
+    slot: CanonicalVoteHashSlot,
+    rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
+) -> Result<[u8; 32]> {
+    match href {
+        ArchiveV2VoteHashRef::Zero => Ok([0u8; 32]),
+        ArchiveV2VoteHashRef::Raw(h) => Ok(h),
+        ArchiveV2VoteHashRef::Block(bid) => {
+            let row = rows
+                .get(bid as usize)
+                .with_context(|| format!("vote_hash_registry block_id {bid} out of range"))?;
+            let opt = match slot {
+                CanonicalVoteHashSlot::Bank => row.0,
+                CanonicalVoteHashSlot::BlockId => row.1,
+                CanonicalVoteHashSlot::AuxSwitch => {
+                    bail!("auxiliary switch_proof_hash cannot reference block {bid}")
+                }
+            };
+            opt.with_context(|| {
+                format!("vote_hash_registry block_id {bid} missing {:?} hash", slot)
+            })
+        }
+    }
+}
+
+#[inline]
+fn resolve_aux_vote_hash(href: ArchiveV2VoteHashRef) -> Result<[u8; 32]> {
+    match href {
+        ArchiveV2VoteHashRef::Zero => Ok([0u8; 32]),
+        ArchiveV2VoteHashRef::Raw(h) => Ok(h),
+        ArchiveV2VoteHashRef::Block(bid) => {
+            bail!("auxiliary switch_proof_hash cannot reference block {bid}")
+        }
+    }
+}
+
+#[inline]
+fn vote_update_last_slot(u: &ArchiveV2VoteStateUpdate) -> Result<Option<u64>> {
+    let mut slot = u.root.unwrap_or_default();
+    let mut last_slot = None;
+    for l in &u.lockout_offsets {
+        slot = slot
+            .checked_add(l.offset)
+            .context("vote lockout slot overflow")?;
+        last_slot = Some(slot);
+    }
+    Ok(last_slot)
+}
+
+#[inline]
+fn resolve_vote_update_bank_hash(
+    u: &ArchiveV2VoteStateUpdate,
+    rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
+) -> Result<(Option<u64>, [u8; 32])> {
+    let last_slot = vote_update_last_slot(u)?;
+    let bank = resolve_vote_hash_with_rows(u.hash, CanonicalVoteHashSlot::Bank, rows)?;
+    Ok((last_slot, bank))
+}
+
+/// Extract all canonical/typed `Vote*` (`tags 5..=8` or compactable `Raw` targeting `VOTE_PROGRAM_ID`)
+/// instructions from one current-schema V2 block in strict `(tx, ix)` order (`G1`).
+/// Zero work on blocks where `VOTE_PROGRAM_ID` does not appear (e.g. post-Alpenglow epochs).
+fn scan_v2_blob_vote_ixs(
+    raw_v2_buf: &[u8],
+    src_reg_keys: &[[u8; 32]],
+    src_vote_rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
+    vote_src_id: Option<u32>,
+    out: &mut Vec<ScannedVoteIx>,
+) -> Result<()> {
+    out.clear();
+    let borrowed = deserialize_archive_v2_hot_block_blob_borrowed_current(raw_v2_buf);
+    let owned_fallback;
+    let (rows_vec, message_bytes): (Vec<ArchiveV2HotTxRow>, &[u8]) = match &borrowed {
+        Ok(b) => (b.tx_rows().collect(), b.message_bytes),
+        Err(_) => {
+            owned_fallback = deserialize_archive_v2_hot_block_blob(raw_v2_buf)?;
+            (
+                owned_fallback.tx_rows.clone(),
+                owned_fallback.message_bytes.as_slice(),
+            )
+        }
+    };
+
+    let mut msg_scratch = blockzilla_archive_v2::wire_decode::MessageScratch::default();
+    for row in rows_vec {
+        if (row.flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK) != 0 {
+            continue;
+        }
+        let m_start = row.message_offset as usize;
+        let m_end = m_start + row.message_len as usize;
+        let mslice = message_bytes
+            .get(m_start..m_end)
+            .context("vote scan message slice out of bounds")?;
+        let mut r = mslice;
+        if msg_scratch.decode_current_prefix(&mut r).is_err() || !r.is_empty() {
+            let owned = decode_compact_v2_message(CompactV2MessageSchema::Current, mslice)?;
+            let (acct_keys, ixs) = match &owned {
+                ArchiveV2HotMessagePayload::Legacy(m) => (&m.account_keys[..], &m.instructions[..]),
+                ArchiveV2HotMessagePayload::V0(m) => (&m.account_keys[..], &m.instructions[..]),
+                ArchiveV2HotMessagePayload::V1(m) => (&m.account_keys[..], &m.instructions[..]),
+            };
+            for ix in ixs {
+                collect_vote_from_owned_ix(
+                    ix,
+                    acct_keys,
+                    src_reg_keys,
+                    src_vote_rows,
+                    vote_src_id,
+                    out,
+                )?;
+            }
+            continue;
+        }
+        // Quick skip when neither HAS_COMPACT_VOTE_IX nor VOTE_PROGRAM_ID is in static account_keys!
+        let has_vote_prog_key = msg_scratch.account_keys.iter().any(|&pk| match pk {
+            CompactPubkey::Id(id) => vote_src_id == Some(id),
+            CompactPubkey::Raw(raw) => raw == VOTE_PROGRAM_ID,
+        });
+        if (row.flags & ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX) == 0 && !has_vote_prog_key {
+            continue;
+        }
+        for ix in &msg_scratch.instructions {
+            match &ix.data {
+                blockzilla_archive_v2::wire_decode::ScratchIxData::Raw(raw) => {
+                    if let Some(&pk) = msg_scratch.account_keys.get(usize::from(ix.program_id_index))
+                    {
+                        let is_vote = match pk {
+                            CompactPubkey::Id(id) => vote_src_id == Some(id),
+                            CompactPubkey::Raw(k) => k == VOTE_PROGRAM_ID,
+                        };
+                        if is_vote
+                            && let Some(compacted) =
+                                try_compact_canonical_vote_instruction_data_raw_hashes(raw)
+                        {
+                            push_scanned_vote_from_typed(&compacted, src_vote_rows, true, out)?;
+                        }
+                    }
+                }
+                blockzilla_archive_v2::wire_decode::ScratchIxData::VoteCompactUpdateVoteState(u)
+                | blockzilla_archive_v2::wire_decode::ScratchIxData::VoteCompactUpdateVoteStateSwitch {
+                    update: u,
+                    ..
+                } => {
+                    let last_slot = scratch_vote_last_slot(u, &msg_scratch.lockouts)?;
+                    let bank_hash = resolve_vote_hash_with_rows(
+                        u.hash,
+                        CanonicalVoteHashSlot::Bank,
+                        src_vote_rows,
+                    )?;
+                    out.push(ScannedVoteIx {
+                        last_slot,
+                        bank_hash,
+                        src_bank_ref: u.hash,
+                        block_id_hash: None,
+                        src_block_id_ref: None,
+                        from_raw: false,
+                    });
+                }
+                blockzilla_archive_v2::wire_decode::ScratchIxData::VoteTowerSync {
+                    update: u,
+                    block_id_hash,
+                }
+                | blockzilla_archive_v2::wire_decode::ScratchIxData::VoteTowerSyncSwitch {
+                    update: u,
+                    block_id_hash,
+                    ..
+                } => {
+                    let last_slot = scratch_vote_last_slot(u, &msg_scratch.lockouts)?;
+                    let bank_hash = resolve_vote_hash_with_rows(
+                        u.hash,
+                        CanonicalVoteHashSlot::Bank,
+                        src_vote_rows,
+                    )?;
+                    let bid_hash = resolve_vote_hash_with_rows(
+                        *block_id_hash,
+                        CanonicalVoteHashSlot::BlockId,
+                        src_vote_rows,
+                    )?;
+                    out.push(ScannedVoteIx {
+                        last_slot,
+                        bank_hash,
+                        src_bank_ref: u.hash,
+                        block_id_hash: Some(bid_hash),
+                        src_block_id_ref: Some(*block_id_hash),
+                        from_raw: false,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn scratch_vote_last_slot(
+    u: &blockzilla_archive_v2::wire_decode::ScratchVoteUpdate,
+    lockouts: &[blockzilla_archive_v2::ArchiveV2VoteLockoutOffset],
+) -> Result<Option<u64>> {
+    let start = u.lockout_start as usize;
+    let end = start + u.lockout_len as usize;
+    let slice = lockouts
+        .get(start..end)
+        .context("scratch vote lockouts out of bounds")?;
+    let mut slot = u.root.unwrap_or_default();
+    let mut last_slot = None;
+    for l in slice {
+        slot = slot
+            .checked_add(l.offset)
+            .context("vote lockout slot overflow")?;
+        last_slot = Some(slot);
+    }
+    Ok(last_slot)
+}
+
+fn push_scanned_vote_from_typed(
+    data: &ArchiveV2HotInstructionData,
+    src_vote_rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
+    from_raw: bool,
+    out: &mut Vec<ScannedVoteIx>,
+) -> Result<()> {
+    match data {
+        ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(u)
+        | ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch { update: u, .. } => {
+            let (last_slot, bank_hash) = resolve_vote_update_bank_hash(u, src_vote_rows)?;
+            out.push(ScannedVoteIx {
+                last_slot,
+                bank_hash,
+                src_bank_ref: u.hash,
+                block_id_hash: None,
+                src_block_id_ref: None,
+                from_raw,
+            });
+        }
+        ArchiveV2HotInstructionData::VoteTowerSync(t)
+        | ArchiveV2HotInstructionData::VoteTowerSyncSwitch { tower: t, .. } => {
+            let (last_slot, bank_hash) = resolve_vote_update_bank_hash(&t.update, src_vote_rows)?;
+            let bid_hash = resolve_vote_hash_with_rows(
+                t.block_id_hash,
+                CanonicalVoteHashSlot::BlockId,
+                src_vote_rows,
+            )?;
+            out.push(ScannedVoteIx {
+                last_slot,
+                bank_hash,
+                src_bank_ref: t.update.hash,
+                block_id_hash: Some(bid_hash),
+                src_block_id_ref: Some(t.block_id_hash),
+                from_raw,
+            });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn collect_vote_from_owned_ix(
+    ix: &ArchiveV2HotInstruction,
+    acct_keys: &[CompactPubkey],
+    src_reg_keys: &[[u8; 32]],
+    src_vote_rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
+    vote_src_id: Option<u32>,
+    out: &mut Vec<ScannedVoteIx>,
+) -> Result<()> {
+    match &ix.data {
+        ArchiveV2HotInstructionData::Raw(raw) => {
+            if let Some(&pk) = acct_keys.get(usize::from(ix.program_id_index)) {
+                let is_vote = match pk {
+                    CompactPubkey::Id(id) => {
+                        vote_src_id == Some(id)
+                            || src_reg_keys
+                                .get((id - 1) as usize)
+                                .is_some_and(|k| *k == VOTE_PROGRAM_ID)
+                    }
+                    CompactPubkey::Raw(k) => k == VOTE_PROGRAM_ID,
+                };
+                if is_vote
+                    && let Some(compacted) =
+                        try_compact_canonical_vote_instruction_data_raw_hashes(raw)
+                {
+                    push_scanned_vote_from_typed(&compacted, src_vote_rows, true, out)?;
+                }
+            }
+        }
+        other => push_scanned_vote_from_typed(other, src_vote_rows, false, out)?,
+    }
+    Ok(())
+}
+
+/// Parallel scan building the deterministic `(block, tx, ix)` `G1` `vote_hash_registry.bin` plan
+/// for Paths 1 (`preserve`) and 3 (`2-pass usage-sorted`). Skips completely in O(1) when neither
+/// `VOTE_PROGRAM_ID` nor any source `vote_hash_registry` row is present.
+#[allow(clippy::too_many_arguments)]
+fn collect_epoch_vote_hash_plan(
+    threads: usize,
+    src_blocks: &SourceBlockFiles,
+    all_rows: &[ArchiveV2HotBlockIndexRow],
+    src_slot_offsets: Option<&(ArchiveV3SlotOffsetsHeader, Vec<ArchiveV3SlotOffsetsEntry>)>,
+    is_src_v3: bool,
+    is_src_compact_v3: bool,
+    src_reg_keys: &[[u8; 32]],
+    src_vote_rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
+    vote_src_id: Option<u32>,
+    vote_builder: &mut CanonicalVoteHashBuilder,
+) -> Result<Option<Vec<Option<Vec<CanonicalVoteOverride>>>>> {
+    if vote_src_id.is_none() && src_vote_rows.is_empty() {
+        return Ok(None);
+    }
+    let total_rows = all_rows.len();
+    let per_block_scanned: Vec<Mutex<Option<Vec<ScannedVoteIx>>>> =
+        (0..total_rows).map(|_| Mutex::new(None)).collect();
+    let cancel = AtomicBool::new(false);
+    let cancel_ref = &cancel;
+    let err_slot: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let err_ref = &err_slot;
+    let per_block_ref = &per_block_scanned;
+
+    std::thread::scope(|s| -> Result<()> {
+        let (work_tx, work_rx) = mpsc::sync_channel::<WorkSlice<'_>>((threads * 4).max(8));
+        let work_rx = Arc::new(Mutex::new(work_rx));
+        let reader_handle =
+            spawn_coalesced_block_reader(s, src_blocks.clone(), all_rows, work_tx, cancel_ref);
+
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let wrx = Arc::clone(&work_rx);
+            handles.push(s.spawn(move || {
+                let res: Result<()> = (|| {
+                    let mut decomp = zstd::bulk::Decompressor::new()?;
+                    let mut dec_scratch = V3DecodeScratch::default();
+                    let mut raw_buf = Vec::with_capacity(1 << 20);
+                    let mut votes_scratch = Vec::with_capacity(128);
+                    loop {
+                        if cancel_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let ws = {
+                            let guard = wrx
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("vote scan work_rx poisoned"))?;
+                            match guard.recv() {
+                                Ok(w) => w,
+                                Err(_) => break,
+                            }
+                        };
+                        let buf_ref = &ws.chunk.buf;
+                        let base_off = ws.chunk.base_offset;
+                        for src_row in ws.rows {
+                            let rel = (src_row.compressed_offset - base_off) as usize;
+                            let src_comp = &buf_ref[rel..rel + src_row.compressed_len as usize];
+                            decompress_into_auto(
+                                &mut decomp,
+                                src_comp,
+                                src_row.uncompressed_len as usize,
+                                &mut raw_buf,
+                            )?;
+                            if is_src_compact_v3 || is_v3_frame0(&raw_buf) {
+                                let src_f0_ctx = frame0_context_for_source_block(
+                                    src_slot_offsets,
+                                    src_row.block_id as usize,
+                                )?;
+                                normalize_source_block_to_current_wire(
+                                    &mut raw_buf,
+                                    src_row.slot,
+                                    is_src_v3,
+                                    is_src_compact_v3,
+                                    src_f0_ctx,
+                                    CompactV2MessageSchema::Current,
+                                    None,
+                                    src_reg_keys,
+                                    &mut dec_scratch,
+                                )?;
+                            }
+                            scan_v2_blob_vote_ixs(
+                                &raw_buf,
+                                src_reg_keys,
+                                src_vote_rows,
+                                vote_src_id,
+                                &mut votes_scratch,
+                            )?;
+                            if !votes_scratch.is_empty() {
+                                *per_block_ref[src_row.block_id as usize].lock().unwrap() =
+                                    Some(std::mem::take(&mut votes_scratch));
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    cancel_ref.store(true, Ordering::Relaxed);
+                    let mut g = err_ref.lock().unwrap();
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                }
+            }));
+        }
+        let reader_res = reader_handle.join().expect("vote scan reader panic");
+        for h in handles {
+            let _ = h.join();
+        }
+        if let Some(e) = err_ref.lock().unwrap().take() {
+            return Err(e);
+        }
+        reader_res
+    })?;
+
+    let mut overrides_per_block: Vec<Option<Vec<CanonicalVoteOverride>>> = Vec::new();
+    let mut any_overrides = false;
+    let mut tmp = Vec::new();
+    for (idx, cell) in per_block_scanned.into_iter().enumerate() {
+        if let Some(scanned) = cell.into_inner().unwrap()
+            && vote_builder.process_block_votes(&scanned, &mut tmp)
+        {
+            if !any_overrides {
+                overrides_per_block.resize(total_rows, None);
+                any_overrides = true;
+            }
+            overrides_per_block[idx] = Some(std::mem::take(&mut tmp));
+        }
+    }
+    Ok(any_overrides.then_some(overrides_per_block))
+}
+
+/// `N2` + `G1` point 5 production byte-render verification: renders every instruction in `dst_msg`
+/// (resolving `VoteHashRef::Block(id)` against `dst_vote_rows`) and every instruction in `src_msg`
+/// (resolving against `src_vote_rows`) through the shared production renderer
+/// [`render_canonical_hot_instruction_data_into`] and asserts byte-for-byte equality!
+fn verify_canonical_message_instructions_against_source(
+    src_msg: &ArchiveV2HotMessagePayload,
+    dst_msg: &ArchiveV2HotMessagePayload,
+    src_vote_rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
+    dst_vote_rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
+    slot: u64,
+    tx_index: u32,
+) -> Result<()> {
+    let src_ixs = msg_instructions(src_msg);
+    let dst_ixs = msg_instructions(dst_msg);
+    ensure!(
+        src_ixs.len() == dst_ixs.len(),
+        "N2 slot {slot} tx {tx_index} instruction count changed"
+    );
+    let mut s_buf = Vec::with_capacity(128);
+    let mut d_buf = Vec::with_capacity(128);
+    for (ii, (six, dix)) in src_ixs.iter().zip(dst_ixs.iter()).enumerate() {
+        s_buf.clear();
+        d_buf.clear();
+        render_canonical_hot_instruction_data_into(
+            &six.data,
+            |bid, role| {
+                resolve_vote_hash_with_rows(ArchiveV2VoteHashRef::Block(bid), role, src_vote_rows)
+            },
+            &mut s_buf,
+        )
+        .map_err(|e| {
+            anyhow::anyhow!("N2 render source slot {slot} tx {tx_index} ix {ii}: {e:?}")
+        })?;
+        render_canonical_hot_instruction_data_into(
+            &dix.data,
+            |bid, role| {
+                resolve_vote_hash_with_rows(ArchiveV2VoteHashRef::Block(bid), role, dst_vote_rows)
+            },
+            &mut d_buf,
+        )
+        .map_err(|e| {
+            anyhow::anyhow!("N2 render target slot {slot} tx {tx_index} ix {ii}: {e:?}")
+        })?;
+        ensure!(
+            s_buf == d_buf,
+            "N2/G1 mismatch at slot {slot} tx {tx_index} ix {ii}: production rendered bytes differ from source"
+        );
+    }
+    Ok(())
+}
+
+/// `N3`: errors from the zero-copy direct V3 encoder that indicate real data corruption or
+/// `B11` flag mismatches and MUST fail closed rather than silently falling back to the owned path.
+#[inline]
+fn is_fatal_direct_encode_error(msg: &str) -> bool {
+    msg.contains("flag disagrees with metadata")
+        || msg.contains("forbidden in Canonical V3")
+        || msg.contains("unknown reserved bits")
+        || msg.contains("without HAS_METADATA")
+        || msg.contains("exceeds MAX_SOLANA_TX_KEYS")
+        || msg.contains("signature_count differs")
+        || msg.contains("num_required_signatures")
+}
+
 /// Compute SHA-256 of multiple files in parallel across threads (used at seal time for all
 /// remaining non-`blocks.zstd` files!).
 pub(crate) fn hash_files_parallel(
@@ -3754,7 +4655,6 @@ struct PipelineStats {
     tx_source_bytes: u64,
     metadata_source_bytes: u64,
     inline_verified_blocks: u64,
-    historical_tower_syncs_rewritten: u64,
     any_vote_refs: bool,
 }
 
@@ -4345,7 +5245,7 @@ fn run_early_v3_splice_pipeline(
                                         anyhow::anyhow!("splice verify slot {}: {e}", src_row.slot)
                                     })?;
                                 ensure!(
-                                    verify_buf.get(4) == Some(&ARCHIVE_V3_FRAME0_VERSION_V5)
+                                    verify_buf.get(4) == Some(&ARCHIVE_V3_FRAME0_VERSION_V4)
                                         && dec_f0.tx_count == f0.tx_count
                                         && dec_f0.block_pubkey_ids == f0.block_pubkey_ids
                                         && dec_f0.block_program_ids == f0.block_program_ids
@@ -4516,6 +5416,14 @@ struct Stage3ThreadTimers {
     zstd_f3_ns: u64,
     zstd_f0_ns: u64,
     verify_ns: u64,
+    ver_dec_ns: u64,
+    ver_f0_ns: u64,
+    ver_cmp_ns: u64,
+    ver_fast_ok: u64,
+    ver_fb_borrow: u64,
+    ver_fb_flags: u64,
+    ver_fb_msg: u64,
+    ver_fb_meta: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4529,6 +5437,10 @@ fn encode_single_raw_block_into_out_slot(
     src_has_legacy_meta_marker: bool,
     bh_shift: i32,
     effective_verify_stride: u64,
+    gap_policy: EpochGapPolicy,
+    src_vote_rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
+    vote_overrides: Option<&[CanonicalVoteOverride]>,
+    direct_fallback_counter: Option<&AtomicU64>,
     pubkey_remap: V3PubkeyRemap<'_>,
     src_reg_keys: &[[u8; 32]],
     post_remap_reg_keys: Option<&[[u8; 32]]>,
@@ -4537,8 +5449,9 @@ fn encode_single_raw_block_into_out_slot(
     decomp: &mut zstd::bulk::Decompressor<'_>,
     enc_scratch: &mut V3EncodeScratch,
     dec_scratch: &mut V3DecodeScratch,
+    f0_verify_scratch: &mut V3Frame0VerifyScratch,
     verify_buf: &mut Vec<u8>,
-    verify_f0_keys: &mut Vec<[u8; 32]>,
+    verify_blob: &mut ArchiveV2HotBlockBlob,
     out_slot: &mut FastBlockOut,
     mut timers: Option<&mut Stage3ThreadTimers>,
 ) -> Result<()> {
@@ -4547,24 +5460,42 @@ fn encode_single_raw_block_into_out_slot(
             || src_row.block_id == 0
             || src_row.block_id as usize + 1 == total_rows);
 
-    let mut per_block_rev: Vec<(u32, [u8; 32])> = Vec::new();
-    if pubkey_remap.is_active() && post_remap_reg_keys.is_none() {
+    let src_is_4frame = is_src_compact_v3 || is_v3_frame0(raw_v2_buf);
+    let needs_owned_norm = src_is_4frame
+        || src_has_legacy_meta_marker
+        || gap_policy.needs_block_gap_normalization()
+        || vote_overrides.is_some();
+    let use_prescan_src_reg = pubkey_remap.is_active()
+        && post_remap_reg_keys.is_none()
+        && !needs_owned_norm
+        && prescan.is_some_and(|(_, _, ps)| !ps.has_large_rewards());
+
+    let build_per_block_rev = || -> Vec<(u32, [u8; 32])> {
+        let mut rev: Vec<(u32, [u8; 32])> = Vec::new();
         if let Some((ordered_ids, _, _)) = prescan {
-            per_block_rev.reserve(ordered_ids.len() + pubkey_remap.raw_map.map_or(0, |r| r.len()));
+            rev.reserve(ordered_ids.len() + pubkey_remap.raw_map.map_or(0, |r| r.len()));
             for &(oid, _) in ordered_ids {
                 if let Ok(CompactPubkey::Id(nid)) = pubkey_remap.remap(CompactPubkey::Id(oid)) {
-                    per_block_rev.push((nid, src_reg_keys[(oid - 1) as usize]));
+                    rev.push((nid, src_reg_keys[(oid - 1) as usize]));
                 }
             }
         }
         if let Some(rmap) = pubkey_remap.raw_map {
             for &(rk, nid) in rmap {
-                per_block_rev.push((nid, rk));
+                rev.push((nid, rk));
             }
         }
-        per_block_rev.sort_unstable_by_key(|&(nid, _)| nid);
-        per_block_rev.dedup_by_key(|&mut (nid, _)| nid);
-    }
+        rev.sort_unstable_by_key(|&(nid, _)| nid);
+        rev.dedup_by_key(|&mut (nid, _)| nid);
+        rev
+    };
+
+    let per_block_rev: Vec<(u32, [u8; 32])> =
+        if pubkey_remap.is_active() && post_remap_reg_keys.is_none() && !use_prescan_src_reg {
+            build_per_block_rev()
+        } else {
+            Vec::new()
+        };
     let rev_lookup = |cpk: CompactPubkey| -> std::result::Result<[u8; 32], String> {
         match cpk {
             CompactPubkey::Raw(r) => Ok(r),
@@ -4576,6 +5507,8 @@ fn encode_single_raw_block_into_out_slot(
     };
     let v5_key_source: Option<V3KeySource<'_>> = if let Some(post_keys) = post_remap_reg_keys {
         Some(V3KeySource::PostRemapRegistry(keys_as_bytes(post_keys)))
+    } else if use_prescan_src_reg {
+        None
     } else if pubkey_remap.is_active() {
         Some(V3KeySource::Resolver(&rev_lookup))
     } else {
@@ -4589,10 +5522,15 @@ fn encode_single_raw_block_into_out_slot(
         pubkey_remap,
         emit_v5: true,
         key_source: v5_key_source,
-        ..Default::default()
+        src_registry_bytes: if use_prescan_src_reg {
+            Some(keys_as_bytes(src_reg_keys))
+        } else {
+            None
+        },
+        mark_empty_logs_and_inner_ix_gap: false,
+        mark_absent_logs_incomplete: gap_policy.mark_absent_logs_incomplete,
+        compact_raw_instructions: true,
     };
-
-    let src_is_4frame = is_src_compact_v3 || is_v3_frame0(raw_v2_buf);
 
     let (
         parent_slot,
@@ -4607,7 +5545,7 @@ fn encode_single_raw_block_into_out_slot(
         msg_bytes_len,
         meta_bytes_len,
         cmeta,
-    ) = if !src_is_4frame && !src_has_legacy_meta_marker {
+    ) = if !needs_owned_norm {
         let t_enc = timers.as_ref().map(|_| Instant::now());
         let enc_res = if let Some((ordered_ids, ordered_raws, ps)) = prescan {
             encode_v3_frames_from_prescanned_v2_blob_into_scratch(
@@ -4654,14 +5592,7 @@ fn encode_single_raw_block_into_out_slot(
                         slot_stored_lens: [cmeta.f1_len, cmeta.f2_len, cmeta.f3_len],
                     };
                     let decode_keys: Option<V3KeySource<'_>> =
-                        if let Some(post_keys) = post_remap_reg_keys {
-                            Some(V3KeySource::PostRemapRegistry(keys_as_bytes(post_keys)))
-                        } else if pubkey_remap.is_active() {
-                            Some(V3KeySource::Resolver(&rev_lookup))
-                        } else {
-                            Some(V3KeySource::PostRemapRegistry(keys_as_bytes(src_reg_keys)))
-                        };
-                    let _ = verify_f0_keys;
+                        Some(V3KeySource::Frame0Resolved(enc_scratch.v5_frame0_tx_keys()));
                     if pubkey_remap.is_active() {
                         verify_v3_compressed_with_remap(
                             raw_v2_buf,
@@ -4672,11 +5603,15 @@ fn encode_single_raw_block_into_out_slot(
                             src_row.slot,
                             bh_shift,
                             pubkey_remap,
+                            src_reg_keys,
                             decode_keys,
                             enc_scratch,
                             decomp,
                             dec_scratch,
+                            f0_verify_scratch,
                             verify_buf,
+                            verify_blob,
+                            timers.as_deref_mut(),
                         )?;
                     } else {
                         verify_v3_compressed_against_v2_zero_alloc(
@@ -4687,11 +5622,14 @@ fn encode_single_raw_block_into_out_slot(
                             src_row.block_id,
                             src_row.slot,
                             bh_shift,
+                            src_reg_keys,
                             decode_keys,
                             enc_scratch,
                             decomp,
                             dec_scratch,
+                            f0_verify_scratch,
                             verify_buf,
+                            verify_blob,
                         )?;
                     }
                     if let (Some(tm), Some(t0)) = (timers.as_deref_mut(), t_ver) {
@@ -4717,7 +5655,24 @@ fn encode_single_raw_block_into_out_slot(
                     cmeta,
                 )
             }
-            Err(_) => {
+            Err(direct_err) => {
+                // `N3`: NEVER silently swallow B11 flag mismatches or Canonical V3 corruption!
+                if is_fatal_direct_encode_error(&direct_err) {
+                    bail!(
+                        "direct V3 encoder rejected slot {} (N3/B11): {direct_err}",
+                        src_row.slot
+                    );
+                }
+                if let Some(cnt) = direct_fallback_counter {
+                    let prev = cnt.fetch_add(1, Ordering::Relaxed);
+                    if prev < 5 {
+                        eprintln!(
+                            "[canonical-v3] direct encoder fallback at slot {} (#{}): {direct_err}",
+                            src_row.slot,
+                            prev + 1
+                        );
+                    }
+                }
                 let mut blob = if is_src_v3 {
                     deserialize_archive_v3_hot_block_blob(raw_v2_buf)?
                 } else {
@@ -4725,18 +5680,50 @@ fn encode_single_raw_block_into_out_slot(
                 };
                 blob.header.blockhash_id = src_row.block_id + 1;
                 blob.header.previous_blockhash_id = src_row.block_id;
-                normalize_block_in_place(&mut blob, bh_shift, src_row.slot)?;
+                normalize_block_in_place(
+                    &mut blob,
+                    bh_shift,
+                    src_row.slot,
+                    Some(src_reg_keys),
+                    gap_policy,
+                    src_vote_rows,
+                    vote_overrides,
+                )?;
                 if pubkey_remap.is_active() {
                     remap_hot_block_with_v3_remap(&mut blob, pubkey_remap)?;
                 }
+                let fallback_rev: Vec<(u32, [u8; 32])> = if use_prescan_src_reg {
+                    build_per_block_rev()
+                } else {
+                    Vec::new()
+                };
+                let fallback_rev_lookup =
+                    |cpk: CompactPubkey| -> std::result::Result<[u8; 32], String> {
+                        match cpk {
+                            CompactPubkey::Raw(r) => Ok(r),
+                            CompactPubkey::Id(nid) => fallback_rev
+                                .binary_search_by_key(&nid, |&(k, _)| k)
+                                .map(|i| fallback_rev[i].1)
+                                .map_err(|_| {
+                                    format!("new pubkey id {nid} missing from fallback reverse map")
+                                }),
+                        }
+                    };
+                let fb_key_source = if use_prescan_src_reg {
+                    Some(V3KeySource::Resolver(&fallback_rev_lookup))
+                } else {
+                    v5_key_source
+                };
                 let (cmeta, has_inc, has_vref) = compress_hot_block_v3_into(
                     &blob,
                     should_verify,
-                    v5_key_source,
+                    gap_policy,
+                    fb_key_source,
                     comp,
                     decomp,
                     enc_scratch,
                     dec_scratch,
+                    f0_verify_scratch,
                     verify_buf,
                     &mut out_slot.compressed_blob,
                 )?;
@@ -4782,36 +5769,28 @@ fn encode_single_raw_block_into_out_slot(
         };
         blob.header.blockhash_id = src_row.block_id + 1;
         blob.header.previous_blockhash_id = src_row.block_id;
-        if bh_shift != 0 || src_has_legacy_meta_marker {
-            normalize_block_in_place(&mut blob, bh_shift, src_row.slot)?;
-        } else {
-            for tx in &mut blob.tx_rows {
-                ensure!(
-                    tx.flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK == 0,
-                    "slot {} tx {} uses TX_RAW_FALLBACK which is forbidden in Canonical V3",
-                    src_row.slot,
-                    tx.tx_index
-                );
-                ensure!(
-                    tx.flags & ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK == 0,
-                    "slot {} tx {} uses METADATA_RAW_FALLBACK which is forbidden in Canonical V3",
-                    src_row.slot,
-                    tx.tx_index
-                );
-                tx.reserved = [0; 3];
-            }
-        }
+        normalize_block_in_place(
+            &mut blob,
+            bh_shift,
+            src_row.slot,
+            Some(src_reg_keys),
+            gap_policy,
+            src_vote_rows,
+            vote_overrides,
+        )?;
         if pubkey_remap.is_active() {
             remap_hot_block_with_v3_remap(&mut blob, pubkey_remap)?;
         }
         let (cmeta, has_inc, has_vref) = compress_hot_block_v3_into(
             &blob,
             should_verify,
+            gap_policy,
             v5_key_source,
             comp,
             decomp,
             enc_scratch,
             dec_scratch,
+            f0_verify_scratch,
             verify_buf,
             &mut out_slot.compressed_blob,
         )?;
@@ -4916,6 +5895,9 @@ fn run_parallel_encode_pipeline(
     bh_shift: i32,
     effective_verify_stride: u64,
     compute_blocks_sha: bool,
+    gap_policy: EpochGapPolicy,
+    src_vote_rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
+    vote_overrides_per_block: Option<&[Option<Vec<CanonicalVoteOverride>>]>,
     pubkey_remap: V3PubkeyRemap<'_>,
     src_reg_keys: &[[u8; 32]],
     post_remap_reg_keys: Option<&[[u8; 32]]>,
@@ -4928,6 +5910,8 @@ fn run_parallel_encode_pipeline(
         AsyncHashingDontNeedWriter::open(out_dir, shard_max_bytes, compute_blocks_sha)?;
     let mut sig_prefetch = AsyncSignaturePrefetcher::spawn(sig_layout);
     let mut stats = PipelineStats::default();
+    let direct_fallbacks = AtomicU64::new(0);
+    let direct_fallbacks_ref = &direct_fallbacks;
 
     let total_rows = all_rows.len();
     let pipe_start = Instant::now();
@@ -4974,9 +5958,10 @@ fn run_parallel_encode_pipeline(
                     let mut comp = DirectZstdCompressor::new(zstd_level)?;
                     let mut enc_scratch = V3EncodeScratch::default();
                     let mut dec_scratch = V3DecodeScratch::default();
+                    let mut f0_verify_scratch = V3Frame0VerifyScratch::default();
                     let mut raw_v2_buf = Vec::with_capacity(2 << 20);
                     let mut verify_buf = Vec::with_capacity(2 << 20);
-                    let mut verify_f0_keys: Vec<[u8; 32]> = Vec::with_capacity(4096);
+                    let mut verify_blob = empty_hot_block_blob();
 
                     loop {
                         if cancel_ref.load(Ordering::Relaxed) {
@@ -5034,6 +6019,9 @@ fn run_parallel_encode_pipeline(
                                 src_row.block_id as usize,
                             )?;
 
+                            let block_vote_ov = vote_overrides_per_block
+                                .and_then(|v| v.get(src_row.block_id as usize))
+                                .and_then(|o| o.as_deref());
                             encode_single_raw_block_into_out_slot(
                                 &raw_v2_buf,
                                 src_row,
@@ -5044,6 +6032,10 @@ fn run_parallel_encode_pipeline(
                                 src_has_legacy_meta_marker,
                                 bh_shift,
                                 effective_verify_stride,
+                                gap_policy,
+                                src_vote_rows,
+                                block_vote_ov,
+                                Some(direct_fallbacks_ref),
                                 pubkey_remap,
                                 src_reg_keys,
                                 post_remap_reg_keys,
@@ -5052,8 +6044,9 @@ fn run_parallel_encode_pipeline(
                                 &mut decomp,
                                 &mut enc_scratch,
                                 &mut dec_scratch,
+                                &mut f0_verify_scratch,
                                 &mut verify_buf,
-                                &mut verify_f0_keys,
+                                &mut verify_blob,
                                 &mut blocks[slot_idx],
                                 None,
                             )?;
@@ -5769,6 +6762,16 @@ impl Stage2SeenIdMap {
     }
 
     #[inline(always)]
+    fn contains(&self, id: u32) -> bool {
+        let idx = id as usize;
+        if idx < STAGE2_FAST_ID_LIMIT {
+            self.entries[idx].0 == self.cur_gen
+        } else {
+            self.overflow.contains_key(&id)
+        }
+    }
+
+    #[inline(always)]
     fn get_or_insert(&mut self, id: u32, next_pos: u32) -> Option<u32> {
         let idx = id as usize;
         if idx < STAGE2_FAST_ID_LIMIT {
@@ -5797,8 +6800,15 @@ struct ScannedBlock {
     raw_v2_buf: Vec<u8>,
     ordered_ids: Vec<(u32, u32)>,
     ordered_raws: Vec<([u8; 32], u32)>,
+    /// Index into `ordered_ids` before which each entry in `ordered_raws` was first encountered,
+    /// preserving exact interleaved `Id`/`Raw` first-seen order across converter paths (`X15`).
+    ordered_raw_pos: Vec<u32>,
     raw_remap: Vec<([u8; 32], u32)>,
     prescan: V3BlockPrescan,
+    /// `G1`: vote instructions extracted in Stage 2 (parallel) and assigned canonical
+    /// `vote_hash_registry` refs serially in Stage 2.5.
+    vote_ixs: Vec<ScannedVoteIx>,
+    vote_overrides: Vec<CanonicalVoteOverride>,
 }
 
 struct ScannedSlice<'a> {
@@ -5832,16 +6842,20 @@ fn run_1pass_first_seen_pipeline(
     is_src_compact_v3: bool,
     src_msg_schema: CompactV2MessageSchema,
     src_has_legacy_meta_marker: bool,
-    explicit_coords_by_slot: &HashMap<u64, HashMap<u32, Option<usize>>>,
-    vote_hash_registry: Option<&VoteHashRegistry>,
     car_repair_overlay: Option<&CarRepairOverlay>,
     zstd_level: i32,
     bh_shift: i32,
     effective_verify_stride: u64,
     compute_blocks_sha: bool,
+    gap_policy: EpochGapPolicy,
+    vote_src_id: Option<u32>,
+    src_vote_rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
+    vote_hash_builder: &mut CanonicalVoteHashBuilder,
     slot_records: &mut Vec<SlotOffsetsBlockRecord>,
     mut frame0_writer: Option<&mut Frame0V3SidecarWriter>,
 ) -> Result<(usize, PipelineStats)> {
+    let direct_fallbacks = AtomicU64::new(0);
+    let direct_fallbacks_ref = &direct_fallbacks;
     let total_rows = all_rows.len();
     let pipe_start = Instant::now();
     if total_rows >= 1000 {
@@ -5879,20 +6893,37 @@ fn run_1pass_first_seen_pipeline(
             None
         };
 
-    let mut new_counts: Vec<u32> =
-        Vec::with_capacity(src_registry_entries.saturating_add(seed_keys.len()));
+    // Stage 2.5 owns a private non-atomic `local_old_state` packing `(nid: u32, count: u32)`
+    // into ONE 64-bit word per `old_id`, eliminating cross-core atomic loads and halving random
+    // DRAM cache misses (from 2 dependent misses to 1 prefetched miss!).
+    // `raw_to_slot` maps raw keys -> `(nid, slot)` where `slot < src_registry_entries` indexes
+    // `local_old_state[slot]` and `slot >= src_registry_entries` indexes
+    // `extra_raw_counts[slot - src_registry_entries]`.
+    let mut local_old_state: Vec<u64> = vec![0u64; src_registry_entries];
+    let mut next_new_id: u32 = 0;
     let mut extra_raw_keys: Vec<([u8; 32], u32)> = Vec::new();
-    let mut raw_to_new_id: HashMap<[u8; 32], u32> = HashMap::with_capacity(seed_keys.len() + 256);
+    let mut extra_raw_counts: Vec<u32> = Vec::new();
+    let mut raw_to_slot: HashMap<[u8; 32], (u32, usize)> =
+        HashMap::with_capacity(seed_keys.len() + 256);
 
     let assign_raw_key = |raw_k: [u8; 32],
                           elig: u32,
-                          new_counts: &mut Vec<u32>,
+                          local_old_state: &mut [u64],
+                          next_new_id: &mut u32,
                           extra_raw_keys: &mut Vec<([u8; 32], u32)>,
-                          raw_to_new_id: &mut HashMap<[u8; 32], u32>|
+                          extra_raw_counts: &mut Vec<u32>,
+                          raw_to_slot: &mut HashMap<[u8; 32], (u32, usize)>|
      -> Result<u32> {
-        if let Some(&nid) = raw_to_new_id.get(&raw_k) {
-            let slot = &mut new_counts[(nid - 1) as usize];
-            *slot = slot.saturating_add(elig);
+        if let Some(&(nid, slot)) = raw_to_slot.get(&raw_k) {
+            if slot < src_registry_entries {
+                let val = local_old_state[slot];
+                let cnt = (val >> 32) as u32;
+                local_old_state[slot] =
+                    u64::from(nid) | (u64::from(cnt.saturating_add(elig)) << 32);
+            } else {
+                let c = &mut extra_raw_counts[slot - src_registry_entries];
+                *c = c.saturating_add(elig);
+            }
             return Ok(nid);
         }
         let src_old_id = if let Some(ref m) = small_src_map {
@@ -5904,24 +6935,28 @@ fn run_1pass_first_seen_pipeline(
         };
         if let Some(old_id) = src_old_id {
             let idx = (old_id - 1) as usize;
-            let cur = old_id_to_new_id[idx].load(Ordering::Relaxed);
+            let val = local_old_state[idx];
+            let cur = val as u32;
             let nid = if cur != 0 {
-                let slot = &mut new_counts[(cur - 1) as usize];
-                *slot = slot.saturating_add(elig);
+                let cnt = (val >> 32) as u32;
+                local_old_state[idx] = u64::from(cur) | (u64::from(cnt.saturating_add(elig)) << 32);
                 cur
             } else {
-                let nid = (new_counts.len() + 1) as u32;
+                *next_new_id += 1;
+                let nid = *next_new_id;
                 old_id_to_new_id[idx].store(nid, Ordering::Release);
-                new_counts.push(elig);
+                local_old_state[idx] = u64::from(nid) | (u64::from(elig) << 32);
                 nid
             };
-            raw_to_new_id.insert(raw_k, nid);
+            raw_to_slot.insert(raw_k, (nid, idx));
             return Ok(nid);
         }
-        let nid = (new_counts.len() + 1) as u32;
-        new_counts.push(elig);
+        *next_new_id += 1;
+        let nid = *next_new_id;
+        let eidx = extra_raw_keys.len();
         extra_raw_keys.push((raw_k, nid));
-        raw_to_new_id.insert(raw_k, nid);
+        extra_raw_counts.push(elig);
+        raw_to_slot.insert(raw_k, (nid, src_registry_entries + eidx));
         Ok(nid)
     };
 
@@ -5930,9 +6965,11 @@ fn run_1pass_first_seen_pipeline(
         let _ = assign_raw_key(
             sk,
             0,
-            &mut new_counts,
+            &mut local_old_state,
+            &mut next_new_id,
             &mut extra_raw_keys,
-            &mut raw_to_new_id,
+            &mut extra_raw_counts,
+            &mut raw_to_slot,
         )?;
     }
 
@@ -5949,13 +6986,14 @@ fn run_1pass_first_seen_pipeline(
                         idx < src_registry_entries,
                         "genesis pubkey ID {old_id} out of range"
                     );
-                    let cur = old_id_to_new_id[idx].load(Ordering::Relaxed);
+                    let cur = local_old_state[idx] as u32;
                     let nid = if cur != 0 {
                         cur
                     } else {
-                        let nid = (new_counts.len() + 1) as u32;
+                        next_new_id += 1;
+                        let nid = next_new_id;
                         old_id_to_new_id[idx].store(nid, Ordering::Release);
-                        new_counts.push(0);
+                        local_old_state[idx] = u64::from(nid);
                         nid
                     };
                     Ok(CompactPubkey::Id(nid))
@@ -5963,9 +7001,11 @@ fn run_1pass_first_seen_pipeline(
                 CompactPubkey::Raw(raw_k) => Ok(CompactPubkey::Id(assign_raw_key(
                     raw_k,
                     0,
-                    &mut new_counts,
+                    &mut local_old_state,
+                    &mut next_new_id,
                     &mut extra_raw_keys,
-                    &mut raw_to_new_id,
+                    &mut extra_raw_counts,
+                    &mut raw_to_slot,
                 )?)),
             }
         };
@@ -6005,6 +7045,14 @@ fn run_1pass_first_seen_pipeline(
         s3_zstd_f3_ns: AtomicU64,
         s3_zstd_f0_ns: AtomicU64,
         s3_verify_ns: AtomicU64,
+        s3_ver_dec_ns: AtomicU64,
+        s3_ver_f0_ns: AtomicU64,
+        s3_ver_cmp_ns: AtomicU64,
+        s3_ver_fast_ok: AtomicU64,
+        s3_ver_fb_borrow: AtomicU64,
+        s3_ver_fb_flags: AtomicU64,
+        s3_ver_fb_msg: AtomicU64,
+        s3_ver_fb_meta: AtomicU64,
         s3_send_ns: AtomicU64,
         s4_wait_ns: AtomicU64,
         s4_sig_ns: AtomicU64,
@@ -6018,14 +7066,19 @@ fn run_1pass_first_seen_pipeline(
 
     let cancel = AtomicBool::new(false);
     let cancel_ref = &cancel;
-    let rewritten_tower_syncs = AtomicU64::new(0);
-    let rewritten_ref = &rewritten_tower_syncs;
     let old_to_new_ref = &old_id_to_new_id;
-    let decomp_threads = (threads / 2).clamp(1, 12);
-    let scan_pool_cap = decomp_threads * 2 + threads * 2 + 16;
-    let out_pool_cap = threads * 4 + 16;
+    let decomp_threads = (threads / 2).clamp(1, 32);
+    let scan_pool_cap = (decomp_threads + threads + 16).max(24);
+    let out_pool_cap = (threads * 2 + 16).max(24);
 
-    let mut assign_state = (new_counts, extra_raw_keys, raw_to_new_id);
+    let mut assign_state = (
+        local_old_state,
+        next_new_id,
+        extra_raw_keys,
+        extra_raw_counts,
+        raw_to_slot,
+        Vec::<u32>::new(),
+    );
 
     std::thread::scope(|s| -> Result<()> {
         let (work_tx, work_rx) = mpsc::sync_channel::<WorkSlice<'_>>((decomp_threads * 4).max(8));
@@ -6075,7 +7128,6 @@ fn run_1pass_first_seen_pipeline(
             let wrx = Arc::clone(&work_rx);
             let srx = Arc::clone(&scan_pool_rx);
             let atx = assign_tx.clone();
-            let err_tx = res_tx.clone();
             decomp_handles.push(s.spawn(move || {
                 let res: Result<()> = (|| {
                     let mut decomp = zstd::bulk::Decompressor::new()?;
@@ -6091,23 +7143,32 @@ fn run_1pass_first_seen_pipeline(
                             break;
                         }
                         let tw = prof.then(Instant::now);
-                        // Acquire ScannedSlice BEFORE WorkSlice to guarantee deadlock freedom!
-                        let mut scanned = {
+                        // Acquire ScannedSlice BEFORE WorkSlice to guarantee deadlock freedom;
+                        // poll cancel_ref via recv_timeout (`N14`) so Stage 2 never hangs on error!
+                        let mut scanned = loop {
+                            if cancel_ref.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
                             let guard = srx
                                 .lock()
                                 .map_err(|_| anyhow::anyhow!("scan_pool_rx lock poisoned"))?;
-                            match guard.recv() {
-                                Ok(ss) => ss,
-                                Err(_) => break,
+                            match guard.recv_timeout(Duration::from_millis(50)) {
+                                Ok(ss) => break ss,
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                             }
                         };
-                        let ws = {
+                        let ws = loop {
+                            if cancel_ref.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
                             let guard = wrx
                                 .lock()
                                 .map_err(|_| anyhow::anyhow!("work_rx lock poisoned"))?;
-                            match guard.recv() {
-                                Ok(ws) => ws,
-                                Err(_) => break,
+                            match guard.recv_timeout(Duration::from_millis(50)) {
+                                Ok(ws) => break ws,
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                             }
                         };
                         if let Some(t) = tw {
@@ -6160,40 +7221,33 @@ fn run_1pass_first_seen_pipeline(
                                 t_dec += t.elapsed().as_nanos() as u64;
                             }
 
-                            // Normalize 4-frame V3, May24 message schema, LegacyRawError metadata, or explicit
-                            // historical TowerSync coordinates into canonical Current-schema V2 bytes once so
-                            // Stage 2.5 and Stage 3 run on the exact zero-copy parallel path!
+                            // Normalize 4-frame V3, May24 message schema, LegacyRawError metadata, or CAR repair
+                            // into canonical Current-schema V2 bytes once so Stage 2.5 and Stage 3 run on
+                            // the exact zero-copy parallel path!
                             let tn = prof.then(Instant::now);
-                            let slot_coords = explicit_coords_by_slot.get(&src_row.slot);
                             let has_car_repair =
                                 car_repair_overlay.is_some_and(|ov| ov.has_slot(src_row.slot));
                             let need_stage2_norm = is_src_compact_v3
                                 || is_v3_frame0(&sb.raw_v2_buf)
                                 || src_msg_schema != CompactV2MessageSchema::Current
                                 || src_has_legacy_meta_marker
-                                || slot_coords.is_some()
                                 || has_car_repair;
                             if need_stage2_norm {
                                 let src_f0_ctx = frame0_context_for_source_block(
                                     src_slot_offsets,
                                     src_row.block_id as usize,
                                 )?;
-                                let rewritten = normalize_source_block_to_current_wire(
+                                normalize_source_block_to_current_wire(
                                     &mut sb.raw_v2_buf,
                                     src_row.slot,
                                     is_src_v3,
                                     is_src_compact_v3,
                                     src_f0_ctx,
                                     src_msg_schema,
-                                    slot_coords,
-                                    vote_hash_registry,
                                     car_repair_overlay,
                                     src_reg_keys,
                                     &mut dec_scratch,
                                 )?;
-                                if rewritten > 0 {
-                                    rewritten_ref.fetch_add(rewritten, Ordering::Relaxed);
-                                }
                             }
                             if let Some(t) = tn {
                                 t_norm += t.elapsed().as_nanos() as u64;
@@ -6202,6 +7256,8 @@ fn run_1pass_first_seen_pipeline(
                             let ts = prof.then(Instant::now);
                             let ordered_ids = &mut sb.ordered_ids;
                             let ordered_raws = &mut sb.ordered_raws;
+                            let ordered_raw_pos = &mut sb.ordered_raw_pos;
+                            ordered_raw_pos.clear();
                             scan_v2_blob_pubkeys_ordered_with_prescan(
                                 &sb.raw_v2_buf,
                                 &mut scan_scratch,
@@ -6226,6 +7282,7 @@ fn run_1pass_first_seen_pipeline(
                                                 let p = ordered_raws.len() as u32;
                                                 seen_raw_pos.insert(k, p);
                                                 ordered_raws.push((k, add));
+                                                ordered_raw_pos.push(ordered_ids.len() as u32);
                                             }
                                         }
                                     }
@@ -6233,6 +7290,25 @@ fn run_1pass_first_seen_pipeline(
                                 },
                             )
                             .map_err(|e| anyhow::anyhow!("scan slot {}: {e}", src_row.slot))?;
+                            // `G1`: extract compact/compactable Vote instructions in parallel when
+                            // the block touches `VOTE_PROGRAM_ID` or source has vote hash rows.
+                            let block_has_vote_key = (vote_src_id.is_some()
+                                && seen_id_pos.contains(vote_src_id.unwrap()))
+                                || seen_raw_pos.contains_key(&VOTE_PROGRAM_ID)
+                                || !src_vote_rows.is_empty();
+                            if block_has_vote_key {
+                                scan_v2_blob_vote_ixs(
+                                    &sb.raw_v2_buf,
+                                    src_reg_keys,
+                                    src_vote_rows,
+                                    vote_src_id,
+                                    &mut sb.vote_ixs,
+                                )
+                                .with_context(|| format!("vote scan slot {}", src_row.slot))?;
+                            } else {
+                                sb.vote_ixs.clear();
+                            }
+                            sb.vote_overrides.clear();
                             if let Some(t) = ts {
                                 t_scan += t.elapsed().as_nanos() as u64;
                             }
@@ -6257,20 +7333,29 @@ fn run_1pass_first_seen_pipeline(
                     Ok(())
                 })();
                 if let Err(err) = res {
+                    // `N14`: notify Stage 2.5 directly so Stage 2.5 never blocks waiting for a
+                    // missing slice while propagating the error cleanly to Stage 4!
                     cancel_ref.store(true, Ordering::Relaxed);
-                    let _ = err_tx.send(Err(err));
+                    let _ = atx.send(Err(err));
                 }
             }));
         }
         drop(assign_tx);
 
-        // Stage 2.5: Ordered Chronological First-Seen ID Assigner (1 thread, ~4.5 us/block!)
+        // Stage 2.5: Ordered Chronological First-Seen ID Assigner (1 thread, 1 prefetched lookup/key!)
         let small_src_map_ref = &small_src_map;
         let src_mphf_ref = &src_mphf_opt;
         let assign_res_tx = res_tx.clone();
         let assign_state_ref = &mut assign_state;
         let assign_handle = s.spawn(move || -> Result<()> {
-            let (new_counts, extra_raw_keys, raw_to_new_id) = assign_state_ref;
+            let (
+                local_old_state,
+                next_new_id,
+                extra_raw_keys,
+                extra_raw_counts,
+                raw_to_slot,
+                final_new_counts,
+            ) = assign_state_ref;
             let mut pending: BTreeMap<usize, ScannedSlice<'_>> = BTreeMap::new();
             let mut next_slice_id = 0usize;
             let (mut t_wait, mut t_assign, mut t_send) = (0u64, 0u64, 0u64);
@@ -6299,35 +7384,33 @@ fn run_1pass_first_seen_pipeline(
                 while let Some(mut sl) = pending.remove(&next_slice_id) {
                     let ta = prof.then(Instant::now);
                     for sb in &mut sl.blocks[..sl.used_len] {
-                        for &(old_id, elig) in &sb.ordered_ids {
-                            let idx = match old_id.checked_sub(1) {
-                                Some(v) if (v as usize) < src_registry_entries => v as usize,
-                                _ => {
-                                    let err = anyhow::anyhow!(
-                                        "first-seen assigner: source pubkey ID {old_id} out of range {src_registry_entries}"
-                                    );
-                                    cancel_ref.store(true, Ordering::Relaxed);
-                                    let _ = assign_res_tx.send(Err(err));
-                                    return Ok(());
-                                }
-                            };
-                            let cur = old_to_new_ref[idx].load(Ordering::Relaxed);
-                            if cur == 0 {
-                                let nid = (new_counts.len() + 1) as u32;
-                                old_to_new_ref[idx].store(nid, Ordering::Release);
-                                new_counts.push(elig);
-                            } else {
-                                let slot = &mut new_counts[(cur - 1) as usize];
-                                *slot = slot.saturating_add(elig);
-                            }
-                        }
-                        if !sb.ordered_raws.is_empty() {
+                        let ids = sb.ordered_ids.as_slice();
+                        let len = ids.len();
+                        let has_raws = !sb.ordered_raws.is_empty();
+                        if has_raws {
                             sb.raw_remap.clear();
                             sb.raw_remap.reserve(sb.ordered_raws.len());
-                            for &(raw_k, elig) in &sb.ordered_raws {
-                                let nid = if let Some(&nid) = raw_to_new_id.get(&raw_k) {
-                                    let slot = &mut new_counts[(nid - 1) as usize];
-                                    *slot = slot.saturating_add(elig);
+                        }
+                        let mut raw_cursor = 0usize;
+                        for i in 0..=len {
+                            // `X15`: flush any inline Raw keys first encountered before `ids[i]`
+                            // so `FirstSeen` order matches the streaming/slow path identically.
+                            while has_raws
+                                && raw_cursor < sb.ordered_raws.len()
+                                && sb.ordered_raw_pos[raw_cursor] as usize == i
+                            {
+                                let (raw_k, elig) = sb.ordered_raws[raw_cursor];
+                                raw_cursor += 1;
+                                let nid = if let Some(&(nid, slot)) = raw_to_slot.get(&raw_k) {
+                                    if slot < src_registry_entries {
+                                        let val = local_old_state[slot];
+                                        let cnt = (val >> 32) as u32;
+                                        local_old_state[slot] = u64::from(nid)
+                                            | (u64::from(cnt.saturating_add(elig)) << 32);
+                                    } else {
+                                        let c = &mut extra_raw_counts[slot - src_registry_entries];
+                                        *c = c.saturating_add(elig);
+                                    }
                                     nid
                                 } else {
                                     let src_old_id = if let Some(m) = small_src_map_ref {
@@ -6346,31 +7429,86 @@ fn run_1pass_first_seen_pipeline(
                                     };
                                     if let Some(old_id) = src_old_id {
                                         let idx = (old_id - 1) as usize;
-                                        let cur = old_to_new_ref[idx].load(Ordering::Relaxed);
+                                        let val = local_old_state[idx];
+                                        let cur = val as u32;
                                         let nid = if cur != 0 {
-                                            let slot = &mut new_counts[(cur - 1) as usize];
-                                            *slot = slot.saturating_add(elig);
+                                            let cnt = (val >> 32) as u32;
+                                            local_old_state[idx] = u64::from(cur)
+                                                | (u64::from(cnt.saturating_add(elig)) << 32);
                                             cur
                                         } else {
-                                            let nid = (new_counts.len() + 1) as u32;
+                                            *next_new_id += 1;
+                                            let nid = *next_new_id;
                                             old_to_new_ref[idx].store(nid, Ordering::Release);
-                                            new_counts.push(elig);
+                                            local_old_state[idx] =
+                                                u64::from(nid) | (u64::from(elig) << 32);
                                             nid
                                         };
-                                        raw_to_new_id.insert(raw_k, nid);
+                                        raw_to_slot.insert(raw_k, (nid, idx));
                                         nid
                                     } else {
-                                        let nid = (new_counts.len() + 1) as u32;
-                                        new_counts.push(elig);
+                                        *next_new_id += 1;
+                                        let nid = *next_new_id;
+                                        let eidx = extra_raw_keys.len();
                                         extra_raw_keys.push((raw_k, nid));
-                                        raw_to_new_id.insert(raw_k, nid);
+                                        extra_raw_counts.push(elig);
+                                        raw_to_slot.insert(raw_k, (nid, src_registry_entries + eidx));
                                         nid
                                     }
                                 };
                                 sb.raw_remap.push((raw_k, nid));
                             }
+                            if i == len {
+                                break;
+                            }
+                            #[cfg(target_arch = "x86_64")]
+                            if i + 16 < len {
+                                let pf_oid = ids[i + 16].0;
+                                if let Some(pf_idx) = pf_oid.checked_sub(1) {
+                                    let pf_idx = pf_idx as usize;
+                                    if pf_idx < src_registry_entries {
+                                        // SAFETY: `pf_idx < local_old_state.len()` and prefetch is a pure cache hint.
+                                        unsafe {
+                                            std::arch::x86_64::_mm_prefetch(
+                                                local_old_state.as_ptr().add(pf_idx) as *const i8,
+                                                std::arch::x86_64::_MM_HINT_T0,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            let (old_id, elig) = ids[i];
+                            let idx = match old_id.checked_sub(1) {
+                                Some(v) if (v as usize) < src_registry_entries => v as usize,
+                                _ => {
+                                    let err = anyhow::anyhow!(
+                                        "first-seen assigner: source pubkey ID {old_id} out of range {src_registry_entries}"
+                                    );
+                                    cancel_ref.store(true, Ordering::Relaxed);
+                                    let _ = assign_res_tx.send(Err(err));
+                                    return Ok(());
+                                }
+                            };
+                            let entry = &mut local_old_state[idx];
+                            let val = *entry;
+                            let cur = val as u32;
+                            if cur == 0 {
+                                *next_new_id += 1;
+                                let nid = *next_new_id;
+                                old_to_new_ref[idx].store(nid, Ordering::Release);
+                                *entry = u64::from(nid) | (u64::from(elig) << 32);
+                            } else {
+                                let cnt = (val >> 32) as u32;
+                                *entry = u64::from(cur)
+                                    | (u64::from(cnt.saturating_add(elig)) << 32);
+                            }
+                        }
+                        if has_raws {
                             sb.raw_remap.sort_unstable_by_key(|&(k, _)| k);
                         }
+                        // `G1`: assign canonical `(block, tx, ix)` vote hash refs serially in Stage 2.5!
+                        let _ = vote_hash_builder
+                            .process_block_votes(&sb.vote_ixs, &mut sb.vote_overrides);
                     }
                     if let Some(t) = ta {
                         t_assign += t.elapsed().as_nanos() as u64;
@@ -6386,6 +7524,20 @@ fn run_1pass_first_seen_pipeline(
                     next_slice_id += 1;
                 }
             }
+            // Linear scatter of packed `(nid, count)` into dense `final_new_counts` (~40ms for 24M keys),
+            // and free `local_old_state` immediately before Stage 3/4 finish!
+            final_new_counts.resize(*next_new_id as usize, 0);
+            for &val in local_old_state.iter() {
+                let nid = val as u32;
+                if nid != 0 {
+                    final_new_counts[(nid - 1) as usize] = (val >> 32) as u32;
+                }
+            }
+            for (&(_, nid), &cnt) in extra_raw_keys.iter().zip(extra_raw_counts.iter()) {
+                final_new_counts[(nid - 1) as usize] = cnt;
+            }
+            *local_old_state = Vec::new();
+            *extra_raw_counts = Vec::new();
             if prof {
                 fs_prof_ref.s25_wait_ns.fetch_add(t_wait, Ordering::Relaxed);
                 fs_prof_ref.s25_assign_ns.fetch_add(t_assign, Ordering::Relaxed);
@@ -6408,8 +7560,9 @@ fn run_1pass_first_seen_pipeline(
                     let mut comp = DirectZstdCompressor::new(zstd_level)?;
                     let mut enc_scratch = V3EncodeScratch::default();
                     let mut dec_scratch = V3DecodeScratch::default();
+                    let mut f0_verify_scratch = V3Frame0VerifyScratch::default();
                     let mut verify_buf = Vec::with_capacity(2 << 20);
-                    let mut verify_f0_keys: Vec<[u8; 32]> = Vec::with_capacity(4096);
+                    let mut verify_blob = empty_hot_block_blob();
                     let mut s3_timers = Stage3ThreadTimers::default();
                     let (mut t_wait, mut t_send) = (0u64, 0u64);
 
@@ -6418,23 +7571,32 @@ fn run_1pass_first_seen_pipeline(
                             break;
                         }
                         let tw = prof.then(Instant::now);
-                        // Acquire output buffer BEFORE pulling scanned slice to guarantee deadlock freedom!
-                        let mut blocks = {
+                        // Acquire output buffer BEFORE pulling scanned slice; poll cancel_ref via
+                        // recv_timeout (`N14`) so Stage 3 never blocks on error cancellation!
+                        let mut blocks = loop {
+                            if cancel_ref.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
                             let guard = orx
                                 .lock()
                                 .map_err(|_| anyhow::anyhow!("out_pool_rx lock poisoned"))?;
-                            match guard.recv() {
-                                Ok(b) => b,
-                                Err(_) => break,
+                            match guard.recv_timeout(Duration::from_millis(50)) {
+                                Ok(b) => break b,
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                             }
                         };
-                        let scanned = {
+                        let scanned = loop {
+                            if cancel_ref.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
                             let guard = erx
                                 .lock()
                                 .map_err(|_| anyhow::anyhow!("enc_rx lock poisoned"))?;
-                            match guard.recv() {
-                                Ok(sl) => sl,
-                                Err(_) => break,
+                            match guard.recv_timeout(Duration::from_millis(50)) {
+                                Ok(sl) => break sl,
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                             }
                         };
                         if let Some(t) = tw {
@@ -6458,6 +7620,8 @@ fn run_1pass_first_seen_pipeline(
                                     Some(sb.raw_remap.as_slice())
                                 },
                             };
+                            let block_vote_ov = (!sb.vote_overrides.is_empty())
+                                .then_some(sb.vote_overrides.as_slice());
                             encode_single_raw_block_into_out_slot(
                                 &sb.raw_v2_buf,
                                 src_row,
@@ -6468,6 +7632,10 @@ fn run_1pass_first_seen_pipeline(
                                 false,
                                 bh_shift,
                                 effective_verify_stride,
+                                gap_policy,
+                                src_vote_rows,
+                                block_vote_ov,
+                                Some(direct_fallbacks_ref),
                                 remap,
                                 src_reg_keys,
                                 None,
@@ -6476,8 +7644,9 @@ fn run_1pass_first_seen_pipeline(
                                 &mut decomp,
                                 &mut enc_scratch,
                                 &mut dec_scratch,
+                                &mut f0_verify_scratch,
                                 &mut verify_buf,
-                                &mut verify_f0_keys,
+                                &mut verify_blob,
                                 &mut blocks[slot_idx],
                                 if prof { Some(&mut s3_timers) } else { None },
                             )?;
@@ -6519,6 +7688,30 @@ fn run_1pass_first_seen_pipeline(
                         fs_prof_ref
                             .s3_verify_ns
                             .fetch_add(s3_timers.verify_ns, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_ver_dec_ns
+                            .fetch_add(s3_timers.ver_dec_ns, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_ver_f0_ns
+                            .fetch_add(s3_timers.ver_f0_ns, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_ver_cmp_ns
+                            .fetch_add(s3_timers.ver_cmp_ns, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_ver_fast_ok
+                            .fetch_add(s3_timers.ver_fast_ok, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_ver_fb_borrow
+                            .fetch_add(s3_timers.ver_fb_borrow, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_ver_fb_flags
+                            .fetch_add(s3_timers.ver_fb_flags, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_ver_fb_msg
+                            .fetch_add(s3_timers.ver_fb_msg, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_ver_fb_meta
+                            .fetch_add(s3_timers.ver_fb_meta, Ordering::Relaxed);
                         fs_prof_ref.s3_send_ns.fetch_add(t_send, Ordering::Relaxed);
                     }
                     Ok(())
@@ -6698,7 +7891,6 @@ fn run_1pass_first_seen_pipeline(
     sig_prefetch.finish()?;
     stats.emitted_blocks = out_blocks_writer.finish()?;
     stats.total_poh_entries = poh_rewriter.finish()?;
-    stats.historical_tower_syncs_rewritten = rewritten_tower_syncs.into_inner();
     let pipe_wall_s = pipe_start.elapsed().as_secs_f64();
     let mut snap = crate::profile::log_phase("pipeline_blocks_total", pipe_wall_s, prof_snap_start);
     if prof {
@@ -6741,6 +7933,17 @@ fn run_1pass_first_seen_pipeline(
             100.0 * s3_busy / (pipe_wall_s * threads as f64).max(1e-6),
         );
         eprintln!(
+            "[bz-profile] Stage3 ver_detail: dec={:.2}s f0_chk={:.2}s cmp_fb={:.2}s | fast_ok={} fb_borrow={} fb_flags={} fb_msg={} fb_meta={}",
+            s(&fs_prof.s3_ver_dec_ns),
+            s(&fs_prof.s3_ver_f0_ns),
+            s(&fs_prof.s3_ver_cmp_ns),
+            fs_prof.s3_ver_fast_ok.load(Ordering::Relaxed),
+            fs_prof.s3_ver_fb_borrow.load(Ordering::Relaxed),
+            fs_prof.s3_ver_fb_flags.load(Ordering::Relaxed),
+            fs_prof.s3_ver_fb_msg.load(Ordering::Relaxed),
+            fs_prof.s3_ver_fb_meta.load(Ordering::Relaxed),
+        );
+        eprintln!(
             "[bz-profile] Stage4(n=1) cpu: wait={:.2}s sig={:.2}s write_blk={:.2}s write_f0={:.2}s poh={:.2}s misc={:.2}s (busy={:.1}%)",
             s(&fs_prof.s4_wait_ns),
             s(&fs_prof.s4_sig_ns),
@@ -6759,8 +7962,11 @@ fn run_1pass_first_seen_pipeline(
     }
 
     // Low-RAM registry finalization: drop each large structure BEFORE allocating the next!
-    let (new_counts, extra_raw_keys, raw_to_new_id) = assign_state;
-    drop(raw_to_new_id);
+    let (local_old_state, _next_new_id, extra_raw_keys, extra_raw_counts, raw_to_slot, new_counts) =
+        assign_state;
+    drop(local_old_state);
+    drop(extra_raw_counts);
+    drop(raw_to_slot);
     drop(small_src_map);
     drop(src_mphf_opt);
 
@@ -6978,42 +8184,268 @@ fn verify_v3_compressed_with_remap(
     slot: u64,
     bh_shift: i32,
     remap: V3PubkeyRemap<'_>,
+    src_reg_keys: &[[u8; 32]],
     decode_keys: Option<V3KeySource<'_>>,
     enc_scratch: &V3EncodeScratch,
     decomp: &mut zstd::bulk::Decompressor<'_>,
     dec_scratch: &mut V3DecodeScratch,
+    f0_verify_scratch: &mut V3Frame0VerifyScratch,
     verify_buf: &mut Vec<u8>,
+    verify_blob: &mut ArchiveV2HotBlockBlob,
+    mut timers: Option<&mut Stage3ThreadTimers>,
 ) -> Result<()> {
+    let t0 = timers.as_ref().map(|_| Instant::now());
     decompress_into_auto(decomp, compressed_blob, raw_total, verify_buf)?;
     verify_concat_matches_scratch_frames(verify_buf, enc_scratch, slot)?;
-    let (dec_f0, dec_blob) = decode_v3_concat_uncompressed_with_keys_and_scratch(
+    let dec_f0 = decode_v3_concat_uncompressed_into_with_keys_and_scratch(
         verify_buf,
         Some(ctx),
         true,
         true,
         decode_keys,
         dec_scratch,
+        verify_blob,
     )
     .map_err(|e| anyhow::anyhow!("inline verify remapped V3 decode slot {slot}: {e}"))?;
+    let dec_blob = &*verify_blob;
     ensure!(
         verify_buf.get(4) == Some(&ARCHIVE_V3_FRAME0_VERSION_V5)
             && dec_f0.slot == slot
-            && dec_f0.slot_stored_lens == ctx.slot_stored_lens,
+            && dec_f0.slot_stored_lens == ctx.slot_stored_lens
+            && dec_f0.frame1a_compressed_len == enc_scratch.frame0.frame1a_compressed_len,
         "inline verify remapped V3 slot {slot} Frame 0 v5 metadata mismatch"
     );
+    verify_v5_split_frame1_boundary(
+        compressed_blob,
+        dec_f0.frame1a_compressed_len,
+        ctx.slot_stored_lens[0],
+        slot,
+    )?;
     ensure!(
         dec_f0.has_signature_counts() && dec_f0.signature_counts == enc_scratch.block_sig_counts,
         "inline verify remapped V3 slot {slot} Frame 0 v5 signature_counts mismatch"
     );
-    verify_v3_frame0_filters_against_block(&dec_f0, &dec_blob)
+    let t1 = timers.as_ref().map(|_| Instant::now());
+    if let (Some(tm), Some(s), Some(e)) = (timers.as_deref_mut(), t0, t1) {
+        tm.ver_dec_ns += e.duration_since(s).as_nanos() as u64;
+    }
+    verify_v3_frame0_filters_against_block_with_scratch(&dec_f0, &dec_blob, f0_verify_scratch)
         .map_err(|e| anyhow::anyhow!("inline verify Frame 0 filters slot {slot}: {e}"))?;
+    let t2 = timers.as_ref().map(|_| Instant::now());
+    if let (Some(tm), Some(s), Some(e)) = (timers.as_deref_mut(), t1, t2) {
+        tm.ver_f0_ns += e.duration_since(s).as_nanos() as u64;
+    }
 
+    let compact_ix_pks = enc_scratch.v5_compact_ix_program_pks();
+    match deserialize_archive_v2_hot_block_blob_borrowed_current(raw_v2_buf) {
+        Ok(borrowed) => {
+            if verify_borrowed_v2_vs_decoded_v3_with_remap(
+                &borrowed,
+                &dec_blob,
+                bh_shift,
+                block_id,
+                remap,
+                compact_ix_pks,
+                timers.as_deref_mut(),
+            )? {
+                if let (Some(tm), Some(s)) = (timers.as_deref_mut(), t2) {
+                    tm.ver_cmp_ns += s.elapsed().as_nanos() as u64;
+                    tm.ver_fast_ok += 1;
+                }
+                return Ok(());
+            }
+        }
+        Err(_) => {
+            if let Some(tm) = timers.as_deref_mut() {
+                tm.ver_fb_borrow += 1;
+            }
+        }
+    }
+
+    // Rare fallback (non-minimal source LEB128, V1 message, or uncanonicalized vote flag):
+    // verify against full owned normalized + remapped V2 blob so zero discrepancies can ever pass.
     let mut expected = deserialize_archive_v2_hot_block_blob(raw_v2_buf)?;
     expected.header.blockhash_id = block_id + 1;
     expected.header.previous_blockhash_id = block_id;
-    normalize_block_in_place(&mut expected, bh_shift, slot)?;
+    normalize_block_in_place(
+        &mut expected,
+        bh_shift,
+        slot,
+        Some(src_reg_keys),
+        EpochGapPolicy::default(),
+        &[],
+        None,
+    )?;
     remap_hot_block_with_v3_remap(&mut expected, remap)?;
-    assert_hot_blobs_equal(&expected, &dec_blob)
+    let res = assert_hot_blobs_equal(&expected, &dec_blob);
+    if let (Some(tm), Some(s)) = (timers.as_deref_mut(), t2) {
+        tm.ver_cmp_ns += s.elapsed().as_nanos() as u64;
+    }
+    res
+}
+
+/// Zero-alloc fast byte-for-byte verifier comparing a borrowed V2 source block (remapped on the
+/// fly via `remap` + `bh_shift`) against a round-trip decoded V3 block.
+/// Returns `Ok(true)` when proven byte-identical, `Ok(false)` to request owned normalized fallback.
+fn verify_borrowed_v2_vs_decoded_v3_with_remap(
+    src: &BorrowedArchiveV2HotBlockBlob<'_>,
+    dec: &ArchiveV2HotBlockBlob,
+    bh_shift: i32,
+    block_id: u32,
+    remap: V3PubkeyRemap<'_>,
+    compact_ix_pks: V3CompactIxProgramKeys,
+    mut timers: Option<&mut Stage3ThreadTimers>,
+) -> Result<bool> {
+    ensure!(src.header.slot == dec.header.slot, "slot mismatch");
+    ensure!(
+        src.header.parent_slot == dec.header.parent_slot,
+        "parent_slot mismatch"
+    );
+    ensure!(
+        dec.header.blockhash_id == block_id + 1,
+        "blockhash_id mismatch"
+    );
+    ensure!(
+        dec.header.previous_blockhash_id == block_id,
+        "previous_blockhash_id mismatch"
+    );
+    ensure!(
+        src.header.block_time == dec.header.block_time,
+        "block_time mismatch"
+    );
+    ensure!(
+        src.header.block_height == dec.header.block_height,
+        "block_height mismatch"
+    );
+    match (&src.header.rewards, &dec.header.rewards) {
+        (None, None) => {}
+        (Some(sr), Some(dr)) => {
+            ensure!(
+                sr.num_partitions == dr.num_partitions && sr.decoded.len() == dr.decoded.len(),
+                "slot {} rewards mismatch",
+                src.header.slot
+            );
+            for (a, b) in sr.decoded.iter().zip(dr.decoded.iter()) {
+                let exp_pk = remap.remap(a.pubkey).map_err(anyhow::Error::msg)?;
+                ensure!(
+                    exp_pk == b.pubkey
+                        && a.lamports == b.lamports
+                        && a.post_balance == b.post_balance
+                        && a.reward_type == b.reward_type
+                        && a.commission == b.commission
+                        && a.commission_bps == b.commission_bps,
+                    "slot {} reward entry mismatch",
+                    src.header.slot
+                );
+            }
+        }
+        _ => bail!("slot {} rewards presence mismatch", src.header.slot),
+    }
+    ensure!(
+        src.tx_count == dec.tx_count,
+        "slot {} tx_count mismatch",
+        src.header.slot
+    );
+    ensure!(
+        src.tx_rows().len() == dec.tx_rows.len(),
+        "slot {} tx_rows len mismatch",
+        src.header.slot
+    );
+    ensure!(
+        src.consensus_block_id == dec.consensus_block_id,
+        "slot {} consensus_block_id mismatch",
+        src.header.slot
+    );
+    ensure!(
+        src.block_markers.len() == dec.block_markers.len()
+            && src
+                .block_markers
+                .iter()
+                .zip(dec.block_markers.iter())
+                .all(|(a, b)| a == b.as_slice()),
+        "slot {} block_markers mismatch",
+        src.header.slot
+    );
+
+    let mut ix_scratch = Vec::new();
+    for (sr, dr) in src.tx_rows().zip(dec.tx_rows.iter()) {
+        if sr.tx_index != dr.tx_index
+            || (sr.flags & !ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX)
+                != (dr.flags & !ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX)
+            || sr.signature_count != dr.signature_count
+            || dr.reserved != [0; 3]
+            || (sr.flags
+                & (ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK | ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK))
+                != 0
+        {
+            if let Some(tm) = timers.as_deref_mut() {
+                tm.ver_fb_flags += 1;
+            }
+            return Ok(false);
+        }
+        let smsg = region_slice(
+            src.message_bytes,
+            sr.message_offset,
+            sr.message_len,
+            "src msg",
+        )?;
+        let dmsg = region_slice(
+            &dec.message_bytes,
+            dr.message_offset,
+            dr.message_len,
+            "dec msg",
+        )?;
+        let Some(has_compact_vote) = wire_message_equal_with_remap_and_bh_shift_ex(
+            smsg,
+            dmsg,
+            bh_shift,
+            remap,
+            Some(compact_ix_pks),
+            &mut ix_scratch,
+        ) else {
+            if let Some(tm) = timers.as_deref_mut() {
+                tm.ver_fb_msg += 1;
+            }
+            return Ok(false);
+        };
+        let expected_flags = if has_compact_vote {
+            sr.flags | ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX
+        } else {
+            sr.flags & !ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX
+        };
+        if expected_flags != dr.flags {
+            if let Some(tm) = timers.as_deref_mut() {
+                tm.ver_fb_flags += 1;
+            }
+            return Ok(false);
+        }
+        if (sr.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA) != 0 {
+            let smeta = region_slice(
+                src.metadata_bytes,
+                sr.metadata_offset,
+                sr.metadata_len,
+                "src meta",
+            )?;
+            let dmeta = region_slice(
+                &dec.metadata_bytes,
+                dr.metadata_offset,
+                dr.metadata_len,
+                "dec meta",
+            )?;
+            if !wire_metadata_equal_with_remap(smeta, dmeta, remap) {
+                if let Some(tm) = timers.as_deref_mut() {
+                    tm.ver_fb_meta += 1;
+                }
+                return Ok(false);
+            }
+        } else if dr.metadata_len != 0 {
+            if let Some(tm) = timers.as_deref_mut() {
+                tm.ver_fb_meta += 1;
+            }
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 struct DontNeedWriter {
@@ -7266,7 +8698,15 @@ fn normalize_block_in_place(
     blob: &mut ArchiveV2HotBlockBlob,
     bh_shift: i32,
     slot: u64,
+    src_reg_keys: Option<&[[u8; 32]]>,
+    gap_policy: EpochGapPolicy,
+    src_vote_rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
+    vote_overrides: Option<&[CanonicalVoteOverride]>,
 ) -> Result<()> {
+    let (empty_logs_as_absent, empty_inner_as_absent) = gap_policy
+        .block_empty_as_absent(blob)
+        .map_err(anyhow::Error::msg)?;
+    let mut ov_idx = 0usize;
     let mut new_rows = Vec::with_capacity(blob.tx_rows.len());
     let mut new_msg = Vec::with_capacity(blob.message_bytes.len());
     let mut new_meta = Vec::with_capacity(blob.metadata_bytes.len());
@@ -7295,6 +8735,171 @@ fn normalize_block_in_place(
         )?;
         let mut msg = decode_compact_v2_message(CompactV2MessageSchema::Current, msg_slice)?;
         shift_recent_blockhash(&mut msg, bh_shift);
+        let need_n2_check = src_reg_keys.is_some() || vote_overrides.is_some();
+        let src_msg_for_verify = need_n2_check.then(|| msg.clone());
+        if let Some(reg) = src_reg_keys {
+            let _ = compact_hot_message_raw_instructions_in_place(&mut msg, |pk| {
+                resolve_src_pubkey(reg, &pk).map_err(|e| e.to_string())
+            })
+            .map_err(anyhow::Error::msg)?;
+        }
+        // `G1`: apply canonical `(block, tx, ix)` vote hash refs for this block when overrides exist.
+        let mut tx_ov_start = ov_idx;
+        if let Some(ovs) = vote_overrides {
+            tx_ov_start = ov_idx;
+            let ixs = match &mut msg {
+                ArchiveV2HotMessagePayload::Legacy(m) => &mut m.instructions[..],
+                ArchiveV2HotMessagePayload::V0(m) => &mut m.instructions[..],
+                ArchiveV2HotMessagePayload::V1(m) => &mut m.instructions[..],
+            };
+            for ix in ixs.iter_mut() {
+                match &mut ix.data {
+                    ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(u) => {
+                        let ov = ovs.get(ov_idx).with_context(|| {
+                            format!(
+                                "G1 vote override underflow at slot {slot} tx {}",
+                                tx.tx_index
+                            )
+                        })?;
+                        ov_idx += 1;
+                        u.hash = ov.bank_ref;
+                    }
+                    ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch {
+                        update,
+                        switch_proof_hash,
+                    } => {
+                        let ov = ovs.get(ov_idx).with_context(|| {
+                            format!(
+                                "G1 vote override underflow at slot {slot} tx {}",
+                                tx.tx_index
+                            )
+                        })?;
+                        ov_idx += 1;
+                        update.hash = ov.bank_ref;
+                        let sw = resolve_aux_vote_hash(*switch_proof_hash)?;
+                        *switch_proof_hash = CanonicalVoteHashBuilder::ref_aux_hash(sw);
+                    }
+                    ArchiveV2HotInstructionData::VoteTowerSync(t) => {
+                        let ov = ovs.get(ov_idx).with_context(|| {
+                            format!(
+                                "G1 vote override underflow at slot {slot} tx {}",
+                                tx.tx_index
+                            )
+                        })?;
+                        ov_idx += 1;
+                        t.update.hash = ov.bank_ref;
+                        t.block_id_hash = ov.block_id_ref.context("G1 missing block_id_ref")?;
+                    }
+                    ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
+                        tower,
+                        switch_proof_hash,
+                    } => {
+                        let ov = ovs.get(ov_idx).with_context(|| {
+                            format!(
+                                "G1 vote override underflow at slot {slot} tx {}",
+                                tx.tx_index
+                            )
+                        })?;
+                        ov_idx += 1;
+                        tower.update.hash = ov.bank_ref;
+                        tower.block_id_hash = ov.block_id_ref.context("G1 missing block_id_ref")?;
+                        let sw = resolve_aux_vote_hash(*switch_proof_hash)?;
+                        *switch_proof_hash = CanonicalVoteHashBuilder::ref_aux_hash(sw);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // `N2` + `G1` point 5: render every instruction back through the production renderer and
+        // prove byte-for-byte equality against source bytes!
+        if let Some(ref src_msg) = src_msg_for_verify {
+            let src_ixs = msg_instructions(src_msg);
+            let dst_ixs = msg_instructions(&msg);
+            ensure!(src_ixs.len() == dst_ixs.len());
+            let mut s_buf = Vec::new();
+            let mut d_buf = Vec::new();
+            let mut tx_ov_pos = tx_ov_start;
+            for (ii, (six, dix)) in src_ixs.iter().zip(dst_ixs.iter()).enumerate() {
+                let is_vote_dst = matches!(
+                    dix.data,
+                    ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(_)
+                        | ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch { .. }
+                        | ArchiveV2HotInstructionData::VoteTowerSync(_)
+                        | ArchiveV2HotInstructionData::VoteTowerSyncSwitch { .. }
+                );
+                let ov_for_ix = if is_vote_dst {
+                    vote_overrides.and_then(|ovs| {
+                        let r = ovs.get(tx_ov_pos);
+                        tx_ov_pos += 1;
+                        r
+                    })
+                } else {
+                    None
+                };
+                if six.data == dix.data {
+                    continue;
+                }
+                s_buf.clear();
+                d_buf.clear();
+                render_canonical_hot_instruction_data_into(
+                    &six.data,
+                    |bid, role| {
+                        resolve_vote_hash_with_rows(
+                            ArchiveV2VoteHashRef::Block(bid),
+                            role,
+                            src_vote_rows,
+                        )
+                    },
+                    &mut s_buf,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "N2 render src slot {slot} tx {} ix {ii}: {e:?}",
+                        tx.tx_index
+                    )
+                })?;
+                render_canonical_hot_instruction_data_into(
+                    &dix.data,
+                    |bid, role| {
+                        if let Some(ov) = ov_for_ix {
+                            match role {
+                                CanonicalVoteHashSlot::Bank
+                                    if ov.bank_ref == ArchiveV2VoteHashRef::Block(bid) =>
+                                {
+                                    return Ok(ov.bank_hash);
+                                }
+                                CanonicalVoteHashSlot::BlockId
+                                    if ov.block_id_ref
+                                        == Some(ArchiveV2VoteHashRef::Block(bid)) =>
+                                {
+                                    return ov
+                                        .block_id_hash
+                                        .context("G1 override missing block_id_hash");
+                                }
+                                _ => {}
+                            }
+                        }
+                        resolve_vote_hash_with_rows(
+                            ArchiveV2VoteHashRef::Block(bid),
+                            role,
+                            src_vote_rows,
+                        )
+                    },
+                    &mut d_buf,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "N2 render dst slot {slot} tx {} ix {ii}: {e:?}",
+                        tx.tx_index
+                    )
+                })?;
+                ensure!(
+                    s_buf == d_buf,
+                    "N2/G1 byte mismatch at slot {slot} tx {} ix {ii}",
+                    tx.tx_index
+                );
+            }
+        }
         let enc_msg = wincode::config::serialize(&msg, wincode_leb128_config())?;
         let has_compact_vote = msg_instructions(&msg).iter().any(|ix| {
             matches!(
@@ -7305,8 +8910,15 @@ fn normalize_block_in_place(
                     | ArchiveV2HotInstructionData::VoteTowerSyncSwitch { .. }
             )
         });
-        let (merged_meta_opt, mut new_flags, _) =
-            build_merged_metadata(meta_slice, tx.flags, None, slot, tx.tx_index, false, false)?;
+        let (merged_meta_opt, mut new_flags, _) = build_merged_metadata(
+            meta_slice,
+            tx.flags,
+            None,
+            slot,
+            tx.tx_index,
+            empty_logs_as_absent,
+            empty_inner_as_absent,
+        )?;
         if has_compact_vote {
             new_flags |= ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX;
         } else {
@@ -7333,6 +8945,13 @@ fn normalize_block_in_place(
             signature_count: tx.signature_count,
             reserved: [0; 3],
         });
+    }
+    if let Some(ovs) = vote_overrides {
+        ensure!(
+            ov_idx == ovs.len(),
+            "G1 vote override count mismatch at slot {slot}: used {ov_idx} != {}",
+            ovs.len()
+        );
     }
     blob.tx_rows = new_rows;
     blob.message_bytes = new_msg;
@@ -7388,9 +9007,9 @@ fn decompress_into_auto(
     Ok(())
 }
 
-/// Zero-copy 4-frame Definitive V3 (`BZV3 v5`) encoder: encodes `BZV3 v5` Frame 0 FIRST
-/// (`slot` + disjoint `reward_only_pubkey_ids` + exact `block_mints`), then compresses
-/// `[F0 v5][F1 v5][F2 v5][F3 v5]` directly into `out_buf` via `DirectZstdCompressor`.
+/// Zero-copy split-Frame-1 (`1b-2F`) Definitive V3 (`BZV3 v5`) encoder: compresses `F1a` first so
+/// Frame 0 v5 embeds its exact `frame1a_compressed_len`, then writes concatenated Zstd frames
+/// `[F0 v5][F1a][F1b][F2 v5][F3 v5]` directly into `out_buf` via `DirectZstdCompressor`.
 fn compress_scratch_4frames_v5_into_timed(
     enc_scratch: &mut V3EncodeScratch,
     comp: &mut DirectZstdCompressor,
@@ -7398,9 +9017,16 @@ fn compress_scratch_4frames_v5_into_timed(
     mut timers: Option<&mut Stage3ThreadTimers>,
 ) -> Result<CompressedV3BlockMeta> {
     let slot = enc_scratch.frame0.slot;
+    let t1a = timers.as_ref().map(|_| Instant::now());
+    let f1a_zlen = comp.compress_into_f1a_buf(enc_scratch.frame1a_bytes())?;
+    let f1a_zlen_u32 = u32::try_from(f1a_zlen)?;
+    if let (Some(tm), Some(ts)) = (timers.as_deref_mut(), t1a) {
+        tm.zstd_f1_ns += ts.elapsed().as_nanos() as u64;
+    }
+
     let t0f = timers.as_ref().map(|_| Instant::now());
     enc_scratch
-        .encode_frame0_v5_into_buf()
+        .encode_frame0_v5_with_f1a_len_into_buf(f1a_zlen_u32)
         .map_err(|e| anyhow::anyhow!("encode V3 Frame 0 v5 slot {slot}: {e}"))?;
 
     out_buf.clear();
@@ -7409,9 +9035,13 @@ fn compress_scratch_4frames_v5_into_timed(
         tm.zstd_f0_ns += ts.elapsed().as_nanos() as u64;
     }
 
-    let t1 = timers.as_ref().map(|_| Instant::now());
-    let f1_zlen = comp.compress_append(&enc_scratch.frame1_bytes, out_buf)?;
-    if let (Some(tm), Some(ts)) = (timers.as_deref_mut(), t1) {
+    let t1b = timers.as_ref().map(|_| Instant::now());
+    out_buf.extend_from_slice(&comp.f1a_zstd_buf);
+    let f1b_zlen = comp.compress_append(enc_scratch.frame1b_bytes(), out_buf)?;
+    let f1_zlen = f1a_zlen
+        .checked_add(f1b_zlen)
+        .context("V3 split Frame 1 compressed length overflow")?;
+    if let (Some(tm), Some(ts)) = (timers.as_deref_mut(), t1b) {
         tm.zstd_f1_ns += ts.elapsed().as_nanos() as u64;
     }
 
@@ -7449,22 +9079,29 @@ fn compress_scratch_4frames_v5_into_timed(
 fn compress_hot_block_v3_into(
     blob: &ArchiveV2HotBlockBlob,
     inline_verify: bool,
+    gap_policy: EpochGapPolicy,
     key_source: Option<V3KeySource<'_>>,
     comp: &mut DirectZstdCompressor,
     decomp: &mut zstd::bulk::Decompressor<'_>,
     enc_scratch: &mut V3EncodeScratch,
     dec_scratch: &mut V3DecodeScratch,
+    f0_verify_scratch: &mut V3Frame0VerifyScratch,
     verify_buf: &mut Vec<u8>,
     out_buf: &mut Vec<u8>,
 ) -> Result<(CompressedV3BlockMeta, bool, bool)> {
     let encode_opts = V3EncodeOptions {
+        canonicalize_v3_tx_flags: true,
         emit_v5: true,
         key_source,
+        mark_empty_logs_and_inner_ix_gap: false,
+        mark_absent_logs_incomplete: gap_policy.mark_absent_logs_incomplete,
+        compact_raw_instructions: true,
         ..Default::default()
     };
     let summary = encode_v3_frames_from_hot_block_into_scratch(blob, encode_opts, enc_scratch)
         .map_err(|e| anyhow::anyhow!("encode V3 4-frame slot {}: {e}", blob.header.slot))?;
     let has_vote_refs = !enc_scratch.frame0.block_vote_refs.is_empty();
+    // `G3` + `G4`: row bit 27 flows directly from the `None` fields encoded into the block!
     let has_incomplete_meta = summary.has_incomplete_metadata
         || hot_block_has_incomplete_metadata(blob).map_err(anyhow::Error::msg)?;
     let cmeta = compress_scratch_4frames_v5_into_timed(enc_scratch, comp, out_buf, None)?;
@@ -7506,26 +9143,72 @@ fn compress_hot_block_v3_into(
         ensure!(
             verify_buf.get(4) == Some(&ARCHIVE_V3_FRAME0_VERSION_V5)
                 && dec_f0.slot == blob.header.slot
-                && dec_f0.slot_stored_lens == ctx.slot_stored_lens,
+                && dec_f0.slot_stored_lens == ctx.slot_stored_lens
+                && dec_f0.frame1a_compressed_len == enc_scratch.frame0.frame1a_compressed_len,
             "inline verify V3 slot {} Frame 0 v5 metadata mismatch",
             blob.header.slot
         );
+        verify_v5_split_frame1_boundary(
+            out_buf,
+            dec_f0.frame1a_compressed_len,
+            ctx.slot_stored_lens[0],
+            blob.header.slot,
+        )?;
         ensure!(
             dec_f0.has_signature_counts()
                 && dec_f0.signature_counts == enc_scratch.block_sig_counts,
             "inline verify V3 slot {} Frame 0 v5 signature_counts mismatch",
             blob.header.slot
         );
-        verify_v3_frame0_filters_against_block(&dec_f0, &dec_blob).map_err(|e| {
-            anyhow::anyhow!(
-                "inline verify Frame 0 filters slot {}: {e}",
-                blob.header.slot
-            )
-        })?;
+        verify_v3_frame0_filters_against_block_with_scratch(&dec_f0, &dec_blob, f0_verify_scratch)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "inline verify Frame 0 filters slot {}: {e}",
+                    blob.header.slot
+                )
+            })?;
         assert_hot_blobs_equal(blob, &dec_blob)?;
     }
 
     Ok((cmeta, has_incomplete_meta, has_vote_refs))
+}
+
+#[inline]
+fn verify_v5_split_frame1_boundary(
+    compressed_blob: &[u8],
+    f1a_zlen: u32,
+    f1_zlen: u32,
+    slot: u64,
+) -> Result<()> {
+    let f0_zlen = zstd::zstd_safe::find_frame_compressed_size(compressed_blob).map_err(|code| {
+        anyhow::anyhow!(
+            "inline verify V3 slot {slot} F0 zstd frame boundary failed: {}",
+            zstd::zstd_safe::get_error_name(code)
+        )
+    })?;
+    let rest1 = compressed_blob
+        .get(f0_zlen..)
+        .context("inline verify V3 F0 zstd length exceeds blob")?;
+    let actual_f1a = zstd::zstd_safe::find_frame_compressed_size(rest1).map_err(|code| {
+        anyhow::anyhow!(
+            "inline verify V3 slot {slot} F1a zstd frame boundary failed: {}",
+            zstd::zstd_safe::get_error_name(code)
+        )
+    })?;
+    let rest1b = rest1
+        .get(actual_f1a..)
+        .context("inline verify V3 F1a zstd length exceeds blob")?;
+    let actual_f1b = zstd::zstd_safe::find_frame_compressed_size(rest1b).map_err(|code| {
+        anyhow::anyhow!(
+            "inline verify V3 slot {slot} F1b zstd frame boundary failed: {}",
+            zstd::zstd_safe::get_error_name(code)
+        )
+    })?;
+    ensure!(
+        actual_f1a == f1a_zlen as usize && actual_f1a + actual_f1b == f1_zlen as usize,
+        "inline verify V3 slot {slot} split F1 boundary mismatch: actual ({actual_f1a} + {actual_f1b}) != expected ({f1a_zlen} / {f1_zlen})"
+    );
+    Ok(())
 }
 
 #[inline]
@@ -7558,38 +9241,57 @@ fn verify_v3_compressed_against_v2_zero_alloc(
     block_id: u32,
     slot: u64,
     bh_shift: i32,
+    src_reg_keys: &[[u8; 32]],
     decode_keys: Option<V3KeySource<'_>>,
     enc_scratch: &V3EncodeScratch,
     decomp: &mut zstd::bulk::Decompressor<'_>,
     dec_scratch: &mut V3DecodeScratch,
+    f0_verify_scratch: &mut V3Frame0VerifyScratch,
     verify_buf: &mut Vec<u8>,
+    verify_blob: &mut ArchiveV2HotBlockBlob,
 ) -> Result<()> {
     decompress_into_auto(decomp, compressed_blob, raw_total, verify_buf)?;
     verify_concat_matches_scratch_frames(verify_buf, enc_scratch, slot)?;
-    let (dec_f0, dec_blob) = decode_v3_concat_uncompressed_with_keys_and_scratch(
+    let dec_f0 = decode_v3_concat_uncompressed_into_with_keys_and_scratch(
         verify_buf,
         Some(ctx),
         true,
         true,
         decode_keys,
         dec_scratch,
+        verify_blob,
     )
     .map_err(|e| anyhow::anyhow!("inline verify V3 decode slot {slot}: {e}"))?;
+    let dec_blob = &*verify_blob;
     ensure!(
         verify_buf.get(4) == Some(&ARCHIVE_V3_FRAME0_VERSION_V5)
             && dec_f0.slot == slot
-            && dec_f0.slot_stored_lens == ctx.slot_stored_lens,
+            && dec_f0.slot_stored_lens == ctx.slot_stored_lens
+            && dec_f0.frame1a_compressed_len == enc_scratch.frame0.frame1a_compressed_len,
         "inline verify V3 slot {slot} Frame 0 v5 metadata mismatch"
     );
+    verify_v5_split_frame1_boundary(
+        compressed_blob,
+        dec_f0.frame1a_compressed_len,
+        ctx.slot_stored_lens[0],
+        slot,
+    )?;
     ensure!(
         dec_f0.has_signature_counts() && dec_f0.signature_counts == enc_scratch.block_sig_counts,
         "inline verify V3 slot {slot} Frame 0 v5 signature_counts mismatch"
     );
-    verify_v3_frame0_filters_against_block(&dec_f0, &dec_blob)
+    verify_v3_frame0_filters_against_block_with_scratch(&dec_f0, &dec_blob, f0_verify_scratch)
         .map_err(|e| anyhow::anyhow!("inline verify Frame 0 filters slot {slot}: {e}"))?;
 
+    let compact_ix_pks = enc_scratch.v5_compact_ix_program_pks();
     if let Ok(borrowed) = deserialize_archive_v2_hot_block_blob_borrowed_current(raw_v2_buf)
-        && verify_borrowed_v2_vs_decoded_v3(&borrowed, &dec_blob, bh_shift, block_id)?
+        && verify_borrowed_v2_vs_decoded_v3(
+            &borrowed,
+            &dec_blob,
+            bh_shift,
+            block_id,
+            compact_ix_pks,
+        )?
     {
         return Ok(());
     }
@@ -7599,18 +9301,27 @@ fn verify_v3_compressed_against_v2_zero_alloc(
     let mut expected = deserialize_archive_v2_hot_block_blob(raw_v2_buf)?;
     expected.header.blockhash_id = block_id + 1;
     expected.header.previous_blockhash_id = block_id;
-    normalize_block_in_place(&mut expected, bh_shift, slot)?;
+    normalize_block_in_place(
+        &mut expected,
+        bh_shift,
+        slot,
+        Some(src_reg_keys),
+        EpochGapPolicy::default(),
+        &[],
+        None,
+    )?;
     assert_hot_blobs_equal(&expected, &dec_blob)
 }
 
 /// Zero-alloc fast byte-for-byte verifier comparing a borrowed V2 source block against a
-/// round-trip decoded V3 block (supporting both `bh_shift == 0` and `bh_shift != 0` inline!).
+/// round-trip decoded V3 block (supporting `bh_shift != 0` and `F2` raw-to-typed compaction inline!).
 /// Returns `Ok(true)` when proven byte-identical, `Ok(false)` to request owned normalized fallback.
 fn verify_borrowed_v2_vs_decoded_v3(
     src: &BorrowedArchiveV2HotBlockBlob<'_>,
     dec: &ArchiveV2HotBlockBlob,
     bh_shift: i32,
     block_id: u32,
+    compact_ix_pks: V3CompactIxProgramKeys,
 ) -> Result<bool> {
     ensure!(src.header.slot == dec.header.slot, "slot mismatch");
     ensure!(
@@ -7635,11 +9346,26 @@ fn verify_borrowed_v2_vs_decoded_v3(
     );
     match (&src.header.rewards, &dec.header.rewards) {
         (None, None) => {}
-        _ => {
-            let ra = wincode::config::serialize(&src.header.rewards, wincode_leb128_config())?;
-            let rb = wincode::config::serialize(&dec.header.rewards, wincode_leb128_config())?;
-            ensure!(ra == rb, "slot {} rewards mismatch", src.header.slot);
+        (Some(sr), Some(dr)) => {
+            ensure!(
+                sr.num_partitions == dr.num_partitions && sr.decoded.len() == dr.decoded.len(),
+                "slot {} rewards mismatch",
+                src.header.slot
+            );
+            for (a, b) in sr.decoded.iter().zip(dr.decoded.iter()) {
+                ensure!(
+                    a.pubkey == b.pubkey
+                        && a.lamports == b.lamports
+                        && a.post_balance == b.post_balance
+                        && a.reward_type == b.reward_type
+                        && a.commission == b.commission
+                        && a.commission_bps == b.commission_bps,
+                    "slot {} reward entry mismatch",
+                    src.header.slot
+                );
+            }
         }
+        _ => bail!("slot {} rewards presence mismatch", src.header.slot),
     }
     ensure!(
         src.tx_count == dec.tx_count,
@@ -7671,10 +9397,8 @@ fn verify_borrowed_v2_vs_decoded_v3(
         return Ok(false);
     }
 
-    if bh_shift == 0 {
-        if src.message_bytes != dec.message_bytes.as_slice() {
-            return Ok(false);
-        }
+    if bh_shift == 0 && src.message_bytes == dec.message_bytes.as_slice() {
+        let mut exact = true;
         for (sr, dr) in src.tx_rows().zip(dec.tx_rows.iter()) {
             if sr.tx_index != dr.tx_index
                 || sr.flags != dr.flags
@@ -7685,19 +9409,27 @@ fn verify_borrowed_v2_vs_decoded_v3(
                 || sr.signature_count != dr.signature_count
                 || dr.reserved != [0; 3]
             {
-                return Ok(false);
+                exact = false;
+                break;
             }
         }
-        return Ok(true);
+        if exact {
+            return Ok(true);
+        }
     }
 
+    let mut ix_scratch = Vec::new();
     for (sr, dr) in src.tx_rows().zip(dec.tx_rows.iter()) {
         if sr.tx_index != dr.tx_index
-            || sr.flags != dr.flags
+            || (sr.flags & !ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX)
+                != (dr.flags & !ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX)
             || sr.metadata_offset != dr.metadata_offset
             || sr.metadata_len != dr.metadata_len
             || sr.signature_count != dr.signature_count
             || dr.reserved != [0; 3]
+            || (sr.flags
+                & (ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK | ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK))
+                != 0
         {
             return Ok(false);
         }
@@ -7713,144 +9445,26 @@ fn verify_borrowed_v2_vs_decoded_v3(
             dr.message_len,
             "dec msg",
         )?;
-        if !messages_equal_with_bh_shift(smsg, dmsg, bh_shift) {
+        let Some(has_compact_vote) = wire_message_equal_with_remap_and_bh_shift_ex(
+            smsg,
+            dmsg,
+            bh_shift,
+            V3PubkeyRemap::default(),
+            Some(compact_ix_pks),
+            &mut ix_scratch,
+        ) else {
+            return Ok(false);
+        };
+        let expected_flags = if has_compact_vote {
+            sr.flags | ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX
+        } else {
+            sr.flags & !ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX
+        };
+        if expected_flags != dr.flags {
             return Ok(false);
         }
     }
     Ok(true)
-}
-
-#[inline]
-fn read_slice_varint_u32(r: &mut &[u8]) -> Option<u32> {
-    let s = *r;
-    if s.is_empty() {
-        return None;
-    }
-    let b0 = s[0];
-    if b0 < 0x80 {
-        *r = &s[1..];
-        return Some(u32::from(b0));
-    }
-    let mut val = u32::from(b0 & 0x7f);
-    let mut shift = 7u32;
-    let mut i = 1usize;
-    while i < s.len() {
-        let b = s[i];
-        i += 1;
-        if shift == 28 && b > 0x0f {
-            return None;
-        }
-        val |= u32::from(b & 0x7f) << shift;
-        if b < 0x80 {
-            if b == 0 {
-                return None;
-            }
-            *r = &s[i..];
-            return Some(val);
-        }
-        shift += 7;
-    }
-    None
-}
-
-#[inline]
-fn read_slice_zigzag_i32(r: &mut &[u8]) -> Option<i32> {
-    let u = read_slice_varint_u32(r)?;
-    Some(((u >> 1) as i32) ^ (-((u & 1) as i32)))
-}
-
-#[inline]
-fn skip_slice_cpk(r: &mut &[u8]) -> Option<()> {
-    let tag = read_slice_varint_u32(r)?;
-    match tag {
-        0 => {
-            let _id = read_slice_varint_u32(r)?;
-            Some(())
-        }
-        1 => {
-            if r.len() < 32 {
-                return None;
-            }
-            *r = &r[32..];
-            Some(())
-        }
-        _ => None,
-    }
-}
-
-/// Checks that `dmsg` equals `smsg` byte-for-byte except that non-negative
-/// `OwnedCompactRecentBlockhash::Id(id)` is shifted by `+bh_shift`.
-#[inline]
-fn messages_equal_with_bh_shift(smsg: &[u8], dmsg: &[u8], bh_shift: i32) -> bool {
-    let mut sr = smsg;
-    let mut dr = dmsg;
-    let Some(sv) = read_slice_varint_u32(&mut sr) else {
-        return false;
-    };
-    let Some(dv) = read_slice_varint_u32(&mut dr) else {
-        return false;
-    };
-    // V1 messages (variant == 2) fall back to full owned normalization check.
-    if sv != dv || sv > 1 {
-        return false;
-    }
-    if sr.len() < 3 || dr.len() < 3 || sr[..3] != dr[..3] {
-        return false;
-    }
-    sr = &sr[3..];
-    dr = &dr[3..];
-    let sk_start = sr;
-    let dk_start = dr;
-    let Some(sk_len) = read_slice_varint_u32(&mut sr) else {
-        return false;
-    };
-    let Some(dk_len) = read_slice_varint_u32(&mut dr) else {
-        return false;
-    };
-    if sk_len != dk_len {
-        return false;
-    }
-    for _ in 0..sk_len {
-        if skip_slice_cpk(&mut sr).is_none() || skip_slice_cpk(&mut dr).is_none() {
-            return false;
-        }
-    }
-    if sk_start[..sk_start.len() - sr.len()] != dk_start[..dk_start.len() - dr.len()] {
-        return false;
-    }
-    let Some(sbh_tag) = read_slice_varint_u32(&mut sr) else {
-        return false;
-    };
-    let Some(dbh_tag) = read_slice_varint_u32(&mut dr) else {
-        return false;
-    };
-    if sbh_tag != dbh_tag {
-        return false;
-    }
-    match sbh_tag {
-        0 => {
-            let Some(sid) = read_slice_zigzag_i32(&mut sr) else {
-                return false;
-            };
-            let Some(did) = read_slice_zigzag_i32(&mut dr) else {
-                return false;
-            };
-            let expected_id = if sid >= 0 { sid + bh_shift } else { sid };
-            if did != expected_id {
-                return false;
-            }
-        }
-        1 => {
-            if sr.len() < 32 || dr.len() < 32 || sr[..32] != dr[..32] {
-                return false;
-            }
-            sr = &sr[32..];
-            dr = &dr[32..];
-        }
-        _ => return false,
-    }
-    // Everything after recent_blockhash (instructions + V0 ALT lookups) must be byte-identical!
-    sr == dr
 }
 
 fn assert_hot_blobs_equal(a: &ArchiveV2HotBlockBlob, b: &ArchiveV2HotBlockBlob) -> Result<()> {
@@ -8161,201 +9775,6 @@ fn resolve_boundary_and_genesis(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn normalize_message_for_pass(
-    msg_slice: &[u8],
-    src_schema: CompactV2MessageSchema,
-    bh_shift: i32,
-    slot: u64,
-    tx_index: u32,
-    src_registry: &[[u8; 32]],
-    bh_resolver: &BlockhashResolver,
-    vote_hashes: Option<&dyn VoteHashResolver>,
-    sigs_file: &mut File,
-    sig_offset: u64,
-    sig_len: usize,
-    explicit_coords: &HashMap<(u64, u32), Option<usize>>,
-    auto_detect: bool,
-    detected_ixs: &mut HashMap<(u64, u32), HashMap<usize, Vec<u8>>>,
-    rewritten_counter: &mut u64,
-) -> Result<ArchiveV2HotMessagePayload> {
-    let mut msg = decode_compact_v2_message(src_schema, msg_slice)?;
-    shift_recent_blockhash(&mut msg, bh_shift);
-
-    let has_tower_sync = msg_instructions(&msg).iter().any(|ix| {
-        matches!(
-            ix.data,
-            ArchiveV2HotInstructionData::VoteTowerSync(_)
-                | ArchiveV2HotInstructionData::VoteTowerSyncSwitch { .. }
-        )
-    });
-    if !has_tower_sync {
-        return Ok(msg);
-    }
-
-    let coord_entry = explicit_coords.get(&(slot, tx_index));
-    if coord_entry.is_none() && !auto_detect {
-        return Ok(msg);
-    }
-
-    if let Some(target_ix) = coord_entry {
-        let mut map = HashMap::new();
-        for (idx, ix) in msg_instructions(&msg).iter().enumerate() {
-            if let Some(only) = target_ix
-                && *only != idx
-            {
-                continue;
-            }
-            if matches!(
-                ix.data,
-                ArchiveV2HotInstructionData::VoteTowerSync(_)
-                    | ArchiveV2HotInstructionData::VoteTowerSyncSwitch { .. }
-            ) {
-                let cands = reconstruct_instruction_data_candidates(&ix.data, vote_hashes)?;
-                let hist = cands
-                    .into_iter()
-                    .find(|c| c.encoding == InstructionDataEncoding::VoteTowerHistorical)
-                    .context("missing VoteTowerHistorical candidate")?;
-                map.insert(idx, hist.bytes.into_owned());
-            }
-        }
-        let ixs = msg_instructions_mut(&mut msg);
-        for (idx, raw) in &map {
-            ixs[*idx].data = ArchiveV2HotInstructionData::UnknownVote(raw.clone());
-            *rewritten_counter += 1;
-        }
-        detected_ixs.insert((slot, tx_index), map);
-        return Ok(msg);
-    }
-
-    // Auto-detect via Ed25519 oracle using the shifted blockhash against new_blockhashes/prev_tail.
-    let (header, static_keys, recent_bh, lookups, v1_cfg, instructions) = match &msg {
-        ArchiveV2HotMessagePayload::Legacy(m) => (
-            m.header,
-            &m.account_keys,
-            &m.recent_blockhash,
-            &[][..],
-            None,
-            &m.instructions,
-        ),
-        ArchiveV2HotMessagePayload::V0(m) => (
-            m.header,
-            &m.account_keys,
-            &m.recent_blockhash,
-            m.address_table_lookups.as_slice(),
-            None,
-            &m.instructions,
-        ),
-        ArchiveV2HotMessagePayload::V1(m) => (
-            m.header,
-            &m.account_keys,
-            &m.recent_blockhash,
-            &[][..],
-            Some(&m.config),
-            &m.instructions,
-        ),
-    };
-
-    let resolved_static: Vec<[u8; 32]> = static_keys
-        .iter()
-        .map(|k| resolve_src_pubkey(src_registry, k))
-        .collect::<Result<_>>()?;
-    let recent_blockhash = match recent_bh {
-        OwnedCompactRecentBlockhash::Id(id) => bh_resolver.resolve(*id)?,
-        OwnedCompactRecentBlockhash::Nonce(bytes) => *bytes,
-    };
-    let resolved_lookups: Vec<ResolvedAddressTableLookup<'_>> = lookups
-        .iter()
-        .map(|l| {
-            Ok(ResolvedAddressTableLookup {
-                account_key: resolve_src_pubkey(src_registry, &l.account_key)?,
-                writable_indexes: &l.writable_indexes,
-                readonly_indexes: &l.readonly_indexes,
-            })
-        })
-        .collect::<Result<_>>()?;
-    let version = if let Some(cfg) = v1_cfg {
-        SignedMessageVersion::V1 {
-            config: SignedTransactionConfig {
-                priority_fee: cfg.priority_fee,
-                compute_unit_limit: cfg.compute_unit_limit,
-                loaded_accounts_data_size_limit: cfg.loaded_accounts_data_size_limit,
-                heap_size: cfg.heap_size,
-            },
-        }
-    } else if !resolved_lookups.is_empty() || matches!(msg, ArchiveV2HotMessagePayload::V0(_)) {
-        SignedMessageVersion::V0 {
-            address_table_lookups: &resolved_lookups,
-        }
-    } else {
-        SignedMessageVersion::Legacy
-    };
-
-    let per_ix_cands: Vec<_> = instructions
-        .iter()
-        .map(|ix| reconstruct_instruction_data_candidates(&ix.data, vote_hashes))
-        .collect::<Result<_, _>>()?;
-    let signed_ixs: Vec<SignedInstructionCandidates<'_>> = instructions
-        .iter()
-        .zip(per_ix_cands.iter())
-        .map(|(ix, cands)| SignedInstructionCandidates {
-            program_id_index: ix.program_id_index,
-            accounts: &ix.accounts,
-            data_candidates: cands,
-        })
-        .collect();
-    let mut tx_sigs_raw = vec![0u8; sig_len];
-    sigs_file.seek(SeekFrom::Start(sig_offset))?;
-    sigs_file
-        .read_exact(&mut tx_sigs_raw)
-        .context("transaction signatures exceed signatures.bin")?;
-    let sigs: Vec<[u8; 64]> = tx_sigs_raw
-        .chunks_exact(64)
-        .map(|c| c.try_into().unwrap())
-        .collect();
-    let selected = select_signed_message_candidate_ed25519(
-        &SignedMessageCandidates {
-            version,
-            header,
-            static_account_keys: &resolved_static,
-            recent_blockhash,
-            instructions: &signed_ixs,
-        },
-        MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS,
-        &sigs,
-    )
-    .with_context(|| {
-        format!("Ed25519 TowerSync auto-detect failed at slot {slot} tx {tx_index}")
-    })?;
-
-    let mut hist_map = HashMap::new();
-    for (idx, (ix, cands)) in instructions.iter().zip(per_ix_cands.iter()).enumerate() {
-        if matches!(
-            ix.data,
-            ArchiveV2HotInstructionData::VoteTowerSync(_)
-                | ArchiveV2HotInstructionData::VoteTowerSyncSwitch { .. }
-        ) {
-            let sel = &selected.instruction_data[idx];
-            if let Some(hist) = cands
-                .iter()
-                .find(|c| c.encoding == InstructionDataEncoding::VoteTowerHistorical)
-                && sel.as_slice() == hist.bytes.as_ref()
-            {
-                hist_map.insert(idx, sel.clone());
-            }
-        }
-    }
-    if !hist_map.is_empty() {
-        let ixs = msg_instructions_mut(&mut msg);
-        for (idx, raw) in &hist_map {
-            ixs[*idx].data = ArchiveV2HotInstructionData::UnknownVote(raw.clone());
-            *rewritten_counter += 1;
-        }
-        detected_ixs.insert((slot, tx_index), hist_map);
-    }
-    Ok(msg)
-}
-
 #[derive(Default)]
 struct OverlayMergeStats {
     merged_any: bool,
@@ -8590,11 +10009,21 @@ fn build_merged_metadata(
             | ARCHIVE_V3_TX_FLAG_LOGS_REPLAY_BACKFILLED
             | ARCHIVE_V3_TX_FLAG_TOKEN_BALANCES_REPLAY_BACKFILLED);
 
+    // `G3` + `G4`: convert gap-block / full-gap-epoch empty `logs` / `inner_instructions` into
+    // `None` (absent) and clear flag bits 5 (`HAS_LOGS`) and 6 (`HAS_INNER_IX`) BEFORE replay
+    // overlay merge so unbackfilled gap blocks store `None` rather than misleading `[]`!
+    if treat_empty_logs_as_absent && meta.logs.as_ref().is_some_and(|l| l.events.is_empty()) {
+        meta.logs = None;
+        flags &= !ARCHIVE_V2_TX_FLAG_HAS_LOGS;
+    }
+    if treat_empty_inner_ix_as_absent && meta.inner_instructions.as_ref().is_some_and(Vec::is_empty)
+    {
+        meta.inner_instructions = None;
+        flags &= !ARCHIVE_V2_TX_FLAG_HAS_INNER_IX;
+    }
+
     if let Some(ov) = overlay {
-        let inner_ix_absent = meta.inner_instructions.is_none()
-            || (treat_empty_inner_ix_as_absent
-                && meta.inner_instructions.as_ref().is_some_and(Vec::is_empty));
-        if inner_ix_absent
+        if meta.inner_instructions.is_none()
             && ov.meta.inner_instructions.is_some()
             && ov.field_mask & ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED != 0
         {
@@ -8605,10 +10034,7 @@ fn build_merged_metadata(
             stats.merged_any = true;
             stats.inner_ix = true;
         }
-        let logs_absent = meta.logs.is_none()
-            || (treat_empty_logs_as_absent
-                && meta.logs.as_ref().is_some_and(|l| l.events.is_empty()));
-        if logs_absent
+        if meta.logs.is_none()
             && ov.meta.logs.is_some()
             && ov.field_mask & ARCHIVE_V3_TX_FLAG_LOGS_REPLAY_BACKFILLED != 0
         {
@@ -8668,14 +10094,6 @@ fn msg_instructions(msg: &ArchiveV2HotMessagePayload) -> &[ArchiveV2HotInstructi
     }
 }
 
-fn msg_instructions_mut(msg: &mut ArchiveV2HotMessagePayload) -> &mut Vec<ArchiveV2HotInstruction> {
-    match msg {
-        ArchiveV2HotMessagePayload::Legacy(m) => &mut m.instructions,
-        ArchiveV2HotMessagePayload::V0(m) => &mut m.instructions,
-        ArchiveV2HotMessagePayload::V1(m) => &mut m.instructions,
-    }
-}
-
 fn resolve_src_pubkey(src_registry: &[[u8; 32]], pk: &CompactPubkey) -> Result<[u8; 32]> {
     match pk {
         CompactPubkey::Id(id) => {
@@ -8709,12 +10127,10 @@ fn normalize_source_block_to_current_wire(
     is_src_compact_v3: bool,
     src_frame0_ctx: Option<ArchiveV3Frame0Context>,
     src_msg_schema: CompactV2MessageSchema,
-    slot_coords: Option<&HashMap<u32, Option<usize>>>,
-    vote_hash_registry: Option<&VoteHashRegistry>,
     car_repair_overlay: Option<&CarRepairOverlay>,
     src_reg_keys: &[[u8; 32]],
     dec_scratch: &mut V3DecodeScratch,
-) -> Result<u64> {
+) -> Result<()> {
     let mut blob = if is_src_compact_v3 || is_v3_frame0(raw_buf) {
         decode_v3_concat_uncompressed_with_keys_and_scratch(
             raw_buf,
@@ -8737,11 +10153,9 @@ fn normalize_source_block_to_current_wire(
         let _ = car_ov
             .apply_to_hot_block(slot, &mut blob, |pk| resolve_src_pubkey(src_reg_keys, pk))?;
     }
-    let mut rewritten = 0u64;
     let mut new_rows = Vec::with_capacity(blob.tx_rows.len());
     let mut new_msg = Vec::with_capacity(blob.message_bytes.len());
     let mut new_meta = Vec::with_capacity(blob.metadata_bytes.len());
-    let vote_resolver = vote_hash_registry.map(|r| r as &dyn VoteHashResolver);
 
     for tx in &blob.tx_rows {
         ensure!(
@@ -8766,36 +10180,7 @@ fn normalize_source_block_to_current_wire(
             tx.metadata_len,
             "metadata",
         )?;
-        let mut msg = decode_compact_v2_message(src_msg_schema, msg_slice)?;
-        if let Some(coords) = slot_coords
-            && let Some(target_ix) = coords.get(&tx.tx_index)
-        {
-            let mut patches = Vec::new();
-            for (idx, ix) in msg_instructions(&msg).iter().enumerate() {
-                if let Some(only) = target_ix
-                    && *only != idx
-                {
-                    continue;
-                }
-                if matches!(
-                    ix.data,
-                    ArchiveV2HotInstructionData::VoteTowerSync(_)
-                        | ArchiveV2HotInstructionData::VoteTowerSyncSwitch { .. }
-                ) {
-                    let cands = reconstruct_instruction_data_candidates(&ix.data, vote_resolver)?;
-                    let hist = cands
-                        .into_iter()
-                        .find(|c| c.encoding == InstructionDataEncoding::VoteTowerHistorical)
-                        .context("missing VoteTowerHistorical candidate")?;
-                    patches.push((idx, hist.bytes.into_owned()));
-                }
-            }
-            let ixs = msg_instructions_mut(&mut msg);
-            for (idx, raw) in patches {
-                ixs[idx].data = ArchiveV2HotInstructionData::UnknownVote(raw);
-                rewritten += 1;
-            }
-        }
+        let msg = decode_compact_v2_message(src_msg_schema, msg_slice)?;
         let enc_msg = wincode::config::serialize(&msg, wincode_leb128_config())?;
         let has_compact_vote = msg_instructions(&msg).iter().any(|ix| {
             matches!(
@@ -8839,7 +10224,7 @@ fn normalize_source_block_to_current_wire(
     blob.message_bytes = new_msg;
     blob.metadata_bytes = new_meta;
     *raw_buf = serialize_archive_v3_hot_block_blob(&blob)?;
-    Ok(rewritten)
+    Ok(())
 }
 
 struct FirstSeenTrack {
@@ -9214,6 +10599,83 @@ mod tests {
         for ep in 96..=125 {
             assert!(!MAINNET_EMPTY_LOGS_AS_ABSENT_EPOCHS.contains(&ep));
         }
+    }
+
+    #[test]
+    fn d2_partial_gap_epochs_and_empty_logs_inner_ix_detection() {
+        assert_eq!(MAINNET_PARTIAL_GAP_EPOCHS, [148, 156, 158]);
+        let empty_meta = CompactMetaV1 {
+            err: None,
+            fee: 5_000,
+            pre_balances: vec![10_000, 0],
+            post_balances: vec![5_000, 0],
+            inner_instructions: Some(vec![]),
+            logs: Some(blockzilla_compact::CompactLogStream {
+                events: vec![],
+                strings: blockzilla_primitives::StringTable::default(),
+                data: blockzilla_compact::DataTable::default(),
+            }),
+            pre_token_balances: vec![],
+            post_token_balances: vec![],
+            rewards: vec![],
+            loaded_writable_addresses: vec![],
+            loaded_readonly_addresses: vec![],
+            return_data: None,
+            compute_units_consumed: None,
+            cost_units: None,
+        };
+        let empty_meta_bytes =
+            wincode::config::serialize(&empty_meta, wincode_leb128_config()).unwrap();
+        let make_blob = |meta_bytes: Vec<u8>, flags: u32| ArchiveV2HotBlockBlob {
+            header: ArchiveV2HotBlockHeader {
+                slot: 148 * 432_000,
+                parent_slot: 148 * 432_000 - 1,
+                blockhash_id: 1,
+                previous_blockhash_id: 0,
+                block_time: Some(1_600_000_000),
+                block_height: Some(1),
+                rewards: None,
+            },
+            tx_count: 1,
+            tx_rows: vec![ArchiveV2HotTxRow {
+                tx_index: 0,
+                flags,
+                message_offset: 0,
+                message_len: 0,
+                metadata_offset: 0,
+                metadata_len: meta_bytes.len() as u32,
+                signature_count: 1,
+                reserved: [0; 3],
+            }],
+            message_bytes: vec![],
+            metadata_bytes: meta_bytes,
+            consensus_block_id: None,
+            block_markers: vec![],
+        };
+
+        // Block with `Some([])` logs + `Some([])` inner_instructions is detected as a partial gap.
+        let gap_blob = make_blob(empty_meta_bytes, ARCHIVE_V2_TX_FLAG_HAS_METADATA);
+        assert_eq!(
+            hot_block_empty_logs_and_inner_ix_gaps(&gap_blob).unwrap(),
+            (true, true)
+        );
+
+        // Block with a real log line is NOT a log gap (though its empty inner_ix list is still empty).
+        let mut with_log = empty_meta;
+        with_log.logs = Some(blockzilla_compact::CompactLogStream {
+            events: vec![blockzilla_compact::LogEvent::LogTruncated],
+            strings: blockzilla_primitives::StringTable::default(),
+            data: blockzilla_compact::DataTable::default(),
+        });
+        let non_gap_bytes = wincode::config::serialize(&with_log, wincode_leb128_config()).unwrap();
+        let non_gap_blob = make_blob(
+            non_gap_bytes,
+            ARCHIVE_V2_TX_FLAG_HAS_METADATA | ARCHIVE_V2_TX_FLAG_HAS_LOGS,
+        );
+        assert_eq!(
+            hot_block_empty_logs_and_inner_ix_gaps(&non_gap_blob).unwrap(),
+            (false, true)
+        );
     }
 
     #[test]

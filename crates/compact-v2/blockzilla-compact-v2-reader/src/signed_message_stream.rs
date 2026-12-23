@@ -110,19 +110,18 @@ impl SignedMessageStreamScratch {
     }
 }
 
-/// Controls how `VoteTowerSync` / `VoteTowerSyncSwitch` ambiguity is handled during streaming.
+/// Streaming mode for Compact V2/V3 signed-message reconstruction.
+///
+/// All mainnet V2 and V3 archives store typed `VoteTowerSync` / `VoteTowerSyncSwitch`
+/// exclusively in the canonical wire form, so every transaction streams directly with
+/// zero Ed25519 disambiguation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignedMessageStreamMode {
-    /// Fail fast on the first `VoteTowerSync*` instruction without decoding it.
-    FastUnambiguous,
-    /// Emit a single candidate form when `<= 1` `VoteTowerSync*` instructions are present.
-    SingleTowerSync { historical: bool },
-    /// Canonical V3 mode: every `VoteTowerSync*` instruction uses the canonical wire form,
-    /// so any number of `VoteTowerSync*` instructions stream directly with zero Ed25519 proof.
+    /// Canonical mode: every `VoteTowerSync*` instruction emits the canonical wire form.
     CanonicalTowerSync,
 }
 
-/// Result of streaming one Compact V2 transaction message.
+/// Result of streaming one Compact V2/V3 transaction message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignedMessageStreamOutcome {
     Emitted {
@@ -132,8 +131,6 @@ pub enum SignedMessageStreamOutcome {
         had_tower_sync: bool,
         is_v1: bool,
     },
-    NeedsTowerSync,
-    MultiTowerSync,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,28 +293,10 @@ fn stream_const<const MAY24: bool, R: PubkeySliceResolver, S: SignedMessageSink>
             sink.write_bytes(&d_len_buf[..d_len_sz]);
             sink.write_bytes(raw_data);
         } else {
-            let is_tower = is_tower_sync_tag::<MAY24>(tag);
-            if is_tower {
-                match mode {
-                    SignedMessageStreamMode::FastUnambiguous => {
-                        return Ok(SignedMessageStreamOutcome::NeedsTowerSync);
-                    }
-                    SignedMessageStreamMode::SingleTowerSync { .. } => {
-                        tower_sync_count += 1;
-                        if tower_sync_count > 1 {
-                            return Ok(SignedMessageStreamOutcome::MultiTowerSync);
-                        }
-                    }
-                    SignedMessageStreamMode::CanonicalTowerSync => {
-                        tower_sync_count += 1;
-                    }
-                }
+            let _ = mode;
+            if is_tower_sync_tag::<MAY24>(tag) {
+                tower_sync_count += 1;
             }
-            let historical = match mode {
-                SignedMessageStreamMode::FastUnambiguous
-                | SignedMessageStreamMode::CanonicalTowerSync => false,
-                SignedMessageStreamMode::SingleTowerSync { historical } => historical,
-            };
             let mut stack_buf = [0u8; 64];
             if let Some(len) =
                 try_encode_fixed_instruction_to_stack::<MAY24>(&mut cursor, tag, &mut stack_buf)?
@@ -331,7 +310,6 @@ fn stream_const<const MAY24: bool, R: PubkeySliceResolver, S: SignedMessageSink>
                     &mut cursor,
                     tag,
                     vote_hashes,
-                    historical,
                     &mut scratch.ix_buf,
                 )?;
                 let (d_len_buf, d_len_sz) = encode_short_vec_u16(scratch.ix_buf.len())?;
@@ -511,28 +489,10 @@ fn stream_v1<'a, const MAY24: bool, R: PubkeySliceResolver, S: SignedMessageSink
             if let Some(raw_data) = try_read_raw_instruction_data::<MAY24>(cursor, tag)? {
                 raw_data
             } else {
-                let is_tower = is_tower_sync_tag::<MAY24>(tag);
-                if is_tower {
-                    match mode {
-                        SignedMessageStreamMode::FastUnambiguous => {
-                            return Ok(SignedMessageStreamOutcome::NeedsTowerSync);
-                        }
-                        SignedMessageStreamMode::SingleTowerSync { .. } => {
-                            tower_sync_count += 1;
-                            if tower_sync_count > 1 {
-                                return Ok(SignedMessageStreamOutcome::MultiTowerSync);
-                            }
-                        }
-                        SignedMessageStreamMode::CanonicalTowerSync => {
-                            tower_sync_count += 1;
-                        }
-                    }
+                let _ = mode;
+                if is_tower_sync_tag::<MAY24>(tag) {
+                    tower_sync_count += 1;
                 }
-                let historical = match mode {
-                    SignedMessageStreamMode::FastUnambiguous
-                    | SignedMessageStreamMode::CanonicalTowerSync => false,
-                    SignedMessageStreamMode::SingleTowerSync { historical } => historical,
-                };
                 if let Some(len) =
                     try_encode_fixed_instruction_to_stack::<MAY24>(cursor, tag, &mut stack_buf)?
                 {
@@ -543,7 +503,6 @@ fn stream_v1<'a, const MAY24: bool, R: PubkeySliceResolver, S: SignedMessageSink
                         cursor,
                         tag,
                         vote_hashes,
-                        historical,
                         &mut scratch.ix_buf,
                     )?;
                     scratch.ix_buf.as_slice()
@@ -749,7 +708,6 @@ fn encode_variable_typed_instruction<const MAY24: bool>(
     cursor: &mut &[u8],
     tag: u32,
     vote_hashes: Option<&dyn VoteHashResolver>,
-    historical_tower_sync: bool,
     out: &mut Vec<u8>,
 ) -> SignedMessageStreamResult<()> {
     let norm = normalize_typed_tag::<MAY24>(tag)?;
@@ -762,19 +720,9 @@ fn encode_variable_typed_instruction<const MAY24: bool>(
             out.extend_from_slice(&switch_hash);
             Ok(())
         }
-        7 => {
-            if historical_tower_sync {
-                encode_historical_tower_sync(cursor, 14, vote_hashes, out)
-            } else {
-                encode_canonical_tower_sync(cursor, 14, vote_hashes, out)
-            }
-        }
+        7 => encode_canonical_tower_sync(cursor, 14, vote_hashes, out),
         8 => {
-            if historical_tower_sync {
-                encode_historical_tower_sync(cursor, 15, vote_hashes, out)?;
-            } else {
-                encode_canonical_tower_sync(cursor, 15, vote_hashes, out)?;
-            }
+            encode_canonical_tower_sync(cursor, 15, vote_hashes, out)?;
             let switch_hash = read_aux_vote_hash(cursor)?;
             out.extend_from_slice(&switch_hash);
             Ok(())
@@ -886,57 +834,6 @@ fn encode_canonical_tower_sync(
     out: &mut Vec<u8>,
 ) -> SignedMessageStreamResult<()> {
     encode_vote_state_update(cursor, variant, vote_hashes, out)?;
-    let block_id_hash = read_vote_hash_ref(cursor, VoteHashKind::BlockId, vote_hashes)?;
-    out.extend_from_slice(&block_id_hash);
-    Ok(())
-}
-
-fn encode_historical_tower_sync(
-    cursor: &mut &[u8],
-    variant: u32,
-    vote_hashes: Option<&dyn VoteHashResolver>,
-    out: &mut Vec<u8>,
-) -> SignedMessageStreamResult<()> {
-    let root = read_option_leb128_u64(cursor)?;
-    let lockout_count = read_bounded_len_fast(cursor, MAX_SHORT_VEC_ITEMS, 2)?;
-
-    out.extend_from_slice(&variant.to_le_bytes());
-    out.extend_from_slice(&(lockout_count as u64).to_le_bytes());
-
-    let mut slot = root.unwrap_or(0);
-    for _ in 0..lockout_count {
-        let offset = read_leb128_u64_fast(cursor)?;
-        let conf = read_u8_fast(cursor)?;
-        slot = slot
-            .checked_add(offset)
-            .ok_or(SignedMessageError::VoteLockoutSlotOverflow {
-                previous: slot,
-                offset,
-            })?;
-        out.extend_from_slice(&slot.to_le_bytes());
-        out.extend_from_slice(&u32::from(conf).to_le_bytes());
-    }
-
-    match root {
-        Some(r) => {
-            out.push(1);
-            out.extend_from_slice(&r.to_le_bytes());
-        }
-        None => out.push(0),
-    }
-
-    let bank_hash = read_vote_hash_ref(cursor, VoteHashKind::Bank, vote_hashes)?;
-    out.extend_from_slice(&bank_hash);
-
-    let timestamp = read_option_leb128_i64(cursor)?;
-    match timestamp {
-        Some(ts) => {
-            out.push(1);
-            out.extend_from_slice(&ts.to_le_bytes());
-        }
-        None => out.push(0),
-    }
-
     let block_id_hash = read_vote_hash_ref(cursor, VoteHashKind::BlockId, vote_hashes)?;
     out.extend_from_slice(&block_id_hash);
     Ok(())
@@ -1306,7 +1203,6 @@ mod tests {
         reg: &MmapPubkeyRegistry,
         bh: &BlockhashResolver,
         vh: &dyn VoteHashResolver,
-        historical_tower: bool,
     ) -> Vec<u8> {
         let resolve_k = |k: &CompactPubkey| match k {
             CompactPubkey::Raw(r) => *r,
@@ -1347,11 +1243,8 @@ mod tests {
             .iter()
             .map(|ix| {
                 let cands = reconstruct_instruction_data_candidates(&ix.data, Some(vh)).unwrap();
-                if cands.len() == 2 && historical_tower {
-                    cands[1].bytes.to_vec()
-                } else {
-                    cands[0].bytes.to_vec()
-                }
+                assert_eq!(cands.len(), 1);
+                cands[0].bytes.to_vec()
             })
             .collect();
         let signed_ix: Vec<SignedInstruction<'_>> = ixs
@@ -1571,7 +1464,7 @@ mod tests {
             .map(|p| {
                 (
                     wincode::config::serialize(*p, wincode_leb128_config()).unwrap(),
-                    reference_wire(p, &reg, &bh, &vh, false),
+                    reference_wire(p, &reg, &bh, &vh),
                 )
             })
             .collect();
@@ -1585,7 +1478,7 @@ mod tests {
                 &reg,
                 &bh,
                 Some(&vh),
-                SignedMessageStreamMode::FastUnambiguous,
+                SignedMessageStreamMode::CanonicalTowerSync,
                 true,
                 &mut scratch,
                 &mut sink_buf,
@@ -1610,7 +1503,7 @@ mod tests {
                     &reg,
                     &bh,
                     Some(&vh),
-                    SignedMessageStreamMode::FastUnambiguous,
+                    SignedMessageStreamMode::CanonicalTowerSync,
                     true,
                     &mut scratch,
                     &mut sink_buf,
@@ -1629,52 +1522,9 @@ mod tests {
             )
         );
 
-        // TowerSync canonical & historical parity.
-        let tower_encoded = wincode::config::serialize(&tower, wincode_leb128_config()).unwrap();
-        sink_buf.clear();
-        assert_eq!(
-            stream_compact_v2_signed_message(
-                CompactV2MessageSchema::Current,
-                &tower_encoded,
-                &reg,
-                &bh,
-                Some(&vh),
-                SignedMessageStreamMode::FastUnambiguous,
-                false,
-                &mut scratch,
-                &mut sink_buf,
-            )
-            .unwrap(),
-            SignedMessageStreamOutcome::NeedsTowerSync
-        );
-
-        for historical in [false, true] {
-            let expected = reference_wire(&tower, &reg, &bh, &vh, historical);
-            sink_buf.clear();
-            let out = stream_compact_v2_signed_message(
-                CompactV2MessageSchema::Current,
-                &tower_encoded,
-                &reg,
-                &bh,
-                Some(&vh),
-                SignedMessageStreamMode::SingleTowerSync { historical },
-                true,
-                &mut scratch,
-                &mut sink_buf,
-            )
-            .unwrap();
-            assert_eq!(sink_buf, expected);
-            assert!(matches!(
-                out,
-                SignedMessageStreamOutcome::Emitted {
-                    had_tower_sync: true,
-                    ..
-                }
-            ));
-        }
-
         // CanonicalTowerSync emits canonical bytes for 1 and 2+ TowerSync instructions across Legacy/V0/V1.
-        let canonical_expected = reference_wire(&tower, &reg, &bh, &vh, false);
+        let tower_encoded = wincode::config::serialize(&tower, wincode_leb128_config()).unwrap();
+        let canonical_expected = reference_wire(&tower, &reg, &bh, &vh);
         sink_buf.clear();
         let out = stream_compact_v2_signed_message(
             CompactV2MessageSchema::Current,
@@ -1737,22 +1587,6 @@ mod tests {
         let multi_encoded =
             wincode::config::serialize(&multi_tower_legacy, wincode_leb128_config()).unwrap();
         sink_buf.clear();
-        assert_eq!(
-            stream_compact_v2_signed_message(
-                CompactV2MessageSchema::Current,
-                &multi_encoded,
-                &reg,
-                &bh,
-                Some(&vh),
-                SignedMessageStreamMode::SingleTowerSync { historical: false },
-                false,
-                &mut scratch,
-                &mut sink_buf,
-            )
-            .unwrap(),
-            SignedMessageStreamOutcome::MultiTowerSync
-        );
-        sink_buf.clear();
         let multi_out = stream_compact_v2_signed_message(
             CompactV2MessageSchema::Current,
             &multi_encoded,
@@ -1767,7 +1601,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             sink_buf,
-            reference_wire(&multi_tower_legacy, &reg, &bh, &vh, false)
+            reference_wire(&multi_tower_legacy, &reg, &bh, &vh)
         );
         assert!(matches!(
             multi_out,
@@ -1808,7 +1642,7 @@ mod tests {
             &mut sink_buf,
         )
         .unwrap();
-        assert_eq!(sink_buf, reference_wire(&v1_tower, &reg, &bh, &vh, false));
+        assert_eq!(sink_buf, reference_wire(&v1_tower, &reg, &bh, &vh));
         assert!(matches!(
             v1_out,
             SignedMessageStreamOutcome::Emitted {

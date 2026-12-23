@@ -1221,20 +1221,25 @@ fn scan_missing_metadata_counts_definitive_v3(
         comp.resize(f012_len, 0);
         bf.seek(SeekFrom::Start(entry.row.byte_offset(header)))?;
         bf.read_exact(&mut comp)?;
-        let f0_c = zstd::zstd_safe::get_frame_content_size(&comp[..f0_len])
-            .ok()
-            .flatten()
-            .unwrap_or(1 << 20) as usize;
-        let f1_c = zstd::zstd_safe::get_frame_content_size(&comp[f0_len..f0_len + f1_len])
-            .ok()
-            .flatten()
-            .unwrap_or(4 << 20) as usize;
-        let f2_c = zstd::zstd_safe::get_frame_content_size(&comp[f0_len + f1_len..])
-            .ok()
-            .flatten()
-            .unwrap_or(4 << 20) as usize;
+        let mut expected_raw = 0usize;
+        let mut pos = 0usize;
+        while pos < comp.len() {
+            let fl = zstd::zstd_safe::find_frame_compressed_size(&comp[pos..]).map_err(|c| {
+                anyhow::anyhow!(
+                    "audit slot {} bad zstd frame header: {}",
+                    entry.slot,
+                    zstd::zstd_safe::get_error_name(c)
+                )
+            })?;
+            let cs = zstd::zstd_safe::get_frame_content_size(&comp[pos..pos + fl])
+                .ok()
+                .flatten()
+                .unwrap_or(4 << 20) as usize;
+            expected_raw = expected_raw.saturating_add(cs);
+            pos += fl;
+        }
         raw.clear();
-        raw.reserve(f0_c + f1_c + f2_c + 1024);
+        raw.reserve(expected_raw + 1024);
         decomp.decompress_to_buffer(&comp, &mut raw)?;
         let ctx = entry
             .row

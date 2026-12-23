@@ -234,6 +234,172 @@ mod tests {
         );
     }
 
+    #[test]
+    fn historical_towersync_98b_and_110b_pass_as_raw_and_fail_if_forged_canonical() {
+        use blockzilla_archive_v2::{
+            ArchiveV2HotInstructionData, ArchiveV2VoteHashRef, ArchiveV2VoteLockoutOffset,
+            ArchiveV2VoteStateUpdate, ArchiveV2VoteTowerSync,
+        };
+        use blockzilla_primitives::VOTE_PROGRAM_ID;
+        use ed25519_dalek::{Signer, SigningKey};
+
+        // Authentic legacy-bincode historical TowerSync layouts matching the two historical
+        // mainnet votes patched on 2026-12-22:
+        //   - epoch-935 slot 404249293 tx 778: 98 B (1 lockout, timestamp = None)
+        //   - epoch-947 slot 409125152 tx 14: 110 B (2 lockouts, timestamp = None)
+        fn encode_historical_towersync(
+            lockouts: &[(u64, u32)],
+            root: Option<u64>,
+            hash: [u8; 32],
+            block_id: [u8; 32],
+        ) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&14u32.to_le_bytes()); // TowerSync discriminant
+            out.extend_from_slice(&(lockouts.len() as u64).to_le_bytes()); // legacy u64 vec len
+            for &(slot, conf) in lockouts {
+                out.extend_from_slice(&slot.to_le_bytes()); // legacy u64 slot
+                out.extend_from_slice(&conf.to_le_bytes()); // legacy u32 confirmation_count
+            }
+            match root {
+                None => out.push(0),
+                Some(r) => {
+                    out.push(1);
+                    out.extend_from_slice(&r.to_le_bytes());
+                }
+            }
+            out.extend_from_slice(&hash);
+            out.push(0); // timestamp = None
+            out.extend_from_slice(&block_id);
+            out
+        }
+
+        let cases = [
+            (
+                98usize,
+                vec![(404_249_292u64, 1u32)],
+                Some(404_249_260u64),
+                [0x41u8; 32],
+                [0x42u8; 32],
+            ),
+            (
+                110usize,
+                vec![(409_125_150u64, 2u32), (409_125_151u64, 1u32)],
+                Some(409_125_120u64),
+                [0x51u8; 32],
+                [0x52u8; 32],
+            ),
+        ];
+
+        for (expected_len, lockouts, root, hash, block_id) in cases {
+            let raw_hist = encode_historical_towersync(&lockouts, root, hash, block_id);
+            assert_eq!(raw_hist.len(), expected_len);
+
+            // Production writer MUST NOT compact legacy-bincode historical bytes into typed VoteTowerSync.
+            let compacted = blockzilla_archive_v2::try_compact_hot_instruction_data(
+                &VOTE_PROGRAM_ID,
+                &raw_hist,
+            );
+            assert!(
+                matches!(
+                    compacted,
+                    None | Some(ArchiveV2HotInstructionData::UnknownVote(_))
+                ),
+                "historical {expected_len}B TowerSync must stay raw/UnknownVote, got {compacted:?}"
+            );
+            let stored_raw = ArchiveV2HotInstructionData::UnknownVote(raw_hist.clone());
+
+            // Sign the real message carrying the historical bytes.
+            let signer = SigningKey::from_bytes(&[expected_len as u8; 32]);
+            let keys = [
+                signer.verifying_key().to_bytes(),
+                [0x99u8; 32],
+                VOTE_PROGRAM_ID,
+            ];
+            let signed_ix = [SignedInstruction {
+                program_id_index: 2,
+                accounts: &[0, 1],
+                data: &raw_hist,
+            }];
+            let expected_wire = serialize_signed_message(&SignedMessage {
+                version: SignedMessageVersion::Legacy,
+                header: CompactMessageHeader {
+                    num_required_signatures: 1,
+                    num_readonly_signed_accounts: 0,
+                    num_readonly_unsigned_accounts: 1,
+                },
+                static_account_keys: &keys,
+                recent_blockhash: [0x77u8; 32],
+                instructions: &signed_ix,
+            })
+            .unwrap();
+            let sig = signer.sign(&expected_wire).to_bytes();
+
+            // 1) Stored as UnknownVote(raw_hist) -> canonical renderer reproduces exact signed bytes & passes Ed25519!
+            let mut raw_rendered = Vec::new();
+            blockzilla_archive_v2::render_canonical_hot_instruction_data_into(
+                &stored_raw,
+                |_bid, _role| Err::<[u8; 32], ()>(()),
+                &mut raw_rendered,
+            )
+            .unwrap();
+            assert_eq!(raw_rendered, raw_hist);
+            verify_ed25519_signatures(&expected_wire, &keys[..1], &[sig]).unwrap();
+
+            // 2) If forged as typed VoteTowerSync -> canonical renderer emits compact bytes -> strict Ed25519 MUST fail!
+            let base = root.unwrap_or(0);
+            let mut prev = base;
+            let lockout_offsets: Vec<ArchiveV2VoteLockoutOffset> = lockouts
+                .iter()
+                .map(|&(s, c)| {
+                    let offset = s - prev;
+                    prev = s;
+                    ArchiveV2VoteLockoutOffset {
+                        offset,
+                        confirmation_count: c as u8,
+                    }
+                })
+                .collect();
+            let forged_typed = ArchiveV2HotInstructionData::VoteTowerSync(ArchiveV2VoteTowerSync {
+                update: ArchiveV2VoteStateUpdate {
+                    root,
+                    lockout_offsets,
+                    hash: ArchiveV2VoteHashRef::Raw(hash),
+                    timestamp: None,
+                },
+                block_id_hash: ArchiveV2VoteHashRef::Raw(block_id),
+            });
+            let mut canonical_bytes = Vec::new();
+            blockzilla_archive_v2::render_canonical_hot_instruction_data_into(
+                &forged_typed,
+                |_bid, _role| Err::<[u8; 32], ()>(()),
+                &mut canonical_bytes,
+            )
+            .unwrap();
+            assert_ne!(canonical_bytes, raw_hist);
+            let forged_ix = [SignedInstruction {
+                program_id_index: 2,
+                accounts: &[0, 1],
+                data: &canonical_bytes,
+            }];
+            let forged_wire = serialize_signed_message(&SignedMessage {
+                version: SignedMessageVersion::Legacy,
+                header: CompactMessageHeader {
+                    num_required_signatures: 1,
+                    num_readonly_signed_accounts: 0,
+                    num_readonly_unsigned_accounts: 1,
+                },
+                static_account_keys: &keys,
+                recent_blockhash: [0x77u8; 32],
+                instructions: &forged_ix,
+            })
+            .unwrap();
+            assert_eq!(
+                verify_ed25519_signatures(&forged_wire, &keys[..1], &[sig]),
+                Err(SignedMessageError::SignatureVerificationFailed { signer_index: 0 })
+            );
+        }
+    }
+
     fn hex_bytes(value: &str) -> Vec<u8> {
         value
             .bytes()

@@ -116,6 +116,13 @@ pub trait RangeSource: Send + Sync {
         }
         self.read_range(object, 0, length)
     }
+
+    /// Return a cloned local file handle for zero-syscall read-only mmap access when backed
+    /// by a local directory source. Remote and synthetic sources return `Ok(None)` (`P3`).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn local_file_clone(&self, _object: &str) -> SourceResult<Option<std::fs::File>> {
+        Ok(None)
+    }
 }
 
 impl<T: RangeSource + ?Sized> RangeSource for Arc<T> {
@@ -173,6 +180,11 @@ impl<T: RangeSource + ?Sized> RangeSource for Arc<T> {
         cancelled: &AtomicBool,
     ) -> SourceResult<()> {
         (**self).read_range_into_slice_cancellable(object, offset, destination, cancelled)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn local_file_clone(&self, object: &str) -> SourceResult<Option<std::fs::File>> {
+        (**self).local_file_clone(object)
     }
 }
 

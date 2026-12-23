@@ -464,22 +464,7 @@ pub fn write_program_log_with_resolver<R: PubkeyResolver + ?Sized>(
     strings: &StringTable,
     out: &mut String,
 ) {
-    use std::fmt::Write as _;
-
-    if let ProgramLog::Memo(
-        blockzilla_program_logs::program_logs::memo::MemoLog::MemoLenAndDebug { len, memo },
-    ) = log
-    {
-        let memo = strings.resolve(*memo);
-        out.push_str("Memo (len ");
-        out.push_str(strings.resolve(*len));
-        out.push_str("): ");
-        if memo.starts_with('"') && memo.ends_with('"') {
-            out.push_str(memo);
-        } else {
-            let _ = write!(out, "{memo:?}");
-        }
-        return;
-    }
+    // `X9`: delegate verbatim to `program_logs::write_program_log` without injecting extra quotes
+    // around unquoted `MemoLenAndDebug` payloads.
     program_logs::write_program_log(log, resolver, strings, out);
 }

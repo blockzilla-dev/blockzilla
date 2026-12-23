@@ -136,6 +136,14 @@ impl RpcKeyResolver for V3TxResolveResolver<'_> {
         value: ArchiveV2VoteHashRef,
         kind: VoteHashKind,
     ) -> Result<[u8; 32], String> {
+        // `X3`: fail closed consistently with Worker & WASM on switch_proof_hash referencing a block id.
+        if matches!(kind, VoteHashKind::Aux)
+            && let ArchiveV2VoteHashRef::Block(block_id) = value
+        {
+            return Err(format!(
+                "aux vote hash unexpectedly references block id {block_id}"
+            ));
+        }
         blockzilla_archive_v2::resolve_v3_tx_vote_hash_ref(
             self.resolve_info,
             value,

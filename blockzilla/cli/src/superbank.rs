@@ -40,13 +40,11 @@ use blockzilla_compact_v2_reader::{
     HttpJsonClient, MAX_ORDERED_PARALLEL_COMPRESSED_BUFFERS, NetworkInputConfig,
     OrderedParallelBlockConfig, OrderedParallelBlockStats, PreviousBlockhashTail,
     PreviousBlockhashTailSchema, RangeSource, ResolvedAddressTableLookup, S3Credentials,
-    S3SigV4Signer, SignedInstruction, SignedInstructionCandidates, SignedMessage,
-    SignedMessageCandidates, SignedMessageVersion, SignedTransactionConfig, VoteHashRegistry,
-    VoteHashResolver,
+    S3SigV4Signer, SignedInstruction, SignedMessage, SignedMessageVersion, SignedTransactionConfig,
+    VoteHashRegistry, VoteHashResolver,
     archive::{CompactV2Archive, CompactV2ArchiveReaderVisitor, CompactV2LocalDescriptor},
     detect_previous_blockhash_tail, reconstruct_canonical_instruction_data_into,
-    reconstruct_instruction_data_candidates, select_signed_message_candidate_ed25519,
-    serialize_signed_message_into,
+    serialize_signed_message_into, verify_ed25519_signatures,
 };
 use blockzilla_primitives::{ProgramId, PubkeyResolver};
 use clap::{ArgAction, Args};
@@ -231,7 +229,7 @@ pub(crate) struct SuperbankArgs {
     #[arg(long)]
     pub skip_logs: bool,
 
-    /// Verify Ed25519 signatures for every transaction instead of only multi-candidate instructions.
+    /// Verify Ed25519 signatures for every transaction in strict canonical wire form (fails closed naming slot and tx).
     #[arg(long)]
     pub verify_signatures: bool,
 
@@ -2513,133 +2511,92 @@ fn project_superbank_block<S: RangeSource>(
         };
 
         let vote_resolver = vote_hashes.map(|vh| vh as &dyn VoteHashResolver);
-        let tx_succeeded = row.flags & ARCHIVE_V2_TX_FLAG_HAS_ERROR == 0;
-        let can_use_canonical_fast_path = !args.verify_signatures
-            && instructions.iter().all(|ix| match &ix.data {
-                ArchiveV2HotInstructionData::VoteTowerSync(_)
-                | ArchiveV2HotInstructionData::VoteTowerSyncSwitch { .. } => {
-                    tx_succeeded
-                        && static_keys.get(usize::from(ix.program_id_index))
-                            == Some(vote_program_id)
-                }
-                _ => true,
-            });
-
-        let owned_disambiguated;
         let mut fast_ix_views: [SignedInstruction<'_>; 16];
         let mut heap_ix_views: Vec<SignedInstruction<'_>> = Vec::new();
-        let message_hash: [u8; 32];
 
-        if can_use_canonical_fast_path {
-            ix_data_arena.clear();
-            ix_spans.clear();
-            for ix in instructions {
-                let start = ix_data_arena.len();
-                reconstruct_canonical_instruction_data_into(&ix.data, vote_resolver, ix_data_arena)
-                    .map_err(|err| {
-                        anyhow!(
-                            "reconstruct canonical instruction data at slot {} tx {}: {err}",
-                            index_row.slot,
-                            row.tx_index
-                        )
-                    })?;
-                ix_spans.push((start, ix_data_arena.len()));
-            }
-
-            let ix_views_slice: &[SignedInstruction<'_>] = if instructions.len() <= 16 {
-                let empty = SignedInstruction {
-                    program_id_index: 0,
-                    accounts: &[],
-                    data: &[],
-                };
-                fast_ix_views = [empty; 16];
-                for (i, (ix, &(s, e))) in instructions.iter().zip(ix_spans.iter()).enumerate() {
-                    fast_ix_views[i] = SignedInstruction {
-                        program_id_index: ix.program_id_index,
-                        accounts: &ix.accounts,
-                        data: &ix_data_arena[s..e],
-                    };
-                }
-                &fast_ix_views[..instructions.len()]
-            } else {
-                heap_ix_views.reserve(instructions.len());
-                for (ix, &(s, e)) in instructions.iter().zip(ix_spans.iter()) {
-                    heap_ix_views.push(SignedInstruction {
-                        program_id_index: ix.program_id_index,
-                        accounts: &ix.accounts,
-                        data: &ix_data_arena[s..e],
-                    });
-                }
-                &heap_ix_views
-            };
-
-            serialize_signed_message_into(
-                &SignedMessage {
-                    version,
-                    header: *msg_header,
-                    static_account_keys: static_keys,
-                    recent_blockhash,
-                    instructions: ix_views_slice,
-                },
-                signed_msg_buf,
-            )
-            .map_err(|err| {
-                anyhow!(
-                    "serialize signed message at slot {} tx {}: {err}",
-                    index_row.slot,
-                    row.tx_index
-                )
-            })?;
-            message_hash = hash_solana_raw_message(signed_msg_buf);
-            owned_disambiguated = None;
-        } else {
-            let ix_candidates = instructions
-                .iter()
-                .map(|ix| {
-                    reconstruct_instruction_data_candidates(&ix.data, vote_resolver)
-                        .map(|cands| (ix, cands))
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()
+        ix_data_arena.clear();
+        ix_spans.clear();
+        for ix in instructions {
+            let start = ix_data_arena.len();
+            reconstruct_canonical_instruction_data_into(&ix.data, vote_resolver, ix_data_arena)
                 .map_err(|err| {
                     anyhow!(
-                        "reconstruct instruction data at slot {} tx {}: {err}",
+                        "reconstruct canonical instruction data at slot {} tx {}: {err}",
                         index_row.slot,
                         row.tx_index
                     )
                 })?;
+            ix_spans.push((start, ix_data_arena.len()));
+        }
+
+        let ix_views_slice: &[SignedInstruction<'_>] = if instructions.len() <= 16 {
+            let empty = SignedInstruction {
+                program_id_index: 0,
+                accounts: &[],
+                data: &[],
+            };
+            fast_ix_views = [empty; 16];
+            for (i, (ix, &(s, e))) in instructions.iter().zip(ix_spans.iter()).enumerate() {
+                fast_ix_views[i] = SignedInstruction {
+                    program_id_index: ix.program_id_index,
+                    accounts: &ix.accounts,
+                    data: &ix_data_arena[s..e],
+                };
+            }
+            &fast_ix_views[..instructions.len()]
+        } else {
+            heap_ix_views.reserve(instructions.len());
+            for (ix, &(s, e)) in instructions.iter().zip(ix_spans.iter()) {
+                heap_ix_views.push(SignedInstruction {
+                    program_id_index: ix.program_id_index,
+                    accounts: &ix.accounts,
+                    data: &ix_data_arena[s..e],
+                });
+            }
+            &heap_ix_views
+        };
+
+        serialize_signed_message_into(
+            &SignedMessage {
+                version,
+                header: *msg_header,
+                static_account_keys: static_keys,
+                recent_blockhash,
+                instructions: ix_views_slice,
+            },
+            signed_msg_buf,
+        )
+        .map_err(|err| {
+            anyhow!(
+                "serialize signed message at slot {} tx {}: {err}",
+                index_row.slot,
+                row.tx_index
+            )
+        })?;
+
+        if args.verify_signatures {
+            let required = usize::from(msg_header.num_required_signatures);
+            let signer_keys = static_keys.get(..required).ok_or_else(|| {
+                anyhow!(
+                    "slot {} tx {}: required signatures {required} exceeds static keys {}",
+                    index_row.slot,
+                    row.tx_index,
+                    static_keys.len()
+                )
+            })?;
             let sig_arrays: Vec<[u8; 64]> = tx_sig_raw
                 .chunks_exact(SIGNATURE_BYTES)
                 .map(|chunk| chunk.try_into().expect("64-byte signature"))
                 .collect();
-            let candidate_views: Vec<SignedInstructionCandidates<'_>> = ix_candidates
-                .iter()
-                .map(|(ix, cands)| SignedInstructionCandidates {
-                    program_id_index: ix.program_id_index,
-                    accounts: &ix.accounts,
-                    data_candidates: cands,
-                })
-                .collect();
-            let selected = select_signed_message_candidate_ed25519(
-                &SignedMessageCandidates {
-                    version,
-                    header: *msg_header,
-                    static_account_keys: static_keys,
-                    recent_blockhash,
-                    instructions: &candidate_views,
-                },
-                blockzilla_compact_v2_reader::MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS,
-                &sig_arrays,
-            )
-            .map_err(|err| {
+            verify_ed25519_signatures(signed_msg_buf, signer_keys, &sig_arrays).map_err(|err| {
                 anyhow!(
-                    "Ed25519 disambiguation failed at slot {} tx {}: {err}",
+                    "Ed25519 verification failed at slot {} tx {}: {err}",
                     index_row.slot,
                     row.tx_index
                 )
             })?;
-            message_hash = hash_solana_raw_message(&selected.signed_message);
-            owned_disambiguated = Some(selected.instruction_data);
         }
+        let message_hash = hash_solana_raw_message(signed_msg_buf);
 
         let is_vote = is_simple_vote_transaction(
             tx_version_col,
@@ -2669,16 +2626,9 @@ fn project_superbank_block<S: RangeSource>(
             None
         };
 
-        let disambiguated_slices: Vec<&[u8]>;
-        let ix_data_source = match &owned_disambiguated {
-            None => IxDataSource::Arena {
-                arena: ix_data_arena,
-                spans: ix_spans,
-            },
-            Some(vecs) => {
-                disambiguated_slices = vecs.iter().map(Vec::as_slice).collect();
-                IxDataSource::Slices(&disambiguated_slices)
-            }
+        let ix_data_source = IxDataSource::Arena {
+            arena: ix_data_arena,
+            spans: ix_spans,
         };
 
         encode_transaction_row(
@@ -3037,7 +2987,6 @@ enum IxDataSource<'a> {
         arena: &'a [u8],
         spans: &'a [(usize, usize)],
     },
-    Slices(&'a [&'a [u8]]),
 }
 
 /// Encode one row of Superbank `transactions` (69 columns).
@@ -3119,12 +3068,6 @@ fn encode_transaction_row(
             write_uleb128(out, spans.len());
             for &(s, e) in spans {
                 write_bytes(out, &arena[s..e]);
-            }
-        }
-        IxDataSource::Slices(slices) => {
-            write_uleb128(out, slices.len());
-            for data in slices {
-                write_bytes(out, data);
             }
         }
     }

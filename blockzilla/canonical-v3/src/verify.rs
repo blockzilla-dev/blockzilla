@@ -14,16 +14,17 @@ use blockzilla_archive_v2::{
     ARCHIVE_V2_TX_FLAG_HAS_INNER_IX, ARCHIVE_V2_TX_FLAG_HAS_LOGS, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
     ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES, ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE,
     ARCHIVE_V3_BLOCKS_FILE, ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE,
-    ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION, ARCHIVE_V3_FRAME0_VERSION_V4,
+    ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION,
+    ARCHIVE_V3_ENCODER_RULES_V5_DEFINITIVE, ARCHIVE_V3_FRAME0_VERSION_V4,
     ARCHIVE_V3_FRAME0_VERSION_V5, ARCHIVE_V3_GENERATION_FORMAT_VERSION,
     ARCHIVE_V3_GENERATION_MANIFEST_SCHEMA_VERSION, ARCHIVE_V3_HOT_INDEX_VERSION,
     ARCHIVE_V3_REGISTRY_ORDER_FIRST_SEEN, ARCHIVE_V3_REGISTRY_ORDER_USAGE_SORTED,
     ARCHIVE_V3_SLOT_OFFSETS_FILE, ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED,
     ARCHIVE_V3_TX_FLAG_LOGS_REPLAY_BACKFILLED, ARCHIVE_V3_TX_FLAG_METADATA_REPLAY_BACKFILLED,
-    ARCHIVE_V3_TX_FLAG_TOKEN_BALANCES_REPLAY_BACKFILLED, ArchiveV2HotMessagePayload,
-    ArchiveV3GenerationManifest, ArchiveV3PohReader, ArchiveV3ShreddingReader,
-    ArchiveV3SlotOffsetsEntry, ArchiveV3SlotOffsetsHeader, BLOCK_TIME_GAP_FILE,
-    FRAME0_SIDECAR_DATA, FRAME0_SIDECAR_V3_HEADER_LEN, V3DecodeScratch, V3KeySource,
+    ARCHIVE_V3_TX_FLAG_TOKEN_BALANCES_REPLAY_BACKFILLED, ArchiveV3GenerationManifest,
+    ArchiveV3PohReader, ArchiveV3ShreddingReader, ArchiveV3SlotOffsetsEntry,
+    ArchiveV3SlotOffsetsHeader, BLOCK_TIME_GAP_FILE, FRAME0_SIDECAR_DATA,
+    FRAME0_SIDECAR_V3_HEADER_LEN, V3DecodeScratch, V3Frame0VerifyScratch, V3KeySource,
     archive_v3_blocks_file_name, archive_v3_blocks_shard_file_name, canonical_v3_required_files,
     compute_archive_v3_generation_digest, decode_archive_v2_historical_source_metadata_owned,
     decode_frame0_v3_header, decode_merged_blockhash_registry_header_v3,
@@ -31,36 +32,35 @@ use blockzilla_archive_v2::{
     decode_v3_concat_uncompressed_with_scratch, decode_vote_hash_registry_header_v2,
     definitive_v3_nas_required_files_for_shards, deserialize_archive_v2_hot_block_blob,
     deserialize_archive_v3_hot_block_blob, frame0_v3_data_offset, frame0_v3_expected_file_len,
-    hot_block_has_incomplete_metadata, is_canonical_v3_allowed_file, is_definitive_v3_allowed_file,
-    is_merged_blockhash_registry_v3, is_v3_frame0, is_valid_archive_v3_zstd_level,
-    is_vote_hash_registry_v2, parse_archive_v3_blocks_shard_file_name, parse_slot_offsets_v3_file,
+    hot_block_empty_logs_and_inner_ix_gaps, hot_block_has_incomplete_metadata,
+    hot_block_is_empty_logs_and_inner_ix_gap, is_canonical_v3_allowed_file,
+    is_definitive_v3_allowed_file, is_merged_blockhash_registry_v3, is_v3_frame0,
+    is_valid_archive_v3_zstd_level, is_vote_hash_registry_v2,
+    parse_archive_v3_blocks_shard_file_name, parse_slot_offsets_v3_file,
     read_archive_hot_block_index_file_with_version, read_block_time_gap_sidecar,
-    read_skipped_slot_map, slot_offsets_v3_shard_lengths, verify_v3_frame0_filters_against_block,
+    read_skipped_slot_map, slot_offsets_v3_shard_lengths,
+    verify_v3_frame0_filters_against_block_with_scratch,
 };
-use blockzilla_compact::{
-    CompactMetaV1, CompactReward, CompactTokenBalance, OwnedCompactRecentBlockhash, render_logs,
-};
+use blockzilla_compact::{CompactMetaV1, CompactReward, CompactTokenBalance, render_logs};
 use blockzilla_compact_v2_reader::{
     ArchiveReader as CompactArchiveReader, ArchiveSignatureConfig, BlockhashResolver,
     COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE, COMPACT_V2_MAY24_MESSAGE_SCHEMA_MARKER_FILE,
     CompactV2MessageSchema, HashVerification, MAX_ORDERED_PARALLEL_DECODE_WORKERS,
-    MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS, MmapPubkeyRegistry, OpenOptions,
-    PinnedLocalRangeSource as CompactPinnedSource, PreviousBlockhashTail,
-    PreviousBlockhashTailSchema, PubkeySliceResolver, ResolvedAddressTableLookup,
-    SignedInstructionCandidates, SignedMessageCandidates, SignedMessageStreamMode,
-    SignedMessageStreamOutcome, SignedMessageStreamScratch, SignedMessageVersion,
-    SignedTransactionConfig, TrustedGenerationIdentity, VoteHashRegistry, VoteHashResolver,
-    advise_file_dontneed_range, advise_file_sequential,
+    MmapPubkeyRegistry, OpenOptions, PinnedLocalRangeSource as CompactPinnedSource,
+    PreviousBlockhashTail, PreviousBlockhashTailSchema, PubkeySliceResolver,
+    SignedMessageStreamMode, SignedMessageStreamOutcome, SignedMessageStreamScratch,
+    TrustedGenerationIdentity, VoteHashRegistry, VoteHashResolver, advise_file_dontneed_range,
+    advise_file_sequential,
     archive_integrity::{
         ArchiveIntegrityConfig, PohProtocolBounds, PohSidecarSchema, verify_archive_v2_integrity,
     },
-    decode_compact_v2_message, detect_previous_blockhash_tail,
-    reconstruct_instruction_data_candidates, select_signed_message_candidate_ed25519,
-    stream_compact_v2_signed_message, verify_archive_v2_signatures, verify_ed25519_signatures,
+    detect_previous_blockhash_tail, stream_compact_v2_signed_message, verify_archive_v2_signatures,
+    verify_ed25519_signatures,
 };
 use blockzilla_primitives::{CompactPubkey, PubkeyResolver, wincode_leb128_config};
 use blockzilla_read_sdk::{
-    ArchiveReader as ReadSdkArchiveReader, PinnedLocalRangeSource as SdkPinnedSource,
+    ArchiveReader as ReadSdkArchiveReader, HashVerification as SdkHashVerification,
+    OpenOptions as SdkOpenOptions, PinnedLocalRangeSource as SdkPinnedSource,
 };
 use blockzilla_registry::FileBackedKeyIndex;
 use rayon::prelude::*;
@@ -432,8 +432,9 @@ pub fn seal_epoch(options: SealOptions) -> Result<SealReport> {
         replay_metadata_provenance: None,
         source_v2_digest: None,
         seed: None,
-        converter_version: None,
+        converter_version: Some(crate::upgrade::converter_version_string()),
         verify_stride: None,
+        encoder_rules: is_definitive.then(|| ARCHIVE_V3_ENCODER_RULES_V5_DEFINITIVE.to_owned()),
         files: manifest_files,
     };
     manifest.generation_digest = compute_archive_v3_generation_digest(&manifest)?;
@@ -664,7 +665,8 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
     let mut reg_sha256_hex_opt: Option<String> = None;
     if let Some(ref manifest) = manifest_opt {
         let names: Vec<String> = manifest.files.iter().map(|f| f.name.clone()).collect();
-        let computed = hash_files_parallel(&options.target, &names, eff_threads.min(16))?;
+        let computed =
+            hash_files_parallel(&options.target, &names, eff_threads.min(names.len().max(1)))?;
         for (f, got) in manifest.files.iter().zip(computed.iter()) {
             ensure!(
                 got.size == f.size,
@@ -687,9 +689,17 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
     }
 
     // 3. Open with blockzilla-compact-v2-reader (and blockzilla-read-sdk when sealed).
+    // Step 2 above already verified every manifest file's exact size and SHA-256 in parallel via
+    // `hash_files_parallel`, so pass `HashVerification::SizesOnly` here to avoid re-hashing all
+    // 40+ GiB of shards two additional times single-threaded inside `open()`.
     let compact_reader = if sealed {
-        CompactArchiveReader::open(CompactPinnedSource::new(&options.target))
-            .context("open with blockzilla-compact-v2-reader")?
+        let mut open_opts = OpenOptions::default();
+        open_opts.hash_verification = HashVerification::SizesOnly;
+        CompactArchiveReader::open_with_options(
+            CompactPinnedSource::new(&options.target),
+            open_opts,
+        )
+        .context("open with blockzilla-compact-v2-reader")?
     } else {
         open_trusted_v3_reader(
             &options.target,
@@ -699,6 +709,7 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
             slots_per_epoch,
         )?
     };
+    compact_reader.prime_mmap_registry();
     ensure!(
         compact_reader.is_canonical_v3(),
         "compact_reader did not detect Canonical V3"
@@ -722,8 +733,10 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
             .with_context(|| format!("canonicalize {}", options.target.display()))?;
         let sdk_source =
             SdkPinnedSource::open_directory(&canonical_target).context("open SdkPinnedSource")?;
-        let sdk_reader =
-            ReadSdkArchiveReader::open(sdk_source).context("open with blockzilla-read-sdk")?;
+        let mut sdk_opts = SdkOpenOptions::default();
+        sdk_opts.hash_verification = SdkHashVerification::SizesOnly;
+        let sdk_reader = ReadSdkArchiveReader::open_with_options(sdk_source, sdk_opts)
+            .context("open with blockzilla-read-sdk")?;
         ensure!(
             sdk_reader.is_canonical_v3(),
             "read-sdk did not detect Canonical V3"
@@ -787,35 +800,10 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
         );
     }
 
-    let mphf =
-        FileBackedKeyIndex::load(&options.target.join(ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE))?;
-    {
-        const DONTNEED_CHUNK: u64 = 64 << 20;
-        let reg_f = File::open(&reg_path)?;
-        advise_file_sequential(&reg_f);
-        let mut rr = BufReader::with_capacity(4 << 20, reg_f);
-        let mut key_buf = [0u8; 32];
-        let mut read_bytes = 0u64;
-        let mut last_evict = 0u64;
-        for idx in 0..n_keys {
-            rr.read_exact(&mut key_buf)?;
-            ensure!(
-                mphf.lookup(&key_buf)? == Some((idx + 1) as u32),
-                "registry.mphf lookup mismatch for key {idx}"
-            );
-            read_bytes += 32;
-            if read_bytes - last_evict >= DONTNEED_CHUNK {
-                advise_file_dontneed_range(rr.get_ref(), last_evict, read_bytes - last_evict);
-                last_evict = read_bytes;
-            }
-        }
-        if read_bytes > last_evict {
-            advise_file_dontneed_range(rr.get_ref(), last_evict, read_bytes - last_evict);
-        }
-    }
+    let mphf_path = options.target.join(ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE);
 
     // 5. Verify BZBHR001 / genesis.bin first (so PoH check can verify every block's last entry hash == blockhash!),
-    //    then BZPOH001, BZSHR001, I4 cross-file digests/build_id, and format-specific sidecars.
+    //    then run MPHF 1-to-1 bijection (mmap zero-syscall), BZPOH001 (4 MiB buffered), and BZSHR001 concurrently!
     let block_count = compact_reader.index().rows.len() as u64;
 
     // Verify unified BZBHR001 blockhash_registry.bin (and genesis.bin on epoch 0; no prev_blockhash_tail.bin).
@@ -880,54 +868,94 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
         slots_per_epoch,
     )?;
 
-    let poh_reader_file = BufReader::new(File::open(options.target.join(ARCHIVE_V2_POH_FILE))?);
-    let mut poh_reader = ArchiveV3PohReader::open(poh_reader_file)?;
-    ensure!(poh_reader.header().epoch == epoch && poh_reader.header().block_count == block_count);
-    for (idx, row) in compact_reader.index().rows.iter().enumerate() {
-        let rec = poh_reader
-            .read_record()?
-            .with_context(|| format!("BZPOH001 truncated at {idx}"))?;
-        ensure!(rec.block_id == row.block_id && rec.slot == row.slot);
-        let sig_sum: u64 = rec
-            .entries
-            .iter()
-            .map(|e| u64::from(e.signature_count))
-            .sum();
-        ensure!(
-            sig_sum == u64::from(row.signature_count),
-            "BZPOH001 signature_count mismatch"
-        );
-        // `I10`: cheap O(1) PoH integrity check — last PoH entry hash MUST equal the block's blockhash!
-        if let Some(last_entry) = rec.entries.last() {
-            let expected_bh = bh_resolver.resolve((row.block_id + 1) as i32)?;
+    let poh_path = options.target.join(ARCHIVE_V2_POH_FILE);
+    let shred_path = options.target.join(ARCHIVE_V2_SHREDDING_FILE);
+    let index_rows = &compact_reader.index().rows;
+    std::thread::scope(|s| -> Result<()> {
+        let h_mphf = s.spawn(|| -> Result<()> {
+            let mphf = FileBackedKeyIndex::load(&mphf_path)?;
+            let reg_f = File::open(&reg_path)?;
+            advise_file_sequential(&reg_f);
+            let validation = mphf.validate_registry_file_order(&reg_f, &reg_path)?;
             ensure!(
-                last_entry.hash == expected_bh,
-                "BZPOH001 last entry hash != blockhash at slot {} (block_id={})",
-                row.slot,
-                row.block_id
+                u64::from(validation.entries) == n_keys,
+                "registry.mphf entry count {} != registry.bin {n_keys}",
+                validation.entries
             );
-        }
-    }
-    ensure!(
-        poh_reader.read_record()?.is_none(),
-        "BZPOH001 trailing records"
-    );
-
-    let shred_file = BufReader::new(File::open(options.target.join(ARCHIVE_V2_SHREDDING_FILE))?);
-    let mut shred_reader = ArchiveV3ShreddingReader::open(shred_file)?;
-    ensure!(
-        shred_reader.header().epoch == epoch && shred_reader.header().block_count == block_count
-    );
-    for (idx, row) in compact_reader.index().rows.iter().enumerate() {
-        let rec = shred_reader
-            .read_record()?
-            .with_context(|| format!("BZSHR001 truncated at {idx}"))?;
-        ensure!(rec.block_id == row.block_id && rec.slot == row.slot);
-    }
-    ensure!(
-        shred_reader.read_record()?.is_none(),
-        "BZSHR001 trailing records"
-    );
+            Ok(())
+        });
+        let h_poh = s.spawn(|| -> Result<()> {
+            let poh_f = File::open(&poh_path)?;
+            advise_file_sequential(&poh_f);
+            let poh_reader_file = BufReader::with_capacity(4 << 20, poh_f);
+            let mut poh_reader = ArchiveV3PohReader::open(poh_reader_file)?;
+            ensure!(
+                poh_reader.header().epoch == epoch
+                    && poh_reader.header().block_count == block_count
+            );
+            for (idx, row) in index_rows.iter().enumerate() {
+                let rec = poh_reader
+                    .read_record()?
+                    .with_context(|| format!("BZPOH001 truncated at {idx}"))?;
+                ensure!(rec.block_id == row.block_id && rec.slot == row.slot);
+                let sig_sum: u64 = rec
+                    .entries
+                    .iter()
+                    .map(|e| u64::from(e.signature_count))
+                    .sum();
+                ensure!(
+                    sig_sum == u64::from(row.signature_count),
+                    "BZPOH001 signature_count mismatch"
+                );
+                // `I10`: cheap O(1) PoH integrity check — last PoH entry hash MUST equal the block's blockhash!
+                if let Some(last_entry) = rec.entries.last() {
+                    let expected_bh = bh_resolver.resolve((row.block_id + 1) as i32)?;
+                    ensure!(
+                        last_entry.hash == expected_bh,
+                        "BZPOH001 last entry hash != blockhash at slot {} (block_id={})",
+                        row.slot,
+                        row.block_id
+                    );
+                }
+            }
+            ensure!(
+                poh_reader.read_record()?.is_none(),
+                "BZPOH001 trailing records"
+            );
+            Ok(())
+        });
+        let h_shred = s.spawn(|| -> Result<()> {
+            let shred_f = File::open(&shred_path)?;
+            advise_file_sequential(&shred_f);
+            let shred_file = BufReader::with_capacity(4 << 20, shred_f);
+            let mut shred_reader = ArchiveV3ShreddingReader::open(shred_file)?;
+            ensure!(
+                shred_reader.header().epoch == epoch
+                    && shred_reader.header().block_count == block_count
+            );
+            for (idx, row) in index_rows.iter().enumerate() {
+                let rec = shred_reader
+                    .read_record()?
+                    .with_context(|| format!("BZSHR001 truncated at {idx}"))?;
+                ensure!(rec.block_id == row.block_id && rec.slot == row.slot);
+            }
+            ensure!(
+                shred_reader.read_record()?.is_none(),
+                "BZSHR001 trailing records"
+            );
+            Ok(())
+        });
+        h_mphf
+            .join()
+            .map_err(|_| anyhow::anyhow!("MPHF validation thread panicked"))??;
+        h_poh
+            .join()
+            .map_err(|_| anyhow::anyhow!("BZPOH001 validation thread panicked"))??;
+        h_shred
+            .join()
+            .map_err(|_| anyhow::anyhow!("BZSHR001 validation thread panicked"))??;
+        Ok(())
+    })?;
 
     if let Some((ref so_hdr, ref so_entries)) = parsed_definitive_so {
         ensure!(
@@ -1064,6 +1092,29 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
                 "Definitive V3 Frame 0 version {:?} != expected {expected_f0_ver}",
                 f0_raw.get(4)
             );
+            if so_hdr.frame0_v5() {
+                let f1_len = so_entries[0].row.f1_len as usize;
+                let mut f1_z = vec![0u8; f1_len];
+                bf.read_exact(&mut f1_z)?;
+                let f1a_zlen = zstd::zstd_safe::find_frame_compressed_size(&f1_z).map_err(|c| {
+                    anyhow::anyhow!(
+                        "Definitive V3 block 0 bad F1a zstd frame: {}",
+                        zstd::zstd_safe::get_error_name(c)
+                    )
+                })?;
+                let f1b_zlen = zstd::zstd_safe::find_frame_compressed_size(&f1_z[f1a_zlen..])
+                    .map_err(|c| {
+                        anyhow::anyhow!(
+                            "Definitive V3 block 0 bad F1b zstd frame: {}",
+                            zstd::zstd_safe::get_error_name(c)
+                        )
+                    })?;
+                ensure!(
+                    f1a_zlen == f0.frame1a_compressed_len as usize && f1a_zlen + f1b_zlen == f1_len,
+                    "Definitive V3 block 0 split F1 boundary mismatch: ({f1a_zlen} + {f1b_zlen}) != ({} / {f1_len})",
+                    f0.frame1a_compressed_len
+                );
+            }
         }
         if let Some(ref sdk_reader) = sdk_reader_opt {
             let sdk_f0 = sdk_reader
@@ -1073,6 +1124,7 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
             ensure!(
                 sdk_f0.slot == f0.slot
                     && sdk_f0.slot_stored_lens == f0.slot_stored_lens
+                    && sdk_f0.frame1a_compressed_len == f0.frame1a_compressed_len
                     && sdk_f0.block_pubkey_ids == f0.block_pubkey_ids
                     && sdk_f0.signature_counts == f0.signature_counts,
                 "sdk_reader vs compact_reader Frame 0 mismatch"
@@ -1139,9 +1191,17 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
         None
     };
 
-    let mut total_txs = 0u64;
+    let is_mainnet_partial_gap_epoch =
+        matches!(epoch, 148 | 156 | 158) && compact_reader.cluster_id() == "mainnet-beta";
+    let is_mainnet_full_empty_logs_epoch = matches!(epoch, 150 | 151 | 152 | 154 | 155 | 157 | 289)
+        && compact_reader.cluster_id() == "mainnet-beta";
+    let is_mainnet_full_empty_inner_epoch =
+        epoch == 157 && compact_reader.cluster_id() == "mainnet-beta";
+    let total_txs_atomic = std::sync::atomic::AtomicU64::new(0);
     let check_frame0_v3 = compact_reader.is_compact_hot_payload();
-    let verify_one_decoded_block = |b: &blockzilla_compact_v2_reader::DecodedBlock| -> Result<u64> {
+    let verify_one_decoded_block = |b: &blockzilla_compact_v2_reader::DecodedBlock,
+                                    f0_scratch: &mut V3Frame0VerifyScratch|
+     -> Result<u64> {
         if let Some((_, ref so_entries)) = parsed_definitive_so {
             let so_entry = &so_entries[b.index_row.block_id as usize];
             ensure!(
@@ -1152,11 +1212,66 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
                 b.block.block_markers.len(),
                 b.index_row.slot
             );
-            // `I6`: blocks with missing metadata or CPI recording MUST set the incomplete-metadata bit.
-            if hot_block_has_incomplete_metadata(&b.block).map_err(anyhow::Error::msg)? {
+            // `G3` + `G4`: gap blocks (148, 156, 158) and full-gap epochs (150..=152, 154, 155,
+            // 157, 289) MUST convert empty lists into `None` (never leaving `Some([])` unless
+            // replay-backfilled).
+            let (check_empty_logs, check_empty_inner) = if is_mainnet_partial_gap_epoch {
+                let (logs_empty, inner_empty) =
+                    hot_block_empty_logs_and_inner_ix_gaps(&b.block).map_err(anyhow::Error::msg)?;
+                (logs_empty, logs_empty && inner_empty)
+            } else {
+                (
+                    is_mainnet_full_empty_logs_epoch,
+                    is_mainnet_full_empty_inner_epoch,
+                )
+            };
+            let mut has_absent_logs_in_full_gap = false;
+            if check_empty_logs || check_empty_inner {
+                for tx in &b.block.tx_rows {
+                    if (tx.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA) == 0 {
+                        continue;
+                    }
+                    let mslice = &b.block.metadata_bytes[tx.metadata_offset as usize
+                        ..tx.metadata_offset as usize + tx.metadata_len as usize];
+                    let meta: CompactMetaV1 =
+                        wincode::config::deserialize(mslice, wincode_leb128_config())?;
+                    if check_empty_logs
+                        && (tx.flags & ARCHIVE_V3_TX_FLAG_LOGS_REPLAY_BACKFILLED) == 0
+                    {
+                        ensure!(
+                            !meta.logs.as_ref().is_some_and(|l| l.events.is_empty()),
+                            "G3/G4 mismatch: gap block slot {} tx {} still stores empty logs Some([]) instead of None",
+                            b.index_row.slot,
+                            tx.tx_index
+                        );
+                    }
+                    if is_mainnet_full_empty_logs_epoch && meta.logs.is_none() {
+                        has_absent_logs_in_full_gap = true;
+                    }
+                    if check_empty_inner
+                        && (tx.flags & ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED) == 0
+                    {
+                        ensure!(
+                            !meta.inner_instructions.as_ref().is_some_and(Vec::is_empty),
+                            "G3/G4 mismatch: gap block slot {} tx {} still stores empty inner_instructions Some([]) instead of None",
+                            b.index_row.slot,
+                            tx.tx_index
+                        );
+                    }
+                }
+            }
+            // `I6` + `D2` + `G3`/`G4`: blocks with missing metadata, missing CPI recording, or
+            // absent logs on the 7 full-gap epochs MUST set the incomplete-metadata row bit (bit 27).
+            let incomplete_expected = hot_block_has_incomplete_metadata(&b.block)
+                .map_err(anyhow::Error::msg)?
+                || has_absent_logs_in_full_gap
+                || (is_mainnet_partial_gap_epoch
+                    && hot_block_is_empty_logs_and_inner_ix_gap(&b.block)
+                        .map_err(anyhow::Error::msg)?);
+            if incomplete_expected {
                 ensure!(
                     so_entry.row.has_incomplete_metadata(),
-                    "I6 mismatch: BZSLOF3! missing INCOMPLETE_METADATA row bit at slot {}",
+                    "I6/D2 mismatch: BZSLOF3! missing INCOMPLETE_METADATA row bit at slot {}",
                     b.index_row.slot
                 );
             }
@@ -1187,37 +1302,58 @@ pub fn verify_epoch(options: VerifyOptions) -> Result<VerifyReport> {
                 );
             }
             // `I6`: rebuild program/account/mint sets from decoded block and assert 100% Frame 0 completeness.
-            verify_v3_frame0_filters_against_block(&f0, &b.block).map_err(|e| {
-                anyhow::anyhow!(
-                    "I6 Frame 0 filter check failed at slot {}: {e}",
-                    b.index_row.slot
-                )
-            })?;
+            verify_v3_frame0_filters_against_block_with_scratch(&f0, &b.block, f0_scratch)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "I6 Frame 0 filter check failed at slot {}: {e}",
+                        b.index_row.slot
+                    )
+                })?;
         }
         Ok(b.block.tx_rows.len() as u64)
     };
 
-    if let Some(ref sdk_reader) = sdk_reader_opt {
-        for (block_res, sdk_res) in compact_reader.blocks().zip(sdk_reader.blocks()) {
-            let b = block_res?;
-            let sb = sdk_res?;
-            ensure!(
-                b.index_row.slot == sb.index_row.slot
-                    && b.block.tx_rows.len() == sb.block.tx_rows.len()
-                    && b.block.message_bytes == sb.block.message_bytes
-                    && b.block.metadata_bytes == sb.block.metadata_bytes
-                    && b.block.block_markers == sb.block.block_markers,
-                "compact_reader vs sdk_reader decoded block mismatch at slot {}",
-                b.index_row.slot
-            );
-            total_txs += verify_one_decoded_block(&b)?;
-        }
-    } else {
-        for block_res in compact_reader.blocks() {
-            let b = block_res?;
-            total_txs += verify_one_decoded_block(&b)?;
-        }
-    }
+    const VERIFY_CHUNK_BLOCKS: usize = 256;
+    let total_blocks_usize = block_count as usize;
+    let num_chunks = total_blocks_usize.div_ceil(VERIFY_CHUNK_BLOCKS);
+    let verify_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(eff_threads)
+        .build()
+        .context("build rayon pool for full-epoch block verification")?;
+    verify_pool.install(|| -> Result<()> {
+        (0..num_chunks).into_par_iter().try_for_each_init(
+            V3Frame0VerifyScratch::default,
+            |f0_scratch, chunk_idx| -> Result<()> {
+                let start = chunk_idx * VERIFY_CHUNK_BLOCKS;
+                let end = (start + VERIFY_CHUNK_BLOCKS).min(total_blocks_usize);
+                let mut chunk_txs = 0u64;
+                if let Some(ref sdk_reader) = sdk_reader_opt {
+                    for block_idx in start..end {
+                        let b = compact_reader.read_block(block_idx)?;
+                        let sb = sdk_reader.read_block(block_idx)?;
+                        ensure!(
+                            b.index_row.slot == sb.index_row.slot
+                                && b.block.tx_rows.len() == sb.block.tx_rows.len()
+                                && b.block.message_bytes == sb.block.message_bytes
+                                && b.block.metadata_bytes == sb.block.metadata_bytes
+                                && b.block.block_markers == sb.block.block_markers,
+                            "compact_reader vs sdk_reader decoded block mismatch at slot {}",
+                            b.index_row.slot
+                        );
+                        chunk_txs += verify_one_decoded_block(&b, f0_scratch)?;
+                    }
+                } else {
+                    for block_idx in start..end {
+                        let b = compact_reader.read_block(block_idx)?;
+                        chunk_txs += verify_one_decoded_block(&b, f0_scratch)?;
+                    }
+                }
+                total_txs_atomic.fetch_add(chunk_txs, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            },
+        )
+    })?;
+    let total_txs = total_txs_atomic.into_inner();
 
     // 5b. `I2` / `I10`: Parallel Ed25519 signature verification (full epoch or uniform parallel sample).
     let mut ed25519_blocks_verified = 0u64;
@@ -1823,11 +1959,32 @@ fn verify_source_parity(
         slots_per_epoch,
     )?;
 
+    // `G1`: load source's OWN `vote_hash_registry.bin` (if present and non-empty) so source wire
+    // reconstruction never relies on target's rebuilt canonical `BZVHR002`!
+    let src_vote_hashes: Option<VoteHashRegistry> = {
+        let p = src_dir.join(ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE);
+        if p.exists() {
+            let raw = std::fs::read(&p)?;
+            if raw.is_empty() {
+                None
+            } else {
+                Some(VoteHashRegistry::from_bytes(&raw)?)
+            }
+        } else {
+            None
+        }
+    };
+    let parity_treat_empty_logs_as_absent =
+        cluster_id == "mainnet-beta" && matches!(epoch, 150 | 151 | 152 | 154 | 155 | 157 | 289);
+    let parity_treat_empty_inner_as_absent = cluster_id == "mainnet-beta" && epoch == 157;
+    let parity_partial_gap_epoch = cluster_id == "mainnet-beta" && matches!(epoch, 148 | 156 | 158);
+
     let mut open_src_block_shard: Option<u16> = None;
     let mut src_blocks_file: Option<BufReader<File>> = None;
     let mut tgt_stream = tgt_reader.blocks();
     let mut scratch = SignedMessageStreamScratch::new();
     let mut v3_dec_scratch = V3DecodeScratch::default();
+    let mut src_wire = Vec::new();
     let mut tgt_wire = Vec::new();
     let mut src_decomp = zstd::bulk::Decompressor::new()?;
     let mut src_sig_buf = Vec::new();
@@ -1966,7 +2123,17 @@ fn verify_source_parity(
         assert_rewards_equal(src_rewards, tgt_rewards, &src_reg, tgt_reg)
             .with_context(|| format!("parity: block rewards mismatch at slot {}", src_row.slot))?;
 
-        let mut sig_offset_bytes = src_sig_off;
+        let (block_empty_logs_absent, block_empty_inner_absent) = if parity_partial_gap_epoch {
+            let (logs_empty, inner_empty) =
+                hot_block_empty_logs_and_inner_ix_gaps(&src_blob).map_err(anyhow::Error::msg)?;
+            (logs_empty, logs_empty && inner_empty)
+        } else {
+            (
+                parity_treat_empty_logs_as_absent,
+                parity_treat_empty_inner_as_absent,
+            )
+        };
+
         for (stx, ttx) in src_blob.tx_rows.iter().zip(tgt_block.block.tx_rows.iter()) {
             ensure!(stx.tx_index == ttx.tx_index && stx.signature_count == ttx.signature_count);
             let smsg_slice = &src_blob.message_bytes[stx.message_offset as usize
@@ -1974,7 +2141,8 @@ fn verify_source_parity(
             let tmsg_slice = &tgt_block.block.message_bytes[ttx.message_offset as usize
                 ..ttx.message_offset as usize + ttx.message_len as usize];
 
-            // Target V3 streams unambiguously with CanonicalTowerSync.
+            // Both source and target stream canonically with zero Ed25519 disambiguation, each
+            // resolving vote hashes from its own `vote_hash_registry.bin` (`G1`).
             tgt_wire.clear();
             stream_compact_v2_signed_message(
                 CompactV2MessageSchema::Current,
@@ -1988,18 +2156,18 @@ fn verify_source_parity(
                 &mut tgt_wire,
             )?;
 
-            // Compare exact wire bytes against source (only seeks signature file if TowerSync oracle is needed!).
-            let src_wire = build_source_wire(
+            src_wire.clear();
+            stream_compact_v2_signed_message(
                 src_msg_schema,
                 smsg_slice,
                 &src_reg,
                 &src_bh,
-                vote_hashes.map(|v| v as &dyn VoteHashResolver),
-                src_sig_f,
-                sig_offset_bytes,
-                stx.signature_count,
+                src_vote_hashes.as_ref().map(|v| v as &dyn VoteHashResolver),
+                SignedMessageStreamMode::CanonicalTowerSync,
+                false,
+                &mut scratch,
+                &mut src_wire,
             )?;
-            sig_offset_bytes += u64::from(stx.signature_count) * 64;
             ensure!(
                 src_wire == tgt_wire,
                 "parity: wire message mismatch at slot {} tx {}",
@@ -2007,7 +2175,8 @@ fn verify_source_parity(
                 stx.tx_index
             );
 
-            // Metadata parity: non-backfilled source fields must remain identical in Canonical V3.
+            // Metadata parity: non-backfilled source fields must remain identical in Canonical V3
+            // (after applying the `G3`/`G4` empty-list-to-`None` normalization to the source side).
             let had_src_meta = stx.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA != 0;
             let tmeta_slice = &tgt_block.block.metadata_bytes[ttx.metadata_offset as usize
                 ..ttx.metadata_offset as usize + ttx.metadata_len as usize];
@@ -2024,9 +2193,40 @@ fn verify_source_parity(
             } else {
                 ensure!(ttx.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA != 0);
                 ensure!(ttx.flags & ARCHIVE_V3_TX_FLAG_METADATA_REPLAY_BACKFILLED == 0);
-                let (smeta, _) = decode_archive_v2_historical_source_metadata_owned(smeta_slice)?;
+                let (mut smeta, _) =
+                    decode_archive_v2_historical_source_metadata_owned(smeta_slice)?;
+                if block_empty_logs_absent
+                    && smeta.logs.as_ref().is_some_and(|l| l.events.is_empty())
+                {
+                    smeta.logs = None;
+                }
+                if block_empty_inner_absent
+                    && smeta.inner_instructions.as_ref().is_some_and(Vec::is_empty)
+                {
+                    smeta.inner_instructions = None;
+                }
                 let tmeta: CompactMetaV1 =
                     wincode::config::deserialize(tmeta_slice, wincode_leb128_config())?;
+                if block_empty_logs_absent
+                    && (ttx.flags & ARCHIVE_V3_TX_FLAG_LOGS_REPLAY_BACKFILLED) == 0
+                {
+                    ensure!(
+                        !tmeta.logs.as_ref().is_some_and(|l| l.events.is_empty()),
+                        "parity G3/G4: gap block slot {} tx {} target still has empty logs Some([])",
+                        src_row.slot,
+                        stx.tx_index
+                    );
+                }
+                if block_empty_inner_absent
+                    && (ttx.flags & ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED) == 0
+                {
+                    ensure!(
+                        !tmeta.inner_instructions.as_ref().is_some_and(Vec::is_empty),
+                        "parity G3/G4: gap block slot {} tx {} target still has empty inner_instructions Some([])",
+                        src_row.slot,
+                        stx.tx_index
+                    );
+                }
                 assert_meta_non_backfilled_equal(
                     &smeta, &tmeta, stx.flags, ttx.flags, &src_reg, tgt_reg,
                 )?;
@@ -2204,125 +2404,6 @@ fn assert_meta_non_backfilled_equal(
             == resolve_list(&t.loaded_readonly_addresses, tgt_reg)?
     );
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_source_wire(
-    schema: CompactV2MessageSchema,
-    msg_slice: &[u8],
-    src_reg: &MmapPubkeyRegistry,
-    src_bh: &BlockhashResolver,
-    vote_hashes: Option<&dyn VoteHashResolver>,
-    src_sigs_file: &mut File,
-    sig_offset_bytes: u64,
-    sig_count: u8,
-) -> Result<Vec<u8>> {
-    let mut scratch = SignedMessageStreamScratch::new();
-    let mut wire = Vec::new();
-    match stream_compact_v2_signed_message(
-        schema,
-        msg_slice,
-        src_reg,
-        src_bh,
-        vote_hashes,
-        SignedMessageStreamMode::FastUnambiguous,
-        false,
-        &mut scratch,
-        &mut wire,
-    )? {
-        SignedMessageStreamOutcome::Emitted { .. } => Ok(wire),
-        SignedMessageStreamOutcome::NeedsTowerSync | SignedMessageStreamOutcome::MultiTowerSync => {
-            let sigs = read_sigs_at(src_sigs_file, sig_offset_bytes, sig_count)?;
-            let msg = decode_compact_v2_message(schema, msg_slice)?;
-            let (header, static_keys, recent_bh, lookups, v1_cfg, instructions) = match &msg {
-                ArchiveV2HotMessagePayload::Legacy(m) => (
-                    m.header,
-                    &m.account_keys,
-                    &m.recent_blockhash,
-                    &[][..],
-                    None,
-                    &m.instructions,
-                ),
-                ArchiveV2HotMessagePayload::V0(m) => (
-                    m.header,
-                    &m.account_keys,
-                    &m.recent_blockhash,
-                    m.address_table_lookups.as_slice(),
-                    None,
-                    &m.instructions,
-                ),
-                ArchiveV2HotMessagePayload::V1(m) => (
-                    m.header,
-                    &m.account_keys,
-                    &m.recent_blockhash,
-                    &[][..],
-                    Some(&m.config),
-                    &m.instructions,
-                ),
-            };
-            let resolved_static: Vec<[u8; 32]> = static_keys
-                .iter()
-                .map(|k| resolve_compact_pubkey(k, src_reg))
-                .collect::<Result<_>>()?;
-            let recent_blockhash = match recent_bh {
-                OwnedCompactRecentBlockhash::Id(id) => src_bh.resolve(*id)?,
-                OwnedCompactRecentBlockhash::Nonce(b) => *b,
-            };
-            let resolved_lookups: Vec<ResolvedAddressTableLookup<'_>> = lookups
-                .iter()
-                .map(|l| {
-                    Ok(ResolvedAddressTableLookup {
-                        account_key: resolve_compact_pubkey(&l.account_key, src_reg)?,
-                        writable_indexes: &l.writable_indexes,
-                        readonly_indexes: &l.readonly_indexes,
-                    })
-                })
-                .collect::<Result<_>>()?;
-            let version = if let Some(cfg) = v1_cfg {
-                SignedMessageVersion::V1 {
-                    config: SignedTransactionConfig {
-                        priority_fee: cfg.priority_fee,
-                        compute_unit_limit: cfg.compute_unit_limit,
-                        loaded_accounts_data_size_limit: cfg.loaded_accounts_data_size_limit,
-                        heap_size: cfg.heap_size,
-                    },
-                }
-            } else if !resolved_lookups.is_empty()
-                || matches!(msg, ArchiveV2HotMessagePayload::V0(_))
-            {
-                SignedMessageVersion::V0 {
-                    address_table_lookups: &resolved_lookups,
-                }
-            } else {
-                SignedMessageVersion::Legacy
-            };
-            let per_ix_cands: Vec<_> = instructions
-                .iter()
-                .map(|ix| reconstruct_instruction_data_candidates(&ix.data, vote_hashes))
-                .collect::<Result<_, _>>()?;
-            let signed_ixs: Vec<SignedInstructionCandidates<'_>> = instructions
-                .iter()
-                .zip(per_ix_cands.iter())
-                .map(|(ix, cands)| SignedInstructionCandidates {
-                    program_id_index: ix.program_id_index,
-                    accounts: &ix.accounts,
-                    data_candidates: cands,
-                })
-                .collect();
-            let selected = select_signed_message_candidate_ed25519(
-                &SignedMessageCandidates {
-                    version,
-                    header,
-                    static_account_keys: &resolved_static,
-                    recent_blockhash,
-                    instructions: &signed_ixs,
-                },
-                MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS,
-                &sigs,
-            )?;
-            Ok(selected.signed_message)
-        }
-    }
 }
 
 fn read_sigs_at(file: &mut File, offset_bytes: u64, count: u8) -> Result<Vec<[u8; 64]>> {

@@ -492,6 +492,11 @@ impl SlotIndexHeaderV3 {
     }
 
     #[inline]
+    pub const fn has_replay_backfilled_metadata(&self) -> bool {
+        (self.flags & SLOT_INDEX_FLAG_HAS_REPLAY_BACKFILLED_METADATA) != 0
+    }
+
+    #[inline]
     pub const fn registry_bytes(&self) -> u64 {
         (self.registry_pubkey_count as u64) * 32
     }
@@ -574,11 +579,14 @@ impl SlotIndexHeaderV3 {
         if self.flags & !(SLOT_INDEX_V3_KNOWN_FLAGS | SLOT_INDEX_ADVISORY_FLAGS_MASK) != 0 {
             return Err(format!("slot index v3 has unknown flags {:#x}", self.flags));
         }
-        if !self.inline_signatures() {
-            return Err("slot index v3 requires SLOT_INDEX_FLAG_INLINE_SIGNATURES".into());
+        if !self.canonical_v3() || !self.compact_hot_payload() || !self.inline_signatures() {
+            return Err(
+                "slot index v3 requires CANONICAL_V3, COMPACT_HOT_PAYLOAD, and INLINE_SIGNATURES"
+                    .into(),
+            );
         }
-        if self.frame0_v4() && self.frame0_v5() {
-            return Err("slot index v3 cannot set both FRAME0_V4 and FRAME0_V5".into());
+        if self.frame0_v4() == self.frame0_v5() {
+            return Err("slot index v3 requires exactly one of FRAME0_V4 or FRAME0_V5".into());
         }
         if self.slot_count == 0 || u64::from(self.slot_count) > MAX_SLOT_COUNT_V3 {
             return Err("slot index v3 has an invalid slot count".into());
@@ -619,15 +627,22 @@ impl SlotIndexHeaderV3 {
         if self.hash_prefix() == 1 && self.blockhash_tail_count == 0 {
             return Err("slot index v3 BOUNDARY_ID_ZERO requires blockhash_tail_count >= 1".into());
         }
-        if !matches!(self.vote_hash_row_len, 0 | 32 | 64 | 65) {
+        if self.vote_hash_row_len == 0 && self.vote_hash_registry_sha256_prefix != [0u8; 8] {
+            return Err(
+                "slot index v3 omitted vote_hash_registry.bin must have zero vote_hash_registry_sha256_prefix"
+                    .into(),
+            );
+        }
+        // `D4`: Definitive V3 `BZSLOF3!` only permits `BZVHR002` (0 = omitted, 32 = bank-only, 64 = dual).
+        if !matches!(self.vote_hash_row_len, 0 | 32 | 64) {
             return Err(format!(
-                "slot index v3 invalid vote_hash_row_len {}",
+                "slot index v3 invalid vote_hash_row_len {} (expected 0, 32, or 64)",
                 self.vote_hash_row_len
             ));
         }
-        if self.zstd_level == 0 || !(-7..=22).contains(&self.zstd_level) {
+        if !blockzilla_archive_v2::is_valid_archive_v3_zstd_level(i32::from(self.zstd_level)) {
             return Err(format!(
-                "slot index v3 invalid zstd_level {}",
+                "slot index v3 invalid zstd_level {} (expected -1, 3, or 6)",
                 self.zstd_level
             ));
         }
@@ -1023,6 +1038,10 @@ pub fn parse_header_v3(bytes: &[u8]) -> Result<SlotIndexHeaderV3, String> {
         || u16_at(bytes, 12) != SLOT_INDEX_V3_ROW_LEN as u16
     {
         return Err("unsupported slot index v3 header".into());
+    }
+    // `X11`: enforce zero reserved bytes [118..128) matching `slot_offsets.rs`.
+    if bytes[118..SLOT_INDEX_HEADER_LEN].iter().any(|&b| b != 0) {
+        return Err("slot index v3 header reserved bytes [118..128) must be zero".into());
     }
     let header = SlotIndexHeaderV3 {
         flags: u16_at(bytes, 14),
@@ -1603,5 +1622,71 @@ mod tests {
             .to_hot_row_for_header(&dec_sh, 345_700_000, 10)
             .unwrap();
         assert_eq!(hot.compressed_offset, 3_500_000_000);
+    }
+
+    #[test]
+    fn x11_x15_parse_header_v3_enforces_strict_zstd_level_reserved_zero_and_vote_prefix() {
+        let base = SlotIndexHeaderV3 {
+            flags: SLOT_INDEX_FLAG_CANONICAL_V3
+                | SLOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD
+                | SLOT_INDEX_FLAG_INLINE_SIGNATURES
+                | SLOT_INDEX_FLAG_FRAME0_V4
+                | SLOT_INDEX_FLAG_BOUNDARY_ID_ZERO
+                | SLOT_INDEX_FLAG_FIRST_SEEN_REGISTRY,
+            epoch: 800,
+            slot_count: 432_000,
+            first_slot: 345_600_000,
+            block_count: 430_000,
+            registry_pubkey_count: 1000,
+            blocks_bytes: 1_000_000,
+            prev_last_slot_delta: 1,
+            first_block_height_block_id: 0,
+            first_block_height: 323_810_930,
+            base_block_time: 1_749_449_639,
+            blockhash_tail_count: 300,
+            vote_hash_row_len: 0,
+            zstd_level: 6,
+            shard_count: 0,
+            build_id: [1u8; 16],
+            registry_sha256_prefix: [2u8; 8],
+            blockhash_registry_sha256_prefix: [3u8; 8],
+            vote_hash_registry_sha256_prefix: [0u8; 8],
+        };
+        let encoded = encode_header_v3(&base).unwrap();
+        assert_eq!(parse_header_v3(&encoded).unwrap(), base);
+
+        // X11: zstd levels outside {-1, 3, 6} must be rejected.
+        for bad_lvl in [0i8, 1, 5, 19, -7] {
+            let mut h = base.clone();
+            h.zstd_level = bad_lvl;
+            assert!(
+                h.validate().is_err(),
+                "accepted invalid zstd_level={bad_lvl}"
+            );
+            let mut raw = encoded;
+            raw[75] = bad_lvl as u8;
+            assert!(parse_header_v3(&raw).is_err());
+        }
+        // Valid levels {-1, 3, 6} are accepted.
+        for ok_lvl in [-1i8, 3, 6] {
+            let mut h = base.clone();
+            h.zstd_level = ok_lvl;
+            assert!(h.validate().is_ok(), "rejected valid zstd_level={ok_lvl}");
+        }
+
+        // X11: non-zero reserved bytes [118..128) must be rejected.
+        for off in 118..SLOT_INDEX_HEADER_LEN {
+            let mut raw = encoded;
+            raw[off] = 0x01;
+            assert!(
+                parse_header_v3(&raw).is_err(),
+                "accepted non-zero reserved byte at {off}"
+            );
+        }
+
+        // X15: vote_hash_row_len == 0 with non-zero vote_hash_registry_sha256_prefix must fail.
+        let mut bad_vote = base;
+        bad_vote.vote_hash_registry_sha256_prefix = [9u8; 8];
+        assert!(bad_vote.validate().is_err());
     }
 }

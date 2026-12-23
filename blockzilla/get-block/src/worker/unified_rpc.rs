@@ -1545,7 +1545,6 @@ pub(super) fn decode_cached_block_bundle(
         access: Some(FetchedAccess::Full(access)),
         message_schema: MessageSchema::Current,
         metadata_schema: MetadataSchema::Current,
-        tower_sync_canonical: true,
     })
 }
 
@@ -1629,7 +1628,7 @@ async fn fetch_slot_for_tx_with_options(
     preprobed: Option<PreprobedSlotCache>,
     profile: Option<ProfileHandle>,
 ) -> std::result::Result<(WorkerSource, Option<FetchedHotBlock>, &'static str), ApiError> {
-    let generation = archive_cache_generation(env);
+    let generation = archive_cache_generation_for_epoch(env, slot / SLOTS_PER_EPOCH);
     let mut source = WorkerSource::from_env(env, profile.clone())
         .map_err(|e| ApiError::internal(format!("worker configuration error: {e}")))?;
     source.cache = Some(ArchiveCache::new(
@@ -2012,7 +2011,7 @@ async fn resolve_single_tx_wincode_native_inner(
     profile: Option<ProfileHandle>,
 ) -> std::result::Result<ResolvedSingleTx, ApiError> {
     let started = now_ms();
-    let generation = archive_cache_generation(env);
+    let generation = archive_cache_generation_for_epoch(env, loc.slot() / SLOTS_PER_EPOCH);
     let cache_key =
         single_tx_wincode_cache_key(&generation, loc, max_supported_version, include_resolve);
 
@@ -2109,7 +2108,7 @@ async fn resolve_single_tx_native_inner(
     profile: Option<ProfileHandle>,
 ) -> std::result::Result<ResolvedSingleTx, ApiError> {
     let started = now_ms();
-    let generation = archive_cache_generation(env);
+    let generation = archive_cache_generation_for_epoch(env, loc.slot() / SLOTS_PER_EPOCH);
     let cache_key = single_tx_cache_key(&generation, loc, options);
 
     if !skip_response_cache_probe && profile.is_none() {
@@ -2193,7 +2192,6 @@ async fn resolve_batch_native(
     locators: &[TxLocator],
     options: TxRenderOptions,
 ) -> std::result::Result<BatchResolution, ApiError> {
-    let generation = archive_cache_generation(env);
     let mut out: Vec<Option<Vec<u8>>> = vec![None; locators.len()];
     let mut hit_mask: Vec<bool> = vec![false; locators.len()];
     let mut cache_hits = 0usize;
@@ -2203,6 +2201,8 @@ async fn resolve_batch_native(
         for (chunk_idx, chunk) in locators.chunks(16).enumerate() {
             let base = chunk_idx * 16;
             let futs = chunk.iter().map(|&loc| {
+                let generation =
+                    archive_cache_generation_for_epoch(env, loc.slot() / SLOTS_PER_EPOCH);
                 let key = single_tx_cache_key(&generation, loc, options);
                 async move {
                     if let Ok(Some(mut cached)) = Cache::default().get(key, false).await
@@ -2263,6 +2263,10 @@ async fn resolve_batch_native(
                 if let Some(ref bytes) = tx_bytes
                     && backfills.len() < BATCH_PER_TX_CACHE_PUT_LIMIT
                 {
+                    let generation = archive_cache_generation_for_epoch(
+                        env,
+                        locators[pos].slot() / SLOTS_PER_EPOCH,
+                    );
                     backfills.push((
                         single_tx_cache_key(&generation, locators[pos], options),
                         bytes.clone(),
@@ -3786,7 +3790,7 @@ async fn serve_single_tx_http(
     let include_resolve = parse_include_resolve_from_query(raw_query);
 
     // Fast isolate-RAM + single parallel Edge Cache probe (eliminates 2 redundant sequential Cache API RTTs!).
-    let generation = archive_cache_generation(env);
+    let generation = archive_cache_generation_for_epoch(env, loc.slot() / SLOTS_PER_EPOCH);
     let cache_key = if want_wincode {
         single_tx_wincode_cache_key(
             &generation,

@@ -2,8 +2,7 @@
 
 use core::mem::MaybeUninit;
 
-const ENCODE_TABLE: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const ENCODE_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 #[inline]
 pub(crate) fn encode_into_vec(input: &[u8], out: &mut Vec<u8>) -> Result<usize, String> {

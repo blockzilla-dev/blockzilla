@@ -16,14 +16,14 @@
 
 use anyhow::{Context, Result, anyhow, ensure};
 use blockzilla_archive_v2::{
-    ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO,
-    ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN, ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN,
-    ARCHIVE_V3_VOTE_HASH_ROW_LEN_BANK_ONLY, ARCHIVE_V3_VOTE_HASH_ROW_LEN_DUAL,
-    ArchiveV3Frame0Header, ArchiveV3VoteHashRegistryHeader, FRAME0_SIDECAR_DATA,
-    FRAME0_SIDECAR_V3_HEADER_LEN, Frame0V3Header, decode_frame0_v3_header,
-    decode_merged_blockhash_registry_header_v3, decode_v3_frame0, decode_v3_frame0_v4_sig_counts,
-    decode_v3_frame0_with_context, decode_v3_frame1_has_block_markers,
-    decode_v3_frames_to_hot_block, decode_vote_hash_registry_header_v2, decode_vote_hash_row_v2, encode_frame0_v3_header,
+    ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO, ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN,
+    ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN, ARCHIVE_V3_VOTE_HASH_ROW_LEN_BANK_ONLY,
+    ARCHIVE_V3_VOTE_HASH_ROW_LEN_DUAL, ArchiveV3Frame0Header, ArchiveV3VoteHashRegistryHeader,
+    FRAME0_SIDECAR_DATA, FRAME0_SIDECAR_V3_HEADER_LEN, Frame0V3Header, decode_frame0_v3_header,
+    decode_merged_blockhash_registry_header_v3, decode_v3_frame0,
+    decode_v3_frame0_v4_sig_counts_for_slot, decode_v3_frame0_with_context,
+    decode_v3_frame1_has_block_markers, decode_v3_frames_to_hot_block,
+    decode_vote_hash_registry_header_v2, decode_vote_hash_row_v2, encode_frame0_v3_header,
     encode_vote_hash_registry_header_v2, encode_vote_hash_row_v2, extract_v3_frame1_sig_counts,
     frame0_v3_data_offset, frame0_v3_expected_file_len, is_merged_blockhash_registry_v3,
     is_v3_frame0, is_vote_hash_registry_v2,
@@ -58,7 +58,9 @@ use std::{
 const MAX_UNCOMPRESSED_BLOCK_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Parser)]
-#[command(about = "Splice a V3 epoch into Definitive V3 (BZSLOF3! + BZF003 + BZVHR002 + blocks.zstd with inline signatures)")]
+#[command(
+    about = "Splice a V3 epoch into Definitive V3 (BZSLOF3! + BZF003 + BZVHR002 + blocks.zstd with inline signatures)"
+)]
 struct Args {
     #[arg(long)]
     epoch: u32,
@@ -219,8 +221,7 @@ fn inspect_and_upgrade_vote_hashes(
     let mut row_buf = Vec::with_capacity(usize::from(row_len));
     for (bank, bid) in rows {
         row_buf.clear();
-        encode_vote_hash_row_v2(bank, bid, row_len, &mut row_buf)
-            .map_err(|e| anyhow!(e))?;
+        encode_vote_hash_row_v2(bank, bid, row_len, &mut row_buf).map_err(|e| anyhow!(e))?;
         out.write_all(&row_buf)?;
     }
     out.flush()?;
@@ -265,8 +266,8 @@ fn main() -> Result<()> {
         File::open(&args.blocks_in)
             .with_context(|| format!("open {}", args.blocks_in.display()))?,
     );
-    let sigs_file = File::open(&args.sigs_in)
-        .with_context(|| format!("open {}", args.sigs_in.display()))?;
+    let sigs_file =
+        File::open(&args.sigs_in).with_context(|| format!("open {}", args.sigs_in.display()))?;
     let blocks_in_len = blocks_file.metadata()?.len();
     let sigs_in_len = sigs_file.metadata()?.len();
     let reg_in_len = fs::metadata(&args.reg_in)?.len();
@@ -327,8 +328,8 @@ fn main() -> Result<()> {
     for ord in 0..v2_hdr.slot_count {
         let slot = first_slot + ord;
         let off = SLOT_INDEX_HEADER_LEN + (ord as usize) * SLOT_INDEX_V2_ROW_LEN;
-        if let Some(row) =
-            parse_row_v2(&v2_bytes[off..off + SLOT_INDEX_V2_ROW_LEN], slot).map_err(|e| anyhow!(e))?
+        if let Some(row) = parse_row_v2(&v2_bytes[off..off + SLOT_INDEX_V2_ROW_LEN], slot)
+            .map_err(|e| anyhow!(e))?
         {
             validate_row_v2(&v2_hdr, slot, &row).map_err(|e| anyhow!(e))?;
             ensure!(
@@ -474,8 +475,9 @@ fn main() -> Result<()> {
                             f0.signature_counts = extract_v3_frame1_sig_counts(&f0, &f1_raw)
                                 .map_err(|e| anyhow!("extract sig counts slot {slot}: {e}"))?;
                         }
-                        let has_alpenglow = decode_v3_frame1_has_block_markers(&f1_raw, f0.tx_count)
-                            .map_err(|e| anyhow!("check Alpenglow markers slot {slot}: {e}"))?;
+                        let has_alpenglow =
+                            decode_v3_frame1_has_block_markers(&f1_raw, f0.tx_count)
+                                .map_err(|e| anyhow!("check Alpenglow markers slot {slot}: {e}"))?;
                         let row_flags = if has_alpenglow {
                             SLOT_INDEX_V3_ROW_FLAG_ALPENGLOW_MARKERS
                         } else {
@@ -722,7 +724,8 @@ fn main() -> Result<()> {
 
     let slot_offsets_out_path = args.out_dir.join(SLOT_INDEX_V2_FILE);
     {
-        let mut out = BufWriter::with_capacity(4 * 1024 * 1024, File::create(&slot_offsets_out_path)?);
+        let mut out =
+            BufWriter::with_capacity(4 * 1024 * 1024, File::create(&slot_offsets_out_path)?);
         let hdr_bytes = encode_header_v3(&header_v3).map_err(|e| anyhow!(e))?;
         out.write_all(&hdr_bytes)?;
         let zero_row = [0u8; SLOT_INDEX_V3_ROW_LEN];
@@ -774,16 +777,20 @@ fn main() -> Result<()> {
     fs::remove_file(&f0_tmp_data_path)?;
     let f0_out_len = fs::metadata(&f0_out_path)?.len();
     ensure!(
-        f0_out_len == frame0_v3_expected_file_len(block_count, f0_data_offset).map_err(|e| anyhow!(e))?,
+        f0_out_len
+            == frame0_v3_expected_file_len(block_count, f0_data_offset).map_err(|e| anyhow!(e))?,
         "BZF003 file len mismatch"
     );
 
     // 8. In-process bit-for-bit verification!
     let verify_started = Instant::now();
     let v3_idx_bytes = fs::read(&slot_offsets_out_path)?;
-    let parsed_v3_hdr = parse_header_v3(&v3_idx_bytes[..SLOT_INDEX_HEADER_LEN])
-        .map_err(|e| anyhow!(e))?;
-    ensure!(parsed_v3_hdr == header_v3, "BZSLOF3! header roundtrip mismatch");
+    let parsed_v3_hdr =
+        parse_header_v3(&v3_idx_bytes[..SLOT_INDEX_HEADER_LEN]).map_err(|e| anyhow!(e))?;
+    ensure!(
+        parsed_v3_hdr == header_v3,
+        "BZSLOF3! header roundtrip mismatch"
+    );
 
     let new_blocks_files: Vec<File> = shard_paths
         .iter()
@@ -793,7 +800,10 @@ fn main() -> Result<()> {
     let mut f0_hdr_check = [0u8; FRAME0_SIDECAR_V3_HEADER_LEN];
     new_f0_file.read_exact_at(&mut f0_hdr_check, 0)?;
     let parsed_f0_hdr = decode_frame0_v3_header(&f0_hdr_check).map_err(|e| anyhow!(e))?;
-    ensure!(parsed_f0_hdr == f0_v3_hdr, "BZF003 header roundtrip mismatch");
+    ensure!(
+        parsed_f0_hdr == f0_v3_hdr,
+        "BZF003 header roundtrip mismatch"
+    );
     let f0_data_base = frame0_v3_data_offset(parsed_f0_hdr.row_count).map_err(|e| anyhow!(e))?;
 
     // Choose deterministic sample set covering: first 5, last 5, first 10 post-skip slots, and stride!
@@ -831,7 +841,8 @@ fn main() -> Result<()> {
         blocks_file.read_exact_at(&mut orig_comp, orig_v2_row.hot.compressed_offset)?;
         let orig_f0_zlen = zstd::zstd_safe::find_frame_compressed_size(&orig_comp)
             .map_err(|c| anyhow!("orig zstd error {c}"))?;
-        let orig_f0_raw = decompressor.decompress(&orig_comp[..orig_f0_zlen], MAX_UNCOMPRESSED_BLOCK_BYTES)?;
+        let orig_f0_raw =
+            decompressor.decompress(&orig_comp[..orig_f0_zlen], MAX_UNCOMPRESSED_BLOCK_BYTES)?;
         let mut orig_f0 = decode_v3_frame0(&orig_f0_raw).map_err(|e| anyhow!(e))?;
         let (orig_f1_raw, orig_f2_raw, orig_f3_raw) =
             decompress_frames_123(&mut decompressor, &orig_comp, orig_f0_zlen, &orig_f0)?;
@@ -846,14 +857,19 @@ fn main() -> Result<()> {
             orig_f3_raw.as_deref(),
         )
         .map_err(|e| anyhow!(e))?;
-        let orig_blob_sigs: Vec<u8> = orig_blob.tx_rows.iter().map(|tx| tx.signature_count).collect();
+        let orig_blob_sigs: Vec<u8> = orig_blob
+            .tx_rows
+            .iter()
+            .map(|tx| tx.signature_count)
+            .collect();
         ensure!(
             orig_f0.signature_counts == orig_blob_sigs,
             "slot {slot}: orig signature_counts != orig_blob tx_rows"
         );
         let mut orig_sigs = vec![0u8; (orig_v2_row.hot.signature_count as usize) * 64];
         if !orig_sigs.is_empty() {
-            sigs_file.read_exact_at(&mut orig_sigs, orig_v2_row.hot.first_signature_ordinal * 64)?;
+            sigs_file
+                .read_exact_at(&mut orig_sigs, orig_v2_row.hot.first_signature_ordinal * 64)?;
         }
 
         // Decode NEW Definitive V3 block + inline signatures + BZF003 frame0!
@@ -913,8 +929,9 @@ fn main() -> Result<()> {
         let new_f0_raw = decompressor.decompress(new_f0_zstd, MAX_UNCOMPRESSED_BLOCK_BYTES)?;
         let new_f0 = decode_v3_frame0_with_context(&new_f0_raw, Some(ctx))
             .map_err(|e| anyhow!("decode Frame 0 v4 slot {slot}: {e}"))?;
-        let (fast_tx_count, fast_sigs) = decode_v3_frame0_v4_sig_counts(&new_f0_raw)
-            .map_err(|e| anyhow!("fast sig counts slot {slot}: {e}"))?;
+        let (fast_tx_count, fast_sigs) =
+            decode_v3_frame0_v4_sig_counts_for_slot(&new_f0_raw, Some(slot))
+                .map_err(|e| anyhow!("fast sig counts slot {slot}: {e}"))?;
         ensure!(
             fast_tx_count == orig_f0.tx_count && fast_sigs == orig_f0.signature_counts,
             "slot {slot}: fast Frame 0 v4 signature_counts mismatch"
@@ -938,8 +955,12 @@ fn main() -> Result<()> {
             "slot {slot}: decoded Frame 0 v4 field mismatch"
         );
 
-        let (new_f1_raw, new_f2_raw, new_f3_raw) =
-            decompress_frames_123(&mut decompressor, new_frames, v3_row.f0_len as usize, &new_f0)?;
+        let (new_f1_raw, new_f2_raw, new_f3_raw) = decompress_frames_123(
+            &mut decompressor,
+            new_frames,
+            v3_row.f0_len as usize,
+            &new_f0,
+        )?;
         let new_blob = decode_v3_frames_to_hot_block(
             &new_f0,
             &new_f1_raw,

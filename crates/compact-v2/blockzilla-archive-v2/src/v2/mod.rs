@@ -34,6 +34,9 @@ pub use canonical_v3::*;
 pub mod generation_manifest;
 pub use generation_manifest::*;
 
+pub mod ix_compact;
+pub use ix_compact::*;
+
 pub mod layout;
 pub use layout::*;
 
@@ -1910,7 +1913,7 @@ pub enum ArchiveV2HotMetaRecord {
     Footer(WincodeArchiveV2Footer),
 }
 
-#[derive(Debug, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+#[derive(Debug, Clone, Serialize, Deserialize, SchemaRead, SchemaWrite)]
 pub enum ArchiveV2HotMessagePayload {
     Legacy(ArchiveV2HotLegacyMessage),
     V0(ArchiveV2HotV0Message),
@@ -1918,7 +1921,7 @@ pub enum ArchiveV2HotMessagePayload {
     V1(ArchiveV2HotV1Message),
 }
 
-#[derive(Debug, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+#[derive(Debug, Clone, Serialize, Deserialize, SchemaRead, SchemaWrite)]
 pub struct ArchiveV2HotLegacyMessage {
     pub header: CompactMessageHeader,
     pub account_keys: Vec<CompactPubkey>,
@@ -1926,7 +1929,7 @@ pub struct ArchiveV2HotLegacyMessage {
     pub instructions: Vec<ArchiveV2HotInstruction>,
 }
 
-#[derive(Debug, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+#[derive(Debug, Clone, Serialize, Deserialize, SchemaRead, SchemaWrite)]
 pub struct ArchiveV2HotV0Message {
     pub header: CompactMessageHeader,
     pub account_keys: Vec<CompactPubkey>,
@@ -1937,7 +1940,7 @@ pub struct ArchiveV2HotV0Message {
 
 /// A v1 hot message. No lookup tables, and the compute budget lives in the
 /// header instead of the instruction list.
-#[derive(Debug, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+#[derive(Debug, Clone, Serialize, Deserialize, SchemaRead, SchemaWrite)]
 pub struct ArchiveV2HotV1Message {
     pub header: CompactMessageHeader,
     pub config: CompactTransactionConfig,
@@ -1946,14 +1949,14 @@ pub struct ArchiveV2HotV1Message {
     pub instructions: Vec<ArchiveV2HotInstruction>,
 }
 
-#[derive(Debug, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+#[derive(Debug, Clone, Serialize, Deserialize, SchemaRead, SchemaWrite)]
 pub struct ArchiveV2HotInstruction {
     pub program_id_index: u8,
     pub accounts: Vec<u8>,
     pub data: ArchiveV2HotInstructionData,
 }
 
-#[derive(Debug, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, SchemaRead, SchemaWrite)]
 pub enum ArchiveV2HotInstructionData {
     Raw(Vec<u8>),
     UnknownSystem(Vec<u8>),
@@ -1972,7 +1975,7 @@ pub enum ArchiveV2HotInstructionData {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, SchemaRead, SchemaWrite)]
 pub enum ArchiveV2ComputeBudgetInstructionData {
     Unused,
     RequestHeapFrame(u32),
@@ -1981,7 +1984,7 @@ pub enum ArchiveV2ComputeBudgetInstructionData {
     SetLoadedAccountsDataSizeLimit(u32),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, SchemaRead, SchemaWrite)]
 pub enum ArchiveV2SystemInstructionData {
     CreateAccount {
         lamports: u64,
@@ -2038,7 +2041,7 @@ pub enum ArchiveV2SystemInstructionData {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, SchemaRead, SchemaWrite)]
 pub struct ArchiveV2VoteStateUpdate {
     pub root: Option<u64>,
     pub lockout_offsets: Vec<ArchiveV2VoteLockoutOffset>,
@@ -2046,7 +2049,7 @@ pub struct ArchiveV2VoteStateUpdate {
     pub timestamp: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, SchemaRead, SchemaWrite)]
 pub struct ArchiveV2VoteTowerSync {
     pub update: ArchiveV2VoteStateUpdate,
     pub block_id_hash: ArchiveV2VoteHashRef,

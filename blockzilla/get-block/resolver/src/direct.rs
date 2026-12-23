@@ -261,23 +261,23 @@ pub fn collect_hot(
         let f1_slice = &body.bytes()[f0_zlen..f0_zlen + f1_len];
         let f1_zlen = zstd::zstd_safe::find_frame_compressed_size(f1_slice)
             .map_err(|code| anyhow::anyhow!("invalid V3 Frame 1 zstd header (code {code})"))?;
-        ensure!(f1_zlen == f1_len, "V3 Frame 1 has trailing compressed bytes");
-        // Skip Frames 2 and 3 completely: Frame 0 holds all sorted block pubkeys/blockhashes/votes
-        // and Frame 1 holds exact per-tx signature counts (~65-75% of the block is never touched).
-        let f1_raw = decompress_zstd_bounded(f1_slice, max_uncomp)
-            .context("decode bounded V3 Frame 1")?;
+        ensure!(
+            f1_zlen == f1_len,
+            "V3 Frame 1 has trailing compressed bytes"
+        );
+        // Legacy early-V3 (v2/v3) direct path (`B7`): skip Frames 2 and 3 completely; Frame 0
+        // holds all sorted block pubkeys/blockhashes/votes (and v3 holds signature counts inline;
+        // v2 falls back to Frame 1). Definitive V3 (v4/v5) uses `BZSLOF3!` + `frame0.zstd`.
+        let f1_raw =
+            decompress_zstd_bounded(f1_slice, max_uncomp).context("decode bounded V3 Frame 1")?;
         profile.decompress = clock.finish()?;
         let clock = Clock::start()?;
         profile.hot_decode = clock.finish()?;
         let clock = Clock::start()?;
-        let refs = slot_references::collect_v3_frame0_and_frame1(
-            &f0,
-            &f1_raw,
-            &source.hot.into(),
-            None,
-        )
-        .map_err(anyhow::Error::msg)
-        .context("collect V3 Frame-0/Frame-1 references")?;
+        let refs =
+            slot_references::collect_v3_frame0_and_frame1(&f0, &f1_raw, &source.hot.into(), None)
+                .map_err(anyhow::Error::msg)
+                .context("collect V3 Frame-0/Frame-1 references")?;
         profile.collect = clock.finish()?;
         refs
     } else {

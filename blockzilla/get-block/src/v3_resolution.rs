@@ -55,12 +55,14 @@ const FLAG_HAS_BLOCK_HEIGHT: u8 = 1 << 2;
 const FLAG_INLINE_SIGNATURES: u8 = 1 << 3;
 const FLAG_BLOCKS_SHORT_NAME: u8 = 1 << 4;
 const FLAG_SHARDED_BLOCKS: u8 = 1 << 5;
+const FLAG_INCOMPLETE_METADATA: u8 = 1 << 6;
 const KNOWN_FLAGS: u8 = FLAG_HAS_REWARDS_ENVELOPE
     | FLAG_HAS_BLOCK_TIME
     | FLAG_HAS_BLOCK_HEIGHT
     | FLAG_INLINE_SIGNATURES
     | FLAG_BLOCKS_SHORT_NAME
-    | FLAG_SHARDED_BLOCKS;
+    | FLAG_SHARDED_BLOCKS
+    | FLAG_INCOMPLETE_METADATA;
 
 /// Decoded, validated `BZV3RES1` packed resolution response.
 #[derive(Debug, Clone)]
@@ -78,6 +80,8 @@ pub struct V3SlotResolutionV1 {
     pub blocks_short_name: bool,
     /// Optional `4 GiB` single-part shard index (`blocks-{id:03}.zstd`) for sharded `BZSLOF3!` epochs.
     pub shard_id: Option<u16>,
+    /// True when the `BZSLOF3!` row sets `INCOMPLETE_METADATA` (row bit 27, `I6`/`X13`).
+    pub incomplete_metadata: bool,
     pub block_time: Option<i64>,
     pub block_height: Option<u64>,
     pub reward_count: u32,
@@ -429,6 +433,9 @@ impl V3SlotResolutionV1 {
         if self.shard_id.is_some() {
             flags |= FLAG_SHARDED_BLOCKS;
         }
+        if self.incomplete_metadata {
+            flags |= FLAG_INCOMPLETE_METADATA;
+        }
         out.push(flags);
         if let Some(shard_id) = self.shard_id {
             if shard_id >= crate::slot_index::SLOT_INDEX_V3_MAX_SHARDS {
@@ -550,6 +557,7 @@ impl V3SlotResolutionV1 {
         let has_rewards_envelope = (flags & FLAG_HAS_REWARDS_ENVELOPE) != 0;
         let inline_signatures = (flags & FLAG_INLINE_SIGNATURES) != 0;
         let blocks_short_name = (flags & FLAG_BLOCKS_SHORT_NAME) != 0;
+        let incomplete_metadata = (flags & FLAG_INCOMPLETE_METADATA) != 0;
         let shard_id = if (flags & FLAG_SHARDED_BLOCKS) != 0 {
             let id = take_u16(&mut r)?;
             if id >= crate::slot_index::SLOT_INDEX_V3_MAX_SHARDS {
@@ -705,6 +713,7 @@ impl V3SlotResolutionV1 {
             inline_signatures,
             blocks_short_name,
             shard_id,
+            incomplete_metadata,
             block_time,
             block_height,
             reward_count,
@@ -777,6 +786,7 @@ mod tests {
             reward_count: 1,
             has_rewards_envelope: true,
             tx_count: 4,
+            frame1a_compressed_len: 0,
             slot_stored_lens: [300, 200, 400],
             block_pubkey_ids: vec![1, 5, 100],
             block_pubkey_raws: vec![],
@@ -848,6 +858,7 @@ mod tests {
             inline_signatures: false,
             blocks_short_name: false,
             shard_id: None,
+            incomplete_metadata: false,
             block_time: f0.block_time,
             block_height: f0.block_height,
             reward_count: 1,
@@ -999,6 +1010,7 @@ mod tests {
             reward_count: 0,
             has_rewards_envelope: false,
             tx_count: signature_counts.len() as u32,
+            frame1a_compressed_len: 0,
             slot_stored_lens: [10, 20, 30],
             block_pubkey_ids: pubkeys,
             block_pubkey_raws: vec![],

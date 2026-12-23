@@ -886,6 +886,47 @@ fn run_local_v3_summary_stream(
         Ok(n)
     };
 
+    let decompress_exact_v3_f1 = |dec: &mut zstd::bulk::Decompressor<'static>,
+                                  f0: &ArchiveV3Frame0Header,
+                                  src: &[u8],
+                                  dst: &mut Vec<u8>,
+                                  slot: u64,
+                                  f1a_only: bool|
+     -> Result<usize> {
+        if !f0.is_v5() {
+            return decompress_exact(dec, src, dst, slot, "F1");
+        }
+        let f1a_l = f0.frame1a_compressed_len as usize;
+        anyhow::ensure!(
+            f1a_l > 0 && f1a_l < src.len(),
+            "slot {slot} V3 v5 invalid frame1a_compressed_len {f1a_l} for f1_len {}",
+            src.len()
+        );
+        if f1a_only {
+            return decompress_exact(dec, &src[..f1a_l], dst, slot, "F1a");
+        }
+        let e1a = match zstd::zstd_safe::get_frame_content_size(&src[..f1a_l]) {
+            Ok(Some(n)) => usize::try_from(n)?,
+            _ => anyhow::bail!("slot {slot} F1a missing exact zstd content size"),
+        };
+        let e1b = match zstd::zstd_safe::get_frame_content_size(&src[f1a_l..]) {
+            Ok(Some(n)) => usize::try_from(n)?,
+            _ => anyhow::bail!("slot {slot} F1b missing exact zstd content size"),
+        };
+        let expected = e1a
+            .checked_add(e1b)
+            .ok_or_else(|| anyhow::anyhow!("slot {slot} F1 uncompressed overflow"))?;
+        dst.clear();
+        if dst.capacity() < expected {
+            dst.reserve_exact(expected);
+        }
+        let n = dec
+            .decompress_to_buffer(src, dst)
+            .with_context(|| format!("slot {slot} decompress split F1"))?;
+        anyhow::ensure!(n == expected, "slot {slot} split F1 zstd length mismatch");
+        Ok(n)
+    };
+
     thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
@@ -1070,12 +1111,13 @@ fn run_local_v3_summary_stream(
                                     &mut f0,
                                 )
                                 .map_err(|e| anyhow::anyhow!(e))?;
-                                let n1 = decompress_exact(
+                                let n1 = decompress_exact_v3_f1(
                                     &mut dec,
+                                    &f0,
                                     &raw_slice[f0_l..f0_l + f1_l],
                                     &mut f1_buf,
                                     row.slot,
-                                    "F1",
+                                    block_only,
                                 )?;
                                 let n2 = if include_state {
                                     decompress_exact(
@@ -1139,12 +1181,13 @@ fn run_local_v3_summary_stream(
                                 let o2 = o1 + f1_l;
                                 let o3 = o2 + f2_l;
                                 let o4 = o3 + f3_l;
-                                let n1 = decompress_exact(
+                                let n1 = decompress_exact_v3_f1(
                                     &mut dec,
+                                    &f0,
                                     &raw_slice[o1..o2],
                                     &mut f1_buf,
                                     row.slot,
-                                    "F1",
+                                    block_only,
                                 )?;
                                 let n2 = if include_state {
                                     decompress_exact(

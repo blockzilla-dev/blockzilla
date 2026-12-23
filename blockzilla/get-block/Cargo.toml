@@ -38,7 +38,6 @@ cli = [
     "dep:libc",
     "dep:zstd",
 ]
-ed25519 = ["dep:ed25519-dalek"]
 worker-v3 = [
     "dep:blockzilla-bank-stream-v2",
     "dep:bytes",
@@ -54,7 +53,6 @@ worker-v3 = [
 ]
 worker = [
     "worker-v3",
-    "ed25519",
 ]
 
 [dependencies]
@@ -85,7 +83,6 @@ tx-locator-wire = { path = "../../crates/tx-locator-wire", optional = true }
 wasm-bindgen = { version = "0.2.128", optional = true }
 wasm-bindgen-futures = { version = "0.4.78", optional = true }
 worker = { version = "0.8.5", optional = true }
-ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"], optional = true }
 thiserror = { version = "2.0.20", optional = true }
 wincode = "=0.6.3"
 zstd = { version = "0.14.0", default-features = false, optional = true }
@@ -93,7 +90,6 @@ zstd = { version = "0.14.0", default-features = false, optional = true }
 [dev-dependencies]
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "time"] }
 blockzilla-bank-stream-v2 = { path = "../../crates/blockzilla-bank-stream-v2", features = ["test-fixtures"] }
-ed25519-dalek = "3.0.0"
 
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = ["-O3", "--converge", "--strip-debug", "--strip-producers"]

@@ -616,6 +616,24 @@ impl LocatedRow {
             .filter(|&len| len > 0)
     }
 
+    /// True when the index header allows transaction replay provenance bits (`X2`).
+    /// For Definitive V3 (`BZSLOF3!`) this enforces header bit 6 strictly; for legacy
+    /// indices without header bit 6 it defaults to `true`.
+    #[inline]
+    fn allows_replay_provenance(&self) -> bool {
+        self.dense_v3
+            .as_ref()
+            .map_or(true, |(h, _, _)| h.has_replay_backfilled_metadata())
+    }
+
+    /// True when the `BZSLOF3!` row sets `INCOMPLETE_METADATA` (row bit 27, `I6`/`X13`).
+    #[inline]
+    fn has_incomplete_metadata(&self) -> bool {
+        self.dense_v3
+            .as_ref()
+            .is_some_and(|(_, r, _)| r.has_incomplete_metadata())
+    }
+
     #[inline]
     fn frames_only_len(&self) -> std::result::Result<usize, String> {
         let total = self.hot.compressed_len as usize;
@@ -1304,7 +1322,6 @@ async fn fetch_block_with_direct_v3(
                         access,
                         message_schema: schemas.0,
                         metadata_schema: schemas.1,
-                        tower_sync_canonical: true,
                     },
                 ));
             }
@@ -1401,7 +1418,6 @@ async fn fetch_block_with_direct_v3(
                         access,
                         message_schema: schemas.0,
                         metadata_schema: schemas.1,
-                        tower_sync_canonical: true,
                     },
                 ));
             }
@@ -1507,7 +1523,6 @@ async fn fetch_block_with_direct_v3(
                         access,
                         message_schema: schemas.0,
                         metadata_schema: schemas.1,
-                        tower_sync_canonical: true,
                     },
                 ));
             }
@@ -1589,7 +1604,6 @@ async fn fetch_block_with_direct_v3(
                         access,
                         message_schema: schemas.0,
                         metadata_schema: schemas.1,
-                        tower_sync_canonical: true,
                     },
                 ));
             }
@@ -1665,7 +1679,7 @@ async fn fetch_block_with_direct_v3(
                 let _ = &v5_pre_access;
                 let block = HotBlockData::from(blob);
                 if block.tx_rows.len() == row.tx_count as usize {
-                    validate_hot_block(&block, &row, true)?;
+                    validate_hot_block(&block, &row, true, location.allows_replay_provenance())?;
                 } else if block.header.slot != row.slot || block.tx_count != row.tx_count {
                     return Err("decoded surgical V3 block header differs from index".to_string());
                 }
@@ -1734,7 +1748,6 @@ async fn fetch_block_with_direct_v3(
                         access,
                         message_schema: schemas.0,
                         metadata_schema: schemas.1,
-                        tower_sync_canonical: true,
                     },
                 ));
             }
@@ -1794,7 +1807,7 @@ async fn fetch_block_with_direct_v3(
                 })?
             };
             let block = HotBlockData::from(blob);
-            validate_hot_block(&block, &row, true)?;
+            validate_hot_block(&block, &row, true, location.allows_replay_provenance())?;
             source.record_elapsed(
                 "stored_block_decode",
                 d_started,
@@ -1824,7 +1837,6 @@ async fn fetch_block_with_direct_v3(
                     access,
                     message_schema: schemas.0,
                     metadata_schema: schemas.1,
-                    tower_sync_canonical: true,
                 },
             ));
         }
@@ -1847,7 +1859,12 @@ async fn fetch_block_with_direct_v3(
             HotBlockData::decode_bytes(bytes::Bytes::from(first_raw))
         }
         .map_err(|error| format!("decode stored hot block slot {slot}: {error}"))?;
-        validate_hot_block(&block, &row, location.canonical_v3)?;
+        validate_hot_block(
+            &block,
+            &row,
+            location.canonical_v3,
+            location.allows_replay_provenance(),
+        )?;
         source.record_elapsed(
             "stored_block_decode",
             f0_started,
@@ -1928,7 +1945,6 @@ async fn fetch_block_with_direct_v3(
                 access,
                 message_schema: schemas.0,
                 metadata_schema: schemas.1,
-                tower_sync_canonical: location.canonical_v3,
             },
         ))
     };
@@ -2555,8 +2571,11 @@ pub(super) async fn fetch_bundle(
                     })?;
                     let f0_zlen_u32 = u32::try_from(first_consumed)
                         .map_err(|_| "Frame 0 compressed length exceeds u32".to_string())?;
-                    let hdr =
-                        blockzilla_archive_v2::encode_v3_stored_frames_header(&ctx, f0_zlen_u32);
+                    let hdr = blockzilla_archive_v2::encode_v3_stored_frames_header_ex(
+                        &ctx,
+                        f0_zlen_u32,
+                        location.has_incomplete_metadata(),
+                    );
                     let mut stored_frames = Vec::with_capacity(
                         blockzilla_archive_v2::V3_STORED_FRAMES_HEADER_LEN + compressed.len(),
                     );
@@ -2683,7 +2702,11 @@ pub(super) async fn fetch_bundle(
             .ok_or_else(|| "inline-signatures V3 bundle missing Frame 0 context".to_string())?;
         let f0_zlen_u32 = u32::try_from(first_consumed)
             .map_err(|_| "Frame 0 compressed length exceeds u32".to_string())?;
-        let hdr = blockzilla_archive_v2::encode_v3_stored_frames_header(&ctx, f0_zlen_u32);
+        let hdr = blockzilla_archive_v2::encode_v3_stored_frames_header_ex(
+            &ctx,
+            f0_zlen_u32,
+            location.has_incomplete_metadata(),
+        );
         let mut stored_frames = Vec::with_capacity(
             blockzilla_archive_v2::V3_STORED_FRAMES_HEADER_LEN + compressed.len(),
         );
@@ -4241,7 +4264,7 @@ fn decode_block_with_v3_frame0(
         .map_err(|error| format!("decode stored hot block slot {slot}: {error}"))?;
         (decoded_len, None, block)
     };
-    validate_hot_block(&block, row, canonical_v3 || v3_frame0.is_some())?;
+    validate_hot_block(&block, row, canonical_v3 || v3_frame0.is_some(), true)?;
     source.record_elapsed(
         "stored_block_decode",
         started,
@@ -4271,6 +4294,7 @@ fn validate_block(
         &block.metadata_bytes,
         row,
         canonical_v3,
+        true,
     )
 }
 
@@ -4278,6 +4302,7 @@ fn validate_hot_block(
     block: &HotBlockData,
     row: &ArchiveV2HotBlockIndexRow,
     canonical_v3: bool,
+    allow_replay_provenance: bool,
 ) -> std::result::Result<(), String> {
     validate_hot_block_parts(
         &block.header,
@@ -4288,9 +4313,11 @@ fn validate_hot_block(
         &block.metadata_bytes,
         row,
         canonical_v3,
+        allow_replay_provenance,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_hot_block_parts(
     header: &blockzilla_archive_v2::ArchiveV2HotBlockHeader,
     tx_count: u32,
@@ -4300,6 +4327,7 @@ fn validate_hot_block_parts(
     metadata_bytes: &[u8],
     row: &ArchiveV2HotBlockIndexRow,
     canonical_v3: bool,
+    allow_replay_provenance: bool,
 ) -> std::result::Result<(), String> {
     if header.slot != row.slot || tx_count != row.tx_count || tx_rows_len != row.tx_count as usize {
         return Err(
@@ -4341,13 +4369,19 @@ fn validate_hot_block_parts(
                     tx.tx_index, tx.flags
                 ));
             }
-            if tx.flags & ARCHIVE_V3_REPLAY_PROVENANCE_TX_FLAGS != 0
-                && tx.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0
-            {
-                return Err(format!(
-                    "Canonical V3 transaction {} sets replay provenance bits without HAS_METADATA",
-                    tx.tx_index
-                ));
+            if tx.flags & ARCHIVE_V3_REPLAY_PROVENANCE_TX_FLAGS != 0 {
+                if !allow_replay_provenance {
+                    return Err(format!(
+                        "Canonical V3 transaction {} sets replay provenance bits without header HAS_REPLAY_BACKFILLED_METADATA (X2)",
+                        tx.tx_index
+                    ));
+                }
+                if tx.flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0 {
+                    return Err(format!(
+                        "Canonical V3 transaction {} sets replay provenance bits without HAS_METADATA",
+                        tx.tx_index
+                    ));
+                }
             }
         }
         region_slice(

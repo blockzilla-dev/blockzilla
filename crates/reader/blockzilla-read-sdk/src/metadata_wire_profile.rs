@@ -717,6 +717,7 @@ mod tests {
             source_v2_digest: None,
             seed: None,
             converter_version: None,
+            encoder_rules: None,
             verify_stride: None,
             files: [BLOCKS_FILE, BLOCK_INDEX_FILE, META_FILE, REGISTRY_FILE]
                 .into_iter()

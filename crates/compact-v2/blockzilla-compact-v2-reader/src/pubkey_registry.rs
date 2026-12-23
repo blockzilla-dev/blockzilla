@@ -284,6 +284,37 @@ impl MmapPubkeyRegistry {
         ))
     }
 
+    /// Map an already-pinned `registry.bin` purely with `MADV_RANDOM` and **zero** eager
+    /// `MADV_WILLNEED` read-ahead (`N9`), suitable for automatic lazy initialization on NAS
+    /// readers without triggering multi-GiB read-ahead storms.
+    pub fn open_from_file_random_access(file: File, expected_entries: u32) -> Result<Self> {
+        let file_len = file
+            .metadata()
+            .map_err(|source| Error::InvalidRegistry(format!("stat registry.bin: {source}")))?
+            .len();
+        let expected_bytes = u64::from(expected_entries) * 32;
+        if file_len != expected_bytes {
+            return Err(Error::InvalidRegistry(format!(
+                "registry.bin has {file_len} bytes, expected {expected_bytes} for {expected_entries} entries"
+            )));
+        }
+        if file_len == 0 {
+            return Ok(Self::from_backing(RegistryBacking::Empty, 0));
+        }
+        // SAFETY: `registry.bin` is a pinned immutable generation file validated to exact size.
+        let mmap = unsafe { Mmap::map(&file) }
+            .map_err(|source| Error::InvalidRegistry(format!("mmap registry.bin: {source}")))?;
+        advise_mmap_split(&mmap, 0);
+        Ok(Self::from_backing(
+            RegistryBacking::Mmap {
+                mmap,
+                file,
+                len: file_len,
+            },
+            expected_entries,
+        ))
+    }
+
     /// Best-effort eviction of cached `registry.bin` pages from the OS page cache once finished.
     pub fn drop_page_cache(&self) {
         match &self.backing {

@@ -125,6 +125,11 @@ impl RangeSource for LocalRangeSource {
         }
     }
 
+    // `N15`: Unpinned `LocalRangeSource` intentionally does NOT implement `local_file_clone`
+    // (returning the default `Ok(None)`), because mapping a path-opened file that could be
+    // replaced or truncated in place risks SIGBUS. Only `PinnedLocalRangeSource` exposes pinned
+    // read-only descriptors for zero-syscall `registry.bin` mmap.
+
     fn read_range(&self, object: &str, offset: u64, length: usize) -> SourceResult<Vec<u8>> {
         let mut bytes = Vec::new();
         self.read_range_into(object, offset, length, &mut bytes)?;
@@ -746,6 +751,11 @@ impl RangeSource for PinnedLocalRangeSource {
 
     fn size(&self, object: &str) -> SourceResult<Option<u64>> {
         Ok(self.pinned_file(object)?.map(|file| file.identity.size))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn local_file_clone(&self, object: &str) -> SourceResult<Option<File>> {
+        self.pinned_file_clone(object)
     }
 
     fn read_range(&self, object: &str, offset: u64, length: usize) -> SourceResult<Vec<u8>> {

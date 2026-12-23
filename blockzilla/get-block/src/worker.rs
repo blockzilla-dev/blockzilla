@@ -17,11 +17,13 @@ mod native_reader;
 mod recent_recovery;
 mod resolution;
 mod response_fill;
+#[allow(dead_code)]
+#[path = "../../../crates/compact-v2/blockzilla-compact-v2-reader/src/signed_message_wire.rs"]
+mod signed_message_wire;
 mod stored;
 mod stream_parts;
 mod tx_render;
 mod unified_rpc;
-mod vote_proof;
 use base64::Engine as _;
 #[cfg(test)]
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -38,8 +40,6 @@ use blockzilla_archive_v2::{
     decode_v3_frame0, decode_v3_frames_to_hot_block_with_scratch,
     deserialize_archive_v2_hot_block_blob, is_v3_frame0,
 };
-#[cfg(test)]
-use blockzilla_archive_v2::{ArchiveV2VoteStateUpdate, ArchiveV2VoteTowerSync};
 use blockzilla_compact::{
     CompactInnerInstructions, CompactInstructionError as InstructionError, CompactLogStream,
     CompactMetaV1, CompactReturnData, CompactReward, CompactTokenBalance, CompactTransactionConfig,
@@ -2608,7 +2608,7 @@ fn archive_cache_generation(env: &worker::Env) -> String {
         identity.push_str("\0BZ_FOUNDATION_NATIVE_FINALIZED_MIN_SLOT=");
         identity.push_str(&min_slot);
     }
-    api_key_digest(&format!("direct-render-v4-base64\0{identity}"))
+    api_key_digest(&format!("direct-render-v5-base64\0{identity}"))
 }
 
 /// Per-epoch cache generation (`I8`): mixes optional `BZ_EPOCH_GENERATIONS` overrides
@@ -4612,7 +4612,6 @@ struct FetchedHotBlock {
     access: Option<FetchedAccess>,
     message_schema: MessageSchema,
     metadata_schema: MetadataSchema,
-    tower_sync_canonical: bool,
 }
 
 struct FetchedAccessLite {
@@ -4987,7 +4986,6 @@ async fn fetch_block_from_get_block_index(
         access,
         message_schema: MessageSchema::Current,
         metadata_schema: MetadataSchema::Current,
-        tower_sync_canonical: false,
     }))
 }
 
@@ -5427,6 +5425,54 @@ pub(super) enum V3FrameSelection {
     All,
 }
 
+/// Decompress V3 Frame 1 (`v2..v4`: single Zstd frame; `v5` `1b-2F`: split `[F1a][F1b]` Zstd
+/// frames inside `slot_stored_lens[0]`, or `F1a` alone when `f1a_only` is true).
+pub(super) fn decode_v3_frame1_zstd(
+    f0: &ArchiveV3Frame0Header,
+    f1_slice: &[u8],
+    max_window_bytes: usize,
+    max_decoded_bytes: usize,
+    f1a_only: bool,
+) -> std::result::Result<Vec<u8>, String> {
+    if !f0.is_v5() {
+        let (f1_raw, f1_consumed) =
+            decode_one_zstd_frame_with_consumed(f1_slice, max_window_bytes, max_decoded_bytes)?;
+        if f1_consumed != f1_slice.len() {
+            return Err("V3 Frame 1 has trailing compressed bytes".into());
+        }
+        return Ok(f1_raw);
+    }
+    let f1a_zlen = f0.frame1a_compressed_len as usize;
+    if f1a_zlen == 0 || f1a_zlen >= f1_slice.len() {
+        return Err(format!(
+            "BZV3 v5 requires split Frame 1 (F1a + F1b); invalid frame1a_compressed_len {f1a_zlen} for f1_len {} (legacy single-frame v5 layout is unsupported)",
+            f1_slice.len()
+        ));
+    }
+    let (mut f1_raw, c1a) = decode_one_zstd_frame_with_consumed(
+        &f1_slice[..f1a_zlen],
+        max_window_bytes,
+        max_decoded_bytes,
+    )?;
+    if c1a != f1a_zlen {
+        return Err("V3 v5 F1a has trailing compressed bytes".into());
+    }
+    if f1a_only {
+        return Ok(f1_raw);
+    }
+    let remaining_budget = max_decoded_bytes.saturating_sub(f1_raw.len());
+    let (f1b_raw, c1b) = decode_one_zstd_frame_with_consumed(
+        &f1_slice[f1a_zlen..],
+        max_window_bytes,
+        remaining_budget,
+    )?;
+    if c1b != f1_slice.len() - f1a_zlen {
+        return Err("V3 v5 F1b has trailing compressed bytes".into());
+    }
+    f1_raw.extend_from_slice(&f1b_raw);
+    Ok(f1_raw)
+}
+
 /// Decompress ONLY the requested V3 Frames 1..3 via native `node:zlib` (fallback `ruzstd`)
 /// WITHOUT re-serializing into legacy V2 `ArchiveV2HotBlockBlob` bytes.
 #[allow(clippy::too_many_arguments)]
@@ -5476,14 +5522,13 @@ pub(super) fn decode_v3_frames_raw(
             }
         }
     }
-    let (f1_raw, f1_consumed) = decode_one_zstd_frame_with_consumed(
+    let f1_raw = decode_v3_frame1_zstd(
+        f0,
         &compressed[o1..o2],
         max_window_bytes,
         max_decoded_bytes,
+        false,
     )?;
-    if f1_consumed != o2 - o1 {
-        return Err("V3 Frame 1 has trailing compressed bytes".into());
-    }
     let f2_raw = if matches!(
         selection,
         V3FrameSelection::Frame1And2 | V3FrameSelection::All
@@ -5642,14 +5687,13 @@ pub(super) fn decode_v3_zstd_4frames_reusable(
             compressed.len()
         ));
     }
-    let (f1_raw, f1_consumed) = decode_one_zstd_frame_with_consumed(
+    let f1_raw = decode_v3_frame1_zstd(
+        &f0,
         &compressed[o1..o2],
         max_window_bytes,
         max_decoded_bytes,
+        false,
     )?;
-    if f1_consumed != o2 - o1 {
-        return Err("V3 Frame 1 has trailing compressed bytes".into());
-    }
     let (f2_raw, f3_raw) = if include_state_and_trace {
         let (f2, f2_consumed) = decode_one_zstd_frame_with_consumed(
             &compressed[o2..o3],
@@ -6159,28 +6203,11 @@ async fn stream_get_block_lite_value_into(
             msg_scratch
                 .decode_current(msg_slice)
                 .map_err(|err| format!("decode message tx_index {}: {err}", row.tx_index))?;
-            if !fetched.tower_sync_canonical && msg_scratch.has_ambiguous_tower_sync {
-                stream_lite_transaction_entry(
-                    w,
-                    &mut resolver,
-                    fetched,
-                    &row,
-                    &mut signature_index,
-                    &mut ix_scratch,
-                )?;
-            } else {
-                w.raw(b"{\"transaction\":{\"signatures\":");
-                stream_transaction_signatures(w, fetched, &row, &mut signature_index)?;
-                w.raw(b",\"message\":");
-                stream_message_scratch_value(
-                    w,
-                    &mut resolver,
-                    &msg_scratch,
-                    true,
-                    &mut ix_scratch,
-                )?;
-                w.raw(b"}}");
-            }
+            w.raw(b"{\"transaction\":{\"signatures\":");
+            stream_transaction_signatures(w, fetched, &row, &mut signature_index)?;
+            w.raw(b",\"message\":");
+            stream_message_scratch_value(w, &mut resolver, &msg_scratch, true, &mut ix_scratch)?;
+            w.raw(b"}}");
         } else {
             stream_lite_transaction_entry(
                 w,
@@ -6347,14 +6374,7 @@ fn stream_lite_transaction_entry(
     signature_index: &mut usize,
     ix_scratch: &mut Vec<u8>,
 ) -> std::result::Result<(), String> {
-    let mut message = decode_message(&fetched.block, row, fetched.message_schema)?;
-    if !fetched.tower_sync_canonical {
-        vote_proof::resolve_message(
-            &mut message,
-            resolver,
-            transaction_signature_bytes(fetched, row, *signature_index)?,
-        )?;
-    }
+    let message = decode_message(&fetched.block, row, fetched.message_schema)?;
 
     w.raw(b"{\"transaction\":{\"signatures\":");
     stream_transaction_signatures(w, fetched, row, signature_index)?;
@@ -7453,6 +7473,11 @@ fn fill_logs_scratch_with_resolver(resolver: &mut Resolver<'_>, logs: &CompactLo
 
     resolver.log_buf.clear();
     resolver.log_spans.clear();
+    // `X1`: validate all string/data table indices (including nested events) BEFORE rendering
+    // so corrupted log table indices never trigger a release-build panic-abort!
+    if logs.validate_tables().is_err() {
+        return false;
+    }
     if logs
         .try_for_each_pubkey(|key| key.resolve(&*resolver).ok_or(()).map(|_| ()))
         .is_err()
@@ -7750,23 +7775,8 @@ fn write_program_log_with_resolver<R: PubkeyResolver + ?Sized>(
     strings: &blockzilla_primitives::StringTable,
     out: &mut String,
 ) {
-    use std::fmt::Write as _;
-
-    if let ProgramLog::Memo(
-        blockzilla_program_logs::program_logs::memo::MemoLog::MemoLenAndDebug { len, memo },
-    ) = log
-    {
-        let memo = strings.resolve(*memo);
-        out.push_str("Memo (len ");
-        out.push_str(strings.resolve(*len));
-        out.push_str("): ");
-        if memo.starts_with('"') && memo.ends_with('"') {
-            out.push_str(memo);
-        } else {
-            let _ = write!(out, "{memo:?}");
-        }
-        return;
-    }
+    // `X9`: delegate verbatim to `program_logs::write_program_log` without injecting extra quotes
+    // around unquoted `MemoLenAndDebug` payloads.
     program_logs::write_program_log(log, resolver, strings, out);
 }
 
@@ -11222,7 +11232,6 @@ pub mod bench_support {
             access: Some(FetchedAccess::Full(full_access)),
             message_schema: MessageSchema::Current,
             metadata_schema: MetadataSchema::Current,
-            tower_sync_canonical: false,
         };
         let access_ref = fetched
             .access
@@ -11311,7 +11320,6 @@ pub mod bench_support {
             access: Some(FetchedAccess::Full(full_access)),
             message_schema: MessageSchema::Current,
             metadata_schema: MetadataSchema::Current,
-            tower_sync_canonical: true,
         };
         let access_ref = fetched
             .access
@@ -11431,7 +11439,6 @@ pub mod bench_support {
             access: Some(FetchedAccess::Full(full_access)),
             message_schema: MessageSchema::Current,
             metadata_schema: MetadataSchema::Current,
-            tower_sync_canonical: true,
         };
         let t1 = std::time::Instant::now();
         let mut writer = JsonByteWriter::with_capacity(decoded_len * 6 + 4096);
@@ -11500,7 +11507,6 @@ pub mod bench_support {
             access: Some(FetchedAccess::Full(full_access)),
             message_schema: MessageSchema::Current,
             metadata_schema: MetadataSchema::Current,
-            tower_sync_canonical: false,
         };
         let (sender, mut receiver) = mpsc::channel(1);
         let produce = async {
@@ -11578,7 +11584,6 @@ pub mod bench_support {
             access: Some(FetchedAccess::Full(full_access)),
             message_schema: MessageSchema::Current,
             metadata_schema: MetadataSchema::Current,
-            tower_sync_canonical: false,
         };
         let (sender, mut receiver) = mpsc::channel(1);
         let produce = async {

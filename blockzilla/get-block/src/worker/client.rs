@@ -231,7 +231,6 @@ pub async fn render_resolution_parts_json_profiled(
             slot_resolution::METADATA_LEGACY => MetadataSchema::Legacy,
             _ => return Err("unsupported client metadata schema".into()),
         },
-        tower_sync_canonical: false,
     };
     let stage = StepTimer::start();
     let full_access = fetched

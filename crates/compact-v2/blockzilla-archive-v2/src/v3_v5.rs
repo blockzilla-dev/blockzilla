@@ -152,7 +152,209 @@ impl<'a> V3KeySource<'a> {
     }
 }
 
-/// Deterministic transaction fee / CU / cost-unit predictions derived strictly from Frame 1.
+/// Compact fee / compute-budget prediction metadata carried inside each `BZV3 v5` Frame 1a
+/// transaction entry (`F3` / `P4` + `S3` V1 priority fee).
+///
+/// Allows `F0 + F1a + F2` readers to compute exact `predicted_fee`, `cu_limit`, `predicted_cu`,
+/// and `predicted_cost_units` (and thus SOL balances, fees, and compute units) without
+/// decompressing or parsing Frame 1b.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct V5F1aFeeMeta {
+    /// Message kind (`0 = Legacy`, `1 = V0`, `2 = V1`, `3 = RawTx`).
+    pub kind: u8,
+    /// `Legacy`/`V0`: first `ComputeBudget::SetComputeUnitLimit(u32)`.
+    /// `V1`: `CompactTransactionConfig.compute_unit_limit`.
+    pub limit: Option<u32>,
+    /// `Legacy`/`V0`: first `ComputeBudget::SetComputeUnitPrice(u64)` (micro-lamports / CU).
+    /// `V1`: `CompactTransactionConfig.priority_fee` (lamports).
+    pub price: Option<u64>,
+    /// `cu_class` in Frame 1a tag bits `6..=7`:
+    /// - `0`: no CU prediction, `cb_ix_count` implicit (`has_limit + has_price` for Legacy/V0, `0` for V1)
+    /// - `1`: vote (`cb_ix_count == 0 && non_cb_ix_count == 1 && vote_ix_count == 1`, `predicted_cu = 2_100`)
+    /// - `2`: single System ix (`non_cb_ix_count == 1 && system_ix_count == 1`, explicit `cb_ix_count` follows)
+    /// - `3`: no CU prediction, explicit `cb_ix_count` follows (canonical only when `cb_ix_count != implicit`)
+    pub cu_class: u8,
+    /// Total count of `ArchiveV2HotInstructionData::ComputeBudget` (`tag 3`) instructions in this tx.
+    pub cb_ix_count: u32,
+}
+
+impl V5F1aFeeMeta {
+    /// Implicit `cb_ix_count` when `cu_class == 0`.
+    #[inline]
+    pub const fn implicit_cb_ix_count(kind: u8, has_limit: bool, has_price: bool) -> u32 {
+        if kind == 2 {
+            0
+        } else {
+            (has_limit as u32) + (has_price as u32)
+        }
+    }
+
+    /// Classify canonical `cu_class` (`0..=3`) from observed instruction counts and tag bits.
+    #[inline]
+    pub const fn classify_cu_class(
+        kind: u8,
+        has_limit: bool,
+        has_price: bool,
+        cb_ix_count: u32,
+        non_cb_ix_count: u32,
+        vote_ix_count: u32,
+        system_ix_count: u32,
+    ) -> u8 {
+        if cb_ix_count == 0 && non_cb_ix_count == 1 && vote_ix_count == 1 {
+            1
+        } else if non_cb_ix_count == 1 && system_ix_count == 1 {
+            2
+        } else if cb_ix_count != Self::implicit_cb_ix_count(kind, has_limit, has_price) {
+            3
+        } else {
+            0
+        }
+    }
+
+    /// Construct canonical `V5F1aFeeMeta` from observed message fields & instruction counts.
+    #[inline]
+    pub const fn from_tx_stats(
+        kind: u8,
+        limit: Option<u32>,
+        price: Option<u64>,
+        cb_ix_count: u32,
+        non_cb_ix_count: u32,
+        vote_ix_count: u32,
+        system_ix_count: u32,
+    ) -> Self {
+        let cu_class = Self::classify_cu_class(
+            kind,
+            limit.is_some(),
+            price.is_some(),
+            cb_ix_count,
+            non_cb_ix_count,
+            vote_ix_count,
+            system_ix_count,
+        );
+        Self {
+            kind,
+            limit,
+            price,
+            cu_class,
+            cb_ix_count,
+        }
+    }
+
+    /// Pack bits `4..=7` of the Frame 1a transaction tag byte.
+    #[inline]
+    pub const fn tag_high_bits(self) -> u8 {
+        let b4 = (self.limit.is_some() as u8) << 4;
+        let b5 = (self.price.is_some() as u8) << 5;
+        let b67 = (self.cu_class & 0x03) << 6;
+        b4 | b5 | b67
+    }
+
+    /// Validate Frame 1a-local invariants against `ix_count` (without needing Frame 1b).
+    #[inline]
+    pub fn validate_for_ix_count(self, ix_count: usize) -> Result<(), String> {
+        let ix_u32 = u32::try_from(ix_count).map_err(|_| "F1a ix_count exceeds u32".to_string())?;
+        if self.cb_ix_count > ix_u32 {
+            return Err(format!(
+                "BZV3 v5 F1a cb_ix_count {} exceeds ix_count {ix_u32}",
+                self.cb_ix_count
+            ));
+        }
+        match self.cu_class {
+            0 => {}
+            1 => {
+                if self.cb_ix_count != 0 || ix_u32 != 1 {
+                    return Err(format!(
+                        "BZV3 v5 F1a cu_class=1 (vote) requires cb_ix_count=0 and ix_count=1, got cb={} ix={ix_u32}",
+                        self.cb_ix_count
+                    ));
+                }
+                if self.kind != 2 && (self.limit.is_some() || self.price.is_some()) {
+                    return Err(
+                        "BZV3 v5 F1a cu_class=1 (vote) forbids limit/price on Legacy/V0"
+                            .to_string(),
+                    );
+                }
+            }
+            2 => {
+                if self.cb_ix_count.saturating_add(1) != ix_u32 {
+                    return Err(format!(
+                        "BZV3 v5 F1a cu_class=2 (single system) requires cb_ix_count+1 == ix_count, got cb={} ix={ix_u32}",
+                        self.cb_ix_count
+                    ));
+                }
+            }
+            3 => {
+                let implicit = Self::implicit_cb_ix_count(
+                    self.kind,
+                    self.limit.is_some(),
+                    self.price.is_some(),
+                );
+                if self.cb_ix_count == implicit {
+                    return Err(format!(
+                        "BZV3 v5 F1a cu_class=3 non-canonical: cb_ix_count {} equals implicit count",
+                        self.cb_ix_count
+                    ));
+                }
+            }
+            other => {
+                return Err(format!("BZV3 v5 F1a invalid cu_class {other}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Strict full-decoder verification (`A1` point 10): confirm Frame 1a fee/CU tag bits,
+    /// class, and `cb_ix_count` agree exactly with the decoded Frame 1b instructions.
+    #[inline]
+    pub fn verify_against_f1b(
+        self,
+        seen_first_limit: bool,
+        seen_first_price: bool,
+        actual_cb_ix_count: u32,
+        actual_non_cb_ix_count: u32,
+        actual_vote_ix_count: u32,
+        actual_system_ix_count: u32,
+    ) -> Result<(), String> {
+        if self.kind != 2 {
+            if seen_first_limit != self.limit.is_some() {
+                return Err(format!(
+                    "BZV3 v5 F1a/F1b mismatch: F1a has_limit={} but F1b saw SetComputeUnitLimit={seen_first_limit}",
+                    self.limit.is_some()
+                ));
+            }
+            if seen_first_price != self.price.is_some() {
+                return Err(format!(
+                    "BZV3 v5 F1a/F1b mismatch: F1a has_price={} but F1b saw SetComputeUnitPrice={seen_first_price}",
+                    self.price.is_some()
+                ));
+            }
+        }
+        if actual_cb_ix_count != self.cb_ix_count {
+            return Err(format!(
+                "BZV3 v5 F1a/F1b mismatch: F1a cb_ix_count={} != F1b actual {actual_cb_ix_count}",
+                self.cb_ix_count
+            ));
+        }
+        let expected_class = Self::classify_cu_class(
+            self.kind,
+            self.limit.is_some(),
+            self.price.is_some(),
+            actual_cb_ix_count,
+            actual_non_cb_ix_count,
+            actual_vote_ix_count,
+            actual_system_ix_count,
+        );
+        if expected_class != self.cu_class {
+            return Err(format!(
+                "BZV3 v5 F1a/F1b mismatch: F1a cu_class={} != F1b expected {expected_class}",
+                self.cu_class
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic transaction fee / CU / cost-unit predictions derived strictly from Frame 0 + Frame 1a.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct V5TxFrame1Predict {
     pub sig_count: u8,
@@ -164,20 +366,20 @@ pub struct V5TxFrame1Predict {
 }
 
 impl V5TxFrame1Predict {
+    /// Single unified `BZV3 v5` prediction function (`A1` point 7) depending strictly on Frame 0
+    /// (`sig_count`) and Frame 1a (`header[1..3]`, `static_key_count`, `ix_count`, `fee_meta`).
     #[inline]
-    pub fn from_counts(
+    pub fn from_v5_f1a(
         sig_count: u8,
         num_readonly_signed: u8,
         num_readonly_unsigned: u8,
         static_key_count: usize,
-        explicit_cu_limit: Option<u32>,
-        cu_price: Option<u64>,
-        cb_ix_count: u32,
-        non_cb_ix_count: u32,
-        vote_ix_count: u32,
-        system_ix_count: u32,
+        ix_count: usize,
+        fee_meta: V5F1aFeeMeta,
     ) -> Self {
-        let cu_limit = explicit_cu_limit
+        let non_cb_ix_count = (ix_count as u32).saturating_sub(fee_meta.cb_ix_count);
+        let cu_limit = fee_meta
+            .limit
             .map(|u| u.min(MAX_TX_CU_LIMIT))
             .unwrap_or_else(|| {
                 non_cb_ix_count
@@ -185,20 +387,23 @@ impl V5TxFrame1Predict {
                     .min(MAX_TX_CU_LIMIT)
             });
         let base_fee = u64::from(sig_count) * DEFAULT_LAMPORTS_PER_SIGNATURE;
-        let priority_fee = match cu_price {
-            Some(price) => {
-                let num = u128::from(cu_limit) * u128::from(price);
-                num.div_ceil(1_000_000) as u64
+        let priority_fee = if fee_meta.kind == 2 {
+            // V1 message (`S3` / `A1` point 6): `config.priority_fee` is already in lamports.
+            fee_meta.price.unwrap_or(0)
+        } else {
+            match fee_meta.price {
+                Some(price) => {
+                    let num = u128::from(cu_limit) * u128::from(price);
+                    num.div_ceil(1_000_000) as u64
+                }
+                None => 0,
             }
-            None => 0,
         };
         let predicted_fee = base_fee.saturating_add(priority_fee);
-        let predicted_cu = if cb_ix_count == 0 && non_cb_ix_count == 1 && vote_ix_count == 1 {
-            2_100
-        } else if non_cb_ix_count == 1 && system_ix_count == 1 {
-            150u64.saturating_mul(1 + u64::from(cb_ix_count))
-        } else {
-            0
+        let predicted_cu = match fee_meta.cu_class {
+            1 => 2_100,
+            2 => 150u64.saturating_mul(1 + u64::from(fee_meta.cb_ix_count)),
+            _ => 0,
         };
         let ro_total = usize::from(num_readonly_signed) + usize::from(num_readonly_unsigned);
         let writable_static = static_key_count.saturating_sub(ro_total) as u32;
@@ -212,9 +417,54 @@ impl V5TxFrame1Predict {
     }
 
     #[inline]
+    pub fn from_counts(
+        sig_count: u8,
+        num_readonly_signed: u8,
+        num_readonly_unsigned: u8,
+        static_key_count: usize,
+        explicit_cu_limit: Option<u32>,
+        cu_price: Option<u64>,
+        cb_ix_count: u32,
+        non_cb_ix_count: u32,
+        vote_ix_count: u32,
+        system_ix_count: u32,
+    ) -> Self {
+        let fee_meta = V5F1aFeeMeta::from_tx_stats(
+            0,
+            explicit_cu_limit,
+            cu_price,
+            cb_ix_count,
+            non_cb_ix_count,
+            vote_ix_count,
+            system_ix_count,
+        );
+        Self::from_v5_f1a(
+            sig_count,
+            num_readonly_signed,
+            num_readonly_unsigned,
+            static_key_count,
+            (cb_ix_count + non_cb_ix_count) as usize,
+            fee_meta,
+        )
+    }
+
+    #[inline]
     pub fn from_message_scratch(msg: &MessageScratch<'_>) -> Self {
-        let mut explicit_cu_limit = None;
-        let mut cu_price = None;
+        let kind: u8 = match msg.kind {
+            crate::wire_decode::MessageKind::Legacy => 0,
+            crate::wire_decode::MessageKind::V0 => 1,
+            crate::wire_decode::MessageKind::V1 => 2,
+        };
+        let mut explicit_cu_limit = if kind == 2 {
+            msg.config.and_then(|c| c.compute_unit_limit)
+        } else {
+            None
+        };
+        let mut cu_price = if kind == 2 {
+            msg.config.and_then(|c| c.priority_fee)
+        } else {
+            None
+        };
         let mut cb_ix_count = 0u32;
         let mut non_cb_ix_count = 0u32;
         let mut vote_ix_count = 0u32;
@@ -223,14 +473,20 @@ impl V5TxFrame1Predict {
             match &ix.data {
                 ScratchIxData::ComputeBudget(cb) => {
                     cb_ix_count += 1;
-                    match *cb {
-                        ArchiveV2ComputeBudgetInstructionData::SetComputeUnitLimit(u) => {
-                            explicit_cu_limit = Some(u);
+                    if kind != 2 {
+                        match *cb {
+                            ArchiveV2ComputeBudgetInstructionData::SetComputeUnitLimit(u) => {
+                                if explicit_cu_limit.is_none() {
+                                    explicit_cu_limit = Some(u);
+                                }
+                            }
+                            ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(p) => {
+                                if cu_price.is_none() {
+                                    cu_price = Some(p);
+                                }
+                            }
+                            _ => {}
                         }
-                        ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(p) => {
-                            cu_price = Some(p);
-                        }
-                        _ => {}
                     }
                 }
                 ScratchIxData::System(_) => {
@@ -251,17 +507,22 @@ impl V5TxFrame1Predict {
                 }
             }
         }
-        Self::from_counts(
-            msg.header.num_required_signatures,
-            msg.header.num_readonly_signed_accounts,
-            msg.header.num_readonly_unsigned_accounts,
-            msg.account_keys.len(),
+        let fee_meta = V5F1aFeeMeta::from_tx_stats(
+            kind,
             explicit_cu_limit,
             cu_price,
             cb_ix_count,
             non_cb_ix_count,
             vote_ix_count,
             system_ix_count,
+        );
+        Self::from_v5_f1a(
+            msg.header.num_required_signatures,
+            msg.header.num_readonly_signed_accounts,
+            msg.header.num_readonly_unsigned_accounts,
+            msg.account_keys.len(),
+            msg.instructions.len(),
+            fee_meta,
         )
     }
 
@@ -275,24 +536,30 @@ impl V5TxFrame1Predict {
     }
 }
 
-/// Tiny 512-bucket 4-byte-prefix open-chained matcher for 32-byte transaction account keys.
-/// Reset is strictly `O(K_tx)` (never touches untouched buckets), with zero per-tx allocations.
+/// Tiny 512-bucket 4-byte-prefix open-chained matcher for 32-byte transaction account keys,
+/// guarded by a 256-bit (32-byte, half-cacheline) first-byte bloom filter and lazy per-tx init.
+/// Reset is strictly `O(1)` for transactions without >= 32 B CPI/log payloads, and `O(K_tx)`
+/// otherwise, with zero per-tx allocations.
 pub struct V5TxKeyMatcher {
+    first_byte_mask: [u64; 4],
     buckets: [u16; 512],
     touched_buckets: Vec<u16>,
     next: Vec<u16>,
     keys: Vec<[u8; 32]>,
     prefixes: Vec<u32>,
+    initialized: bool,
 }
 
 impl Default for V5TxKeyMatcher {
     fn default() -> Self {
         Self {
+            first_byte_mask: [0u64; 4],
             buckets: [u16::MAX; 512],
             touched_buckets: Vec::with_capacity(64),
             next: Vec::with_capacity(128),
             keys: Vec::with_capacity(128),
             prefixes: Vec::with_capacity(128),
+            initialized: false,
         }
     }
 }
@@ -303,7 +570,9 @@ fn prefix_hash9(p4: u32) -> usize {
 }
 
 impl V5TxKeyMatcher {
+    #[inline]
     pub fn clear(&mut self) {
+        self.first_byte_mask = [0u64; 4];
         for &b in &self.touched_buckets {
             self.buckets[b as usize] = u16::MAX;
         }
@@ -311,11 +580,28 @@ impl V5TxKeyMatcher {
         self.next.clear();
         self.keys.clear();
         self.prefixes.clear();
+        self.initialized = false;
+    }
+
+    /// O(1) lazy reset at the start of a transaction: skips all bucket clearing and key copying
+    /// when the transaction has no CPI or log payload of length >= 32 bytes (e.g. votes/transfers).
+    #[inline(always)]
+    pub fn reset_lazy(&mut self) {
+        self.initialized = false;
+    }
+
+    /// Lazily populate from `all_keys` + `frame0_tx_keys` on the first >= 32-byte payload in a tx.
+    #[inline]
+    pub fn ensure_initialized(&mut self, all_keys: &[CompactPubkey], frame0_tx_keys: &[[u8; 32]]) {
+        if !self.initialized {
+            self.reset_for_tx(all_keys, frame0_tx_keys);
+        }
     }
 
     /// Populate from `all_keys` (local 1-based Frame 0 IDs) + pre-resolved `frame0_tx_keys`.
     pub fn reset_for_tx(&mut self, all_keys: &[CompactPubkey], frame0_tx_keys: &[[u8; 32]]) {
         self.clear();
+        self.initialized = true;
         if frame0_tx_keys.is_empty() || all_keys.is_empty() {
             return;
         }
@@ -340,6 +626,8 @@ impl V5TxKeyMatcher {
                 }
                 CompactPubkey::Raw(k) => k,
             };
+            let b0 = key[0];
+            self.first_byte_mask[(b0 >> 6) as usize] |= 1u64 << (b0 & 63);
             let p4 = u32::from_le_bytes(key[0..4].try_into().unwrap());
             let b = prefix_hash9(p4);
             let prev = self.buckets[b];
@@ -360,6 +648,10 @@ impl V5TxKeyMatcher {
 
     #[inline(always)]
     fn find_key(&self, slice32: &[u8]) -> Option<u32> {
+        let b0 = slice32[0];
+        if (self.first_byte_mask[(b0 >> 6) as usize] & (1u64 << (b0 & 63))) == 0 {
+            return None;
+        }
         let p4 = u32::from_le_bytes(slice32[0..4].try_into().unwrap());
         let mut cur = self.buckets[prefix_hash9(p4)];
         while cur != u16::MAX {
@@ -485,7 +777,7 @@ pub fn encode_v5_patched_bytes(
 ) -> Result<(), String> {
     let total_u32 = u32::try_from(data.len()).map_err(|_| "v5 patched bytes exceeds u32")?;
     let shifted = total_u32
-        .checked_shl(1)
+        .checked_mul(2)
         .ok_or_else(|| "v5 patched bytes length exceeds 31-bit limit".to_string())?;
 
     patches.clear();
@@ -649,8 +941,8 @@ fn expand_v5_patched_body(
                     })?;
                 out.extend_from_slice(key);
             }
-            CompactPubkey::Raw(raw) => {
-                out.extend_from_slice(&raw);
+            CompactPubkey::Raw(_) => {
+                return Err("BZV3 v5 Frame 3 forbids inline raw pubkeys".to_string());
             }
         }
     }
@@ -678,11 +970,19 @@ pub fn skip_v5_patched_bytes(r: &mut &[u8]) -> Result<(), String> {
     if key_bytes > total_len {
         return Err("v5 patch_count * 32 exceeds total_len".into());
     }
+    let residual_len = total_len - key_bytes;
+    let mut sum_gaps = 0usize;
     for _ in 0..patch_count {
-        let _gap = read_u32_strict(r)?;
+        let gap = read_u32_strict(r)? as usize;
         let _acct_idx = read_u32_strict(r)?;
+        sum_gaps = sum_gaps
+            .checked_add(gap)
+            .ok_or_else(|| "v5 patch gap sum overflow".to_string())?;
+        if sum_gaps > residual_len {
+            return Err("v5 patch gaps exceed residual length".into());
+        }
     }
-    let _ = read_slice_v5(r, total_len - key_bytes)?;
+    let _ = read_slice_v5(r, residual_len)?;
     Ok(())
 }
 
@@ -845,10 +1145,12 @@ impl V5LogState {
 
 /// Encode V5 `Option<Vec<CompactInnerInstructions>>` from V2 wire bytes `inner_raw`, applying
 /// 32-byte key replacement to each CPI `ix.data` and populating `cpi_trace` for log prediction.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_v5_inner_instructions(
     inner_raw: &[u8],
     all_keys: &[CompactPubkey],
-    matcher: &V5TxKeyMatcher,
+    frame0_tx_keys: &[[u8; 32]],
+    matcher: &mut V5TxKeyMatcher,
     patches: &mut Vec<(u32, u32)>,
     cpi_trace: &mut Vec<V5CpiTraceEntry>,
     out: &mut Vec<u8>,
@@ -902,7 +1204,14 @@ pub fn encode_v5_inner_instructions(
                     write_u32_leb(out, prog_idx);
                     write_u32_leb(out, accts.len() as u32);
                     out.extend_from_slice(accts);
-                    encode_v5_patched_bytes(data, matcher, patches, out)?;
+                    if data.len() >= 32 {
+                        matcher.ensure_initialized(all_keys, frame0_tx_keys);
+                        encode_v5_patched_bytes(data, matcher, patches, out)?;
+                    } else {
+                        let shifted = (data.len() as u32) << 1;
+                        write_u32_leb(out, shifted);
+                        out.extend_from_slice(data);
+                    }
                     match stack_height {
                         None => out.push(0),
                         Some(sh) => {
@@ -1114,10 +1423,12 @@ pub fn count_v5_inner_instructions(r: &mut &[u8]) -> Result<Option<u64>, String>
 #[allow(clippy::too_many_arguments)]
 pub fn encode_v5_logs(
     logs_raw: &[u8],
+    all_keys: &[CompactPubkey],
+    frame0_tx_keys: &[[u8; 32]],
     top_prog_lids: &[u32],
     cpi_trace: &[V5CpiTraceEntry],
     log_state: &mut V5LogState,
-    matcher: &V5TxKeyMatcher,
+    matcher: &mut V5TxKeyMatcher,
     patches: &mut Vec<(u32, u32)>,
     out: &mut Vec<u8>,
     mut map_pk: impl FnMut(CompactPubkey) -> Result<CompactPubkey, String>,
@@ -1338,7 +1649,14 @@ pub fn encode_v5_logs(
             }
             let data_bytes_len = read_u32_track_v5(&mut r, &mut nm)? as usize;
             let data_bytes = read_slice_v5(&mut r, data_bytes_len)?;
-            encode_v5_patched_bytes(data_bytes, matcher, patches, out)?;
+            if data_bytes.len() >= 32 {
+                matcher.ensure_initialized(all_keys, frame0_tx_keys);
+                encode_v5_patched_bytes(data_bytes, matcher, patches, out)?;
+            } else {
+                let shifted = (data_bytes.len() as u32) << 1;
+                write_u32_leb(out, shifted);
+                out.extend_from_slice(data_bytes);
+            }
 
             if !r.is_empty() {
                 return Err("trailing bytes in Some logs".into());
@@ -1385,7 +1703,7 @@ pub fn decode_v5_logs_to_wincode(
                             log_state.predict_invoke(top_prog_lids, cpi_trace);
                         let lid = exp_lid.ok_or("v5 InvokePredicted with no predicted program")?;
                         log_state.on_invoke(lid, exp_depth, top_prog_lids, cpi_trace);
-                        let epk = frame0.resolve_local_id(lid)?;
+                        let epk = frame0.resolve_tx_local_id(lid)?;
                         write_u32_leb(out, 14);
                         write_cpk_v5(out, epk);
                         out.push(exp_depth);
@@ -1395,7 +1713,7 @@ pub fn decode_v5_logs_to_wincode(
                             .top_prog()
                             .ok_or("v5 SuccessPredicted with empty call stack")?;
                         log_state.on_pop(lid);
-                        let epk = frame0.resolve_local_id(lid)?;
+                        let epk = frame0.resolve_tx_local_id(lid)?;
                         write_u32_leb(out, 18);
                         write_cpk_v5(out, epk);
                     }
@@ -1432,7 +1750,7 @@ pub fn decode_v5_logs_to_wincode(
                             _ => unreachable!(),
                         };
                         log_state.on_consumed(used, limit);
-                        let epk = frame0.resolve_local_id(lid)?;
+                        let epk = frame0.resolve_tx_local_id(lid)?;
                         write_u32_leb(out, 16);
                         write_cpk_v5(out, epk);
                         write_u32_leb(out, used);
@@ -1457,7 +1775,7 @@ pub fn decode_v5_logs_to_wincode(
                             V5_LOG_TAG_RETURN_PREDICTED => 30,
                             _ => unreachable!(),
                         };
-                        let epk = frame0.resolve_local_id(lid)?;
+                        let epk = frame0.resolve_tx_local_id(lid)?;
                         write_u32_leb(out, real_tag);
                         write_cpk_v5(out, epk);
                         write_u32_leb(out, v);
@@ -1472,7 +1790,7 @@ pub fn decode_v5_logs_to_wincode(
                             CompactPubkey::Raw(_) => 0,
                         };
                         log_state.on_invoke(lid, depth, top_prog_lids, cpi_trace);
-                        let epk = frame0.resolve_local_cpk(lpk)?;
+                        let epk = frame0.resolve_tx_local_cpk(lpk)?;
                         write_u32_leb(out, 14);
                         write_cpk_v5(out, epk);
                         out.push(depth);
@@ -1483,7 +1801,7 @@ pub fn decode_v5_logs_to_wincode(
                         let used = read_u32_strict(r)?;
                         let limit = read_u32_strict(r)?;
                         log_state.on_consumed(used, limit);
-                        let epk = frame0.resolve_local_cpk(lpk)?;
+                        let epk = frame0.resolve_tx_local_cpk(lpk)?;
                         write_u32_leb(out, 16);
                         write_cpk_v5(out, epk);
                         write_u32_leb(out, used);
@@ -1495,7 +1813,7 @@ pub fn decode_v5_logs_to_wincode(
                         if let CompactPubkey::Id(lid) = lpk {
                             log_state.on_pop(lid);
                         }
-                        let epk = frame0.resolve_local_cpk(lpk)?;
+                        let epk = frame0.resolve_tx_local_cpk(lpk)?;
                         write_u32_leb(out, 18);
                         write_cpk_v5(out, epk);
                     }
@@ -1508,7 +1826,7 @@ pub fn decode_v5_logs_to_wincode(
                         {
                             log_state.on_pop(lid);
                         }
-                        let epk = frame0.resolve_local_cpk(lpk)?;
+                        let epk = frame0.resolve_tx_local_cpk(lpk)?;
                         write_u32_leb(out, ev_tag);
                         write_cpk_v5(out, epk);
                         write_u32_leb(out, v);
@@ -1535,20 +1853,20 @@ pub fn decode_v5_logs_to_wincode(
                     3 | 4 | 15 | 19 | 24 | 25 | 26 | 27 | 40 | 41 | 42 => {
                         let lpk = read_cpk_strict_v5(r)?;
                         write_u32_leb(out, ev_tag);
-                        write_cpk_v5(out, frame0.resolve_local_cpk(lpk)?);
+                        write_cpk_v5(out, frame0.resolve_tx_local_cpk(lpk)?);
                     }
                     // Other CompactPubkey + u32
                     21 | 23 => {
                         let lpk = read_cpk_strict_v5(r)?;
                         let v = read_u32_strict(r)?;
                         write_u32_leb(out, ev_tag);
-                        write_cpk_v5(out, frame0.resolve_local_cpk(lpk)?);
+                        write_cpk_v5(out, frame0.resolve_tx_local_cpk(lpk)?);
                         write_u32_leb(out, v);
                     }
                     // Option<CompactPubkey>
                     34 | 35 => {
                         let opt = read_opt_cpk_strict_v5(r)?;
-                        let resolved = opt.map(|p| frame0.resolve_local_cpk(p)).transpose()?;
+                        let resolved = opt.map(|p| frame0.resolve_tx_local_cpk(p)).transpose()?;
                         write_u32_leb(out, ev_tag);
                         match resolved {
                             None => out.push(0),
@@ -1565,7 +1883,7 @@ pub fn decode_v5_logs_to_wincode(
                             blockzilla_primitives::BoundedWincodeLeb128Config<{ 32 * 1024 * 1024 }>,
                         >>::get(&mut *r)
                         .map_err(|e| format!("decode v5 LogEvent {ev_tag}: {e}"))?;
-                        ev.try_map_pubkeys_in_place(&mut |p| frame0.resolve_local_cpk(p))?;
+                        ev.try_map_pubkeys_in_place(&mut |p| frame0.resolve_tx_local_cpk(p))?;
                         wincode::config::serialize_into(&mut *out, &ev, write_cfg)
                             .map_err(|e| format!("encode v5 LogEvent {ev_tag}: {e}"))?;
                     }
@@ -1573,33 +1891,90 @@ pub fn decode_v5_logs_to_wincode(
                 }
             }
 
-            // StringTable verbatim copy
+            // StringTable verbatim copy with geometry validation (`X7`)
             let str_lens = read_u32_strict(r)? as usize;
+            if str_lens > r.len() {
+                return Err("v5 log string_table len exceeds input".into());
+            }
             write_u32_leb(out, str_lens as u32);
+            let mut sum_str_bytes = 0usize;
             for _ in 0..str_lens {
-                write_u32_leb(out, read_u32_strict(r)?);
+                let l = read_u32_strict(r)?;
+                sum_str_bytes = sum_str_bytes
+                    .checked_add(l as usize)
+                    .ok_or_else(|| "v5 log string_table byte sum overflow".to_string())?;
+                write_u32_leb(out, l);
             }
             let str_bytes_len = read_u32_strict(r)? as usize;
+            if str_bytes_len != sum_str_bytes {
+                return Err(format!(
+                    "v5 log string_table bytes len {str_bytes_len} != sum of lengths {sum_str_bytes}"
+                ));
+            }
             let str_bytes = read_slice_v5(r, str_bytes_len)?;
             write_u32_leb(out, str_bytes.len() as u32);
             out.extend_from_slice(str_bytes);
 
-            // DataTable with V5 key-patched bytes expanded back into Wincode bytes!
+            // DataTable with V5 key-patched bytes expanded back into Wincode bytes + geometry validation (`X7`)
             let arr_len = read_u32_strict(r)? as usize;
+            if arr_len > r.len() {
+                return Err("v5 log data arrays len exceeds input".into());
+            }
             write_u32_leb(out, arr_len as u32);
+            let mut sum_chunks = 0usize;
             for _ in 0..arr_len {
-                write_u32_leb(out, read_u32_strict(r)?);
+                let c = read_u32_strict(r)?;
+                sum_chunks = sum_chunks
+                    .checked_add(c as usize)
+                    .ok_or_else(|| "v5 log data array chunk sum overflow".to_string())?;
+                write_u32_leb(out, c);
             }
             let chunk_len = read_u32_strict(r)? as usize;
-            write_u32_leb(out, chunk_len as u32);
-            for _ in 0..chunk_len {
-                write_u32_leb(out, read_u32_strict(r)?);
+            if chunk_len != sum_chunks {
+                return Err(format!(
+                    "v5 log data chunk_lengths len {chunk_len} != sum of array chunk counts {sum_chunks}"
+                ));
             }
+            write_u32_leb(out, chunk_len as u32);
+            let mut sum_data_bytes = 0usize;
+            for _ in 0..chunk_len {
+                let l = read_u32_strict(r)?;
+                sum_data_bytes = sum_data_bytes
+                    .checked_add(l as usize)
+                    .ok_or_else(|| "v5 log data chunk byte sum overflow".to_string())?;
+                write_u32_leb(out, l);
+            }
+            let data_out_before = out.len();
             decode_v5_patched_bytes_to_wincode(r, all_keys, frame0_tx_keys, patches, out)?;
+            // `decode_v5_patched_bytes_to_wincode` wrote LEB128(total_len) followed by `total_len` bytes.
+            let mut hdr_check = &out[data_out_before..];
+            let decoded_data_len = read_u32_strict(&mut hdr_check)? as usize;
+            if decoded_data_len != sum_data_bytes {
+                return Err(format!(
+                    "v5 log data bytes len {decoded_data_len} != sum of chunk lengths {sum_data_bytes}"
+                ));
+            }
             Ok(())
         }
         other => Err(format!("invalid v5 logs Option tag {other}")),
     }
+}
+
+#[inline]
+fn read_tx_local_cpk_strict_v5(
+    r: &mut &[u8],
+    tx_local_key_count: usize,
+) -> Result<CompactPubkey, String> {
+    let id = read_u32_strict(r)?;
+    if id == 0 {
+        return Err("BZV3 v5 Frame 3 direct logs forbid inline raw pubkeys".into());
+    }
+    if (id as usize) > tx_local_key_count {
+        return Err(format!(
+            "v5 direct LogEvent local pubkey id {id} out of tx-key bounds (tx_keys={tx_local_key_count})"
+        ));
+    }
+    Ok(CompactPubkey::Id(id))
 }
 
 /// Decode V5 `Option<CompactLogStream>` directly into `MetaScratch` (keeping local pubkey IDs intact!).
@@ -1608,6 +1983,7 @@ pub fn decode_v5_logs_direct<'a>(
     r: &mut &'a [u8],
     all_keys: &[CompactPubkey],
     frame0_tx_keys: &[[u8; 32]],
+    tx_local_key_count: usize,
     top_prog_lids: &[u32],
     cpi_trace: &[V5CpiTraceEntry],
     log_state: &mut V5LogState,
@@ -1732,12 +2108,11 @@ pub fn decode_v5_logs_direct<'a>(
                         }
                     }
                     14 => {
-                        let lpk = read_cpk_strict_v5(r)?;
+                        let lpk = read_tx_local_cpk_strict_v5(r, tx_local_key_count)?;
                         let depth = *r.first().ok_or("EOF reading v5 Invoke depth")?;
                         *r = &r[1..];
-                        let lid = match lpk {
-                            CompactPubkey::Id(id) => id,
-                            CompactPubkey::Raw(_) => 0,
+                        let CompactPubkey::Id(lid) = lpk else {
+                            unreachable!();
                         };
                         log_state.on_invoke(lid, depth, top_prog_lids, cpi_trace);
                         LogEvent::Invoke {
@@ -1746,7 +2121,7 @@ pub fn decode_v5_logs_direct<'a>(
                         }
                     }
                     16 => {
-                        let lpk = read_cpk_strict_v5(r)?;
+                        let lpk = read_tx_local_cpk_strict_v5(r, tx_local_key_count)?;
                         let used = read_u32_strict(r)?;
                         let limit = read_u32_strict(r)?;
                         log_state.on_consumed(used, limit);
@@ -1757,14 +2132,14 @@ pub fn decode_v5_logs_direct<'a>(
                         }
                     }
                     18 => {
-                        let lpk = read_cpk_strict_v5(r)?;
+                        let lpk = read_tx_local_cpk_strict_v5(r, tx_local_key_count)?;
                         if let CompactPubkey::Id(lid) = lpk {
                             log_state.on_pop(lid);
                         }
                         LogEvent::Success { program: lpk }
                     }
                     20 => {
-                        let lpk = read_cpk_strict_v5(r)?;
+                        let lpk = read_tx_local_cpk_strict_v5(r, tx_local_key_count)?;
                         let reason = read_u32_strict(r)?;
                         if let CompactPubkey::Id(lid) = lpk {
                             log_state.on_pop(lid);
@@ -1775,7 +2150,7 @@ pub fn decode_v5_logs_direct<'a>(
                         }
                     }
                     22 => {
-                        let lpk = read_cpk_strict_v5(r)?;
+                        let lpk = read_tx_local_cpk_strict_v5(r, tx_local_key_count)?;
                         let code = read_u32_strict(r)?;
                         if let CompactPubkey::Id(lid) = lpk {
                             log_state.on_pop(lid);
@@ -1783,7 +2158,7 @@ pub fn decode_v5_logs_direct<'a>(
                         LogEvent::FailureCustomProgramError { program: lpk, code }
                     }
                     30 => {
-                        let lpk = read_cpk_strict_v5(r)?;
+                        let lpk = read_tx_local_cpk_strict_v5(r, tx_local_key_count)?;
                         let data = read_u32_strict(r)?;
                         LogEvent::Return { program: lpk, data }
                     }
@@ -1791,7 +2166,7 @@ pub fn decode_v5_logs_direct<'a>(
                         data: read_u32_strict(r)?,
                     },
                     42 => LogEvent::RuntimeAccountOwnerBalanceVerificationFailed {
-                        account: read_cpk_strict_v5(r)?,
+                        account: read_tx_local_cpk_strict_v5(r, tx_local_key_count)?,
                     },
                     43 => LogEvent::CloseContextState,
                     44 => LogEvent::Plain {
@@ -1802,10 +2177,25 @@ pub fn decode_v5_logs_direct<'a>(
                     },
                     _ => {
                         *r = before;
-                        <LogEvent as SchemaRead<
+                        let ev = <LogEvent as SchemaRead<
                             blockzilla_primitives::BoundedWincodeLeb128Config<{ 32 * 1024 * 1024 }>,
                         >>::get(&mut *r)
-                        .map_err(|e| format!("decode v5 direct LogEvent {ev_tag}: {e}"))?
+                        .map_err(|e| format!("decode v5 direct LogEvent {ev_tag}: {e}"))?;
+                        // `X7`: forbid inline Raw pubkeys and out-of-range / reward-only local IDs in direct Frame 3 logs.
+                        ev.try_visit_pubkeys(|pk| match pk {
+                            CompactPubkey::Id(lid)
+                                if lid >= 1 && (lid as usize) <= tx_local_key_count =>
+                            {
+                                Ok(())
+                            }
+                            CompactPubkey::Id(lid) => Err(format!(
+                                "v5 direct LogEvent local pubkey id {lid} out of tx-key bounds (tx_keys={tx_local_key_count})"
+                            )),
+                            CompactPubkey::Raw(_) => {
+                                Err("BZV3 v5 Frame 3 direct logs forbid inline raw pubkeys".into())
+                            }
+                        })?;
+                        ev
                     }
                 };
                 meta.logs.events.push(ev);
@@ -2050,5 +2440,61 @@ fn read_opt_cpk_strict_v5(r: &mut &[u8]) -> Result<Option<CompactPubkey>, String
         0 => Ok(None),
         1 => Ok(Some(read_cpk_strict_v5(r)?)),
         other => Err(format!("invalid v5 Option<CompactPubkey> tag {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x7_frame3_patched_bytes_rejects_raw_keys_and_skip_rejects_gap_overflow() {
+        // Construct a patched bytes blob: total_len = 33 (1 patch of 32B + 1B residual),
+        // hdr = (33 << 1) | 1 = 67, patch_count = 1, gap = 0, acct_idx = 0, residual = [0xAA].
+        let blob = [67u8, 1, 0, 0, 0xAA];
+        let mut cur = blob.as_slice();
+        let mut patches = Vec::new();
+        let mut out = Vec::new();
+        // X7: Inline Raw key in `all_keys` must be rejected by Frame 3 expansion.
+        let err = decode_v5_patched_bytes_raw(
+            &mut cur,
+            &[CompactPubkey::Raw([7u8; 32])],
+            &[[7u8; 32]],
+            &mut patches,
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(err.contains("forbids inline raw pubkeys"), "got: {err}");
+
+        // Valid local Id(1) succeeds.
+        cur = blob.as_slice();
+        out.clear();
+        decode_v5_patched_bytes_raw(
+            &mut cur,
+            &[CompactPubkey::Id(1)],
+            &[[7u8; 32]],
+            &mut patches,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 33);
+        assert_eq!(&out[..32], &[7u8; 32]);
+        assert_eq!(out[32], 0xAA);
+
+        // X7: `skip_v5_patched_bytes` must reject `sum_gaps > residual_len` (gap = 2 > residual 1).
+        let bad_gap = [67u8, 1, 2, 0, 0xAA];
+        let mut cur_bad = bad_gap.as_slice();
+        let skip_err = skip_v5_patched_bytes(&mut cur_bad).unwrap_err();
+        assert!(
+            skip_err.contains("exceed residual length"),
+            "got: {skip_err}"
+        );
+    }
+
+    #[test]
+    fn x8_patched_length_shift_detects_31_bit_overflow() {
+        // `checked_mul(2)` (unlike `checked_shl(1)`) catches lengths >= 2^31.
+        assert_eq!((1u32 << 31).checked_mul(2), None);
+        assert_eq!(((1u32 << 31) - 1).checked_mul(2), Some(u32::MAX - 1));
     }
 }

@@ -5,9 +5,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use blockzilla_canonical_v3::{
     AuditOptions, CarRepairMode, ExtractCarPohShreddingOptions, ExtractCarRepairsOptions,
-    HistoricalTowerSyncCoord, RegistryOrderMode, SealOptions, SourceMessageSchemaOverride,
-    UpgradeOptions, VerifyOptions, audit_archive_root, audit_epoch_dir, extract_car_poh_shredding,
-    extract_car_repairs, profile, seal_epoch, upgrade_epoch, verify_epoch,
+    RegistryOrderMode, SealOptions, SourceMessageSchemaOverride, UpgradeOptions, VerifyOptions,
+    audit_archive_root, audit_epoch_dir, extract_car_poh_shredding, extract_car_repairs, profile,
+    seal_epoch, upgrade_epoch, verify_epoch,
 };
 
 #[global_allocator]
@@ -76,10 +76,6 @@ enum Command {
         #[arg(long)]
         genesis_bin: Option<PathBuf>,
         #[arg(long)]
-        historical_tower_sync_coords: Option<PathBuf>,
-        #[arg(long)]
-        auto_detect_historical_tower_sync: bool,
-        #[arg(long)]
         external_poh: Option<PathBuf>,
         #[arg(long)]
         external_shredding: Option<PathBuf>,
@@ -98,7 +94,7 @@ enum Command {
         /// Canonical V3 zstd compression level (6 default archival, or 3 / -1).
         #[arg(long, default_value_t = 6, allow_negative_numbers = true)]
         zstd_level: i32,
-        /// Emit legacy single-frame V3 instead of 4-frame V3-LocalIdx v2 (COMPACT_HOT_PAYLOAD).
+        /// Rejected (legacy single-frame V3 is unsupported; Definitive V3 emits 5-frame BZV3 v5).
         #[arg(long)]
         legacy_single_frame: bool,
         /// Parallel worker threads (0 = auto min(cpus, 8)).
@@ -113,7 +109,7 @@ enum Command {
         /// Inline verification stride (1 = every block, N = every Nth block plus first & last, 0 = off).
         #[arg(long, default_value_t = 1)]
         verify_stride: u64,
-        /// Defer SHA-256 hashing & archive-v2-generation.json until a later `seal` run.
+        /// Defer SHA-256 hashing & generation.json until a later `seal` run (rejected with `--replay-metadata-overlay`).
         #[arg(long)]
         defer_manifest: bool,
         /// Copy unchanged sidecars instead of hardlinking on the same filesystem.
@@ -244,39 +240,6 @@ fn map_registry_order_arg(arg: RegistryOrderArg) -> RegistryOrderMode {
     }
 }
 
-fn parse_coords_file(path: &PathBuf) -> Result<Vec<HistoricalTowerSyncCoord>> {
-    let text = std::fs::read_to_string(path)?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    if trimmed.starts_with('[') {
-        return Ok(serde_json::from_str(trimmed)?);
-    }
-    let mut coords = Vec::new();
-    for line in trimmed.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let parts: Vec<&str> = line.split(':').collect();
-        anyhow::ensure!(
-            parts.len() == 2 || parts.len() == 3,
-            "invalid historical TowerSync coord line: {line}"
-        );
-        coords.push(HistoricalTowerSyncCoord {
-            slot: parts[0].parse()?,
-            tx_index: parts[1].parse()?,
-            instruction_index: if parts.len() == 3 {
-                Some(parts[2].parse()?)
-            } else {
-                None
-            },
-        });
-    }
-    Ok(coords)
-}
-
 fn main() -> Result<()> {
     profile::init_from_env();
     let cli = Cli::parse();
@@ -325,8 +288,6 @@ fn main() -> Result<()> {
             slots_per_epoch,
             prev_epoch_dir,
             genesis_bin,
-            historical_tower_sync_coords,
-            auto_detect_historical_tower_sync,
             external_poh,
             external_shredding,
             replay_metadata_overlay,
@@ -349,11 +310,6 @@ fn main() -> Result<()> {
             force_usage_sorted,
             shard_max_bytes,
         } => {
-            let historical_tower_sync_coords_checked = historical_tower_sync_coords.is_some();
-            let coords = match historical_tower_sync_coords {
-                Some(path) => parse_coords_file(&path)?,
-                None => Vec::new(),
-            };
             let mapped_order = if force_usage_sorted {
                 RegistryOrderMode::UsageSorted
             } else {
@@ -366,9 +322,6 @@ fn main() -> Result<()> {
                 slots_per_epoch,
                 prev_epoch_dir,
                 genesis_bin,
-                historical_tower_sync_coords: coords,
-                historical_tower_sync_coords_checked,
-                auto_detect_historical_tower_sync,
                 external_poh,
                 external_shredding,
                 replay_metadata_overlay,

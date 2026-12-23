@@ -10,20 +10,22 @@ use blockzilla_archive_v2::{
     ARCHIVE_V2_POH_FILE, ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE,
     ARCHIVE_V2_PUBKEY_REGISTRY_COUNTS_FILE, ARCHIVE_V2_PUBKEY_REGISTRY_FILE,
     ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE, ARCHIVE_V2_SHREDDING_FILE, ARCHIVE_V2_SIGNATURES_FILE,
-    ARCHIVE_V2_TX_FLAG_HAS_ERROR, ARCHIVE_V2_TX_FLAG_HAS_INNER_IX,
-    ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES, ARCHIVE_V2_TX_FLAG_HAS_LOGS,
-    ARCHIVE_V2_TX_FLAG_HAS_METADATA, ARCHIVE_V2_TX_FLAG_HAS_RETURN_DATA,
-    ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES, ARCHIVE_V2_TX_FLAG_MESSAGE_V0,
-    ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE, ArchiveV2BlockAccessBlob, ArchiveV2BlockAccessBlockhash,
-    ArchiveV2BlockAccessPubkey, ArchiveV2BlockhashIndexV3Row, ArchiveV2HotBlockBlob,
-    ArchiveV2HotBlockHeader, ArchiveV2HotBlockIndexRow, ArchiveV2HotInstruction,
-    ArchiveV2HotInstructionData, ArchiveV2HotLegacyMessage, ArchiveV2HotMessagePayload,
-    ArchiveV2HotMetaRecord, ArchiveV2HotRewards, ArchiveV2HotTxRow, ArchiveV2HotV0Message,
-    ArchiveV2HotV1Message, BlockzillaGetBlockBlobEncoding, BlockzillaGetBlockBundleV1,
-    WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION, WINCODE_ARCHIVE_V2_FLAG_LEB128,
-    WINCODE_ARCHIVE_V2_HOT_BLOCK_VERSION, WincodeArchiveV2Footer, WincodeArchiveV2Header,
-    WincodeArchiveV2PohRecord, WincodeArchiveV2ShreddingRecord, read_archive_v2_blockhash_index_v3,
-    write_archive_v2_blockhash_index_v3, write_archive_v2_hot_block_index,
+    ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX, ARCHIVE_V2_TX_FLAG_HAS_ERROR,
+    ARCHIVE_V2_TX_FLAG_HAS_INNER_IX, ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES,
+    ARCHIVE_V2_TX_FLAG_HAS_LOGS, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
+    ARCHIVE_V2_TX_FLAG_HAS_RETURN_DATA, ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES,
+    ARCHIVE_V2_TX_FLAG_MESSAGE_V0, ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE, ArchiveV2BlockAccessBlob,
+    ArchiveV2BlockAccessBlockhash, ArchiveV2BlockAccessPubkey, ArchiveV2BlockhashIndexV3Row,
+    ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader, ArchiveV2HotBlockIndexRow,
+    ArchiveV2HotInstruction, ArchiveV2HotInstructionData, ArchiveV2HotLegacyMessage,
+    ArchiveV2HotMessagePayload, ArchiveV2HotMetaRecord, ArchiveV2HotRewards, ArchiveV2HotTxRow,
+    ArchiveV2HotV0Message, ArchiveV2HotV1Message, BlockzillaGetBlockBlobEncoding,
+    BlockzillaGetBlockBundleV1, WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
+    WINCODE_ARCHIVE_V2_FLAG_LEB128, WINCODE_ARCHIVE_V2_HOT_BLOCK_VERSION, WincodeArchiveV2Footer,
+    WincodeArchiveV2Header, WincodeArchiveV2PohRecord, WincodeArchiveV2ShreddingRecord,
+    compact_hot_instruction_data, is_compact_vote_instruction_data,
+    read_archive_v2_blockhash_index_v3, write_archive_v2_blockhash_index_v3,
+    write_archive_v2_hot_block_index,
 };
 use blockzilla_compact::parse_logs_with_compactor;
 use blockzilla_compact::{
@@ -1218,48 +1220,76 @@ fn encode_message(
 ) -> Result<(ArchiveV2HotMessagePayload, u32)> {
     let recent_blockhash = rolling.resolve(&message_recent_blockhash(message), slot, tx_index)?;
     match message {
-        SourceMessage::Legacy(body) => Ok((
-            ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
-                header: compact_header(body),
-                account_keys: compact_keys(&body.account_keys, key_index),
-                recent_blockhash,
-                instructions: raw_instructions(&body.instructions),
-            }),
-            0,
-        )),
-        SourceMessage::V0(body) => Ok((
-            ArchiveV2HotMessagePayload::V0(ArchiveV2HotV0Message {
-                header: compact_header(body),
-                account_keys: compact_keys(&body.account_keys, key_index),
-                recent_blockhash,
-                instructions: raw_instructions(&body.instructions),
-                address_table_lookups: body
-                    .lookups
-                    .iter()
-                    .map(|lookup| OwnedCompactAddressTableLookup {
-                        account_key: key_index.compact(&lookup.account_key),
-                        writable_indexes: lookup.writable_indexes.clone(),
-                        readonly_indexes: lookup.readonly_indexes.clone(),
-                    })
-                    .collect(),
-            }),
-            ARCHIVE_V2_TX_FLAG_MESSAGE_V0,
-        )),
-        SourceMessage::V1(body) => Ok((
-            ArchiveV2HotMessagePayload::V1(ArchiveV2HotV1Message {
-                header: compact_header_v1(body),
-                config: CompactTransactionConfig {
-                    priority_fee: body.config.priority_fee,
-                    compute_unit_limit: body.config.compute_unit_limit,
-                    loaded_accounts_data_size_limit: body.config.loaded_accounts_data_size_limit,
-                    heap_size: body.config.heap_size,
-                },
-                account_keys: compact_keys(&body.account_keys, key_index),
-                recent_blockhash,
-                instructions: raw_instructions(&body.instructions),
-            }),
-            0,
-        )),
+        SourceMessage::Legacy(body) => {
+            let (instructions, has_compact_vote) =
+                compact_instructions(&body.instructions, &body.account_keys);
+            let flags = if has_compact_vote {
+                ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX
+            } else {
+                0
+            };
+            Ok((
+                ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+                    header: compact_header(body),
+                    account_keys: compact_keys(&body.account_keys, key_index),
+                    recent_blockhash,
+                    instructions,
+                }),
+                flags,
+            ))
+        }
+        SourceMessage::V0(body) => {
+            let (instructions, has_compact_vote) =
+                compact_instructions(&body.instructions, &body.account_keys);
+            let mut flags = ARCHIVE_V2_TX_FLAG_MESSAGE_V0;
+            if has_compact_vote {
+                flags |= ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX;
+            }
+            Ok((
+                ArchiveV2HotMessagePayload::V0(ArchiveV2HotV0Message {
+                    header: compact_header(body),
+                    account_keys: compact_keys(&body.account_keys, key_index),
+                    recent_blockhash,
+                    instructions,
+                    address_table_lookups: body
+                        .lookups
+                        .iter()
+                        .map(|lookup| OwnedCompactAddressTableLookup {
+                            account_key: key_index.compact(&lookup.account_key),
+                            writable_indexes: lookup.writable_indexes.clone(),
+                            readonly_indexes: lookup.readonly_indexes.clone(),
+                        })
+                        .collect(),
+                }),
+                flags,
+            ))
+        }
+        SourceMessage::V1(body) => {
+            let (instructions, has_compact_vote) =
+                compact_instructions(&body.instructions, &body.account_keys);
+            let flags = if has_compact_vote {
+                ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX
+            } else {
+                0
+            };
+            Ok((
+                ArchiveV2HotMessagePayload::V1(ArchiveV2HotV1Message {
+                    header: compact_header_v1(body),
+                    config: CompactTransactionConfig {
+                        priority_fee: body.config.priority_fee,
+                        compute_unit_limit: body.config.compute_unit_limit,
+                        loaded_accounts_data_size_limit: body
+                            .config
+                            .loaded_accounts_data_size_limit,
+                        heap_size: body.config.heap_size,
+                    },
+                    account_keys: compact_keys(&body.account_keys, key_index),
+                    recent_blockhash,
+                    instructions,
+                }),
+                flags,
+            ))
+        }
     }
 }
 
@@ -1283,17 +1313,29 @@ fn compact_keys(keys: &[[u8; 32]], key_index: &KeyIndex) -> Vec<CompactPubkey> {
     keys.iter().map(|key| key_index.compact(key)).collect()
 }
 
-fn raw_instructions(
+fn compact_instructions(
     instructions: &[crate::source::SourceInstruction],
-) -> Vec<ArchiveV2HotInstruction> {
-    instructions
+    account_keys: &[[u8; 32]],
+) -> (Vec<ArchiveV2HotInstruction>, bool) {
+    let mut has_compact_vote = false;
+    let out = instructions
         .iter()
-        .map(|instruction| ArchiveV2HotInstruction {
-            program_id_index: instruction.program_id_index,
-            accounts: instruction.accounts.clone(),
-            data: ArchiveV2HotInstructionData::Raw(instruction.data.clone()),
+        .map(|instruction| {
+            let data = account_keys
+                .get(usize::from(instruction.program_id_index))
+                .map(|prog_id| compact_hot_instruction_data(prog_id, &instruction.data))
+                .unwrap_or_else(|| ArchiveV2HotInstructionData::Raw(instruction.data.clone()));
+            if is_compact_vote_instruction_data(&data) {
+                has_compact_vote = true;
+            }
+            ArchiveV2HotInstruction {
+                program_id_index: instruction.program_id_index,
+                accounts: instruction.accounts.clone(),
+                data,
+            }
         })
-        .collect()
+        .collect();
+    (out, has_compact_vote)
 }
 
 fn compact_meta(status: &SourceStatus, key_index: &KeyIndex) -> CompactMetaV1 {

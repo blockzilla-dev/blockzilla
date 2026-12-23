@@ -24,14 +24,17 @@ use std::{
 };
 
 use crate::query_keys::BoundQueryKeys;
+#[cfg(test)]
 use blockzilla_archive_v2::{
     ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE, ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE,
+};
+use blockzilla_archive_v2::{
     ARCHIVE_V2_TX_FLAG_HAS_ERROR, ARCHIVE_V2_TX_FLAG_HAS_INNER_IX,
     ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
     ARCHIVE_V2_TX_FLAG_MESSAGE_V0, ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK,
     ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK, ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE, ArchiveV2HotTxRow,
 };
-use blockzilla_compact::{CompactTokenBalance, OwnedCompactRecentBlockhash};
+use blockzilla_compact::CompactTokenBalance;
 use blockzilla_model::{
     ArchiveFormat, ArchiveInstructionSource, BlockHeader, BlockPrecheck, BlockSink, BlockView,
     CanonicalBlock, CanonicalTransaction, CoverageReason, CpiCoverage, Error as QueryError,
@@ -43,24 +46,28 @@ use blockzilla_model::{
 use blockzilla_primitives::CompactPubkey;
 use thiserror::Error;
 
+#[cfg(test)]
 use crate::blockhash::blockhash_registry_offset;
 use crate::{
-    ArchiveReader, ArchiveReaderSourceKind, BlockhashResolver, BlockhashResolverError,
-    CompactV2ExecutionStatus, CompactV2MessageProjectionError, CompactV2MessageProjector,
-    CompactV2MetadataProjectionError, CompactV2MetadataProjectionLimits,
-    CompactV2MetadataProjector, MAX_BLOCKHASH_REGISTRY_BYTES, MAX_ORDERED_PARALLEL_DECODE_WORKERS,
-    MAX_ORDERED_PARALLEL_RETAINED_DECOMPRESSED_BYTES, MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS,
+    ArchiveReader, ArchiveReaderSourceKind, BlockhashResolverError, CompactV2ExecutionStatus,
+    CompactV2MessageProjectionError, CompactV2MessageProjector, CompactV2MetadataProjectionError,
+    CompactV2MetadataProjectionLimits, CompactV2MetadataProjector,
+    MAX_ORDERED_PARALLEL_DECODE_WORKERS, MAX_ORDERED_PARALLEL_RETAINED_DECOMPRESSED_BYTES,
     MAX_VOTE_HASH_REGISTRY_BYTES, OrderedParallelBlockConfig, OrderedParallelBlockStats,
-    PreviousBlockhashTail, PreviousBlockhashTailSchema, ProjectedCompactV2Message,
-    ProjectedCompactV2MessageVersion, RangeSource, SignedInstructionCandidates,
-    SignedMessageCandidates, SignedMessageError, SignedMessageVersion, VoteHashRegistry,
-    VoteHashResolver,
+    ProjectedCompactV2Message, ProjectedCompactV2MessageVersion, RangeSource, SignedMessageError,
+    VoteHashRegistry, VoteHashResolver,
+};
+#[cfg(test)]
+use crate::{
+    BlockhashResolver, MAX_BLOCKHASH_REGISTRY_BYTES, PreviousBlockhashTail,
+    PreviousBlockhashTailSchema,
 };
 
 const REGISTRY_KEY_BYTES: usize = 32;
 const SIGNATURE_BYTES: usize = 64;
 const REGISTRY_KEYS_PER_CHUNK: usize = 2_048;
 const REGISTRY_CACHE_CHUNKS: usize = 8;
+#[cfg(test)]
 const PREVIOUS_BLOCKHASH_RECORDS: usize = 300;
 const MAX_SIGNATURE_BYTES_PER_BLOCK: usize = 256 * 1024 * 1024;
 /// Keep one sequential signature request within the public range gateway cap.
@@ -1132,8 +1139,7 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
         context
             .prepare_query_keys(reader, request)
             .map_err(source_error)?;
-        let read_signatures = request.include_primary_signatures
-            || !matches!(request.instruction_data, InstructionDataRequirement::None);
+        let read_signatures = request.include_primary_signatures;
         let mut signature_scan = ContiguousSignatureScan::new(reader, start..end, read_signatures);
         let mut blocks = reader
             .borrowed_blocks_without_rewards_range(Range { start, end })
@@ -1658,12 +1664,10 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
                 reader,
                 context,
                 request,
-                message_bytes,
                 &message,
                 &metadata,
                 &scratch.account_keys,
                 account_key_count,
-                signatures,
                 include_programs,
             )?;
             (InstructionCoverage::Complete, instructions)
@@ -1957,18 +1961,6 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
         Ok(())
     }
 
-    fn resolve_static_keys(
-        reader: &ArchiveReader<S>,
-        context: &mut ExactContext,
-        message: &ProjectedCompactV2Message<'_>,
-    ) -> CompactV2InstructionSourceResult<Vec<[u8; 32]>> {
-        message
-            .static_account_keys()
-            .iter()
-            .map(|reference| context.resolve_pubkey(reader, *reference))
-            .collect()
-    }
-
     fn project_selected_with_vote_retry<'a>(
         reader: &ArchiveReader<S>,
         context: &mut ExactContext,
@@ -2036,58 +2028,12 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
         reader: &ArchiveReader<S>,
         context: &mut ExactContext,
         request: &ScanRequest,
-        message_bytes: &[u8],
         message: &ProjectedCompactV2Message<'_>,
         metadata: &ProjectedMetadata<'_>,
         account_keys: &[[u8; 32]],
         account_key_count: usize,
-        signatures: Option<&[[u8; 64]]>,
         include_programs: bool,
     ) -> CompactV2InstructionSourceResult<Vec<ResolvedInstruction>> {
-        let has_selected_ambiguity = message.instructions().iter().any(|instruction| {
-            instruction
-                .data_candidates()
-                .is_some_and(|candidates| candidates.len() > 1)
-        });
-        let selected_outer_data = if has_selected_ambiguity {
-            match signatures {
-                None if !request.require_complete_instruction_data => Some(
-                    SelectedOuterData::Unknown(CoverageReason::InstructionDataUnavailable),
-                ),
-                None => {
-                    return Err(CompactV2InstructionSourceError::MissingSidecar {
-                        object: crate::manifest::SIGNATURES_FILE,
-                        purpose: "selected ambiguous instruction signature sidecar proof",
-                    });
-                }
-                Some(signatures) => {
-                    match Self::select_exact_outer_data(reader, context, message_bytes, signatures)
-                    {
-                        Ok(data) => Some(SelectedOuterData::Exact(data)),
-                        Err(error)
-                            if !request.require_complete_instruction_data
-                                && is_missing_instruction_proof(&error) =>
-                        {
-                            Some(SelectedOuterData::Unknown(
-                                CoverageReason::InstructionDataUnavailable,
-                            ))
-                        }
-                        Err(error)
-                            if !request.require_complete_instruction_data
-                                && is_unresolved_instruction_ambiguity(&error) =>
-                        {
-                            Some(SelectedOuterData::Unknown(
-                                CoverageReason::AmbiguousInstructionData,
-                            ))
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-            }
-        } else {
-            None
-        };
-
         let inner_groups = match metadata {
             ProjectedMetadata::Exact(metadata) => metadata.inner_instructions.as_deref(),
             ProjectedMetadata::Absent
@@ -2141,32 +2087,9 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
                         })?,
                 ),
                 Some(_) => {
-                    let selected = selected_outer_data.as_ref().ok_or_else(|| {
-                        CompactV2InstructionSourceError::Invalid(
-                            "ambiguous selected data was not signature-selected".into(),
-                        )
-                    })?;
-                    match selected {
-                        SelectedOuterData::Exact(selected) => {
-                            let data = selected.get(outer_index).ok_or_else(|| {
-                                CompactV2InstructionSourceError::Invalid(
-                                    "selected signed message has the wrong instruction count"
-                                        .into(),
-                                )
-                            })?;
-                            (
-                                InstructionDataCoverage::Exact,
-                                context.output_pool.copy_data(data).map_err(|_| {
-                                    CompactV2InstructionSourceError::Invalid(
-                                        "instruction allocation failed".into(),
-                                    )
-                                })?,
-                            )
-                        }
-                        SelectedOuterData::Unknown(reason) => {
-                            (InstructionDataCoverage::Unknown(*reason), Vec::new())
-                        }
-                    }
+                    return Err(CompactV2InstructionSourceError::Invalid(
+                        "unexpected multiple reconstructed instruction data candidates".into(),
+                    ));
                 }
             };
             push_instruction(
@@ -2245,112 +2168,6 @@ impl<S: RangeSource> CompactV2InstructionSource<S> {
             ));
         }
         Ok(output)
-    }
-
-    fn select_exact_outer_data(
-        reader: &ArchiveReader<S>,
-        context: &mut ExactContext,
-        message_bytes: &[u8],
-        signatures: &[[u8; 64]],
-    ) -> CompactV2InstructionSourceResult<Vec<Vec<u8>>> {
-        let projector =
-            CompactV2MessageProjector::new(reader.message_schema(), reader.registry_entries());
-        let message =
-            Self::project_all_with_vote_retry(reader, context, projector, message_bytes, false)?;
-        let static_keys = Self::resolve_static_keys(reader, context, &message)?;
-        let recent_blockhash = match message.recent_blockhash() {
-            OwnedCompactRecentBlockhash::Nonce(hash) => *hash,
-            OwnedCompactRecentBlockhash::Id(id)
-                if *id < 0
-                    && reader
-                        .file_size(ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE)
-                        .is_none() =>
-            {
-                return Err(CompactV2InstructionSourceError::MissingSidecar {
-                    object: ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE,
-                    purpose: "ambiguous signed-message previous blockhash",
-                });
-            }
-            OwnedCompactRecentBlockhash::Id(id) => {
-                context.load_blockhashes(reader)?.resolve(*id)?
-            }
-        };
-        let resolved_lookups = match message.version() {
-            ProjectedCompactV2MessageVersion::V0 {
-                address_table_lookups,
-            } => address_table_lookups
-                .iter()
-                .map(|lookup| {
-                    context
-                        .resolve_pubkey(reader, lookup.account_key())
-                        .map(|account_key| crate::ResolvedAddressTableLookup {
-                            account_key,
-                            writable_indexes: lookup.writable_indexes(),
-                            readonly_indexes: lookup.readonly_indexes(),
-                        })
-                })
-                .collect::<CompactV2InstructionSourceResult<Vec<_>>>()?,
-            ProjectedCompactV2MessageVersion::Legacy
-            | ProjectedCompactV2MessageVersion::V1 { .. } => Vec::new(),
-        };
-        let version = match message.version() {
-            ProjectedCompactV2MessageVersion::Legacy => SignedMessageVersion::Legacy,
-            ProjectedCompactV2MessageVersion::V0 { .. } => SignedMessageVersion::V0 {
-                address_table_lookups: &resolved_lookups,
-            },
-            ProjectedCompactV2MessageVersion::V1 { config } => {
-                SignedMessageVersion::V1 { config: *config }
-            }
-        };
-        if reader.tower_sync_canonical() {
-            return message
-                .instructions()
-                .iter()
-                .enumerate()
-                .map(|(index, instruction)| {
-                    let candidates = instruction.data_candidates().ok_or_else(|| {
-                        CompactV2InstructionSourceError::Invalid(format!(
-                            "full signature projection omitted instruction {index} data"
-                        ))
-                    })?;
-                    let first = candidates.first().ok_or_else(|| {
-                        CompactV2InstructionSourceError::Invalid(format!(
-                            "instruction {index} has no reconstructed data candidate"
-                        ))
-                    })?;
-                    Ok(first.bytes.to_vec())
-                })
-                .collect();
-        }
-        let candidates = message
-            .instructions()
-            .iter()
-            .enumerate()
-            .map(|(index, instruction)| {
-                let data_candidates = instruction.data_candidates().ok_or_else(|| {
-                    CompactV2InstructionSourceError::Invalid(format!(
-                        "full signature projection omitted instruction {index} data"
-                    ))
-                })?;
-                Ok(SignedInstructionCandidates {
-                    program_id_index: instruction.program_id_index(),
-                    accounts: instruction.accounts(),
-                    data_candidates,
-                })
-            })
-            .collect::<CompactV2InstructionSourceResult<Vec<_>>>()?;
-        let selected = crate::select_signed_message_candidate_ed25519(
-            &SignedMessageCandidates {
-                version,
-                header: message.header(),
-                static_account_keys: &static_keys,
-                recent_blockhash,
-                instructions: &candidates,
-            },
-            MAX_SIGNED_MESSAGE_CANDIDATE_COMBINATIONS,
-            signatures,
-        )?;
-        Ok(selected.instruction_data)
     }
 }
 
@@ -2846,34 +2663,6 @@ fn is_relaxable_projection_error(error: &CompactV2MessageProjectionError) -> boo
     )
 }
 
-fn is_missing_instruction_proof(error: &CompactV2InstructionSourceError) -> bool {
-    matches!(
-        error,
-        CompactV2InstructionSourceError::MissingSidecar { .. }
-            | CompactV2InstructionSourceError::Message(
-                CompactV2MessageProjectionError::ExactInstructionData(
-                    SignedMessageError::MissingVoteHashResolver { .. }
-                )
-            )
-    )
-}
-
-fn is_unresolved_instruction_ambiguity(error: &CompactV2InstructionSourceError) -> bool {
-    matches!(
-        error,
-        CompactV2InstructionSourceError::Message(
-            CompactV2MessageProjectionError::CandidateCombinationLimit
-                | CompactV2MessageProjectionError::ExactInstructionData(
-                    SignedMessageError::AmbiguousInstructionEncoding { .. }
-                )
-        ) | CompactV2InstructionSourceError::SignedMessage(
-            SignedMessageError::AmbiguousInstructionEncoding { .. }
-                | SignedMessageError::CandidateCombinationLimitExceeded { .. }
-                | SignedMessageError::MultipleVerifiedMessageCandidates
-        )
-    )
-}
-
 fn static_keys_prefix<'a>(
     message: &'a ProjectedCompactV2Message<'_>,
     required: usize,
@@ -3036,11 +2825,6 @@ enum ProjectedMetadata<'a> {
     Exact(crate::ProjectedCompactV2Metadata<'a>),
     ExactStatus(CompactV2ExecutionStatus),
     ExactUnprojected,
-}
-
-enum SelectedOuterData {
-    Exact(Vec<Vec<u8>>),
-    Unknown(CoverageReason),
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -3417,6 +3201,7 @@ struct ExactContext {
     registry_lru: VecDeque<u32>,
     vote_hashes_loaded: bool,
     vote_hashes: Option<VoteHashRegistry>,
+    #[cfg(test)]
     blockhashes: Option<BlockhashResolver>,
     io: ContextIo,
 }
@@ -3667,6 +3452,7 @@ impl ExactContext {
         Ok(())
     }
 
+    #[cfg(test)]
     fn load_blockhashes<'a, S: RangeSource>(
         &'a mut self,
         reader: &ArchiveReader<S>,
@@ -3837,7 +3623,7 @@ pub(crate) mod tests {
     use blockzilla_compact::{
         CompactInnerInstruction, CompactInnerInstructions, CompactInstructionError,
         CompactMessageHeader, CompactMetaV1, CompactTokenBalance, CompactTransactionError,
-        OwnedCompactAddressTableLookup,
+        OwnedCompactAddressTableLookup, OwnedCompactRecentBlockhash,
     };
     use blockzilla_model::{
         AccountReference, AccountResolver, ArchiveInstructionSourceExt, BlockView, CanonicalBlock,
@@ -3845,20 +3631,19 @@ pub(crate) mod tests {
         InstructionDataCoverage, ScanRange,
     };
     use blockzilla_primitives::wincode_leb128_config;
-    use ed25519_dalek::{Signer, SigningKey};
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
 
     use super::*;
     use crate::{
-        HashVerification, LocalRangeSource, OpenOptions, SignedInstruction, SignedMessage,
+        HashVerification, LocalRangeSource, OpenOptions,
         compact_query::ExactContext,
         manifest::{
             BLOCK_INDEX_FILE, BLOCKS_FILE, GENERATION_MANIFEST_FILE, GenerationFile,
             GenerationManifest, META_FILE, REGISTRY_FILE, SIGNATURES_FILE,
             TrustedGenerationIdentity, compute_generation_digest,
         },
-        reconstruct_instruction_data_candidates, serialize_signed_message,
+        reconstruct_instruction_data_candidates,
     };
 
     pub(crate) const EPOCH: u64 = 1;
@@ -4081,8 +3866,7 @@ pub(crate) mod tests {
 
     impl Fixture {
         fn main() -> Self {
-            let signing_key = SigningKey::from_bytes(&[41; 32]);
-            let signer = signing_key.verifying_key().to_bytes();
+            let signer = [41; 32];
             let registry = vec![
                 signer,
                 TOKEN_PROGRAM,
@@ -4189,26 +3973,13 @@ pub(crate) mod tests {
             Self::build(registry, vec![Vec::new(), transactions], Some(signatures))
         }
 
-        fn ambiguous(with_signatures: bool) -> (Self, Vec<u8>) {
-            let signing_key = SigningKey::from_bytes(&[44; 32]);
-            let signer = signing_key.verifying_key().to_bytes();
+        fn vote_tower_sync(with_signatures: bool) -> (Self, Vec<u8>) {
+            let signer = [44; 32];
             let data = vote_tower_data(false);
             let candidates = reconstruct_instruction_data_candidates(&data, None).unwrap();
-            assert_eq!(candidates.len(), 2);
-            let selected_data = candidates[1].bytes.to_vec();
-            let signed_message = serialize_signed_message(&SignedMessage {
-                version: SignedMessageVersion::Legacy,
-                header: header(),
-                static_account_keys: &[signer, VOTE_PROGRAM],
-                recent_blockhash: [13; 32],
-                instructions: &[SignedInstruction {
-                    program_id_index: 1,
-                    accounts: &[],
-                    data: &selected_data,
-                }],
-            })
-            .unwrap();
-            let signature = signing_key.sign(&signed_message).to_bytes();
+            assert_eq!(candidates.len(), 1);
+            let selected_data = candidates[0].bytes.to_vec();
+            let signature = [0x44; 64];
             let message = legacy_message(vec![ArchiveV2HotInstruction {
                 program_id_index: 1,
                 accounts: Vec::new(),
@@ -4230,9 +4001,8 @@ pub(crate) mod tests {
             )
         }
 
-        fn ambiguous_with_trusted_vote_sidecar() -> (Self, Vec<u8>) {
-            let signing_key = SigningKey::from_bytes(&[46; 32]);
-            let signer = signing_key.verifying_key().to_bytes();
+        fn vote_tower_sync_with_trusted_vote_sidecar() -> (Self, Vec<u8>) {
+            let signer = [46; 32];
             let vote_hash_bytes = vote_hash_registry_bytes();
             let vote_hashes = VoteHashRegistry::from_bytes(&vote_hash_bytes).unwrap();
             let data = vote_tower_data(true);
@@ -4241,21 +4011,9 @@ pub(crate) mod tests {
                 Some(&vote_hashes as &dyn VoteHashResolver),
             )
             .unwrap();
-            assert_eq!(candidates.len(), 2);
-            let selected_data = candidates[1].bytes.to_vec();
-            let signed_message = serialize_signed_message(&SignedMessage {
-                version: SignedMessageVersion::Legacy,
-                header: header(),
-                static_account_keys: &[signer, VOTE_PROGRAM],
-                recent_blockhash: [13; 32],
-                instructions: &[SignedInstruction {
-                    program_id_index: 1,
-                    accounts: &[],
-                    data: &selected_data,
-                }],
-            })
-            .unwrap();
-            let signature = signing_key.sign(&signed_message).to_bytes();
+            assert_eq!(candidates.len(), 1);
+            let selected_data = candidates[0].bytes.to_vec();
+            let signature = [0x46; 64];
             let transaction = TxFixture::exact(
                 legacy_message(vec![ArchiveV2HotInstruction {
                     program_id_index: 1,
@@ -4298,8 +4056,7 @@ pub(crate) mod tests {
         }
 
         fn invalid_raw_metadata_flag() -> Self {
-            let signing_key = SigningKey::from_bytes(&[47; 32]);
-            let signer = signing_key.verifying_key().to_bytes();
+            let signer = [47; 32];
             let transaction = TxFixture {
                 flags: ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK,
                 message: encode(&legacy_message(vec![raw_instruction(1, &[0], &[1])])),
@@ -4309,8 +4066,7 @@ pub(crate) mod tests {
         }
 
         fn empty_with_large_registry() -> Self {
-            let signing_key = SigningKey::from_bytes(&[49; 32]);
-            let signer = signing_key.verifying_key().to_bytes();
+            let signer = [49; 32];
             let count = REGISTRY_KEYS_PER_CHUNK * (REGISTRY_CACHE_CHUNKS + 1);
             let registry = (0..count)
                 .map(|index| {
@@ -4685,6 +4441,7 @@ pub(crate) mod tests {
             source_v2_digest: None,
             seed: None,
             converter_version: None,
+            encoder_rules: None,
             verify_stride: None,
             files,
         };
@@ -4976,67 +4733,63 @@ pub(crate) mod tests {
 
     #[test]
     fn failed_detail_filter_keeps_selected_instruction_reconstruction_checks() {
-        for overflow in [false, true] {
-            let tower = ArchiveV2HotInstructionData::VoteTowerSync(ArchiveV2VoteTowerSync {
-                update: ArchiveV2VoteStateUpdate {
-                    root: overflow.then_some(u64::MAX),
-                    lockout_offsets: vec![
-                        blockzilla_archive_v2::ArchiveV2VoteLockoutOffset {
-                            offset: 1,
-                            confirmation_count: 1,
-                        };
-                        if overflow { 1 } else { 7_000 }
-                    ],
-                    hash: ArchiveV2VoteHashRef::Raw([0x41; 32]),
-                    timestamp: None,
-                },
-                block_id_hash: ArchiveV2VoteHashRef::Raw([0x42; 32]),
-            });
-            let fixture = Fixture::build(
-                vec![[0x31; 32], VOTE_PROGRAM],
-                vec![vec![TxFixture::exact(
-                    legacy_message(vec![ArchiveV2HotInstruction {
-                        program_id_index: 1,
-                        accounts: vec![0],
-                        data: tower,
-                    }]),
-                    metadata(
-                        2,
-                        Some(CompactTransactionError::BlockhashNotFound),
-                        None,
-                        vec![],
-                        vec![],
-                    ),
-                    ARCHIVE_V2_TX_FLAG_HAS_ERROR,
-                )]],
-                None,
-            );
-            for selected_only in [false, true] {
-                let mut request = ScanRequest::all()
-                    .without_primary_signatures()
-                    .without_required_signers()
-                    .without_instruction_accounts()
-                    .without_failed_transaction_details();
-                if selected_only {
-                    request = request.with_instruction_data_for([VOTE_PROGRAM]);
-                }
-                let mut source =
-                    CompactV2InstructionSource::new(fixture.trusted_reader(), FIRST_SLOT).unwrap();
-                let mut published = 0;
-                let error = source
-                    .for_each_block(&request, |_| {
-                        published += 1;
-                        Ok(())
-                    })
-                    .unwrap_err();
-                let expected = if overflow {
-                    "VoteLockoutSlotOverflow"
-                } else {
-                    "instruction data exceeds its signed-message bound"
-                };
-                assert!(format!("{error:?}").contains(expected), "{error:?}");
-                assert_eq!(published, 0);
+        let tower = ArchiveV2HotInstructionData::VoteTowerSync(ArchiveV2VoteTowerSync {
+            update: ArchiveV2VoteStateUpdate {
+                root: None,
+                lockout_offsets: vec![
+                    blockzilla_archive_v2::ArchiveV2VoteLockoutOffset {
+                        offset: 1,
+                        confirmation_count: 1,
+                    };
+                    35_000
+                ],
+                hash: ArchiveV2VoteHashRef::Raw([0x41; 32]),
+                timestamp: None,
+            },
+            block_id_hash: ArchiveV2VoteHashRef::Raw([0x42; 32]),
+        });
+        let fixture = Fixture::build(
+            vec![[0x31; 32], VOTE_PROGRAM],
+            vec![vec![TxFixture::exact(
+                legacy_message(vec![ArchiveV2HotInstruction {
+                    program_id_index: 1,
+                    accounts: vec![0],
+                    data: tower,
+                }]),
+                metadata(
+                    2,
+                    Some(CompactTransactionError::BlockhashNotFound),
+                    None,
+                    vec![],
+                    vec![],
+                ),
+                ARCHIVE_V2_TX_FLAG_HAS_ERROR,
+            )]],
+            None,
+        );
+        for selected_only in [false, true] {
+            let mut request = ScanRequest::all()
+                .without_primary_signatures()
+                .without_required_signers()
+                .without_instruction_accounts()
+                .without_failed_transaction_details();
+            if selected_only {
+                request = request.with_instruction_data_for([VOTE_PROGRAM]);
             }
+            let mut source =
+                CompactV2InstructionSource::new(fixture.trusted_reader(), FIRST_SLOT).unwrap();
+            let mut published = 0;
+            let error = source
+                .for_each_block(&request, |_| {
+                    published += 1;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(
+                format!("{error:?}").contains("instruction data exceeds its signed-message bound"),
+                "{error:?}"
+            );
+            assert_eq!(published, 0);
         }
     }
 
@@ -5838,8 +5591,7 @@ pub(crate) mod tests {
 
     #[test]
     fn sequential_small_partial_scan_keeps_the_sparse_registry_cache() {
-        let signing_key = SigningKey::from_bytes(&[63; 32]);
-        let signer = signing_key.verifying_key().to_bytes();
+        let signer = [63; 32];
         let registry_entries = REGISTRY_KEYS_PER_CHUNK * (REGISTRY_CACHE_CHUNKS + 1);
         let mut registry = vec![[0_u8; REGISTRY_KEY_BYTES]; registry_entries];
         registry[0] = signer;
@@ -6024,8 +5776,7 @@ pub(crate) mod tests {
     #[test]
     fn one_and_twelve_worker_scans_match_and_share_one_registry_prefetch() {
         const BLOCKS: usize = 24;
-        let signing_key = SigningKey::from_bytes(&[61; 32]);
-        let signer = signing_key.verifying_key().to_bytes();
+        let signer = [61; 32];
         let blocks = (0..BLOCKS)
             .map(|block| {
                 vec![TxFixture::exact(
@@ -6097,8 +5848,7 @@ pub(crate) mod tests {
     #[test]
     fn shared_registry_prefetch_is_not_repeated_by_workers() {
         const BLOCKS: usize = 24;
-        let signing_key = SigningKey::from_bytes(&[62; 32]);
-        let signer = signing_key.verifying_key().to_bytes();
+        let signer = [62; 32];
         let blocks = (0..BLOCKS)
             .map(|block| {
                 vec![TxFixture::exact(
@@ -6870,7 +6620,7 @@ pub(crate) mod tests {
 
     #[test]
     fn token_balance_only_scan_filters_mints_and_omits_other_message_planes() {
-        let signer = SigningKey::from_bytes(&[52; 32]).verifying_key().to_bytes();
+        let signer = [52; 32];
         let mut exact_metadata = metadata(2, None, None, vec![], vec![]);
         exact_metadata.pre_token_balances = vec![
             CompactTokenBalance {
@@ -7248,44 +6998,31 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn selected_ambiguity_requires_and_uses_exact_signature_proof() {
-        let (missing, _) = Fixture::ambiguous(false);
+    fn vote_tower_sync_reconstructs_canonically_without_signature_sidecar() {
+        let (no_sigs, expected_data) = Fixture::vote_tower_sync(false);
         let mut source =
-            CompactV2InstructionSource::new(missing.trusted_reader(), FIRST_SLOT).unwrap();
-        let error = source
-            .for_each_block(&ScanRequest::all(), |_| Ok(()))
-            .unwrap_err();
-        assert!(error.to_string().contains("source error"));
-        let source_text = format!("{error:?}");
-        assert!(source_text.contains("signature sidecar proof"));
-
-        let (missing, _) = Fixture::ambiguous(false);
-        let mut source =
-            CompactV2InstructionSource::new(missing.trusted_reader(), FIRST_SLOT).unwrap();
-        let mut relaxed = None;
-        let receipt = source
-            .for_each_block(
-                &ScanRequest::all().allow_incomplete_instruction_data(),
-                |block| {
-                    let instruction = &block.transactions[0].instructions[0];
-                    relaxed = Some((instruction.data_coverage, instruction.data.clone()));
-                    Ok(())
-                },
-            )
+            CompactV2InstructionSource::new(no_sigs.trusted_reader(), FIRST_SLOT).unwrap();
+        let mut observed = None;
+        source
+            .for_each_block(&ScanRequest::all(), |block| {
+                let instruction = &block.transactions[0].instructions[0];
+                observed = Some((
+                    instruction.data_coverage,
+                    instruction.data.clone(),
+                    block.transactions[0].primary_signature,
+                ));
+                Ok(())
+            })
             .unwrap();
         assert_eq!(
-            relaxed,
-            Some((
-                InstructionDataCoverage::Unknown(CoverageReason::InstructionDataUnavailable),
-                Vec::new()
-            ))
+            observed,
+            Some((InstructionDataCoverage::Exact, expected_data.clone(), None))
         );
-        assert_eq!(receipt.instructions_with_unknown_data, 1);
 
-        let (proved, selected_data) = Fixture::ambiguous(true);
-        let expected_signature = proved.signatures[0];
+        let (with_sigs, selected_data) = Fixture::vote_tower_sync(true);
+        let expected_signature = with_sigs.signatures[0];
         let mut source =
-            CompactV2InstructionSource::new(proved.trusted_reader(), FIRST_SLOT).unwrap();
+            CompactV2InstructionSource::new(with_sigs.trusted_reader(), FIRST_SLOT).unwrap();
         let mut observed = None;
         source
             .for_each_block(&ScanRequest::all(), |block| {
@@ -7296,11 +7033,14 @@ pub(crate) mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(observed, Some((selected_data, Some(expected_signature))));
+        assert_eq!(
+            observed,
+            Some((selected_data.clone(), Some(expected_signature)))
+        );
 
-        let (proved, selected_data) = Fixture::ambiguous(true);
+        let (with_sigs, selected_data) = Fixture::vote_tower_sync(true);
         let mut source =
-            CompactV2InstructionSource::new(proved.trusted_reader(), FIRST_SLOT).unwrap();
+            CompactV2InstructionSource::new(with_sigs.trusted_reader(), FIRST_SLOT).unwrap();
         let mut observed = None;
         let receipt = source
             .for_each_block(&ScanRequest::all().without_primary_signatures(), |block| {
@@ -7312,17 +7052,15 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert_eq!(observed, Some((selected_data, None)));
-        assert!(
-            receipt
-                .io
-                .source_read_bytes
-                .is_some_and(|bytes| bytes >= SIGNATURE_BYTES as u64),
-            "selected instruction data must retain its signature proof read"
+        assert_eq!(
+            receipt.io.source_read_bytes,
+            Some(with_sigs.compressed_bytes + 2 * 32),
+            "canonical VoteTowerSync reconstruction must not read signatures.bin when primary signatures are not requested"
         );
     }
 
     #[test]
-    fn relaxed_candidate_limit_reports_ambiguity_and_keeps_scanning() {
+    fn many_vote_tower_sync_instructions_reconstruct_canonically() {
         let signer = [71; 32];
         let instructions = (0..14)
             .map(|_| ArchiveV2HotInstruction {
@@ -7336,11 +7074,7 @@ pub(crate) mod tests {
             metadata(2, None, Some(Vec::new()), vec![], vec![]),
             ARCHIVE_V2_TX_FLAG_HAS_INNER_IX,
         );
-        let fixture = Fixture::build(
-            vec![signer, VOTE_PROGRAM],
-            vec![vec![transaction]],
-            Some(vec![[0; 64]]),
-        );
+        let fixture = Fixture::build(vec![signer, VOTE_PROGRAM], vec![vec![transaction]], None);
         fs::write(
             fixture
                 .directory
@@ -7350,36 +7084,27 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let mut strict =
-            CompactV2InstructionSource::new(fixture.trusted_reader(), FIRST_SLOT).unwrap();
-        assert!(
-            strict
-                .for_each_block(&ScanRequest::all(), |_| Ok(()))
-                .is_err()
-        );
-
-        let mut relaxed =
+        let mut source =
             CompactV2InstructionSource::new(fixture.trusted_reader(), FIRST_SLOT).unwrap();
         let mut coverages = Vec::new();
-        let receipt = relaxed
-            .for_each_block(
-                &ScanRequest::all().allow_incomplete_instruction_data(),
-                |block| {
-                    coverages.extend(
-                        block.transactions[0]
-                            .instructions
-                            .iter()
-                            .map(|instruction| instruction.data_coverage),
-                    );
-                    Ok(())
-                },
-            )
+        let receipt = source
+            .for_each_block(&ScanRequest::all(), |block| {
+                coverages.extend(
+                    block.transactions[0]
+                        .instructions
+                        .iter()
+                        .map(|instruction| instruction.data_coverage),
+                );
+                Ok(())
+            })
             .unwrap();
         assert_eq!(coverages.len(), 14);
-        assert!(coverages.iter().all(|coverage| {
-            *coverage == InstructionDataCoverage::Unknown(CoverageReason::AmbiguousInstructionData)
-        }));
-        assert_eq!(receipt.instructions_with_unknown_data, 14);
+        assert!(
+            coverages
+                .iter()
+                .all(|coverage| *coverage == InstructionDataCoverage::Exact)
+        );
+        assert_eq!(receipt.instructions_with_unknown_data, 0);
     }
 
     #[test]
@@ -7418,7 +7143,7 @@ pub(crate) mod tests {
 
     #[test]
     fn trusted_reader_admits_optional_sidecars_for_exact_vote_proof() {
-        let (fixture, selected_data) = Fixture::ambiguous_with_trusted_vote_sidecar();
+        let (fixture, selected_data) = Fixture::vote_tower_sync_with_trusted_vote_sidecar();
         let reader = fixture.trusted_reader();
         for name in [
             ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE,
@@ -7584,7 +7309,7 @@ pub(crate) mod tests {
     /// Indexer-shaped blocks: registry keys, token balances, failed rows, and
     /// empty blocks. Every block with rows resolves registry keys.
     pub(crate) fn indexer_fixture(blocks: usize) -> Fixture {
-        let signer = SigningKey::from_bytes(&[71; 32]).verifying_key().to_bytes();
+        let signer = [71; 32];
         let balances = |amount| {
             let mut value = metadata(2, None, Some(Vec::new()), vec![], vec![]);
             value.pre_token_balances = vec![CompactTokenBalance {

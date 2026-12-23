@@ -1,18 +1,20 @@
-//! Exact Solana signed-message serialization and Ed25519 verification.
+//! Exact Solana signed-message serialization and canonical instruction reconstruction.
 //!
-//! Archive V2 can retain more than one possible byte form for an instruction.
-//! This module owns the bounded whole-message search used to recover the one
-//! form proved by transaction signatures. It also exposes the serializer and
-//! signature verifier so archive readers and conversion tools use the same
-//! wire rules.
+//! All mainnet Compact V2 and Canonical V3 archives store typed `VoteTowerSync` /
+//! `VoteTowerSyncSwitch` instructions exclusively in the canonical `serde_tower_sync`
+//! wire form (the two historical non-canonical mainnet votes in epochs 935 and 947
+//! were rewritten as verbatim `UnknownVote` payloads). Every typed instruction
+//! therefore reconstructs deterministically to a single canonical byte sequence
+//! with zero Ed25519 disambiguation.
 
 use std::{borrow::Cow, fmt};
 
 use blockzilla_archive_v2::{
     ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN, ArchiveV2ComputeBudgetInstructionData,
     ArchiveV2HotInstructionData, ArchiveV2SystemInstructionData, ArchiveV2VoteHashRef,
-    ArchiveV2VoteStateUpdate, ArchiveV2VoteTowerSync, decode_vote_hash_registry_header_v2,
-    decode_vote_hash_row_v2, is_vote_hash_registry_v2,
+    ArchiveV2VoteStateUpdate, ArchiveV2VoteTowerSync, CanonicalIxRenderError,
+    CanonicalVoteHashSlot, decode_vote_hash_registry_header_v2, decode_vote_hash_row_v2,
+    is_vote_hash_registry_v2, render_canonical_hot_instruction_data_into,
 };
 use blockzilla_compact::CompactMessageHeader;
 use thiserror::Error;
@@ -43,7 +45,7 @@ pub const VOTE_HASH_RECORD_LEN: usize = 65;
 /// Independent practical cap for one vote-hash registry.
 pub const MAX_VOTE_HASH_REGISTRY_BYTES: usize = 64 << 20;
 
-/// A possible exact wire form for a typed Compact V2 instruction.
+/// The canonical wire form for a typed Compact V2/V3 instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstructionDataEncoding {
     Raw,
@@ -51,7 +53,6 @@ pub enum InstructionDataEncoding {
     System,
     VoteCompact,
     VoteTowerCanonical,
-    VoteTowerHistorical,
 }
 
 /// One exact instruction-data candidate.
@@ -407,6 +408,7 @@ where
     select_signed_message_candidate_inner(message, max_combinations, false, verify)
 }
 
+#[allow(dead_code)]
 pub(super) fn select_signed_message_candidate_inner<F>(
     message: &SignedMessageCandidates<'_>,
     max_combinations: usize,
@@ -847,17 +849,12 @@ impl VoteHashResolver for VoteHashRegistry {
     }
 }
 
-/// Reconstruct the exact on-chain bytes of an unambiguous Compact V2
+/// Reconstruct the exact canonical on-chain bytes of a Compact V2/V3
 /// top-level instruction.
 ///
-/// Raw variants pass through unchanged. Compute-budget and System variants
-/// use their canonical wire forms. Typed vote variants resolve hashes that
-/// Compact V2 moved to `vote_hash_registry.bin`.
-///
-/// Compact V2 maps both the canonical and historical TowerSync wire forms to
-/// the same value. This function rejects those ambiguous values. Use
-/// [`reconstruct_instruction_data_candidates`] and a transaction signature to
-/// select the correct candidate.
+/// Raw variants pass through unchanged. Compute-budget, System, and typed Vote
+/// variants (including `VoteTowerSync` and `VoteTowerSyncSwitch`) use their
+/// canonical wire forms, resolving vote hashes from `vote_hash_registry.bin`.
 pub fn reconstruct_instruction_data(
     data: &ArchiveV2HotInstructionData,
     vote_hashes: Option<&dyn VoteHashResolver>,
@@ -911,95 +908,41 @@ pub fn reconstruct_canonical_instruction_data_into(
     vote_hashes: Option<&dyn VoteHashResolver>,
     out: &mut Vec<u8>,
 ) -> Result<(), SignedMessageError> {
-    let push_vote_update = |variant: u32,
-                            update: &ArchiveV2VoteStateUpdate,
-                            out: &mut Vec<u8>|
-     -> Result<(), SignedMessageError> {
-        push_u32_le(out, variant);
-        push_u64_le(out, update.root.unwrap_or(u64::MAX));
-        push_short_vec_len(out, update.lockout_offsets.len())?;
-        for lockout in &update.lockout_offsets {
-            push_var_u64(out, lockout.offset);
-            out.push(lockout.confirmation_count);
-        }
-        out.extend_from_slice(&resolve_vote_hash_ref(
-            update.hash,
-            VoteHashKind::Bank,
-            vote_hashes,
-        )?);
-        push_option_i64(out, update.timestamp);
-        Ok(())
-    };
-
-    match data {
-        ArchiveV2HotInstructionData::Raw(bytes)
-        | ArchiveV2HotInstructionData::UnknownSystem(bytes)
-        | ArchiveV2HotInstructionData::UnknownVote(bytes) => {
-            out.extend_from_slice(bytes);
-        }
-        ArchiveV2HotInstructionData::ComputeBudget(value) => match value {
-            ArchiveV2ComputeBudgetInstructionData::Unused => out.push(0),
-            ArchiveV2ComputeBudgetInstructionData::RequestHeapFrame(bytes) => {
-                out.push(1);
-                out.extend_from_slice(&bytes.to_le_bytes());
-            }
-            ArchiveV2ComputeBudgetInstructionData::SetComputeUnitLimit(units) => {
-                out.push(2);
-                out.extend_from_slice(&units.to_le_bytes());
-            }
-            ArchiveV2ComputeBudgetInstructionData::SetComputeUnitPrice(price) => {
-                out.push(3);
-                out.extend_from_slice(&price.to_le_bytes());
-            }
-            ArchiveV2ComputeBudgetInstructionData::SetLoadedAccountsDataSizeLimit(bytes) => {
-                out.push(4);
-                out.extend_from_slice(&bytes.to_le_bytes());
-            }
+    render_canonical_hot_instruction_data_into(
+        data,
+        |block_id, slot| {
+            let kind = match slot {
+                CanonicalVoteHashSlot::Bank => VoteHashKind::Bank,
+                CanonicalVoteHashSlot::BlockId => VoteHashKind::BlockId,
+                CanonicalVoteHashSlot::AuxSwitch => {
+                    return Err(SignedMessageError::AuxiliaryVoteHashBlockReference { block_id });
+                }
+            };
+            vote_hashes
+                .ok_or(SignedMessageError::MissingVoteHashResolver { block_id, kind })?
+                .resolve_vote_hash(block_id, kind)
         },
-        ArchiveV2HotInstructionData::System(value) => {
-            let bytes = system_instruction_bytes(value)?;
-            out.extend_from_slice(&bytes);
+        out,
+    )
+    .map_err(|err| match err {
+        CanonicalIxRenderError::VoteLockoutCountTooLarge { actual } => {
+            SignedMessageError::VoteLockoutCountTooLarge { actual }
         }
-        ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(update) => {
-            push_vote_update(12, update, out)?;
+        CanonicalIxRenderError::AuxiliaryVoteHashBlockReference { block_id } => {
+            SignedMessageError::AuxiliaryVoteHashBlockReference { block_id }
         }
-        ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch {
-            update,
-            switch_proof_hash,
-        } => {
-            push_vote_update(13, update, out)?;
-            out.extend_from_slice(&resolve_aux_hash(*switch_proof_hash)?);
+        CanonicalIxRenderError::InvalidWincode(_) => {
+            SignedMessageError::AmbiguousInstructionEncoding { candidates: 0 }
         }
-        ArchiveV2HotInstructionData::VoteTowerSync(tower) => {
-            push_vote_update(14, &tower.update, out)?;
-            out.extend_from_slice(&resolve_vote_hash_ref(
-                tower.block_id_hash,
-                VoteHashKind::BlockId,
-                vote_hashes,
-            )?);
-        }
-        ArchiveV2HotInstructionData::VoteTowerSyncSwitch {
-            tower,
-            switch_proof_hash,
-        } => {
-            push_vote_update(15, &tower.update, out)?;
-            out.extend_from_slice(&resolve_vote_hash_ref(
-                tower.block_id_hash,
-                VoteHashKind::BlockId,
-                vote_hashes,
-            )?);
-            out.extend_from_slice(&resolve_aux_hash(*switch_proof_hash)?);
-        }
-    }
-    Ok(())
+        CanonicalIxRenderError::Resolver(inner) => inner,
+    })
 }
 
-/// Return all possible exact on-chain byte forms retained by Compact V2.
+/// Return the exact canonical on-chain byte form for a Compact V2/V3 instruction.
 ///
-/// TowerSync values have two candidates because the source parser accepted a
-/// historical bincode form and then erased the form marker. A caller must
-/// rebuild the signed message with each candidate and use the first required
-/// signature as the oracle. It must not select a form by preference.
+/// Every typed instruction (including `VoteTowerSync` and `VoteTowerSyncSwitch`)
+/// now has a single canonical wire form; non-canonical historical payloads are
+/// stored verbatim as `UnknownVote`.
 pub fn reconstruct_instruction_data_candidates(
     data: &ArchiveV2HotInstructionData,
     vote_hashes: Option<&dyn VoteHashResolver>,
@@ -1079,21 +1022,10 @@ fn tower_candidates(
     if let Some(hash) = switch_proof_hash {
         canonical.extend_from_slice(&hash);
     }
-    let mut historical = historical_tower_sync_instruction_bytes(variant, tower, vote_hashes)?;
-    if let Some(hash) = switch_proof_hash {
-        historical.extend_from_slice(&hash);
-    }
-    let mut candidates = vec![InstructionDataCandidate {
+    Ok(vec![InstructionDataCandidate {
         encoding: InstructionDataEncoding::VoteTowerCanonical,
         bytes: canonical.into(),
-    }];
-    if candidates[0].bytes != historical {
-        candidates.push(InstructionDataCandidate {
-            encoding: InstructionDataEncoding::VoteTowerHistorical,
-            bytes: historical.into(),
-        });
-    }
-    Ok(candidates)
+    }])
 }
 
 fn resolve_vote_hash_ref(
@@ -1156,45 +1088,6 @@ fn vote_tower_sync_instruction_bytes(
     Ok(out)
 }
 
-fn historical_tower_sync_instruction_bytes(
-    variant: u32,
-    tower: &ArchiveV2VoteTowerSync,
-    vote_hashes: Option<&dyn VoteHashResolver>,
-) -> Result<Vec<u8>, SignedMessageError> {
-    let mut out = Vec::with_capacity(160);
-    push_u32_le(&mut out, variant);
-    let lockout_count = u64::try_from(tower.update.lockout_offsets.len()).map_err(|_| {
-        SignedMessageError::VoteLockoutCountTooLarge {
-            actual: tower.update.lockout_offsets.len(),
-        }
-    })?;
-    push_u64_le(&mut out, lockout_count);
-    let mut slot = tower.update.root.unwrap_or_default();
-    for lockout in &tower.update.lockout_offsets {
-        slot = slot.checked_add(lockout.offset).ok_or(
-            SignedMessageError::VoteLockoutSlotOverflow {
-                previous: slot,
-                offset: lockout.offset,
-            },
-        )?;
-        push_u64_le(&mut out, slot);
-        push_u32_le(&mut out, u32::from(lockout.confirmation_count));
-    }
-    push_option_u64(&mut out, tower.update.root);
-    out.extend_from_slice(&resolve_vote_hash_ref(
-        tower.update.hash,
-        VoteHashKind::Bank,
-        vote_hashes,
-    )?);
-    push_option_i64(&mut out, tower.update.timestamp);
-    out.extend_from_slice(&resolve_vote_hash_ref(
-        tower.block_id_hash,
-        VoteHashKind::BlockId,
-        vote_hashes,
-    )?);
-    Ok(out)
-}
-
 fn push_short_vec_len(out: &mut Vec<u8>, mut len: usize) -> Result<(), SignedMessageError> {
     if len > usize::from(u16::MAX) {
         return Err(SignedMessageError::VoteLockoutCountTooLarge { actual: len });
@@ -1227,16 +1120,6 @@ fn push_var_u64(out: &mut Vec<u8>, mut value: u64) {
 }
 
 fn push_option_i64(out: &mut Vec<u8>, value: Option<i64>) {
-    match value {
-        Some(value) => {
-            out.push(1);
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        None => out.push(0),
-    }
-}
-
-fn push_option_u64(out: &mut Vec<u8>, value: Option<u64>) {
     match value {
         Some(value) => {
             out.push(1);
@@ -1396,11 +1279,11 @@ mod tests {
         let keys = [[1; 32], [9; 32]];
         let choices = [
             InstructionDataCandidate {
-                encoding: InstructionDataEncoding::VoteTowerCanonical,
+                encoding: InstructionDataEncoding::Raw,
                 bytes: vec![0xaa].into(),
             },
             InstructionDataCandidate {
-                encoding: InstructionDataEncoding::VoteTowerHistorical,
+                encoding: InstructionDataEncoding::Raw,
                 bytes: vec![0xbb].into(),
             },
         ];
@@ -1465,6 +1348,38 @@ mod tests {
             reconstruct_instruction_data(&transfer, None).unwrap(),
             expected
         );
+
+        let tower = ArchiveV2HotInstructionData::VoteTowerSync(ArchiveV2VoteTowerSync {
+            update: ArchiveV2VoteStateUpdate {
+                root: Some(100),
+                lockout_offsets: vec![blockzilla_archive_v2::ArchiveV2VoteLockoutOffset {
+                    offset: 1,
+                    confirmation_count: 2,
+                }],
+                hash: ArchiveV2VoteHashRef::Raw([0xaa; 32]),
+                timestamp: Some(1_700_000_000),
+            },
+            block_id_hash: ArchiveV2VoteHashRef::Raw([0xbb; 32]),
+        });
+        let tower_cands = reconstruct_instruction_data_candidates(&tower, None).unwrap();
+        assert_eq!(tower_cands.len(), 1);
+        assert_eq!(
+            tower_cands[0].encoding,
+            InstructionDataEncoding::VoteTowerCanonical
+        );
+        assert_eq!(
+            reconstruct_instruction_data(&tower, None).unwrap(),
+            tower_cands[0].bytes.as_ref()
+        );
+        assert_eq!(
+            reconstruct_instruction_data_canonical(&tower, None)
+                .unwrap()
+                .as_ref(),
+            tower_cands[0].bytes.as_ref()
+        );
+        let mut tower_into = Vec::new();
+        reconstruct_canonical_instruction_data_into(&tower, None, &mut tower_into).unwrap();
+        assert_eq!(tower_into, tower_cands[0].bytes.as_ref());
 
         assert!(matches!(
             VoteHashRegistry::from_bytes(&[4; VOTE_HASH_RECORD_LEN]),

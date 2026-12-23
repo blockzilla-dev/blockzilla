@@ -77,49 +77,16 @@ pub(super) fn render_single_tx_wincode_bytes(
             TxRenderError::Internal(format!("decode message tx_index {}: {err}", row.tx_index))
         })?;
         check_supported_version(msg_scratch.kind, effective_max_v)?;
-        let req = if msg_scratch.has_ambiguous_tower_sync {
-            let message = decode_message(&fetched.block, &row, fetched.message_schema)
-                .map_err(TxRenderError::Internal)?;
-            match vote_proof::resolve_message_wire(
-                &message,
-                &mut resolver,
-                signatures,
-                &mut wire_scratch.static_keys,
-                &mut wire_scratch.lookup_keys,
-                &mut wire_scratch.wire_message,
-            )
-            .map_err(TxRenderError::Internal)?
-            {
-                Some(r) => r,
-                None => {
-                    fill_message_scratch_wire_bytes(&msg_scratch, &mut resolver, &mut wire_scratch)
-                        .map_err(TxRenderError::Internal)?
-                }
-            }
-        } else {
-            fill_message_scratch_wire_bytes(&msg_scratch, &mut resolver, &mut wire_scratch)
-                .map_err(TxRenderError::Internal)?
-        };
+        let req = fill_message_scratch_wire_bytes(&msg_scratch, &mut resolver, &mut wire_scratch)
+            .map_err(TxRenderError::Internal)?;
         (msg_scratch.kind, req)
     } else {
         let message = decode_message(&fetched.block, &row, fetched.message_schema)
             .map_err(TxRenderError::Internal)?;
         let kind = message_kind(&message);
         check_supported_version(kind, effective_max_v)?;
-        let req = match vote_proof::resolve_message_wire(
-            &message,
-            &mut resolver,
-            signatures,
-            &mut wire_scratch.static_keys,
-            &mut wire_scratch.lookup_keys,
-            &mut wire_scratch.wire_message,
-        )
-        .map_err(TxRenderError::Internal)?
-        {
-            Some(r) => r,
-            None => fill_message_wire_bytes(&message, &mut resolver, &mut wire_scratch)
-                .map_err(TxRenderError::Internal)?,
-        };
+        let req = fill_message_wire_bytes(&message, &mut resolver, &mut wire_scratch)
+            .map_err(TxRenderError::Internal)?;
         (kind, req)
     };
     if usize::from(required) != usize::from(row.signature_count) {
@@ -471,29 +438,8 @@ fn write_single_tx_object<'a>(
 
         match options.encoding {
             TxEncoding::Base64 => {
-                let required = if msg_scratch.has_ambiguous_tower_sync {
-                    let message = decode_message(&fetched.block, row, fetched.message_schema)
-                        .map_err(TxRenderError::Internal)?;
-                    match vote_proof::resolve_message_wire(
-                        &message,
-                        resolver,
-                        signatures,
-                        &mut wire_scratch.static_keys,
-                        &mut wire_scratch.lookup_keys,
-                        &mut wire_scratch.wire_message,
-                    )
-                    .map_err(TxRenderError::Internal)?
-                    {
-                        Some(req) => req,
-                        None => {
-                            fill_message_scratch_wire_bytes(msg_scratch, resolver, wire_scratch)
-                                .map_err(TxRenderError::Internal)?
-                        }
-                    }
-                } else {
-                    fill_message_scratch_wire_bytes(msg_scratch, resolver, wire_scratch)
-                        .map_err(TxRenderError::Internal)?
-                };
+                let required = fill_message_scratch_wire_bytes(msg_scratch, resolver, wire_scratch)
+                    .map_err(TxRenderError::Internal)?;
                 if usize::from(required) != usize::from(row.signature_count) {
                     return Err(TxRenderError::Internal(format!(
                         "transaction {} signature count differs from its message header",
@@ -513,30 +459,17 @@ fn write_single_tx_object<'a>(
                 writer.raw(b"\",\"base64\"]");
             }
             TxEncoding::Json => {
-                if msg_scratch.has_ambiguous_tower_sync {
-                    let mut message = decode_message(&fetched.block, row, fetched.message_schema)
-                        .map_err(TxRenderError::Internal)?;
-                    vote_proof::resolve_message(&mut message, resolver, signatures)
-                        .map_err(TxRenderError::Internal)?;
-                    writer.raw(b"{\"signatures\":");
-                    write_signatures_array(writer, signatures).map_err(TxRenderError::Internal)?;
-                    writer.raw(b",\"message\":");
-                    write_message_owned(writer, resolver, &message, false, true, ix_scratch)
-                        .map_err(TxRenderError::Internal)?;
-                    writer.raw(b"}");
-                } else {
-                    writer.raw(b"{\"signatures\":");
-                    write_signatures_array(writer, signatures).map_err(TxRenderError::Internal)?;
-                    writer.raw(b",\"message\":");
-                    write_message_scratch(writer, resolver, msg_scratch, false, true, ix_scratch)
-                        .map_err(TxRenderError::Internal)?;
-                    writer.raw(b"}");
-                }
+                writer.raw(b"{\"signatures\":");
+                write_signatures_array(writer, signatures).map_err(TxRenderError::Internal)?;
+                writer.raw(b",\"message\":");
+                write_message_scratch(writer, resolver, msg_scratch, false, true, ix_scratch)
+                    .map_err(TxRenderError::Internal)?;
+                writer.raw(b"}");
             }
         }
         msg_scratch.kind
     } else {
-        let mut message = decode_message(&fetched.block, row, fetched.message_schema)
+        let message = decode_message(&fetched.block, row, fetched.message_schema)
             .map_err(TxRenderError::Internal)?;
         let kind = message_kind(&message);
         check_supported_version(kind, options.max_supported_transaction_version)?;
@@ -549,20 +482,8 @@ fn write_single_tx_object<'a>(
 
         match options.encoding {
             TxEncoding::Base64 => {
-                let required = match vote_proof::resolve_message_wire(
-                    &message,
-                    resolver,
-                    signatures,
-                    &mut wire_scratch.static_keys,
-                    &mut wire_scratch.lookup_keys,
-                    &mut wire_scratch.wire_message,
-                )
-                .map_err(TxRenderError::Internal)?
-                {
-                    Some(req) => req,
-                    None => fill_message_wire_bytes(&message, resolver, wire_scratch)
-                        .map_err(TxRenderError::Internal)?,
-                };
+                let required = fill_message_wire_bytes(&message, resolver, wire_scratch)
+                    .map_err(TxRenderError::Internal)?;
                 if usize::from(required) != usize::from(row.signature_count) {
                     return Err(TxRenderError::Internal(format!(
                         "transaction {} signature count differs from its message header",
@@ -582,8 +503,6 @@ fn write_single_tx_object<'a>(
                 writer.raw(b"\",\"base64\"]");
             }
             TxEncoding::Json => {
-                vote_proof::resolve_message(&mut message, resolver, signatures)
-                    .map_err(TxRenderError::Internal)?;
                 writer.raw(b"{\"signatures\":");
                 write_signatures_array(writer, signatures).map_err(TxRenderError::Internal)?;
                 writer.raw(b",\"message\":");
@@ -820,7 +739,6 @@ pub(super) mod tests {
             access: Some(FetchedAccess::Full(access)),
             message_schema: MessageSchema::Current,
             metadata_schema: MetadataSchema::Current,
-            tower_sync_canonical: true,
         }
     }
 

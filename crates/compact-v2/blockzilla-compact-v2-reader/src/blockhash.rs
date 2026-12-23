@@ -374,6 +374,7 @@ pub fn parse_previous_blockhash_tail(
 /// Legacy registries contain one record for each archive block and return 0.
 /// Current registries contain boundary record 0 followed by one record for
 /// each archive block and return 1.
+#[cfg(any(feature = "http", test))]
 pub(crate) fn blockhash_registry_offset(
     byte_len: usize,
     block_count: usize,

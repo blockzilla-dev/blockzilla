@@ -2323,7 +2323,7 @@ fn finalize_epoch_report(
         pf.flush()?;
     }
     eprintln!(
-        "epoch={} algo={} blks={} txs={} ({:.0} tx/s, {:.1} ms, commit={:.0} ms) rss={:.1}MiB v1={} ts={} hist_ts={} ed_fb={}",
+        "epoch={} algo={} blks={} txs={} ({:.0} tx/s, {:.1} ms, commit={:.0} ms) rss={:.1}MiB v1={} ed_ver={} ed_fb={}",
         report.epoch,
         report.hash_algo,
         report.blocks,
@@ -2333,8 +2333,7 @@ fn finalize_epoch_report(
         report.stage_commit_ms,
         report.peak_rss_mib,
         report.v1_transactions,
-        report.ambiguous_tower_syncs,
-        report.historical_tower_syncs,
+        report.ed25519_verified,
         report.ed25519_batches_fallback
     );
     reports.push(report);

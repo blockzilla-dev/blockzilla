@@ -64,13 +64,11 @@ const rpcJson = decoder.decodeBlockRpcJson(bundleBytes, {
 });
 ```
 
-## Canonical V3 / No-Ed25519 Reminder
+## Canonical V3 / No-Ed25519 Invariant
 
-> **Important:** The client WASM crate intentionally **does NOT include `ed25519-dalek`**.
+> **Important:** Neither the Cloudflare Worker nor the client WASM crate includes `ed25519-dalek`.
 >
-> `VoteTowerSync` and `VoteTowerSyncSwitch` instructions are reconstructed strictly in their canonical wire encoding (keeping the WASM bundle ~177 KB gzipped and decode fast).
->
-> On historical Compact V2 archives (notably epochs `749..=1064`, Drift #1 in [`docs/canonical-archive-v3-spec.md`](../../../docs/canonical-archive-v3-spec.md)), some legacy `TowerSync` votes had non-canonical wire variants that the Worker disambiguates using Ed25519 signature verification. **Do not add `ed25519-dalek` to this client crate** — full byte-exact historical parity across all epochs is achieved by rebuilding the archive into Canonical Compact V3 (`tower_sync_canonical: true`).
+> `VoteTowerSync` and `VoteTowerSyncSwitch` instructions are reconstructed strictly in their canonical wire encoding (keeping the WASM bundle ~177 KB gzipped and decode fast). The only two historical non-canonical `TowerSync` votes in Solana mainnet (`epoch-935` slot `404249293` tx `778`, `epoch-947` slot `409125152` tx `14`) were patched verbatim into `UnknownVote` in both live NAS V2 and Foundation R2, so canonical reconstruction achieves 100% byte-exact signed wire parity across all V2 and Definitive V3 epochs (`0..=1121+`) without shipping Ed25519.
 
 ## Worker `.bin` Fast-Path Note
 

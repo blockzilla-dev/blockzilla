@@ -509,7 +509,6 @@ fn decode_checked_bundle(
         } else {
             MetadataSchema::Legacy
         },
-        tower_sync_canonical: false,
     })
 }
 

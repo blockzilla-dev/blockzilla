@@ -274,6 +274,12 @@ impl ArchiveV3SeedProvenance {
 
 pub const ARCHIVE_V3_PROVENANCE_DIGEST_DOMAIN: &[u8] = b"blockzilla/archive-v3-provenance-v1\0";
 
+/// Canonical `encoder_rules` identifier for Definitive V3 (`BZV3 v5`) archives (`N4`):
+/// Frame 1a fee/CU split (`F3`/`P4` + V1 `S3`), typed `ix_compact` (`F2`), canonical `(block,tx,ix)`
+/// `vote_hash_registry.bin` (`G1`), and `None`-normalized gap/full-gap empty lists (`G3`/`G4`).
+pub const ARCHIVE_V3_ENCODER_RULES_V5_DEFINITIVE: &str = "v5-f1a-fee-g1-g3-g4";
+const ARCHIVE_V3_ENCODER_RULES_DIGEST_DOMAIN: &[u8] = b"blockzilla-archive-v3-encoder-rules-v1";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArchiveV3GenerationManifest {
@@ -301,6 +307,9 @@ pub struct ArchiveV3GenerationManifest {
     /// `I5.6` Inline per-block verification stride (`1` = every block checked, `0` = unchecked).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_stride: Option<u64>,
+    /// `N4` Canonical encoder rule profile (e.g. `v5-f1a-fee-g1-g3-g4`), bound into `generation_digest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_rules: Option<String>,
     pub files: Vec<ArchiveV2GenerationFile>,
 }
 
@@ -369,6 +378,9 @@ impl ArchiveV3GenerationManifest {
         }
         if let Some(ver) = &self.converter_version {
             validate_identity("converter_version", ver)?;
+        }
+        if let Some(rules) = &self.encoder_rules {
+            validate_identity("encoder_rules", rules)?;
         }
         validate_identity("cluster_id", &self.cluster_id)?;
         validate_identity("generation_id", &self.generation_id)?;
@@ -548,6 +560,11 @@ pub fn compute_archive_v3_generation_digest(
                 hasher.update(stride.to_le_bytes());
             }
         }
+    }
+    if let Some(rules) = &manifest.encoder_rules {
+        validate_identity("encoder_rules", rules)?;
+        hasher.update(ARCHIVE_V3_ENCODER_RULES_DIGEST_DOMAIN);
+        hash_string(&mut hasher, rules)?;
     }
     Ok(hex_lower(&hasher.finalize()))
 }
@@ -749,6 +766,7 @@ mod tests {
             seed: None,
             converter_version: None,
             verify_stride: None,
+            encoder_rules: None,
             files,
         };
         v3.generation_digest = compute_archive_v3_generation_digest(&v3).unwrap();

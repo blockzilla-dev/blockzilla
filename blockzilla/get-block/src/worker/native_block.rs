@@ -74,7 +74,6 @@ pub(super) fn decode(
         access: Some(FetchedAccess::Full(access)),
         message_schema: MessageSchema::Current,
         metadata_schema: MetadataSchema::Current,
-        tower_sync_canonical: false,
     })
 }
 

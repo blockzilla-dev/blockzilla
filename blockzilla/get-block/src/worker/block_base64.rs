@@ -1,9 +1,10 @@
 //! Solana getBlock with Base64 transaction wire bytes and normal RPC metadata.
 
 use super::*;
-use vote_proof::signed_message::{
-    self, SignedMessage, SignedMessageError, SignedMessageVersion, SignedTransactionConfig,
-    VoteHashResolver, reconstruct_instruction_data, serialize_signed_message,
+use signed_message_wire::{
+    self as signed_message, SignedInstruction, SignedMessage, SignedMessageError,
+    SignedMessageVersion, SignedTransactionConfig, VoteHashResolver, reconstruct_instruction_data,
+    serialize_signed_message,
 };
 
 const MAX_TRANSACTION_WIRE_BYTES: usize = 65_536;
@@ -98,25 +99,8 @@ pub(super) async fn stream_full_value_into(
             msg_scratch
                 .decode_current(msg_slice)
                 .map_err(|err| format!("decode message tx_index {}: {err}", row.tx_index))?;
-            let required = if !fetched.tower_sync_canonical && msg_scratch.has_ambiguous_tower_sync
-            {
-                let message = decode_message(&fetched.block, &row, fetched.message_schema)?;
-                match vote_proof::resolve_message_wire(
-                    &message,
-                    &mut resolver,
-                    signatures,
-                    &mut scratch.static_keys,
-                    &mut scratch.lookup_keys,
-                    &mut scratch.wire_message,
-                )? {
-                    Some(req) => req,
-                    None => {
-                        fill_message_scratch_wire_bytes(&msg_scratch, &mut resolver, &mut scratch)?
-                    }
-                }
-            } else {
-                fill_message_scratch_wire_bytes(&msg_scratch, &mut resolver, &mut scratch)?
-            };
+            let required =
+                fill_message_scratch_wire_bytes(&msg_scratch, &mut resolver, &mut scratch)?;
             (
                 required,
                 msg_scratch.kind == crate::wire_decode::MessageKind::V1,
@@ -131,21 +115,7 @@ pub(super) async fn stream_full_value_into(
                     None,
                 ),
             };
-            let required = if !fetched.tower_sync_canonical {
-                match vote_proof::resolve_message_wire(
-                    &message,
-                    &mut resolver,
-                    signatures,
-                    &mut scratch.static_keys,
-                    &mut scratch.lookup_keys,
-                    &mut scratch.wire_message,
-                )? {
-                    Some(required) => required,
-                    None => fill_message_wire_bytes(&message, &mut resolver, &mut scratch)?,
-                }
-            } else {
-                fill_message_wire_bytes(&message, &mut resolver, &mut scratch)?
-            };
+            let required = fill_message_wire_bytes(&message, &mut resolver, &mut scratch)?;
             let kind = match message {
                 ArchiveV2HotMessagePayload::Legacy(_) => crate::wire_decode::MessageKind::Legacy,
                 ArchiveV2HotMessagePayload::V0(_) => crate::wire_decode::MessageKind::V0,
@@ -641,7 +611,7 @@ fn fill_message_scratch_wire_bytes(
             .instructions
             .iter()
             .zip(&owned_data)
-            .map(|(ix, d)| vote_proof::signed_message::SignedInstruction {
+            .map(|(ix, d)| SignedInstruction {
                 program_id_index: ix.program_id_index,
                 accounts: ix.accounts,
                 data: d,
@@ -936,13 +906,11 @@ fn fill_message_wire_bytes(
         let wire_instructions = instructions
             .iter()
             .zip(&data)
-            .map(
-                |(instruction, data)| vote_proof::signed_message::SignedInstruction {
-                    program_id_index: instruction.program_id_index,
-                    accounts: &instruction.accounts,
-                    data,
-                },
-            )
+            .map(|(instruction, data)| SignedInstruction {
+                program_id_index: instruction.program_id_index,
+                accounts: &instruction.accounts,
+                data,
+            })
             .collect::<Vec<_>>();
         scratch.wire_message = serialize_signed_message(&SignedMessage {
             version: SignedMessageVersion::V1 {
@@ -1371,7 +1339,6 @@ mod tests {
         };
         FetchedHotBlock {
             epoch: 1,
-            tower_sync_canonical: false,
             index_row: ArchiveV2GetBlockIndexRow {
                 block_offset: 0,
                 block_len: 1,
@@ -1508,7 +1475,6 @@ mod tests {
             frame2_raw: Some(scratch.frame2_bytes),
             frame3_raw: Some(scratch.frame3_bytes),
         });
-        fetched.tower_sync_canonical = true;
         fetched
     }
 

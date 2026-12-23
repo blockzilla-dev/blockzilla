@@ -1,12 +1,11 @@
 //! Client-side Compact V2 hot-block decoder, canonical Solana wire serializer,
 //! exact RPC JSON renderer, lazy single-tx extractor, and in-WASM transaction filter.
 //!
-//! ## Canonical V3 / No-Ed25519 Reminder
-//! This crate intentionally omits `ed25519-dalek`. `VoteTowerSync` / `VoteTowerSyncSwitch`
-//! instructions are reconstructed strictly in their canonical wire form. Full byte-exact
-//! signed wire parity across historical V2 epochs `749..=1064` is solved by rebuilding the
-//! archive into Canonical Compact V3 (`docs/canonical-archive-v3-spec.md`, Drift #1), not by
-//! shipping Ed25519 signature oracles in client WASM.
+//! ## No-Ed25519 Serving Invariant
+//! Both the Cloudflare Worker and this client WASM crate omit `ed25519-dalek`. `VoteTowerSync` /
+//! `VoteTowerSyncSwitch` instructions are reconstructed strictly in their canonical wire form,
+//! giving 100% byte-exact signed wire parity across all mainnet V2 (`0..=1121`, with the two
+//! historical votes in epochs 935 and 947 patched to verbatim `UnknownVote`) and Definitive V3.
 
 #[allow(dead_code)]
 #[path = "../../../../../crates/compact-v2/blockzilla-compact-v2-reader/src/signed_message_wire.rs"]
@@ -20,10 +19,10 @@ use blockzilla_archive_v2::{
     ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK, ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK,
     ArchiveV2BlockAccessBlob, ArchiveV2BlockAccessBlockhash, ArchiveV2BlockAccessPubkey,
     ArchiveV2BlockAccessVoteHash, ArchiveV2ComputeBudgetInstructionData, ArchiveV2HotBlockBlob,
-    ArchiveV2HotBlockHeader, ArchiveV2HotRewards, ArchiveV2HotTxRow, ArchiveV2SystemInstructionData,
-    ArchiveV2VoteHashRef, ArchiveV2VoteLockoutOffset, WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
-    decode_v3_tx_bundle_borrowed, deserialize_archive_v2_hot_block_blob,
-    deserialize_archive_v2_hot_block_blob_borrowed_current,
+    ArchiveV2HotBlockHeader, ArchiveV2HotRewards, ArchiveV2HotTxRow,
+    ArchiveV2SystemInstructionData, ArchiveV2VoteHashRef, ArchiveV2VoteLockoutOffset,
+    WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION, decode_v3_tx_bundle_borrowed,
+    deserialize_archive_v2_hot_block_blob, deserialize_archive_v2_hot_block_blob_borrowed_current,
     wire_decode::{MessageKind, MessageScratch, MetaScratch, ScratchIxData},
 };
 use blockzilla_compact::{
@@ -109,13 +108,7 @@ impl OpenedBlock {
                     let rows = borrowed.tx_rows().collect::<Vec<_>>();
                     let messages = borrowed.message_bytes.to_vec();
                     let metadata = borrowed.metadata_bytes.to_vec();
-                    (
-                        borrowed.header,
-                        borrowed.tx_count,
-                        rows,
-                        messages,
-                        metadata,
-                    )
+                    (borrowed.header, borrowed.tx_count, rows, messages, metadata)
                 }
                 Err(_) => {
                     let owned = deserialize_archive_v2_hot_block_blob(&hot_uncompressed)
@@ -152,18 +145,20 @@ impl OpenedBlock {
         metadata_bytes: Vec<u8>,
         access_bytes: &[u8],
     ) -> Result<Self, String> {
-        let mut access: ArchiveV2BlockAccessBlob = wincode::config::deserialize(
-            access_bytes,
-            historical_source_wincode_leb128_config(),
-        )
-        .map_err(|err| format!("decode block access: {err}"))?;
+        let mut access: ArchiveV2BlockAccessBlob =
+            wincode::config::deserialize(access_bytes, historical_source_wincode_leb128_config())
+                .map_err(|err| format!("decode block access: {err}"))?;
         if !access.pubkeys.windows(2).all(|w| w[0].id <= w[1].id) {
             access.pubkeys.sort_unstable_by_key(|e| e.id);
         }
         if !access.blockhashes.windows(2).all(|w| w[0].id <= w[1].id) {
             access.blockhashes.sort_unstable_by_key(|e| e.id);
         }
-        if !access.vote_hashes.windows(2).all(|w| w[0].block_id <= w[1].block_id) {
+        if !access
+            .vote_hashes
+            .windows(2)
+            .all(|w| w[0].block_id <= w[1].block_id)
+        {
             access.vote_hashes.sort_unstable_by_key(|e| e.block_id);
         }
         Self::from_parts_with_access(
@@ -189,7 +184,6 @@ impl OpenedBlock {
         metadata_bytes: Vec<u8>,
         access: ArchiveV2BlockAccessBlob,
     ) -> Result<Self, String> {
-
         if expected_slot != 0 && header.slot != expected_slot {
             return Err(format!(
                 "block header slot {} differs from bundle slot {expected_slot}",
@@ -348,8 +342,14 @@ impl<'a> AccessResolver<'a> {
                     .map_err(|_| format!("missing vote hash block_id {block_id}"))?;
                 let entry = &self.access.vote_hashes[idx];
                 let opt = match kind {
-                    VoteHashKind::Bank | VoteHashKind::Aux => entry.bank_hash,
+                    VoteHashKind::Bank => entry.bank_hash,
                     VoteHashKind::BlockId => entry.block_id_hash,
+                    // `X3`: fail closed consistently with Worker & rpc-render on switch_proof_hash referencing a block id.
+                    VoteHashKind::Aux => {
+                        return Err(format!(
+                            "aux vote hash unexpectedly references block id {block_id}"
+                        ));
+                    }
                 };
                 opt.ok_or_else(|| format!("missing vote hash payload for block_id {block_id}"))
             }
@@ -486,10 +486,12 @@ pub(crate) fn render_tx_json(
     encoding_json: bool,
     include_rewards: bool,
 ) -> Result<Vec<u8>, String> {
-    let row = block
-        .tx_rows
-        .get(tx_index)
-        .ok_or_else(|| format!("tx_index {tx_index} out of range (tx_count={})", block.tx_count))?;
+    let row = block.tx_rows.get(tx_index).ok_or_else(|| {
+        format!(
+            "tx_index {tx_index} out of range (tx_count={})",
+            block.tx_count
+        )
+    })?;
     let mut w = JsonByteWriter::with_capacity(4096);
     let mut resolver = AccessResolver::new(&block.access);
     let mut msg_scratch = MessageScratch::default();
@@ -826,7 +828,10 @@ fn render_single_tx_base64_entry<'a>(
     include_rewards: bool,
 ) -> Result<(), String> {
     if row.flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK != 0 {
-        return Err(format!("tx_index {} has unsupported raw transaction", row.tx_index));
+        return Err(format!(
+            "tx_index {} has unsupported raw transaction",
+            row.tx_index
+        ));
     }
     let signatures = block.tx_signatures(index)?;
     let msg_slice = block.tx_message_slice(row)?;
@@ -885,7 +890,10 @@ fn render_single_tx_decoded_entry<'a>(
     include_rewards: bool,
 ) -> Result<(), String> {
     if row.flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK != 0 {
-        return Err(format!("tx_index {} has unsupported raw transaction", row.tx_index));
+        return Err(format!(
+            "tx_index {} has unsupported raw transaction",
+            row.tx_index
+        ));
     }
     let signatures = block.tx_signatures(index)?;
     let msg_slice = block.tx_message_slice(row)?;
@@ -1076,7 +1084,9 @@ fn fill_message_scratch_wire_bytes(
     scratch.static_keys.clear();
     scratch.static_keys.reserve(msg.account_keys.len());
     for &key in &msg.account_keys {
-        scratch.static_keys.push(resolver.resolve_pubkey_bytes(key)?);
+        scratch
+            .static_keys
+            .push(resolver.resolve_pubkey_bytes(key)?);
     }
     let recent_blockhash = resolver.resolve_recent_blockhash_bytes(&msg.recent_blockhash)?;
 
@@ -1162,7 +1172,10 @@ fn fill_message_scratch_wire_bytes(
             required,
         }));
     }
-    let unsigned_static = scratch.static_keys.len().saturating_sub(usize::from(required));
+    let unsigned_static = scratch
+        .static_keys
+        .len()
+        .saturating_sub(usize::from(required));
     let readonly_unsigned = header.num_readonly_unsigned_accounts;
     if usize::from(readonly_unsigned) > unsigned_static {
         return Err(fmt_err(
@@ -1283,11 +1296,19 @@ fn fill_message_scratch_wire_bytes(
         push_short_vec_len(out, msg.lookups.len(), "address-table lookups").map_err(fmt_err)?;
         for (lookup, key) in msg.lookups.iter().zip(&scratch.lookup_keys) {
             out.extend_from_slice(key);
-            push_short_vec_len(out, lookup.writable_indexes.len(), "writable lookup indexes")
-                .map_err(fmt_err)?;
+            push_short_vec_len(
+                out,
+                lookup.writable_indexes.len(),
+                "writable lookup indexes",
+            )
+            .map_err(fmt_err)?;
             out.extend_from_slice(lookup.writable_indexes);
-            push_short_vec_len(out, lookup.readonly_indexes.len(), "readonly lookup indexes")
-                .map_err(fmt_err)?;
+            push_short_vec_len(
+                out,
+                lookup.readonly_indexes.len(),
+                "readonly lookup indexes",
+            )
+            .map_err(fmt_err)?;
             out.extend_from_slice(lookup.readonly_indexes);
         }
     }
@@ -1782,8 +1803,8 @@ fn stream_token_balances_value(
 #[inline]
 fn ui_amount_number(amount: u64, decimals: u8) -> f64 {
     const POW10: [f64; 20] = [
-        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-        1e16, 1e17, 1e18, 1e19,
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19,
     ];
     let scale = if let Some(&p) = POW10.get(usize::from(decimals)) {
         p
@@ -1955,9 +1976,7 @@ fn stream_instruction_error(
         I::MaxAccountsDataAllocationsExceeded => br#""MaxAccountsDataAllocationsExceeded""#,
         I::MaxAccountsExceeded => br#""MaxAccountsExceeded""#,
         I::MaxInstructionTraceLengthExceeded => br#""MaxInstructionTraceLengthExceeded""#,
-        I::BuiltinProgramsMustConsumeComputeUnits => {
-            br#""BuiltinProgramsMustConsumeComputeUnits""#
-        }
+        I::BuiltinProgramsMustConsumeComputeUnits => br#""BuiltinProgramsMustConsumeComputeUnits""#,
     };
     w.raw(raw);
     Ok(())
@@ -2420,21 +2439,7 @@ fn write_program_log_with_resolver<R: PubkeyResolver + ?Sized>(
     strings: &StringTable,
     out: &mut String,
 ) {
-    use std::fmt::Write as _;
-    if let ProgramLog::Memo(
-        blockzilla_program_logs::program_logs::memo::MemoLog::MemoLenAndDebug { len, memo },
-    ) = log
-    {
-        let memo = strings.resolve(*memo);
-        out.push_str("Memo (len ");
-        out.push_str(strings.resolve(*len));
-        out.push_str("): ");
-        if memo.starts_with('"') && memo.ends_with('"') {
-            out.push_str(memo);
-        } else {
-            let _ = write!(out, "{memo:?}");
-        }
-        return;
-    }
+    // `X9`: delegate verbatim to `program_logs::write_program_log` without injecting extra quotes
+    // around unquoted `MemoLenAndDebug` payloads.
     program_logs::write_program_log(log, resolver, strings, out);
 }

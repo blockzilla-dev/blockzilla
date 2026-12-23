@@ -1360,6 +1360,7 @@ mod tests {
             reward_count: 2,
             has_rewards_envelope: true,
             tx_count: 2,
+            frame1a_compressed_len: 0,
             slot_stored_lens: [100, 200, 300],
             block_pubkey_ids: vec![2, 10, 50],
             block_pubkey_raws: vec![],

@@ -438,9 +438,10 @@ impl ArchiveV3SlotOffsetsHeader {
         if self.hash_prefix() == 1 && self.blockhash_tail_count == 0 {
             return Err("BZSLOF3! BOUNDARY_ID_ZERO requires blockhash_tail_count >= 1".into());
         }
-        if !matches!(self.vote_hash_row_len, 0 | 32 | 64 | 65) {
+        // `D4`: Definitive V3 `BZSLOF3!` only permits `BZVHR002` (0 = omitted, 32 = bank-only, 64 = dual).
+        if !matches!(self.vote_hash_row_len, 0 | 32 | 64) {
             return Err(format!(
-                "BZSLOF3! invalid vote_hash_row_len {}",
+                "BZSLOF3! invalid vote_hash_row_len {} (expected 0, 32, or 64)",
                 self.vote_hash_row_len
             ));
         }
@@ -809,7 +810,7 @@ pub fn validate_slot_offsets_v3_row(
         return Err("BZSLOF3! row block_id out of bounds".into());
     }
     if row.signature_bytes() > ARCHIVE_V3_SLOT_OFFSETS_MAX_SIGNATURE_BYTES {
-        return Err("BZSLOF3! signature window exceeds 8 MiB limit".into());
+        return Err("BZSLOF3! signature window exceeds 32 MiB limit".into());
     }
     let comp_len = row.compressed_len()?;
     if let Some(shard_id) = row.shard_id(header) {

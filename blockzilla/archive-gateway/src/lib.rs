@@ -980,6 +980,7 @@ pub fn generate_manifest(options: GenerateManifestOptions) -> Result<PathBuf> {
         source_v2_digest: None,
         seed: None,
         converter_version: None,
+        encoder_rules: None,
         verify_stride: None,
         files,
     };
