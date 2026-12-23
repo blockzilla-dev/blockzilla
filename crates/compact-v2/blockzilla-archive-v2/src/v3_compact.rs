@@ -16810,6 +16810,18 @@ fn read_u32_gap(r: &mut &[u8]) -> Result<u32, String> {
     read_u32_fast(r)
 }
 
+#[cold]
+#[inline(never)]
+fn err_gap_zero(name: &str) -> String {
+    format!("{name} contains zero gap/id")
+}
+
+#[cold]
+#[inline(never)]
+fn err_gap_overflow(name: &str) -> String {
+    format!("{name} id overflow")
+}
+
 pub(crate) fn read_u32_gaps_into(
     r: &mut &[u8],
     name: &str,
@@ -16817,23 +16829,65 @@ pub(crate) fn read_u32_gaps_into(
 ) -> Result<(), String> {
     let count = read_u32_fast(r)? as usize;
     out.clear();
-    let reserve = count.min(8192);
+    if count == 0 {
+        return Ok(());
+    }
+    let mut s = *r;
+    if count > s.len() {
+        return Err(err_static("unexpected EOF reading u32 gap list"));
+    }
+    let reserve = count.min(16384);
     if out.capacity() < reserve {
         out.reserve(reserve);
     }
-    let mut s = *r;
     let mut prev = 0u32;
-    for _ in 0..count {
-        let gap = read_u32_fast(&mut s)?;
-        if gap == 0 {
-            return Err(format!("{name} contains zero gap/id"));
+    let mut i = 0usize;
+    let mut pos = 0usize;
+    let len = s.len();
+    // Tight inline 1/2/3-byte LEB128 fast path (99%+ of sorted pubkey gaps fit in 1-3 bytes).
+    while i < count {
+        if pos >= len {
+            return Err(err_static("unexpected EOF reading u32"));
         }
-        let id = prev
-            .checked_add(gap)
-            .ok_or_else(|| format!("{name} id overflow"))?;
+        let b0 = s[pos];
+        let gap = if b0 < 0x80 {
+            pos += 1;
+            u32::from(b0)
+        } else if pos + 1 < len {
+            let b1 = s[pos + 1];
+            if b1 < 0x80 {
+                if b1 == 0 {
+                    return Err(err_static("non-minimal LEB128 u32"));
+                }
+                pos += 2;
+                u32::from(b0 & 0x7f) | (u32::from(b1) << 7)
+            } else if pos + 2 < len && s[pos + 2] < 0x80 {
+                let b2 = s[pos + 2];
+                if b2 == 0 {
+                    return Err(err_static("non-minimal LEB128 u32"));
+                }
+                pos += 3;
+                u32::from(b0 & 0x7f) | (u32::from(b1 & 0x7f) << 7) | (u32::from(b2) << 14)
+            } else {
+                let mut tail = &s[pos..];
+                let v = read_u32_slow(&mut tail, b0)?;
+                pos = len - tail.len();
+                v
+            }
+        } else {
+            return Err(err_static("unexpected EOF reading u32"));
+        };
+        if gap == 0 {
+            return Err(err_gap_zero(name));
+        }
+        let Some(id) = prev.checked_add(gap) else {
+            return Err(err_gap_overflow(name));
+        };
         prev = id;
         out.push(id);
+        i += 1;
     }
+    s = &s[pos..];
     *r = s;
     Ok(())
 }

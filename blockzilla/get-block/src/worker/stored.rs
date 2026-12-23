@@ -43,7 +43,8 @@ const REGISTRY_PREFIX_CACHE_MAX_ENTRIES: usize = 8;
 const INDEX_HEADER_CACHE_MAX_ENTRIES: usize = 128;
 const SCHEMA_CACHE_MAX_ENTRIES: usize = 128;
 const DENSE_HEADER_CACHE_MAX_ENTRIES: usize = 128;
-const DENSE_PAGE_CACHE_MAX_PAGES: usize = 64;
+const DENSE_PAGE_CACHE_MAX_PAGES: usize = 128;
+const V3_DENSE_PAGE_ROWS: u64 = 1024;
 const INDEX_PAGE_CACHE_MAX_PAGES: usize = 128;
 const PUBKEY_TAIL_CACHE_MAX_EPOCHS: usize = 4;
 const PUBKEY_TAIL_CACHE_MAX_KEYS_PER_EPOCH: usize = 32_768;
@@ -120,6 +121,8 @@ thread_local! {
     static BLOCKHASH_WINDOW_CACHE: RefCell<Vec<CachedBlockhashWindow>> =
         const { RefCell::new(Vec::new()) };
     static DENSE_PAGE_CACHE: RefCell<Vec<CachedDensePage>> = const { RefCell::new(Vec::new()) };
+    static WARMING_DENSE_PAGES: RefCell<rustc_hash::FxHashSet<(String, u64)>> =
+        RefCell::new(rustc_hash::FxHashSet::default());
     static INDEX_PAGE_CACHE: RefCell<Vec<CachedIndexPage>> = const { RefCell::new(Vec::new()) };
     /// Bounded isolate-local cache of individual resolved cold pubkeys (`id >= 65_536`)
     /// per epoch (<= 4 epochs * 32,768 keys * ~40 B = ~5 MiB RAM max). Zero gap-padding waste,
@@ -3444,7 +3447,7 @@ fn find_index_row_ram_only(
             }
             AnySlotIndexHeader::V3(h) => {
                 let row_len = h.row_len();
-                let page_rows = 512u64;
+                let page_rows = V3_DENSE_PAGE_ROWS;
                 let page_start = (ordinal / page_rows) * page_rows;
                 if let Some((page_bytes, prev_slot)) = get_cached_dense_page(&epoch_key, page_start)
                 {
@@ -3835,15 +3838,156 @@ async fn find_index_row(
     Ok(None)
 }
 
+/// Deduplicated background warm of the 1,024-slot `BZIP v2` (`slot_offsets.bin`) page
+/// covering `slot` into isolate RAM via `ctx.wait_until` (0 ms latency impact on current request).
+/// Every subsequent request in that 1,024-slot window hits `find_index_row_ram_only` in 0.00 ms
+/// and fires `bz-2` + R2 in parallel at `t = 0 ms`!
+pub(super) fn maybe_warm_dense_page_in_background(
+    source: &WorkerSource,
+    slot: u64,
+    ctx: &Rc<worker::Context>,
+) {
+    if !source.use_dense_slot_index {
+        return;
+    }
+    let Some(cfg) = source.foundation_lookup.clone() else {
+        return;
+    };
+    let epoch = epoch_for_slot(slot);
+    let epoch_key = isolate_epoch_key(source, epoch);
+    let Some(ordinal) = slot.checked_sub(epoch.saturating_mul(SLOTS_PER_EPOCH)) else {
+        return;
+    };
+    if ordinal >= SLOTS_PER_EPOCH {
+        return;
+    }
+    let page_start = (ordinal / V3_DENSE_PAGE_ROWS) * V3_DENSE_PAGE_ROWS;
+    if get_cached_dense_page(&epoch_key, page_start).is_some() {
+        return;
+    }
+    let inflight_key = (epoch_key.clone(), page_start);
+    let inserted = WARMING_DENSE_PAGES.with(|cell| {
+        let mut set = cell.borrow_mut();
+        if set.len() > 256 {
+            set.clear();
+        }
+        set.insert(inflight_key.clone())
+    });
+    if !inserted {
+        return;
+    }
+    let mut bg_source = source.clone();
+    bg_source.profile = None;
+    ctx.wait_until(async move {
+        if let Some(foundation_first::FetchedIndexPage::V2DenseV3 {
+            message_schema,
+            metadata_schema,
+            prev_produced_slot,
+            page_start: fetched_page_start,
+            header,
+            raw_rows,
+            ..
+        }) = cfg.fetch_index_page(&bg_source, slot).await
+        {
+            let schemas = (
+                if message_schema == 1 {
+                    MessageSchema::May24
+                } else {
+                    MessageSchema::Current
+                },
+                if metadata_schema == 1 {
+                    MetadataSchema::Legacy
+                } else {
+                    MetadataSchema::Current
+                },
+            );
+            put_cached_schemas(epoch_key.clone(), schemas);
+            put_cached_blockhash_header(epoch_key.clone(), Some(header.bzbhr001_header()));
+            put_cached_dense_header(
+                epoch_key.clone(),
+                CachedDenseHeader {
+                    file_name: slot_index::SLOT_INDEX_V2_FILE,
+                    header: AnySlotIndexHeader::V3(header),
+                    canonical_v3: true,
+                    compact_hot_payload: true,
+                },
+            );
+            let rc: Rc<[u8]> = Rc::from(raw_rows.into_boxed_slice());
+            put_cached_dense_page(
+                epoch_key.clone(),
+                fetched_page_start,
+                rc,
+                Some(prev_produced_slot),
+            );
+        }
+        WARMING_DENSE_PAGES.with(|cell| {
+            cell.borrow_mut().remove(&inflight_key);
+        });
+    });
+}
+
+/// Zero-copy native R2 stream prefetch started concurrently with `bz-2 GET /v1/block/{slot}`
+/// for `.bin` requests across all 4 `BlockBinMode`s (`Full`, `NoVotes`, `StateOnly`, `ConsensusOnly`).
+/// Fires ONLY on isolate RAM index hit (`0.00 ms`) so cold lookups never stall behind `bz-2`.
+pub(super) async fn prefetch_v6_bin_stream(
+    source: &WorkerSource,
+    slot: u64,
+    bin_mode: BlockBinMode,
+) -> Option<PrefetchedR2Native> {
+    let epoch = epoch_for_slot(slot);
+    let located = find_index_row_ram_only(source, epoch, slot)??;
+    let (header, v3_row, _) = located.dense_v3.as_ref()?;
+    if !header.frame0_v6() {
+        return None;
+    }
+    let row = located.hot;
+    let main_end = v3_row.main_end_for(header).ok()? as usize;
+    let total_span = v3_row.compressed_len_for(header).ok()? as usize;
+    let f0_f1a_f2 = (v3_row.f0_len as usize)
+        .checked_add(v3_row.f1a_len as usize)?
+        .checked_add(v3_row.f2_len as usize)?;
+    let (range_offset, range_len) = match bin_mode {
+        BlockBinMode::Full => (row.compressed_offset, total_span),
+        BlockBinMode::NoVotes => (row.compressed_offset, main_end),
+        BlockBinMode::StateOnly => (row.compressed_offset, f0_f1a_f2),
+        BlockBinMode::ConsensusOnly => {
+            if v3_row.c_len == 0 {
+                return None;
+            }
+            (row.compressed_offset + main_end as u64, v3_row.c_len as usize)
+        }
+    };
+    if range_len == 0 {
+        return None;
+    }
+    let block_path = epoch_file(&source.archive_prefix, epoch, &located.blocks_file_name());
+    let (response, blocks_etag, blocks_size) = source
+        .get_range_native_stream(&block_path, range_offset, range_len)
+        .await
+        .ok()?;
+    Some(PrefetchedR2Native {
+        slot,
+        epoch,
+        block_path,
+        range_offset,
+        range_len,
+        blocks_etag,
+        blocks_size,
+        response,
+    })
+}
+
 /// Option 2 parallel prefetch: look up the slot's hot-index row and fetch
 /// `blocks.zstd` (+ `signatures.bin` on legacy) concurrently with `GET /v1/block/{slot}`.
+/// Supports both `BZV3 v6` (`BZSLOF3! v4`) and legacy `BZV3 v3-v5` / V2 epochs.
 /// When `bz-2` is configured, ONLY fires when the index row is already in isolate RAM
-/// (`0.00 ms`) so cold R2/S3 index lookups never stall behind `bz-2`'s `~29 ms` response.
+/// (`0.00 ms`) so cold R2/S3 index lookups never stall behind `bz-2`'s response.
 pub(super) async fn prefetch_slot_payloads(
     source: &WorkerSource,
     slot: u64,
     mode: RouteBlockMode,
     include_rewards: bool,
+    include_votes: bool,
 ) -> Option<PrefetchedR2Block> {
     let epoch = epoch_for_slot(slot);
     let located = if source.foundation_lookup.is_some() {
@@ -3853,6 +3997,87 @@ pub(super) async fn prefetch_slot_payloads(
     };
     let row = located.hot;
     let block_path = epoch_file(&source.archive_prefix, epoch, &located.blocks_file_name());
+
+    // Fast path for `BZV3 v6` (`BZSLOF3! v4`): mirror exact byte-range geometry used by
+    // `fetch_v6_checked_block_mode` (including `votes=false` 1-GET `[0..main_end)` and
+    // `/block-lite` skip-F3 when `f3_len > 64 KiB`).
+    if let Some((header, v3_row, _)) = &located.dense_v3
+        && header.frame0_v6()
+    {
+        let eff_votes = include_votes && v3_row.has_vote_lane_v4();
+        let frames_only_len = v3_row.frames_len_for(header).ok()? as usize;
+        let main_end = v3_row.main_end_for(header).ok()? as usize;
+        let total_span = v3_row.compressed_len_for(header).ok()? as usize;
+        let fetch_len = if eff_votes || (v3_row.has_consensus_meta_v4() && mode == RouteBlockMode::Full) {
+            total_span
+        } else {
+            main_end
+        };
+        let f0_to_f1b = (v3_row.f0_len as usize)
+            .checked_add(v3_row.f1a_len as usize)?
+            .checked_add(v3_row.f2_len as usize)?
+            .checked_add(v3_row.f1b_len as usize)?;
+        let skip_f3_range = mode == RouteBlockMode::Lite && (v3_row.f3_len as usize) > 64 * 1024;
+        if skip_f3_range {
+            let tail_len = fetch_len.saturating_sub(frames_only_len);
+            let ((head, etag, size), tail_opt) = future::try_join(
+                source.get_range_with_meta(&block_path, row.compressed_offset, f0_to_f1b),
+                async {
+                    if tail_len == 0 {
+                        Ok(Some(Vec::new()))
+                    } else {
+                        source
+                            .get_range_with_meta(
+                                &block_path,
+                                row.compressed_offset + frames_only_len as u64,
+                                tail_len,
+                            )
+                            .await
+                            .map(|(b, _, _)| Some(b))
+                    }
+                },
+            )
+            .await
+            .ok()?;
+            if head.len() != f0_to_f1b || tail_opt.as_ref().map_or(0, Vec::len) != tail_len {
+                return None;
+            }
+            return Some(PrefetchedR2Block {
+                slot,
+                epoch,
+                row,
+                blocks_etag: etag,
+                blocks_size: size,
+                signatures_etag: String::new(),
+                signatures_size: 0,
+                compressed_hot: head,
+                is_full_hot: false,
+                signatures: Vec::new(),
+                v6_span_meta: Some((true, tail_opt, fetch_len)),
+            });
+        }
+        let (span, etag, size) = source
+            .get_range_with_meta(&block_path, row.compressed_offset, fetch_len)
+            .await
+            .ok()?;
+        if span.len() != fetch_len {
+            return None;
+        }
+        return Some(PrefetchedR2Block {
+            slot,
+            epoch,
+            row,
+            blocks_etag: etag,
+            blocks_size: size,
+            signatures_etag: String::new(),
+            signatures_size: 0,
+            compressed_hot: span,
+            is_full_hot: fetch_len == total_span,
+            signatures: Vec::new(),
+            v6_span_meta: Some((false, None, fetch_len)),
+        });
+    }
+
     let sig_len = (row.signature_count as usize).checked_mul(64)?;
     if located.inline_signatures {
         let frames_only_len = located.frames_only_len().ok()?;
@@ -3932,6 +4157,7 @@ pub(super) async fn prefetch_slot_payloads(
             compressed_hot,
             is_full_hot,
             signatures,
+            v6_span_meta: None,
         });
     }
     let sig_path = epoch_file(
@@ -3980,6 +4206,7 @@ pub(super) async fn prefetch_slot_payloads(
         compressed_hot,
         is_full_hot,
         signatures,
+        v6_span_meta: None,
     })
 }
 
@@ -4162,7 +4389,7 @@ async fn find_dense_row(
         }
         AnySlotIndexHeader::V3(header) => {
             let row_len = header.row_len();
-            let page_rows = 512u64;
+            let page_rows = V3_DENSE_PAGE_ROWS;
             let page_start = ordinal / page_rows * page_rows;
             let count = page_rows.min(u64::from(header.slot_count) - page_start);
             let (page_bytes, page_prev_slot) = if let Some((cached, prev)) =
@@ -5512,29 +5739,16 @@ async fn fetch_v6_block_direct(
         let decode_c_surg = prefix_has_votes && !c_zstd_slice.is_empty();
 
         let d_started = now_ms();
-        let mut combined = Vec::new();
-        let frames_buf = if decode_c_surg {
-            combined.reserve(frames_only_len + c_zstd_slice.len());
-            combined.extend_from_slice(&span[..frames_only_len]);
-            combined.extend_from_slice(c_zstd_slice);
-            combined.as_slice()
-        } else {
-            &span[..frames_only_len]
-        };
         let (decoded_len, f1a_raw, f2_raw, f1b_raw, f3_raw, frame_c_raw) =
             super::decode_v6_frames_raw(
-                frames_buf,
+                &span[..frames_only_len],
                 f0_raw.len(),
                 f0_len,
                 v3_row.f1a_len,
                 v3_row.f2_len,
                 v3_row.f1b_len,
                 v3_row.f3_len,
-                if decode_c_surg {
-                    c_zstd_slice.len() as u32
-                } else {
-                    0
-                },
+                if decode_c_surg { c_zstd_slice } else { &[] },
                 MAX_UNCOMPRESSED_BLOCK_BYTES,
                 MAX_UNCOMPRESSED_BLOCK_BYTES,
                 true,
@@ -5731,28 +5945,15 @@ async fn fetch_v6_block_direct(
         sig_counts,
     );
     let frames_fut = async {
-        let mut combined = Vec::new();
-        let frames_buf = if decode_c {
-            combined.reserve(frames_only_len + c_zstd_slice.len());
-            combined.extend_from_slice(&span[..frames_only_len]);
-            combined.extend_from_slice(c_zstd_slice);
-            combined.as_slice()
-        } else {
-            &span[..frames_only_len]
-        };
         super::decode_v6_frames_raw(
-            frames_buf,
+            &span[..frames_only_len],
             f0_raw.len(),
             f0_len,
             v3_row.f1a_len,
             v3_row.f2_len,
             v3_row.f1b_len,
             v3_row.f3_len,
-            if decode_c {
-                c_zstd_slice.len() as u32
-            } else {
-                0
-            },
+            if decode_c { c_zstd_slice } else { &[] },
             MAX_UNCOMPRESSED_BLOCK_BYTES,
             MAX_UNCOMPRESSED_BLOCK_BYTES,
             need_f2,

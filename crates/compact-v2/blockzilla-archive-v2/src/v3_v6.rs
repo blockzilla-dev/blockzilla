@@ -913,19 +913,50 @@ pub fn decode_v6_frame0(
     Ok(out)
 }
 
+#[cold]
+#[inline(never)]
+fn err_disjoint_dup(na: &str, nb: &str, id: u32) -> String {
+    format!("BZV3 v6 Frame 0 pubkey sets {na} and {nb} share duplicate epoch ID {id}")
+}
+
 #[inline]
 fn verify_sorted_disjoint(a: &[u32], b: &[u32], na: &str, nb: &str) -> Result<(), String> {
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                return Err(format!(
-                    "BZV3 v6 Frame 0 pubkey sets {na} and {nb} share duplicate epoch ID {}",
-                    a[i]
-                ));
+    let (alen, blen) = (a.len(), b.len());
+    if alen == 0 || blen == 0 {
+        return Ok(());
+    }
+    // O(1) range-disjointness shortcut when sets do not overlap in epoch-ID range.
+    if a[alen - 1] < b[0] || b[blen - 1] < a[0] {
+        return Ok(());
+    }
+    // When one set is much smaller than the other (e.g. `7c` reward-only = 1-5 keys vs
+    // `7a` main = 4,000 keys), O(|small| log |large|) binary search beats O(|large|) scan!
+    if alen <= 16 && blen > 64 {
+        for &x in a {
+            if b.binary_search(&x).is_ok() {
+                return Err(err_disjoint_dup(na, nb, x));
             }
+        }
+        return Ok(());
+    }
+    if blen <= 16 && alen > 64 {
+        for &x in b {
+            if a.binary_search(&x).is_ok() {
+                return Err(err_disjoint_dup(na, nb, x));
+            }
+        }
+        return Ok(());
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < alen && j < blen {
+        let av = a[i];
+        let bv = b[j];
+        if av < bv {
+            i += 1;
+        } else if av > bv {
+            j += 1;
+        } else {
+            return Err(err_disjoint_dup(na, nb, av));
         }
     }
     Ok(())

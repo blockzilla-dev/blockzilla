@@ -2169,6 +2169,7 @@ async fn handle_authenticated_direct_block(
                             request.slot,
                             mode,
                             request.include_rewards,
+                            request.include_votes,
                         ),
                     )
                     .await
@@ -2184,18 +2185,24 @@ async fn handle_authenticated_direct_block(
                         }
                     };
                     let bin_consensus_only = request.bin_mode == BlockBinMode::ConsensusOnly;
-                    (
-                        config
-                            .lookup_v3_with_mode(
-                                &source,
-                                request.slot,
-                                bin_votes,
-                                bin_rewards,
-                                bin_consensus_only,
-                            )
-                            .await,
-                        None,
+                    let (lookup, native_prefetch) = future::join(
+                        config.lookup_v3_with_mode(
+                            &source,
+                            request.slot,
+                            bin_votes,
+                            bin_rewards,
+                            bin_consensus_only,
+                        ),
+                        stored::prefetch_v6_bin_stream(&source, request.slot, request.bin_mode),
                     )
+                    .await;
+                    if let Some(prefetched_stream) = native_prefetch {
+                        source
+                            .prefetched_r2_native
+                            .borrow_mut()
+                            .replace(prefetched_stream);
+                    }
+                    (lookup, None)
                 } else {
                     (config.lookup(&source, request.slot).await, None)
                 }
@@ -2235,6 +2242,14 @@ async fn handle_authenticated_direct_block(
                 }
                 Ok(result @ foundation_first::Outcome::V3Resolution { .. }) => {
                     foundation_status = "V3_RESOLUTION";
+                    if matches!(
+                        &result,
+                        foundation_first::Outcome::V3Resolution {
+                            resolution: crate::v3_resolution::AnyV3SlotResolutionRaw::V2(_),
+                        }
+                    ) {
+                        stored::maybe_warm_dense_page_in_background(&source, request.slot, &ctx);
+                    }
                     source.foundation_prepared.borrow_mut().replace(result);
                 }
                 Ok(foundation_first::Outcome::NotCached {
@@ -5893,7 +5908,8 @@ pub(super) fn with_v6_scratch<T>(
     res
 }
 
-/// Decompress `BZV3 v6` frames `[F1a][F2][F1b][F3][C_zstd]` starting right after `F0` at `f0_end`,
+/// Decompress `BZV3 v6` frames `[F1a][F2][F1b][F3]` starting right after `F0` at `f0_end`
+/// plus optional separate `c_zstd` slice (eliminating any full-block copy to append Frame C),
 /// respecting canonical empty-frame elision (`len == 0` => empty `Vec`, zero zstd decode).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn decode_v6_frames_raw(
@@ -5904,7 +5920,7 @@ pub(super) fn decode_v6_frames_raw(
     f2_len: u32,
     f1b_len: u32,
     f3_len: u32,
-    c_zstd_len: u32,
+    c_zstd: &[u8],
     max_window_bytes: usize,
     max_decoded_bytes: usize,
     decode_f2: bool,
@@ -5932,12 +5948,9 @@ pub(super) fn decode_v6_frames_raw(
     let o_f3 = o_f1b
         .checked_add(f1b_len as usize)
         .ok_or("v6 F1b offset overflow")?;
-    let o_c = o_f3
+    let o_end = o_f3
         .checked_add(f3_len as usize)
         .ok_or("v6 F3 offset overflow")?;
-    let o_end = o_c
-        .checked_add(c_zstd_len as usize)
-        .ok_or("v6 Frame C offset overflow")?;
     if o_end > frames.len() {
         return Err(format!(
             "v6 compressed frames end {o_end} exceeds buffer {}",
@@ -5975,12 +5988,12 @@ pub(super) fn decode_v6_frames_raw(
         None
     };
     let f3_raw = if decode_f3 {
-        Some(dec_one(&frames[o_f3..o_c], "F3")?)
+        Some(dec_one(&frames[o_f3..o_end], "F3")?)
     } else {
         None
     };
-    let c_raw = if decode_c && c_zstd_len > 0 {
-        Some(dec_one(&frames[o_c..o_end], "C")?)
+    let c_raw = if decode_c && !c_zstd.is_empty() {
+        Some(dec_one(c_zstd, "C")?)
     } else {
         None
     };
@@ -10273,6 +10286,22 @@ struct PrefetchedR2Block {
     pub(super) compressed_hot: Vec<u8>,
     pub(super) is_full_hot: bool,
     pub(super) signatures: Vec<u8>,
+    /// Populated when `prefetch_slot_payloads` prefetched a `BZV3 v6` span:
+    /// `(skip_f3_range, optional_tail_bytes, total_fetch_len)`.
+    pub(super) v6_span_meta: Option<(bool, Option<Vec<u8>>, usize)>,
+}
+
+/// Parallel native JS R2 stream prefetched concurrently with `bz-2 GET /v1/block/{slot}`
+/// for zero-copy streaming `.bin` responses (never buffers R2 payload into WASM RAM!).
+struct PrefetchedR2Native {
+    pub(super) slot: u64,
+    pub(super) epoch: u64,
+    pub(super) block_path: String,
+    pub(super) range_offset: u64,
+    pub(super) range_len: usize,
+    pub(super) blocks_etag: String,
+    pub(super) blocks_size: u64,
+    pub(super) response: Response,
 }
 
 #[derive(Clone)]
@@ -10298,6 +10327,8 @@ struct WorkerSource {
     foundation_prepared: Rc<RefCell<Option<foundation_first::Outcome>>>,
     // Request-local parallel R2 prefetch started concurrently with `GET /v1/block/{slot}`.
     prefetched_r2_block: Rc<RefCell<Option<PrefetchedR2Block>>>,
+    // Request-local parallel native R2 stream for zero-copy streaming `.bin`.
+    prefetched_r2_native: Rc<RefCell<Option<PrefetchedR2Native>>>,
     index_mirror: Option<IndexMirror>,
 }
 
@@ -10496,6 +10527,7 @@ impl WorkerSource {
             foundation_lookup,
             foundation_prepared: Rc::new(RefCell::new(None)),
             prefetched_r2_block: Rc::new(RefCell::new(None)),
+            prefetched_r2_native: Rc::new(RefCell::new(None)),
             index_mirror,
         })
     }
@@ -11351,6 +11383,103 @@ impl WorkerSource {
             Some(206),
         );
         Ok(bytes)
+    }
+
+    async fn get_range_native_stream(
+        &self,
+        path: &str,
+        offset: u64,
+        len: usize,
+    ) -> std::result::Result<(Response, String, u64), String> {
+        ensure_js_safe_range(offset, len)?;
+        if len == 0 {
+            return Err("get_range_native_stream requires non-empty range".into());
+        }
+        match &self.backend {
+            ArchiveBackend::R2 { bucket, binding } => {
+                let started = now_ms();
+                let key = path.trim_start_matches('/').to_string();
+                let detail = range_fetch_detail(path, offset, len);
+                let request = bucket.get(key).range(R2Range::OffsetWithLength {
+                    offset,
+                    length: len as u64,
+                });
+                self.backend_read.mark();
+                self.storage_metrics.attempt_get(StorageBackend::R2);
+                let object = request
+                    .execute()
+                    .await
+                    .map_err(|err| format!("R2 GET {path} via {binding} {detail}: {err}"))?;
+                let Some(object) = object else {
+                    return Err(format!(
+                        "R2 GET {path} via {binding} returned missing object"
+                    ));
+                };
+                let obj_size = object.size();
+                let obj_etag = object.http_etag();
+                self.remember_object_size(path, obj_size);
+                self.record_elapsed(
+                    "block_headers",
+                    started,
+                    len as u64,
+                    "r2_binding_prefetch_stream",
+                    Some(206),
+                );
+                let response = Response::from_body(
+                    object
+                        .body()
+                        .ok_or("R2 prefetch object has no body")?
+                        .response_body()
+                        .map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok((response, obj_etag, obj_size))
+            }
+            ArchiveBackend::S3(source) => {
+                let started = now_ms();
+                let range = s3_range_header(offset, len)?;
+                let (url, headers) = source.signed_get(path, Some(&range))?;
+                let request = request_with_headers(&url, headers).map_err(|e| e.to_string())?;
+                self.backend_read.mark();
+                self.storage_metrics.attempt_get(StorageBackend::S3);
+                let response = Fetch::Request(request)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.record_elapsed(
+                    "block_headers",
+                    started,
+                    len as u64,
+                    "s3_prefetch_stream",
+                    Some(response.status_code()),
+                );
+                if response.status_code() != 206 {
+                    return Err(format!("S3 prefetch returned HTTP {}", response.status_code()));
+                }
+                let hdrs = response.headers();
+                if hdrs
+                    .get("Content-Length")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    != Some(len)
+                {
+                    return Err("S3 prefetch Content-Length mismatch".into());
+                }
+                let content_range = hdrs
+                    .get("Content-Range")
+                    .ok()
+                    .flatten()
+                    .ok_or("S3 prefetch missing Content-Range")?;
+                let obj_size = content_range
+                    .rsplit_once('/')
+                    .and_then(|(_, s)| s.parse::<u64>().ok())
+                    .ok_or("S3 prefetch invalid Content-Range")?;
+                let obj_etag = hdrs.get("ETag").ok().flatten().unwrap_or_default();
+                self.remember_object_size(path, obj_size);
+                Ok((response, obj_etag, obj_size))
+            }
+        }
     }
 
     async fn get_range_with_meta(

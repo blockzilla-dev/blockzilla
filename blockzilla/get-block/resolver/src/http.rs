@@ -8,7 +8,7 @@ use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
     extract::{Path, Query, RawQuery, Request, State, rejection::QueryRejection},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -35,6 +35,48 @@ use tokio::sync::Semaphore;
 const REQUEST_TYPE: &str = "application/vnd.blockzilla.resolve-ids+json";
 const RESPONSE_TYPE: &str = "application/vnd.blockzilla.slot-resolution.wincode";
 const PERMIT_WAIT_MS: u64 = 250;
+
+// Pre-validated static header names & common values (eliminates per-request HeaderName parsing/hashing).
+const H_PROTOCOL: HeaderName = HeaderName::from_static("x-bz-foundation-protocol");
+const H_GENERATION: HeaderName = HeaderName::from_static("x-bz-foundation-generation");
+const H_SOURCE_PREFIX: HeaderName = HeaderName::from_static("x-bz-foundation-source-prefix");
+const H_RESULT: HeaderName = HeaderName::from_static("x-bz-foundation-result");
+const H_SHA256: HeaderName = HeaderName::from_static("x-bz-foundation-sha256");
+const H_COMMITMENT: HeaderName = HeaderName::from_static("x-bz-foundation-commitment");
+const H_SIGNATURES: HeaderName = HeaderName::from_static("x-bz-foundation-signatures");
+const H_LOCATOR: HeaderName = HeaderName::from_static("x-bz-foundation-locator");
+const H_CACHE: HeaderName = HeaderName::from_static("x-bz-foundation-cache");
+const H_REQ_SHA256: HeaderName = HeaderName::from_static("x-bz-foundation-request-sha256");
+const H_PREAD_CALLS: HeaderName = HeaderName::from_static("x-bz-foundation-pread-calls");
+const H_PREAD_BYTES: HeaderName = HeaderName::from_static("x-bz-foundation-pread-bytes");
+const H_RESOLVE_US: HeaderName = HeaderName::from_static("x-bz-foundation-resolve-micros");
+const H_CPU_US: HeaderName = HeaderName::from_static("x-bz-foundation-cpu-micros");
+const H_WORK_US: HeaderName = HeaderName::from_static("x-bz-foundation-work-micros");
+const H_REQ_SHA_US: HeaderName = HeaderName::from_static("x-bz-foundation-request-sha-micros");
+const H_REQ_SHA_CPU_US: HeaderName =
+    HeaderName::from_static("x-bz-foundation-request-sha-cpu-micros");
+const H_DECOMP_US: HeaderName = HeaderName::from_static("x-bz-foundation-decompress-micros");
+const H_DECOMP_CPU_US: HeaderName =
+    HeaderName::from_static("x-bz-foundation-decompress-cpu-micros");
+const H_HOT_DEC_US: HeaderName = HeaderName::from_static("x-bz-foundation-hot-decode-micros");
+const H_HOT_DEC_CPU_US: HeaderName =
+    HeaderName::from_static("x-bz-foundation-hot-decode-cpu-micros");
+const H_COLLECT_US: HeaderName = HeaderName::from_static("x-bz-foundation-collect-micros");
+const H_COLLECT_CPU_US: HeaderName = HeaderName::from_static("x-bz-foundation-collect-cpu-micros");
+const H_TBL_US: HeaderName = HeaderName::from_static("x-bz-foundation-table-resolve-micros");
+const H_TBL_CPU_US: HeaderName =
+    HeaderName::from_static("x-bz-foundation-table-resolve-cpu-micros");
+const H_ENCODE_US: HeaderName = HeaderName::from_static("x-bz-foundation-encode-micros");
+const H_ENCODE_CPU_US: HeaderName = HeaderName::from_static("x-bz-foundation-encode-cpu-micros");
+
+#[inline(always)]
+fn u64_header_value(num_buf: &mut itoa::Buffer, value: u64) -> HeaderValue {
+    if value == 0 {
+        HeaderValue::from_static("0")
+    } else {
+        HeaderValue::from_str(num_buf.format(value)).expect("numeric header value")
+    }
+}
 
 #[inline]
 async fn acquire_permit(state: &AppState) -> Option<tokio::sync::OwnedSemaphorePermit> {
@@ -73,6 +115,8 @@ struct Counters {
 }
 struct AppState {
     catalog: Arc<dyn ResolutionCatalog>,
+    generation_hdr: HeaderValue,
+    source_prefix_hdr: HeaderValue,
     token_digest: [u8; 32],
     permits: Arc<Semaphore>,
     counters: Counters,
@@ -149,13 +193,14 @@ pub fn router_with_archive_miss(
         !catalog.source_prefix().is_empty() && !catalog.generation().is_empty(),
         "empty catalog identity"
     );
-    ensure!(
-        axum::http::HeaderValue::from_str(catalog.source_prefix()).is_ok()
-            && axum::http::HeaderValue::from_str(catalog.generation()).is_ok(),
-        "catalog identity is not valid header text"
-    );
+    let source_prefix_hdr = HeaderValue::from_str(catalog.source_prefix())
+        .map_err(|_| anyhow::anyhow!("catalog source_prefix is not valid header text"))?;
+    let generation_hdr = HeaderValue::from_str(catalog.generation())
+        .map_err(|_| anyhow::anyhow!("catalog generation is not valid header text"))?;
     let state = Arc::new(AppState {
         catalog,
+        generation_hdr,
+        source_prefix_hdr,
         token_digest: Sha256::digest(token.as_bytes()).into(),
         permits: Arc::new(Semaphore::new(max_concurrent)),
         counters: Counters::default(),
@@ -409,26 +454,29 @@ fn plain_error(status: StatusCode, message: &'static str) -> Response {
 fn response(
     state: &AppState,
     status: StatusCode,
-    result: &str,
-    content_type: &str,
+    result: &'static str,
+    content_type: &'static str,
     body: Bytes,
     sha256: &str,
 ) -> Response {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_LENGTH, body.len())
-        .header(header::CACHE_CONTROL, "no-store")
-        .header("x-bz-foundation-protocol", "1")
-        .header("x-bz-foundation-generation", state.catalog.generation())
-        .header(
-            "x-bz-foundation-source-prefix",
-            state.catalog.source_prefix(),
-        )
-        .header("x-bz-foundation-result", result)
-        .header("x-bz-foundation-sha256", sha256)
-        .body(Body::from(body))
-        .expect("validated protocol headers")
+    let mut num_buf = itoa::Buffer::new();
+    let len_hdr = u64_header_value(&mut num_buf, body.len() as u64);
+    let mut reply = Response::new(Body::from(body));
+    *reply.status_mut() = status;
+    let headers = reply.headers_mut();
+    headers.reserve(32);
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CONTENT_LENGTH, len_hdr);
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(H_PROTOCOL, HeaderValue::from_static("1"));
+    headers.insert(H_GENERATION, state.generation_hdr.clone());
+    headers.insert(H_SOURCE_PREFIX, state.source_prefix_hdr.clone());
+    headers.insert(H_RESULT, HeaderValue::from_static(result));
+    headers.insert(
+        H_SHA256,
+        HeaderValue::from_str(sha256).expect("hex sha256 header"),
+    );
+    reply
 }
 fn unavailable(
     state: &AppState,
@@ -485,20 +533,33 @@ async fn block(
         not_pending && accept.is_some_and(|a| a.contains(V3_RESOLUTION_CONTENT_TYPE));
     let wants_direct_resolution = not_pending && accept.is_some_and(|a| a.contains(RESPONSE_TYPE));
     if wants_v3_direct && state.catalog.has_frame0(slot) {
-        let catalog = state.catalog.clone();
         let started = Instant::now();
-        let task_permit = permit.take();
-        let direct_res = tokio::task::spawn_blocking(move || {
-            let _permit = task_permit;
-            work_direct_v3_slot(
-                catalog.as_ref(),
+        let direct_res = if state.catalog.is_v3_slot_ram_pinned(slot) {
+            // 100% HugePage RAM-pinned epoch (~100 µs pure CPU, 0 disk I/O): run inline
+            // to skip `spawn_blocking` thread-pool futex + `eventfd_write` round-trip.
+            let _permit = permit.take();
+            Ok(work_direct_v3_slot(
+                state.catalog.as_ref(),
                 slot,
                 include_votes,
                 include_rewards,
                 consensus_only,
-            )
-        })
-        .await;
+            ))
+        } else {
+            let catalog = state.catalog.clone();
+            let task_permit = permit.take();
+            tokio::task::spawn_blocking(move || {
+                let _permit = task_permit;
+                work_direct_v3_slot(
+                    catalog.as_ref(),
+                    slot,
+                    include_votes,
+                    include_rewards,
+                    consensus_only,
+                )
+            })
+            .await
+        };
         match direct_res {
             Ok(Ok(Some(value))) => {
                 state.counters.resolves.fetch_add(1, Ordering::Relaxed);
@@ -697,7 +758,7 @@ fn work_direct_v3_slot(
     let stage = Clock::start()
         .map_err(|_| Failure::plain(StatusCode::SERVICE_UNAVAILABLE, "CPU clock unavailable"))?;
     let Some(resolved) = catalog
-        .resolve_v3_slot_direct_with_options_ex(
+        .resolve_v3_slot_direct_wire_ex(
             slot,
             include_votes,
             include_rewards,
@@ -715,12 +776,7 @@ fn work_direct_v3_slot(
         .map_err(|_| Failure::plain(StatusCode::SERVICE_UNAVAILABLE, "CPU clock unavailable"))?;
     let stage = Clock::start()
         .map_err(|_| Failure::plain(StatusCode::SERVICE_UNAVAILABLE, "CPU clock unavailable"))?;
-    let locator_bytes = resolved
-        .resolution
-        .locator()
-        .wincode_bytes()
-        .map_err(|_| Failure::tagged(slot, StatusCode::CONFLICT, "source_changed"))?;
-    let locator = URL_SAFE_NO_PAD.encode(&locator_bytes);
+    let locator = URL_SAFE_NO_PAD.encode(&resolved.locator_bytes);
     if locator.len() > 4096 {
         return Err(Failure::tagged(
             slot,
@@ -728,17 +784,10 @@ fn work_direct_v3_slot(
             "source_changed",
         ));
     }
-    let encoded = match &resolved.resolution {
-        blockzilla_get_block::v3_resolution::AnyV3SlotResolution::V1(r) => r
-            .encode_with_locator_bytes(&locator_bytes)
-            .map_err(|_| Failure::tagged(slot, StatusCode::CONFLICT, "source_changed"))?,
-        blockzilla_get_block::v3_resolution::AnyV3SlotResolution::V2(r) => r
-            .encode_with_locator_bytes(&locator_bytes)
-            .map_err(|_| Failure::tagged(slot, StatusCode::CONFLICT, "source_changed"))?,
-    };
+    let sha_bytes: [u8; 32] = Sha256::digest(&resolved.body).into();
     let payload = Payload {
-        sha256: hex::encode(Sha256::digest(&encoded)),
-        body: Bytes::from(encoded),
+        sha256: hex::encode(sha_bytes),
+        body: Bytes::from(resolved.body),
         locator,
     };
     profile.encode = stage
@@ -1830,73 +1879,41 @@ fn resolved_response_with_type(
         &value.payload.sha256,
     );
     let headers = reply.headers_mut();
-    for (name, value) in [
-        ("x-bz-foundation-commitment", "finalized"),
-        ("x-bz-foundation-signatures", "archive"),
-        ("x-bz-foundation-locator", value.payload.locator.as_str()),
-        ("x-bz-foundation-cache", cache_label),
-    ] {
-        headers.insert(name, value.parse().expect("validated protocol header"));
-    }
+    headers.insert(H_COMMITMENT, HeaderValue::from_static("finalized"));
+    headers.insert(H_SIGNATURES, HeaderValue::from_static("archive"));
+    headers.insert(
+        H_LOCATOR,
+        HeaderValue::from_str(value.payload.locator.as_str()).expect("validated locator header"),
+    );
+    headers.insert(H_CACHE, HeaderValue::from_static(cache_label));
     if let Some(sha) = request_sha {
         headers.insert(
-            "x-bz-foundation-request-sha256",
-            sha.parse().expect("validated protocol header"),
+            H_REQ_SHA256,
+            HeaderValue::from_str(sha).expect("validated request sha header"),
         );
     }
     let p = &value.profile;
     let mut num_buf = itoa::Buffer::new();
-    for (name, value) in [
-        ("x-bz-foundation-pread-calls", value.calls),
-        ("x-bz-foundation-pread-bytes", value.bytes),
-        ("x-bz-foundation-resolve-micros", elapsed),
-        ("x-bz-foundation-cpu-micros", p.total.cpu_ns / 1000),
-        ("x-bz-foundation-work-micros", p.total.wall_ns / 1000),
-        (
-            "x-bz-foundation-request-sha-micros",
-            p.request_sha.wall_ns / 1000,
-        ),
-        (
-            "x-bz-foundation-request-sha-cpu-micros",
-            p.request_sha.cpu_ns / 1000,
-        ),
-        (
-            "x-bz-foundation-decompress-micros",
-            p.decompress.wall_ns / 1000,
-        ),
-        (
-            "x-bz-foundation-decompress-cpu-micros",
-            p.decompress.cpu_ns / 1000,
-        ),
-        (
-            "x-bz-foundation-hot-decode-micros",
-            p.hot_decode.wall_ns / 1000,
-        ),
-        (
-            "x-bz-foundation-hot-decode-cpu-micros",
-            p.hot_decode.cpu_ns / 1000,
-        ),
-        ("x-bz-foundation-collect-micros", p.collect.wall_ns / 1000),
-        (
-            "x-bz-foundation-collect-cpu-micros",
-            p.collect.cpu_ns / 1000,
-        ),
-        (
-            "x-bz-foundation-table-resolve-micros",
-            p.table_resolve.wall_ns / 1000,
-        ),
-        (
-            "x-bz-foundation-table-resolve-cpu-micros",
-            p.table_resolve.cpu_ns / 1000,
-        ),
-        ("x-bz-foundation-encode-micros", p.encode.wall_ns / 1000),
-        ("x-bz-foundation-encode-cpu-micros", p.encode.cpu_ns / 1000),
+    for (name, val) in [
+        (H_PREAD_CALLS, value.calls),
+        (H_PREAD_BYTES, value.bytes),
+        (H_RESOLVE_US, elapsed),
+        (H_CPU_US, p.total.cpu_ns / 1000),
+        (H_WORK_US, p.total.wall_ns / 1000),
+        (H_REQ_SHA_US, p.request_sha.wall_ns / 1000),
+        (H_REQ_SHA_CPU_US, p.request_sha.cpu_ns / 1000),
+        (H_DECOMP_US, p.decompress.wall_ns / 1000),
+        (H_DECOMP_CPU_US, p.decompress.cpu_ns / 1000),
+        (H_HOT_DEC_US, p.hot_decode.wall_ns / 1000),
+        (H_HOT_DEC_CPU_US, p.hot_decode.cpu_ns / 1000),
+        (H_COLLECT_US, p.collect.wall_ns / 1000),
+        (H_COLLECT_CPU_US, p.collect.cpu_ns / 1000),
+        (H_TBL_US, p.table_resolve.wall_ns / 1000),
+        (H_TBL_CPU_US, p.table_resolve.cpu_ns / 1000),
+        (H_ENCODE_US, p.encode.wall_ns / 1000),
+        (H_ENCODE_CPU_US, p.encode.cpu_ns / 1000),
     ] {
-        headers.insert(
-            name,
-            axum::http::HeaderValue::from_str(num_buf.format(value))
-                .expect("numeric profile header"),
-        );
+        headers.insert(name, u64_header_value(&mut num_buf, val));
     }
     reply
 }

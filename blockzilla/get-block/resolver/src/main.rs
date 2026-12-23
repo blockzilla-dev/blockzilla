@@ -9,7 +9,7 @@ use blockzilla_resolution_service::{
     },
     http,
     recent::RecentClient,
-    tls::{build_tls_acceptor, serve_tls_router},
+    tls::{build_tls_acceptor, serve_http_router, serve_tls_router, serve_unix_router},
 };
 use clap::{Parser, ValueEnum};
 use std::{
@@ -88,6 +88,14 @@ struct Args {
     /// bodies and `registry.bin` tails (newest epochs first). `0` keeps metadata-only prewarm.
     #[arg(long, default_value_t = 0)]
     prewarm_mmap_mib: u64,
+    /// Optional RAM budget (MiB) to copy hot mirror files (newest epochs first) into 2 MiB
+    /// HugePage-backed anonymous read-only RAM (`MADV_HUGEPAGE` + `mlock`), permanently eliminating
+    /// both `kswapd` page-cache evictions and 4 KiB dTLB misses. `0` disables anonymous pinning.
+    #[arg(long, default_value_t = 0)]
+    pin_ram_mib: u64,
+    /// Optional Unix Domain Socket path for zero-TCP local callers (e.g. `/run/blockzilla/resolver.sock`).
+    #[arg(long)]
+    unix_listen: Option<PathBuf>,
 }
 
 fn is_private_or_loopback(ip: IpAddr) -> bool {
@@ -107,9 +115,29 @@ fn bind_tuned_listener(addr: SocketAddr) -> Result<tokio::net::TcpListener> {
         SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
     };
     socket.set_reuseaddr(true)?;
+    #[cfg(unix)]
+    let _ = socket.set_reuseport(true);
     let _ = socket.set_nodelay(true);
     socket.bind(addr)?;
     Ok(socket.listen(4096)?)
+}
+
+#[cfg(unix)]
+fn bind_unix_listener(path: &std::path::Path) -> Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create parent dir for unix socket {}", path.display()))?;
+    }
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    let listener = tokio::net::UnixListener::bind(path)
+        .with_context(|| format!("bind unix socket {}", path.display()))?;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660));
+    Ok(listener)
 }
 
 #[tokio::main]
@@ -179,7 +207,24 @@ async fn main() -> Result<()> {
         )?
     });
     let loaded_epochs = catalog.epoch_count();
-    if args.prewarm_mmap || args.prewarm_mmap_mib > 0 {
+    if args.pin_ram_mib > 0 {
+        let pin_cat = Arc::clone(&catalog);
+        let budget_bytes = args.pin_ram_mib.saturating_mul(1024 * 1024);
+        std::thread::Builder::new()
+            .name("ram-hugepage-pin".into())
+            .spawn(move || {
+                let t0 = std::time::Instant::now();
+                let (pinned_bytes, locked_bytes) = pin_cat.pin_ram_with_budget(budget_bytes);
+                eprintln!(
+                    "pin-ram loaded {:.2} GiB into 2 MiB HugePage RAM (mlocked={:.2} GiB) in {:.1} ms (budget={} MiB)",
+                    pinned_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    locked_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    args.pin_ram_mib,
+                );
+            })
+            .ok();
+    } else if args.prewarm_mmap || args.prewarm_mmap_mib > 0 {
         let prewarm_cat = Arc::clone(&catalog);
         let budget_bytes =
             (args.prewarm_mmap_mib > 0).then(|| args.prewarm_mmap_mib.saturating_mul(1024 * 1024));
@@ -221,6 +266,12 @@ async fn main() -> Result<()> {
         .map(bind_tuned_listener)
         .transpose()
         .context("bind --public-tls-listen public mTLS listener")?;
+    let unix_listener = args
+        .unix_listen
+        .as_deref()
+        .map(bind_unix_listener)
+        .transpose()
+        .context("bind --unix-listen Unix domain socket")?;
     let tls_acceptor = match (&args.wg_tls_cert, &args.wg_tls_key) {
         (Some(cert), Some(key)) => {
             ensure!(
@@ -259,8 +310,13 @@ async fn main() -> Result<()> {
         .and_then(|l| l.local_addr().ok())
         .map(|a| format!(", public={a} (mTLS+h2)"))
         .unwrap_or_default();
+    let unix_display = args
+        .unix_listen
+        .as_deref()
+        .map(|p| format!(", unix={} (h2c+http1)", p.display()))
+        .unwrap_or_default();
     eprintln!(
-        "resolution service ready on {}{wg_display}{pub_display} ({loaded_epochs} epochs loaded)",
+        "resolution service ready on {}{wg_display}{pub_display}{unix_display} ({loaded_epochs} epochs loaded)",
         listener.local_addr()?
     );
     let shutdown_notify = Arc::new(tokio::sync::Notify::new());
@@ -274,10 +330,7 @@ async fn main() -> Result<()> {
         let app_main = app.clone();
         let n = Arc::clone(&shutdown_notify);
         servers.spawn(async move {
-            axum::serve(listener, app_main)
-                .with_graceful_shutdown(async move {
-                    n.notified().await;
-                })
+            serve_http_router(listener, app_main, n)
                 .await
                 .context("loopback HTTP server failed")
         });
@@ -293,10 +346,7 @@ async fn main() -> Result<()> {
             });
         } else {
             servers.spawn(async move {
-                axum::serve(wg_listener, app_wg)
-                    .with_graceful_shutdown(async move {
-                        n.notified().await;
-                    })
+                serve_http_router(wg_listener, app_wg, n)
                     .await
                     .context("wg HTTP server failed")
             });
@@ -312,6 +362,15 @@ async fn main() -> Result<()> {
             serve_tls_router(public_listener, acceptor, app_pub, n)
                 .await
                 .context("public mTLS server failed")
+        });
+    }
+    if let Some(unix_listener) = unix_listener {
+        let app_unix = app.clone();
+        let n = Arc::clone(&shutdown_notify);
+        servers.spawn(async move {
+            serve_unix_router(unix_listener, app_unix, n)
+                .await
+                .context("unix socket HTTP server failed")
         });
     }
     let mut first_err: Option<anyhow::Error> = None;

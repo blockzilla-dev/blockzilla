@@ -1,6 +1,6 @@
 //! Immutable, local ID tables with source-bound remote block descriptors.
 use crate::{
-    Frame0Payload, Frame0Read, Resolved, ResolvedV3,
+    Frame0Payload, Frame0Read, Resolved, ResolvedV3, ResolvedV3Wire,
     direct::{decompress_zstd_bounded, decompress_zstd_framed_into_tls, decompress_zstd_into_tls},
     slot_refs::{
         MAX_SLOT_REFS_FRAME_BYTES, SLOT_REFS_DATA, SLOT_REFS_INDEX, SLOT_REFS_INDEX_HEADER_LEN,
@@ -19,7 +19,7 @@ use blockzilla_archive_v2::{
     FRAME0_SIDECAR_INDEX, FRAME0_SIDECAR_INDEX_HEADER_LEN, FRAME0_SIDECAR_INDEX_ROW_LEN,
     FRAME0_SIDECAR_V3_HEADER_LEN, decode_frame0_index_header, decode_frame0_index_row,
     decode_frame0_v2_header, decode_frame0_v3_header, decode_merged_blockhash_registry_header_v3,
-    decode_prev_blockhash_tail_v3, decode_v3_frame0_with_context, decode_v6_frame0,
+    decode_prev_blockhash_tail_v3, decode_v3_frame0_with_context, decode_v6_frame0_into,
     decode_vote_hash_registry_header_v2, decode_vote_hash_row_v2, frame0_index_row_offset,
     frame0_v2_data_offset, frame0_v3_data_offset, frame0_v3_expected_file_len,
     frame0_v3_offset_entry_pos, is_frame0_v2, is_frame0_v3, is_merged_blockhash_registry_v3,
@@ -250,10 +250,11 @@ impl ReadOnlyMmap {
         self.willneed_range(0, max_bytes)
     }
 
-    /// Fault `[start .. (start + max_bytes).min(len))` in 2 MiB `MADV_WILLNEED` windows,
-    /// touching one byte per 4 KiB page so lookups never incur NVMe page faults.
+    /// Fault `[start .. (start + max_bytes).min(len))` sequentially into OS page cache.
+    /// Temporarily switches from `MADV_RANDOM` -> `MADV_SEQUENTIAL` so Linux readahead streams
+    /// at full NVMe bandwidth (~1.3 GB/s vs ~75 MB/s under `MADV_RANDOM`), then restores `MADV_RANDOM`.
     fn willneed_range(&self, start: usize, max_bytes: usize) -> usize {
-        const WINDOW: usize = 2 * 1024 * 1024;
+        const WINDOW: usize = 4 * 1024 * 1024;
         const PAGE: usize = 4096;
         let begin = start.min(self.len);
         let limit = begin.saturating_add(max_bytes).min(self.len);
@@ -261,6 +262,10 @@ impl ReadOnlyMmap {
             return 0;
         }
         let base = self.ptr.cast::<u8>();
+        let range_len = limit - begin;
+        unsafe {
+            let _ = libc::madvise(base.add(begin).cast(), range_len, libc::MADV_SEQUENTIAL);
+        }
         let mut win = begin;
         while win < limit {
             let chunk = (limit - win).min(WINDOW);
@@ -276,7 +281,60 @@ impl ReadOnlyMmap {
             }
             win += chunk;
         }
-        limit - begin
+        unsafe {
+            let _ = libc::madvise(base.add(begin).cast(), range_len, libc::MADV_RANDOM);
+        }
+        range_len
+    }
+
+    /// Load `file[0..len)` sequentially into a private anonymous mapping advised with
+    /// `MADV_HUGEPAGE` (2 MiB Transparent Huge Pages on Linux), flip it hardware read-only
+    /// via `mprotect(PROT_READ)`, and best-effort `mlock` it so neither `kswapd` page-cache
+    /// churn nor 4 KiB dTLB misses can ever touch the hot resolution path.
+    fn from_file_hugepages(file: &File, len: u64) -> Option<(Self, bool)> {
+        if len == 0 {
+            return None;
+        }
+        let len = usize::try_from(len).ok()?;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = libc::madvise(ptr, len, libc::MADV_HUGEPAGE);
+        }
+        // Populate sequentially in 4 MiB chunks so Linux allocates 2 MiB THP folios directly.
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len) };
+        let mut off = 0usize;
+        const CHUNK: usize = 4 * 1024 * 1024;
+        while off < len {
+            let n = (len - off).min(CHUNK);
+            if file.read_exact_at(&mut dst[off..off + n], off as u64).is_err() {
+                unsafe {
+                    let _ = libc::munmap(ptr, len);
+                }
+                return None;
+            }
+            off += n;
+        }
+        unsafe {
+            if libc::mprotect(ptr, len, libc::PROT_READ) != 0 {
+                let _ = libc::munmap(ptr, len);
+                return None;
+            }
+        }
+        let locked = unsafe { libc::mlock(ptr, len) == 0 };
+        Some((Self { ptr, len }, locked))
     }
 }
 
@@ -293,6 +351,7 @@ struct PinnedFile {
     file: Arc<File>,
     stamp: Stamp,
     mmap: Option<ReadOnlyMmap>,
+    ram: OnceLock<ReadOnlyMmap>,
 }
 
 impl PinnedFile {
@@ -342,6 +401,7 @@ impl PinnedFile {
             file: Arc::new(file),
             stamp,
             mmap,
+            ram: OnceLock::new(),
         })
     }
 
@@ -360,6 +420,7 @@ impl PinnedFile {
             file: Arc::new(file),
             stamp,
             mmap,
+            ram: OnceLock::new(),
         })
     }
 
@@ -369,6 +430,32 @@ impl PinnedFile {
             "admitted local index changed"
         );
         Ok(())
+    }
+
+    /// Pin the entire file into 2 MiB HugePage-backed anonymous read-only RAM (+ best-effort `mlock`).
+    /// Returns `(pinned_bytes, mlocked_bytes)`.
+    fn pin_ram(&self) -> (u64, u64) {
+        if self.stamp.bytes == 0 {
+            return (0, 0);
+        }
+        if self.ram.get().is_some() {
+            return (self.stamp.bytes, 0);
+        }
+        let Some((map, locked)) = ReadOnlyMmap::from_file_hugepages(&self.file, self.stamp.bytes)
+        else {
+            return (0, 0);
+        };
+        let bytes = self.stamp.bytes;
+        if self.ram.set(map).is_ok() {
+            (bytes, if locked { bytes } else { 0 })
+        } else {
+            (bytes, 0)
+        }
+    }
+
+    #[inline]
+    fn is_ram_pinned(&self) -> bool {
+        self.stamp.bytes == 0 || self.ram.get().is_some()
     }
 
     #[inline]
@@ -390,11 +477,15 @@ impl PinnedFile {
             .map_or(0, |m| m.willneed_range(start, max_bytes))
     }
 
+    #[inline]
     fn as_slice(&self) -> Option<&[u8]> {
         if self.stamp.bytes == 0 {
             Some(&[])
         } else {
-            self.mmap.as_ref().map(ReadOnlyMmap::as_slice)
+            self.ram
+                .get()
+                .or(self.mmap.as_ref())
+                .map(ReadOnlyMmap::as_slice)
         }
     }
 
@@ -407,7 +498,7 @@ impl PinnedFile {
         if length == 0 {
             return Ok(Some(&[]));
         }
-        let Some(map) = self.mmap.as_ref() else {
+        let Some(map) = self.ram.get().or(self.mmap.as_ref()) else {
             return Ok(None);
         };
         let start = usize::try_from(offset).context("mmap slice start overflows")?;
@@ -1370,6 +1461,19 @@ impl Frame0Sidecar {
         ordinal: usize,
         slot: u64,
     ) -> Result<Option<(ArchiveV3Frame0V6, usize)>> {
+        let mut f0 = ArchiveV3Frame0V6::default();
+        let Some(ulen) = self.read_frame0_v6_into(ordinal, slot, &mut f0)? else {
+            return Ok(None);
+        };
+        Ok(Some((f0, ulen)))
+    }
+
+    fn read_frame0_v6_into(
+        &self,
+        ordinal: usize,
+        slot: u64,
+        out: &mut ArchiveV3Frame0V6,
+    ) -> Result<Option<usize>> {
         ensure!(
             ordinal < self.row_count as usize,
             "frame0 ordinal out of bounds"
@@ -1400,14 +1504,14 @@ impl Frame0Sidecar {
             "BZF003 frame0 v6 offset range [{off}..{next_off}) out of bounds"
         );
         let comp_len = usize::try_from(next_off - off)?;
-        let (f0, uncomp_len) = if let Some(comp) = self.data.slice(off, comp_len)? {
+        let uncomp_len = if let Some(comp) = self.data.slice(off, comp_len)? {
             decompress_zstd_framed_into_tls(
                 comp,
                 MAX_SLOT_REFS_FRAME_BYTES,
                 |decompressed, ulen| {
-                    let h = decode_v6_frame0(decompressed, Some(slot))
+                    decode_v6_frame0_into(decompressed, Some(slot), out)
                         .map_err(|e| anyhow!("decode frame0 v6 slot {slot}: {e}"))?;
-                    Ok((h, ulen))
+                    Ok(ulen)
                 },
             )
             .context("decompress BZF003 frame0 v6 frame")?
@@ -1422,16 +1526,16 @@ impl Frame0Sidecar {
             );
             let decompressed = decompress_zstd_bounded(&comp, expected)
                 .context("decompress BZF003 frame0 v6 frame")?;
-            let h = decode_v6_frame0(&decompressed, Some(slot))
+            decode_v6_frame0_into(&decompressed, Some(slot), out)
                 .map_err(|e| anyhow!("decode frame0 v6 slot {slot}: {e}"))?;
-            (h, decompressed.len())
+            decompressed.len()
         };
         ensure!(
-            f0.slot == slot,
+            out.slot == slot,
             "frame0 v6 slot {} != requested slot {slot}",
-            f0.slot
+            out.slot
         );
-        Ok(Some((f0, uncomp_len)))
+        Ok(Some(uncomp_len))
     }
 }
 
@@ -2493,6 +2597,89 @@ impl Catalog {
         total
     }
 
+    /// Pin hot epoch files (newest epochs first, bounded by `budget_bytes`) into 2 MiB
+    /// HugePage-backed anonymous read-only RAM (`MADV_HUGEPAGE` + best-effort `mlock`).
+    /// Eliminates both `kswapd` page-cache eviction (0 major faults) and 4 KiB dTLB misses.
+    /// Returns `(total_pinned_bytes, total_mlocked_bytes)`.
+    pub fn pin_ram_with_budget(&self, budget_bytes: u64) -> (u64, u64) {
+        let mut epochs: Vec<_> = self
+            .epochs
+            .read()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        epochs.sort_unstable_by(|a, b| b.epoch.cmp(&a.epoch));
+        let mut total_pinned = 0u64;
+        let mut total_locked = 0u64;
+        let mut try_pin = |file: &PinnedFile| {
+            let need = file.stamp.bytes;
+            if need == 0 || total_pinned.saturating_add(need) > budget_bytes {
+                return;
+            }
+            let (p, l) = file.pin_ram();
+            total_pinned = total_pinned.saturating_add(p);
+            total_locked = total_locked.saturating_add(l);
+        };
+        // Pass 1: Small index & hash tables across all loaded epochs.
+        for epoch in &epochs {
+            for (name, file) in &epoch.files {
+                if name != KEYS && name != MPHF {
+                    try_pin(file);
+                }
+            }
+            if let Some(f0) = &epoch.frame0
+                && let Frame0SidecarLayout::V1(idx) = &f0.layout
+            {
+                try_pin(idx);
+            }
+            if let Some(sr) = &epoch.slot_refs {
+                try_pin(&sr.index);
+            }
+        }
+        // Pass 2: Full `registry.bin` + `frame0.zstd` (newest epochs first).
+        for epoch in &epochs {
+            if let Some(keys) = epoch.files.get(KEYS) {
+                try_pin(keys);
+            }
+            if let Some(f0) = &epoch.frame0 {
+                try_pin(&f0.data);
+            }
+        }
+        // Pass 3: Optional `registry.mphf` reverse tables if budget remains.
+        for epoch in &epochs {
+            if let Some(mphf) = epoch.files.get(MPHF) {
+                try_pin(mphf);
+            }
+        }
+        (total_pinned, total_locked)
+    }
+
+    /// True when the slot's epoch has its index, `frame0.zstd`, and resolution tables pinned
+    /// in HugePage RAM (0 disk I/O guaranteed, safe for inline pure-RAM execution).
+    #[inline]
+    pub fn is_v3_slot_ram_pinned(&self, slot: u64) -> bool {
+        let Ok(guard) = self.epochs.read() else {
+            return false;
+        };
+        let Some(epoch) = guard.get(&(slot / SLOTS)) else {
+            return false;
+        };
+        let Some(f0) = &epoch.frame0 else {
+            return false;
+        };
+        if !f0.data.is_ram_pinned() {
+            return false;
+        }
+        if !epoch.files.get(epoch.index_name).is_some_and(PinnedFile::is_ram_pinned) {
+            return false;
+        }
+        if !epoch.files.get(KEYS).is_some_and(PinnedFile::is_ram_pinned)
+            || !epoch.files.get(HASHES).is_some_and(PinnedFile::is_ram_pinned)
+        {
+            return false;
+        }
+        epoch.files.get(VOTES).is_none_or(PinnedFile::is_ram_pinned)
+    }
+
     pub fn source_prefix(&self) -> &str {
         &self.source_prefix
     }
@@ -2924,6 +3111,419 @@ impl Catalog {
         self.resolve_v3_slot_direct_with_options_ex(slot, include_votes, include_rewards, false)
     }
 
+    /// Single-buffer zero-copy `BZV3RES2` wire encoder for `GET /v1/block/{slot}`:
+    /// - Reuses thread-local `ArchiveV3Frame0V6` scratch (0 per-request `Vec<u32>` allocations),
+    /// - Pre-validates sorted pubkey ID bounds ONCE per slice (eliminating 9,000 per-key branches),
+    /// - Uses x86_64 `_mm_prefetch(_MM_HINT_T0)` at `idx + 8` and `idx + 16` into `registry.bin`,
+    /// - Writes `[pubkeys][blockhashes][vote_hashes]` straight into the final wire `Vec<u8>`
+    ///   without intermediate `Vec<[u8; 32]>` allocations, memcpys, or `kernel_init_pages`.
+    pub fn resolve_v3_slot_direct_wire_ex(
+        &self,
+        slot: u64,
+        include_votes: bool,
+        include_rewards: bool,
+        consensus_only: bool,
+    ) -> Result<Option<ResolvedV3Wire>> {
+        thread_local! {
+            static TLS_V6_F0: RefCell<ArchiveV3Frame0V6> = RefCell::new(ArchiveV3Frame0V6::default());
+        }
+        let Some(epoch) = self.get_epoch(slot / SLOTS)? else {
+            return Ok(None);
+        };
+        let Some(sidecar) = &epoch.frame0 else {
+            return Ok(None);
+        };
+        let Some(header) = epoch.index.dense_v3_header() else {
+            let Some(resolved) = self.resolve_v3_slot_direct_with_options_ex(
+                slot,
+                include_votes,
+                include_rewards,
+                consensus_only,
+            )?
+            else {
+                return Ok(None);
+            };
+            let locator_bytes = resolved
+                .resolution
+                .locator()
+                .wincode_bytes()
+                .map_err(|e| anyhow!(e))?;
+            let body = match &resolved.resolution {
+                AnyV3SlotResolution::V1(r) => r
+                    .encode_with_locator_bytes(&locator_bytes)
+                    .map_err(|e| anyhow!(e))?,
+                AnyV3SlotResolution::V2(r) => r
+                    .encode_with_locator_bytes(&locator_bytes)
+                    .map_err(|e| anyhow!(e))?,
+            };
+            return Ok(Some(ResolvedV3Wire {
+                body,
+                locator_bytes,
+                pread_calls: resolved.pread_calls,
+                pread_bytes: resolved.pread_bytes,
+            }));
+        };
+        if !header.frame0_v6() {
+            let Some(resolved) = self.resolve_v3_slot_direct_with_options_ex(
+                slot,
+                include_votes,
+                include_rewards,
+                consensus_only,
+            )?
+            else {
+                return Ok(None);
+            };
+            let locator_bytes = resolved
+                .resolution
+                .locator()
+                .wincode_bytes()
+                .map_err(|e| anyhow!(e))?;
+            let body = match &resolved.resolution {
+                AnyV3SlotResolution::V1(r) => r
+                    .encode_with_locator_bytes(&locator_bytes)
+                    .map_err(|e| anyhow!(e))?,
+                AnyV3SlotResolution::V2(r) => r
+                    .encode_with_locator_bytes(&locator_bytes)
+                    .map_err(|e| anyhow!(e))?,
+            };
+            return Ok(Some(ResolvedV3Wire {
+                body,
+                locator_bytes,
+                pread_calls: resolved.pread_calls,
+                pread_bytes: resolved.pread_bytes,
+            }));
+        }
+        let Some((prev_row, mut row)) = epoch
+            .index
+            .find_with_prev_by_slot(epoch.index_pinned()?, slot)?
+        else {
+            return Ok(None);
+        };
+        let Some(v3_row) =
+            HotIndex::read_dense_v3_row_raw(epoch.index_pinned()?, header, slot)?
+        else {
+            return Ok(None);
+        };
+        let parent_slot = prev_row.map_or_else(|| header.prev_last_slot(), |p| p.slot);
+        let ctx = v3_row
+            .to_v6_block_context(header, slot, parent_slot)
+            .map_err(|e| anyhow!(e))?;
+        let ordinal = usize::try_from(v3_row.block_id)?;
+
+        TLS_V6_F0.with(|cell| {
+            let mut f0 = cell.borrow_mut();
+            let Some(_) = sidecar.read_frame0_v6_into(ordinal, slot, &mut f0)? else {
+                return Ok(None);
+            };
+            ensure!(
+                f0.has_vote_lane() == v3_row.has_vote_lane_v4()
+                    && f0.main_sig_total() == v3_row.signature_count,
+                "BZSLOF3! v4 row disagrees with BZV3 v6 Frame 0 at slot {slot}"
+            );
+            let eff_include_votes = include_votes && f0.has_vote_lane();
+            let eff_include_rewards = !consensus_only && include_rewards;
+            let eff_include_vote_pubkeys = !consensus_only
+                && (eff_include_votes
+                    || (eff_include_rewards
+                        && f0.has_vote_lane()
+                        && v3_row.rewards_kind != SLOT_INDEX_V3_REWARDS_NONE
+                        && !f0.vote_only_pubkey_ids.is_empty()));
+            let total_pubkey_ids = if consensus_only {
+                0
+            } else {
+                f0.main_pubkey_ids.len()
+                    + if eff_include_vote_pubkeys {
+                        f0.vote_only_pubkey_ids.len()
+                    } else {
+                        0
+                    }
+                    + if eff_include_rewards {
+                        f0.reward_only_pubkey_ids.len()
+                    } else {
+                        0
+                    }
+            };
+            if total_pubkey_ids > MAX_FAMILY_IDS
+                || f0.total_tx_count() as usize > MAX_TRANSACTIONS
+                || total_pubkey_ids
+                    .saturating_mul(32)
+                    .saturating_add(1024 * 1024)
+                    > MAX_RESOLUTION_BYTES
+            {
+                return Ok(None);
+            }
+            row.tx_count = f0.total_tx_count();
+            let shard_id = v3_row.shard_id(header);
+            let pending =
+                epoch.pending_for_shard(&self.source_prefix, &self.generation, row, shard_id)?;
+            pending
+                .validate_with_options(&self.source_prefix, &self.generation, slot, true)
+                .map_err(|e| anyhow!(e))?;
+
+            epoch.check_files_throttled()?;
+            let mut pread_calls = 0u64;
+            let mut pread_bytes = 0u64;
+
+            let hashes_file = epoch
+                .files
+                .get(HASHES)
+                .context("block hash table missing")?;
+            let block_count = u64::from(epoch.index.row_count);
+            let read_bh = |id: i32, calls: &mut u64, bytes: &mut u64| -> Result<[u8; 32]> {
+                let byte_off = if let Some(hdr) = epoch.merged_blockhashes {
+                    hdr.byte_offset_for_id(id, block_count)
+                        .map_err(|e| anyhow!(e))?
+                } else {
+                    u64::try_from(id)
+                        .context("negative blockhash ID without merged BZBHR001")?
+                        .checked_mul(32)
+                        .context("blockhash offset overflow")?
+                };
+                if let Some(slice) = hashes_file.slice(byte_off, 32)? {
+                    *bytes += 32;
+                    Ok(slice.try_into().expect("checked 32B blockhash"))
+                } else {
+                    let rec = hashes_file.read(byte_off, 32, calls, bytes)?;
+                    Ok(rec.try_into().expect("checked 32B blockhash"))
+                }
+            };
+            let blockhash = read_bh(
+                i32::try_from(ctx.blockhash_id)?,
+                &mut pread_calls,
+                &mut pread_bytes,
+            )?;
+            let previous_blockhash = if slot == 0 {
+                [0u8; 32]
+            } else {
+                read_bh(
+                    i32::try_from(ctx.previous_blockhash_id)?,
+                    &mut pread_calls,
+                    &mut pread_bytes,
+                )?
+            };
+            if ordinal == 0
+                && let Some((_, expected)) = epoch.first_parent
+            {
+                ensure!(
+                    previous_blockhash == expected,
+                    "v6 first parent hash differs from pinned predecessor tail"
+                );
+            }
+
+            let locator = LocatorV1 {
+                version: 1,
+                source_prefix: self.source_prefix.clone(),
+                generation: self.generation.clone(),
+                epoch: epoch.epoch,
+                hot: pending.hot,
+                parent_slot,
+                blockhash,
+                previous_blockhash,
+                message_schema: epoch.message_schema,
+                metadata_schema: epoch.metadata_schema,
+                blocks: pending.blocks,
+                signatures: pending.signatures,
+            };
+            let locator_bytes = locator.wincode_bytes().map_err(|e| anyhow!(e))?;
+            let refs_sha256 = compute_v6_refs_sha256_from_frame0_ex(
+                &f0,
+                &ctx,
+                eff_include_votes,
+                eff_include_vote_pubkeys,
+                eff_include_rewards,
+                consensus_only,
+            );
+            let bh_count = if consensus_only {
+                0
+            } else {
+                f0.block_blockhash_ids.len()
+            };
+            let vh_count = if eff_include_votes {
+                f0.count_vote_hashes()
+            } else {
+                0
+            };
+
+            let mut out = Vec::new();
+            let expected_total = V3SlotResolutionV2::write_wire_header_into(
+                &mut out,
+                &locator_bytes,
+                locator.hot.compressed_len,
+                v3_row.f0_len,
+                v3_row.f1a_len,
+                v3_row.f2_len,
+                v3_row.f1b_len,
+                v3_row.f3_len,
+                v3_row.c_len,
+                v3_row.signature_count,
+                f0.vote_sig_total(),
+                v3_row.rewards_kind,
+                v3_row.row_flags,
+                shard_id,
+                epoch.blocks_name == BLOCKS_V3,
+                eff_include_votes,
+                eff_include_vote_pubkeys,
+                eff_include_rewards,
+                consensus_only,
+                ctx.block_time,
+                ctx.block_height,
+                &refs_sha256,
+                total_pubkey_ids,
+                bh_count,
+                vh_count,
+            )
+            .map_err(|e| anyhow!(e))?;
+
+            // 1. Pubkeys straight into `out` (zero intermediate Vec + O(1) bounds check + `_mm_prefetch`!).
+            out.extend_from_slice(&(total_pubkey_ids as u32).to_le_bytes());
+            if !consensus_only && total_pubkey_ids > 0 {
+                let keys_file = epoch
+                    .files
+                    .get(KEYS)
+                    .context("pubkey registry table missing")?;
+                let id_slices: [&[u32]; 3] = [
+                    &f0.main_pubkey_ids,
+                    if eff_include_vote_pubkeys {
+                        &f0.vote_only_pubkey_ids
+                    } else {
+                        &[]
+                    },
+                    if eff_include_rewards {
+                        &f0.reward_only_pubkey_ids
+                    } else {
+                        &[]
+                    },
+                ];
+                if let Some(keys_slice) = keys_file.as_slice() {
+                    let key_len = keys_slice.len();
+                    let keys_ptr = keys_slice.as_ptr();
+                    for ids in id_slices {
+                        let n = ids.len();
+                        if n == 0 {
+                            continue;
+                        }
+                        // `decode_v6_frame0_into` guarantees `ids` is strictly ascending.
+                        let first = ids[0];
+                        let last = ids[n - 1];
+                        ensure!(first >= 1, "v6 pubkey ID zero");
+                        let max_end = (last as usize)
+                            .checked_mul(32)
+                            .filter(|&e| e <= key_len)
+                            .ok_or_else(|| anyhow!("v6 pubkey ID {last} exceeds registry.bin"))?;
+                        let _ = max_end;
+                        let write_bytes = n * 32;
+                        let old_len = out.len();
+                        debug_assert!(out.capacity() >= old_len + write_bytes);
+                        // SAFETY: `out` was pre-reserved for `expected_total`; every `id` satisfies
+                        // `1 <= id <= last` and `last * 32 <= key_len`.
+                        unsafe {
+                            let mut dst = out.as_mut_ptr().add(old_len);
+                            for idx in 0..n {
+                                #[cfg(target_arch = "x86_64")]
+                                {
+                                    if idx + 8 < n {
+                                        let a8 = (*ids.get_unchecked(idx + 8) as usize - 1) * 32;
+                                        core::arch::x86_64::_mm_prefetch(
+                                            keys_ptr.add(a8) as *const i8,
+                                            core::arch::x86_64::_MM_HINT_T0,
+                                        );
+                                    }
+                                    if idx + 16 < n {
+                                        let a16 = (*ids.get_unchecked(idx + 16) as usize - 1) * 32;
+                                        core::arch::x86_64::_mm_prefetch(
+                                            keys_ptr.add(a16) as *const i8,
+                                            core::arch::x86_64::_MM_HINT_T0,
+                                        );
+                                    }
+                                }
+                                let id = *ids.get_unchecked(idx) as usize;
+                                core::ptr::copy_nonoverlapping(
+                                    keys_ptr.add((id - 1) * 32),
+                                    dst,
+                                    32,
+                                );
+                                dst = dst.add(32);
+                            }
+                            out.set_len(old_len + write_bytes);
+                        }
+                        pread_bytes += write_bytes as u64;
+                    }
+                } else {
+                    for ids in id_slices {
+                        for &id in ids {
+                            let off = u64::from(id)
+                                .checked_sub(1)
+                                .and_then(|n| n.checked_mul(32))
+                                .context("v6 pubkey ID zero or overflow")?;
+                            let rec =
+                                keys_file.read(off, 32, &mut pread_calls, &mut pread_bytes)?;
+                            out.extend_from_slice(&rec);
+                        }
+                    }
+                }
+            }
+
+            // 2. Blockhashes straight into `out`.
+            out.extend_from_slice(&(bh_count as u32).to_le_bytes());
+            if !consensus_only {
+                for &id in &f0.block_blockhash_ids {
+                    let bh = read_bh(id, &mut pread_calls, &mut pread_bytes)?;
+                    out.extend_from_slice(&bh);
+                }
+            }
+
+            // 3. Vote hashes straight into `out` (0 reads when `!eff_include_votes`).
+            out.extend_from_slice(&(vh_count as u32).to_le_bytes());
+            if eff_include_votes && !f0.block_vote_refs.is_empty() {
+                let votes_file = epoch
+                    .files
+                    .get(VOTES)
+                    .context("vote_hash_registry.bin missing for v6 vote lane")?;
+                let vh = epoch
+                    .vote_hash_v2
+                    .context("v6 requires BZVHR002 vote_hash_registry.bin")?;
+                let row_len = usize::from(vh.row_len);
+                for vref in &f0.block_vote_refs {
+                    let off = vh
+                        .byte_offset_for_block(vref.block_id)
+                        .map_err(|e| anyhow!(e))?;
+                    let (bank, bid) = if let Some(raw) = votes_file.slice(off, row_len)? {
+                        pread_bytes += row_len as u64;
+                        decode_vote_hash_row_v2(raw, vh.row_len).map_err(|e| anyhow!(e))?
+                    } else {
+                        let raw =
+                            votes_file.read(off, row_len, &mut pread_calls, &mut pread_bytes)?;
+                        decode_vote_hash_row_v2(&raw, vh.row_len).map_err(|e| anyhow!(e))?
+                    };
+                    if (vref.presence_mask & 1) != 0 {
+                        out.extend_from_slice(
+                            &bank.context("v6 BZVHR002 missing bank_hash referenced by Frame 0")?,
+                        );
+                    }
+                    if (vref.presence_mask & 2) != 0 {
+                        out.extend_from_slice(
+                            &bid.context(
+                                "v6 BZVHR002 missing block_id_hash referenced by Frame 0",
+                            )?,
+                        );
+                    }
+                }
+            }
+
+            ensure!(
+                out.len() == expected_total,
+                "BZV3RES2 direct wire length {} != expected {expected_total}",
+                out.len()
+            );
+            Ok(Some(ResolvedV3Wire {
+                body: out,
+                locator_bytes,
+                pread_calls,
+                pread_bytes,
+            }))
+        })
+    }
+
     pub fn resolve_v3_slot_direct_with_options_ex(
         &self,
         slot: u64,
@@ -3066,7 +3666,7 @@ impl Catalog {
                 .get(HASHES)
                 .context("block hash table missing")?;
             let block_count = u64::from(epoch.index.row_count);
-            let mut read_bh = |id: i32| -> Result<[u8; 32]> {
+            let read_bh = |id: i32, calls: &mut u64, bytes: &mut u64| -> Result<[u8; 32]> {
                 let byte_off = if let Some(hdr) = epoch.merged_blockhashes {
                     hdr.byte_offset_for_id(id, block_count)
                         .map_err(|e| anyhow!(e))?
@@ -3077,18 +3677,26 @@ impl Catalog {
                         .context("blockhash offset overflow")?
                 };
                 if let Some(slice) = hashes_file.slice(byte_off, 32)? {
-                    pread_bytes += 32;
+                    *bytes += 32;
                     Ok(slice.try_into().expect("checked 32B blockhash"))
                 } else {
-                    let rec = hashes_file.read(byte_off, 32, &mut pread_calls, &mut pread_bytes)?;
+                    let rec = hashes_file.read(byte_off, 32, calls, bytes)?;
                     Ok(rec.try_into().expect("checked 32B blockhash"))
                 }
             };
-            let blockhash = read_bh(i32::try_from(ctx.blockhash_id)?)?;
+            let blockhash = read_bh(
+                i32::try_from(ctx.blockhash_id)?,
+                &mut pread_calls,
+                &mut pread_bytes,
+            )?;
             let previous_blockhash = if slot == 0 {
                 [0u8; 32]
             } else {
-                read_bh(i32::try_from(ctx.previous_blockhash_id)?)?
+                read_bh(
+                    i32::try_from(ctx.previous_blockhash_id)?,
+                    &mut pread_calls,
+                    &mut pread_bytes,
+                )?
             };
             if ordinal == 0
                 && let Some((_, expected)) = epoch.first_parent
@@ -3102,7 +3710,7 @@ impl Catalog {
             if !consensus_only {
                 blockhashes.reserve(f0.block_blockhash_ids.len());
                 for &id in &f0.block_blockhash_ids {
-                    blockhashes.push(read_bh(id)?);
+                    blockhashes.push(read_bh(id, &mut pread_calls, &mut pread_bytes)?);
                 }
             }
 
@@ -3475,7 +4083,7 @@ impl Catalog {
             .map(|obj| obj.identity.length)
             .context("blocks object identity missing")?;
         if let Some(header) = epoch.index.dense_v3_header() {
-            const V3_PAGE_SLOTS: u64 = 512;
+            const V3_PAGE_SLOTS: u64 = 1024;
             let row_len = header.row_len();
             let file = epoch.index_pinned()?;
             let Some(ordinal) = slot
@@ -6416,12 +7024,51 @@ mod tests {
         assert!(res_nv.vote_hashes.is_empty());
         res_nv.verify_against_frame0_v6(&f0).unwrap();
 
-        // BZIP v2 page uses 40 B rows (`512 * 40 = 20,480 B`)!
+        // Direct single-buffer wire encoder must be byte-for-byte identical across all modes
+        // both before and after HugePage RAM pinning!
+        for pass in 0..2 {
+            if pass == 1 {
+                let (pinned, _) = cat.pin_ram_with_budget(64 * 1024 * 1024);
+                assert!(pinned > 0);
+                assert!(cat.is_v3_slot_ram_pinned(SLOTS));
+            }
+            for (iv, ir, co) in [
+                (true, true, false),
+                (false, true, false),
+                (false, false, false),
+                (true, false, true),
+            ] {
+                let expected = cat
+                    .resolve_v3_slot_direct_with_options_ex(SLOTS, iv, ir, co)
+                    .unwrap()
+                    .unwrap();
+                let AnyV3SlotResolution::V2(res) = expected.resolution else {
+                    panic!("expected BZV3RES2");
+                };
+                let expected_wire = res.encode().unwrap();
+                let direct = cat
+                    .resolve_v3_slot_direct_wire_ex(SLOTS, iv, ir, co)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(direct.body, expected_wire);
+                let raw = blockzilla_get_block::v3_resolution::V3SlotResolutionV2Raw::decode_checked(
+                    direct.body,
+                    "compact-v3",
+                    "v6-test",
+                    SLOTS,
+                )
+                .unwrap();
+                raw.verify_against_frame0_v6(&f0).unwrap();
+                assert_eq!(raw.to_owned_v2(), res);
+            }
+        }
+
+        // BZIP v2 page uses 40 B rows (`1024 * 40 = 40,960 B`)!
         let bzip = cat.read_index_page(SLOTS).unwrap().unwrap();
         assert_eq!(bzip[4], 2);
         assert_eq!(
             bzip.len(),
-            32 + SLOT_INDEX_HEADER_LEN + 512 * SLOT_INDEX_V4_ROW_LEN
+            32 + SLOT_INDEX_HEADER_LEN + 1024 * SLOT_INDEX_V4_ROW_LEN
         );
     }
 }

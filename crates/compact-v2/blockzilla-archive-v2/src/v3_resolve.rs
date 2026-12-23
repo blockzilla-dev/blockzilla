@@ -1811,6 +1811,62 @@ pub fn is_v3_block_resolve_info_v2(bytes: &[u8]) -> bool {
         && bytes[..8] == V3_BLOCK_RESOLVE_INFO_V2_MAGIC
 }
 
+/// Encode the fixed 96-byte `BZV3RSV2` header (`magic | flags | blockhash | prev_blockhash |
+/// pk_count | bh_count | vh_count | main_sig_bytes | vote_sig_bytes`) and return `(header, total_len)`
+/// after validating all bounds. Lets streaming callers splice raw `[pubkeys][blockhashes][vote_hashes]`
+/// and signature streams directly after the header with zero copies.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_v3_block_resolve_info_v2_header(
+    flags: u32,
+    blockhash: [u8; 32],
+    previous_blockhash: [u8; 32],
+    pk_count: usize,
+    bh_count: usize,
+    vh_count: usize,
+    main_sig_bytes: usize,
+    vote_sig_bytes: usize,
+) -> Result<([u8; V3_BLOCK_RESOLVE_INFO_V2_HEADER_LEN], usize), String> {
+    if (flags & !V3_BLOCK_RESOLVE_V2_KNOWN_FLAGS) != 0 {
+        return Err(format!("BZV3RSV2 unknown flags {flags:#x}"));
+    }
+    if pk_count > MAX_V3_BLOCK_RESOLVE_ENTRIES
+        || bh_count > MAX_V3_BLOCK_RESOLVE_ENTRIES
+        || vh_count > MAX_V3_BLOCK_RESOLVE_ENTRIES
+    {
+        return Err("BZV3RSV2 entry count exceeds bound".into());
+    }
+    if main_sig_bytes > MAX_V3_BLOCK_RESOLVE_SIGNATURE_BYTES
+        || (main_sig_bytes % 64) != 0
+        || vote_sig_bytes > MAX_V3_BLOCK_RESOLVE_SIGNATURE_BYTES
+        || (vote_sig_bytes % 64) != 0
+        || main_sig_bytes.saturating_add(vote_sig_bytes) > MAX_V3_BLOCK_RESOLVE_SIGNATURE_BYTES
+    {
+        return Err("BZV3RSV2 signature byte length invalid or exceeds bound".into());
+    }
+    let pk_bytes = pk_count.checked_mul(32).ok_or("BZV3RSV2 overflow")?;
+    let bh_bytes = bh_count.checked_mul(32).ok_or("BZV3RSV2 overflow")?;
+    let vh_bytes = vh_count.checked_mul(32).ok_or("BZV3RSV2 overflow")?;
+    let total = V3_BLOCK_RESOLVE_INFO_V2_HEADER_LEN
+        .checked_add(pk_bytes)
+        .and_then(|n| n.checked_add(bh_bytes))
+        .and_then(|n| n.checked_add(vh_bytes))
+        .and_then(|n| n.checked_add(main_sig_bytes))
+        .and_then(|n| n.checked_add(vote_sig_bytes))
+        .ok_or("BZV3RSV2 total length overflow")?;
+
+    let mut hdr = [0u8; V3_BLOCK_RESOLVE_INFO_V2_HEADER_LEN];
+    hdr[0..8].copy_from_slice(&V3_BLOCK_RESOLVE_INFO_V2_MAGIC);
+    hdr[8..12].copy_from_slice(&flags.to_le_bytes());
+    hdr[12..44].copy_from_slice(&blockhash);
+    hdr[44..76].copy_from_slice(&previous_blockhash);
+    hdr[76..80].copy_from_slice(&(pk_count as u32).to_le_bytes());
+    hdr[80..84].copy_from_slice(&(bh_count as u32).to_le_bytes());
+    hdr[84..88].copy_from_slice(&(vh_count as u32).to_le_bytes());
+    hdr[88..92].copy_from_slice(&(main_sig_bytes as u32).to_le_bytes());
+    hdr[92..96].copy_from_slice(&(vote_sig_bytes as u32).to_le_bytes());
+    Ok((hdr, total))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn encode_v3_block_resolve_info_v2_from_slices(
     flags: u32,
@@ -1822,51 +1878,18 @@ pub fn encode_v3_block_resolve_info_v2_from_slices(
     main_signatures: &[u8],
     vote_signatures: &[u8],
 ) -> Result<Vec<u8>, String> {
-    if (flags & !V3_BLOCK_RESOLVE_V2_KNOWN_FLAGS) != 0 {
-        return Err(format!("BZV3RSV2 unknown flags {flags:#x}"));
-    }
-    if pubkeys.len() > MAX_V3_BLOCK_RESOLVE_ENTRIES
-        || blockhashes.len() > MAX_V3_BLOCK_RESOLVE_ENTRIES
-        || vote_hashes.len() > MAX_V3_BLOCK_RESOLVE_ENTRIES
-    {
-        return Err("BZV3RSV2 entry count exceeds bound".into());
-    }
-    if main_signatures.len() > MAX_V3_BLOCK_RESOLVE_SIGNATURE_BYTES
-        || (main_signatures.len() % 64) != 0
-        || vote_signatures.len() > MAX_V3_BLOCK_RESOLVE_SIGNATURE_BYTES
-        || (vote_signatures.len() % 64) != 0
-        || main_signatures.len().saturating_add(vote_signatures.len())
-            > MAX_V3_BLOCK_RESOLVE_SIGNATURE_BYTES
-    {
-        return Err("BZV3RSV2 signature byte length invalid or exceeds bound".into());
-    }
-    let pk_bytes = pubkeys.len().checked_mul(32).ok_or("BZV3RSV2 overflow")?;
-    let bh_bytes = blockhashes
-        .len()
-        .checked_mul(32)
-        .ok_or("BZV3RSV2 overflow")?;
-    let vh_bytes = vote_hashes
-        .len()
-        .checked_mul(32)
-        .ok_or("BZV3RSV2 overflow")?;
-    let total = V3_BLOCK_RESOLVE_INFO_V2_HEADER_LEN
-        .checked_add(pk_bytes)
-        .and_then(|n| n.checked_add(bh_bytes))
-        .and_then(|n| n.checked_add(vh_bytes))
-        .and_then(|n| n.checked_add(main_signatures.len()))
-        .and_then(|n| n.checked_add(vote_signatures.len()))
-        .ok_or("BZV3RSV2 total length overflow")?;
-
+    let (hdr, total) = encode_v3_block_resolve_info_v2_header(
+        flags,
+        blockhash,
+        previous_blockhash,
+        pubkeys.len(),
+        blockhashes.len(),
+        vote_hashes.len(),
+        main_signatures.len(),
+        vote_signatures.len(),
+    )?;
     let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&V3_BLOCK_RESOLVE_INFO_V2_MAGIC);
-    out.extend_from_slice(&flags.to_le_bytes());
-    out.extend_from_slice(&blockhash);
-    out.extend_from_slice(&previous_blockhash);
-    out.extend_from_slice(&(pubkeys.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(blockhashes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(vote_hashes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(main_signatures.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(vote_signatures.len() as u32).to_le_bytes());
+    out.extend_from_slice(&hdr);
     for k in pubkeys {
         out.extend_from_slice(k);
     }

@@ -1431,6 +1431,15 @@ pub(super) fn decode_cached_block_bundle(
                     let frames =
                         &hot_slice[blockzilla_archive_v2::V3_STORED_FRAMES_V2_HEADER_LEN..];
                     let f0_end = hdr.f0_len as usize;
+                    let c_start = f0_end
+                        + hdr.f1a_len as usize
+                        + hdr.f2_len as usize
+                        + hdr.f1b_len as usize
+                        + hdr.f3_len as usize;
+                    let c_end = c_start + hdr.c_zstd_len as usize;
+                    if c_end > frames.len() {
+                        return Err("cached BZV3FRM2 Frame C exceeds frame payload".into());
+                    }
                     let (f0_raw, f0_consumed) = decode_one_zstd_frame_with_consumed(
                         &frames[..f0_end],
                         8 * 1024 * 1024,
@@ -1441,14 +1450,14 @@ pub(super) fn decode_cached_block_bundle(
                     }
                     let f0 = blockzilla_archive_v2::decode_v6_frame0(&f0_raw, Some(hdr.slot))?;
                     let (_, f1a_raw, f2_raw, f1b_raw, f3_raw, frame_c_raw) = decode_v6_frames_raw(
-                        frames,
+                        &frames[..c_start],
                         f0_raw.len(),
                         f0_end,
                         hdr.f1a_len,
                         hdr.f2_len,
                         hdr.f1b_len,
                         hdr.f3_len,
-                        hdr.c_zstd_len,
+                        &frames[c_start..c_end],
                         8 * 1024 * 1024,
                         32 * 1024 * 1024,
                         true,
@@ -1871,7 +1880,13 @@ async fn fetch_slot_for_tx_with_options(
                 if source.stored_compact {
                     future::join(
                         config.lookup_v3(&source, slot),
-                        stored::prefetch_slot_payloads(&source, slot, RouteBlockMode::Full, false),
+                        stored::prefetch_slot_payloads(
+                            &source,
+                            slot,
+                            RouteBlockMode::Full,
+                            false,
+                            true,
+                        ),
                     )
                     .await
                 } else {

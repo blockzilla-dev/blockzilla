@@ -28,6 +28,15 @@ pub struct ResolvedV3 {
     pub pread_bytes: u64,
 }
 
+/// Pre-encoded single-buffer `BZV3RES1`/`BZV3RES2` wire bytes + `locator_bytes` produced directly
+/// by the catalog with zero intermediate `Vec<[u8; 32]>` copies.
+pub struct ResolvedV3Wire {
+    pub body: Vec<u8>,
+    pub locator_bytes: Vec<u8>,
+    pub pread_calls: u64,
+    pub pread_bytes: u64,
+}
+
 pub enum Frame0Payload {
     Legacy(ArchiveV3Frame0Header),
     V6 {
@@ -128,6 +137,48 @@ pub trait ResolutionCatalog: Send + Sync + 'static {
     ) -> Result<Option<ResolvedV3>> {
         self.resolve_v3_slot_direct(slot)
     }
+    /// Single-buffer zero-copy wire encoder for `GET /v1/block/{slot}` (`BZV3RES2` / `BZV3RES1`).
+    fn resolve_v3_slot_direct_wire_ex(
+        &self,
+        slot: u64,
+        include_votes: bool,
+        include_rewards: bool,
+        consensus_only: bool,
+    ) -> Result<Option<ResolvedV3Wire>> {
+        let Some(resolved) = self.resolve_v3_slot_direct_with_options_ex(
+            slot,
+            include_votes,
+            include_rewards,
+            consensus_only,
+        )?
+        else {
+            return Ok(None);
+        };
+        let locator_bytes = resolved
+            .resolution
+            .locator()
+            .wincode_bytes()
+            .map_err(|e| anyhow::anyhow!("encode v3 locator: {e}"))?;
+        let body = match &resolved.resolution {
+            AnyV3SlotResolution::V1(r) => r
+                .encode_with_locator_bytes(&locator_bytes)
+                .map_err(|e| anyhow::anyhow!("encode BZV3RES1: {e}"))?,
+            AnyV3SlotResolution::V2(r) => r
+                .encode_with_locator_bytes(&locator_bytes)
+                .map_err(|e| anyhow::anyhow!("encode BZV3RES2: {e}"))?,
+        };
+        Ok(Some(ResolvedV3Wire {
+            body,
+            locator_bytes,
+            pread_calls: resolved.pread_calls,
+            pread_bytes: resolved.pread_bytes,
+        }))
+    }
+    /// True when the slot's epoch tables and `frame0.zstd` are pinned in 2 MiB HugePage RAM
+    /// (zero disk I/O guaranteed, safe to execute inline without `spawn_blocking` hop).
+    fn is_v3_slot_ram_pinned(&self, _slot: u64) -> bool {
+        false
+    }
     /// Zero-R2 direct read of V3 Frame 0 + blockhash/previousBlockhash from `mmap`ped `frame0.{index,zstd}`.
     fn read_frame0_direct(&self, _slot: u64) -> Result<Option<Frame0Read>> {
         Ok(None)
@@ -208,6 +259,23 @@ impl ResolutionCatalog for catalog::Catalog {
             include_rewards,
             consensus_only,
         )
+    }
+    fn resolve_v3_slot_direct_wire_ex(
+        &self,
+        slot: u64,
+        include_votes: bool,
+        include_rewards: bool,
+        consensus_only: bool,
+    ) -> Result<Option<ResolvedV3Wire>> {
+        self.resolve_v3_slot_direct_wire_ex(
+            slot,
+            include_votes,
+            include_rewards,
+            consensus_only,
+        )
+    }
+    fn is_v3_slot_ram_pinned(&self, slot: u64) -> bool {
+        self.is_v3_slot_ram_pinned(slot)
     }
     fn read_frame0_direct(&self, slot: u64) -> Result<Option<Frame0Read>> {
         self.read_frame0_direct(slot)

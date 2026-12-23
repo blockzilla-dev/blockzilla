@@ -11,7 +11,7 @@ use super::*;
 pub(super) use crate::foundation_protocol::PendingLocatorV1;
 use crate::foundation_protocol::ResolveRequestV1;
 use crate::slot_resolution::{self, CheckedResolution, LocatorV1};
-use crate::v3_resolution::{AnyV3SlotResolution, V3_RESOLUTION_CONTENT_TYPE};
+use crate::v3_resolution::{AnyV3SlotResolutionRaw, V3_RESOLUTION_CONTENT_TYPE};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::time::Duration;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -89,7 +89,7 @@ pub(super) enum Outcome {
         bytes: Vec<u8>,
     },
     V3Resolution {
-        resolution: AnyV3SlotResolution,
+        resolution: AnyV3SlotResolutionRaw,
     },
     /// A cache miss is not evidence that an archive slot is absent.
     NotCached {
@@ -1295,8 +1295,9 @@ impl Config {
         }
         if let Some(locator) = locator {
             if is_v3_packed {
-                let v3_res = AnyV3SlotResolution::decode_checked(
-                    &bytes,
+                let v3_len = bytes.len() as u64;
+                let v3_res = AnyV3SlotResolutionRaw::decode_checked(
+                    bytes,
                     &self.prefix,
                     &self.generation,
                     slot,
@@ -1307,7 +1308,7 @@ impl Config {
                 source.record_elapsed(
                     "foundation_lookup_resolution",
                     started,
-                    bytes.len() as u64,
+                    v3_len,
                     "v3_packed_no_signatures",
                     Some(status),
                 );

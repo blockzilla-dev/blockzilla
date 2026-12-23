@@ -884,6 +884,38 @@ pub struct V3SlotResolutionV2 {
     pub vote_hashes: Vec<[u8; 32]>,
 }
 
+/// Zero-copy dispatch for `BZV3RES1` (v3/v4/v5) vs `BZV3RES2` (v4/v6) backed directly by
+/// the owned wire `Vec<u8>` (0 intermediate `Vec<[u8; 32]>` copies on `BZV3RES2`).
+#[derive(Debug, Clone)]
+pub enum AnyV3SlotResolutionRaw {
+    V1(V3SlotResolutionV1),
+    V2(V3SlotResolutionV2Raw),
+}
+
+impl AnyV3SlotResolutionRaw {
+    pub fn decode_checked(
+        bytes: Vec<u8>,
+        source_prefix: &str,
+        generation: &str,
+        slot: u64,
+    ) -> Result<Self, String> {
+        if bytes.len() >= 8 && &bytes[..8] == V3_RESOLUTION_V2_MAGIC {
+            V3SlotResolutionV2Raw::decode_checked(bytes, source_prefix, generation, slot)
+                .map(Self::V2)
+        } else {
+            V3SlotResolutionV1::decode_checked(&bytes, source_prefix, generation, slot).map(Self::V1)
+        }
+    }
+
+    #[inline]
+    pub fn locator(&self) -> &LocatorV1 {
+        match self {
+            Self::V1(r) => &r.locator,
+            Self::V2(r) => &r.locator,
+        }
+    }
+}
+
 /// Dispatches self-describing `BZV3RES1` (v3/v4/v5) vs `BZV3RES2` (v4/v6) on magic bytes.
 #[derive(Debug, Clone)]
 pub enum AnyV3SlotResolution {
@@ -1071,89 +1103,169 @@ impl V3SlotResolutionV2 {
         self.encode_with_locator_bytes(&locator_bytes)
     }
 
-    pub fn encode_with_locator_bytes(&self, locator_bytes: &[u8]) -> Result<Vec<u8>, String> {
-        let total_span = self.total_span_len()?;
-        if total_span != self.locator.hot.compressed_len as usize {
+    /// Write the validated `BZV3RES2` header + `locator_bytes` + `refs_sha256` directly into `out`,
+    /// returning the exact total wire byte length expected once `[pk_len|pks][bh_len|bhs][vh_len|vhs]`
+    /// are appended. Used by `bz-2` to assemble `BZV3RES2` in ONE single buffer with zero intermediate
+    /// `Vec<[u8; 32]>` copies!
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_wire_header_into(
+        out: &mut Vec<u8>,
+        locator_bytes: &[u8],
+        compressed_len: u32,
+        f0_len: u32,
+        f1a_len: u32,
+        f2_len: u32,
+        f1b_len: u32,
+        f3_len: u32,
+        c_len: u32,
+        main_sig_units: u32,
+        vote_sig_count: u32,
+        rewards_kind: u8,
+        row_flags: u8,
+        shard_id: Option<u16>,
+        blocks_short_name: bool,
+        include_votes: bool,
+        include_vote_pubkeys: bool,
+        include_rewards: bool,
+        consensus_only: bool,
+        block_time: Option<i64>,
+        block_height: Option<u64>,
+        refs_sha256: &[u8; 32],
+        pk_count: usize,
+        bh_count: usize,
+        vh_count: usize,
+    ) -> Result<usize, String> {
+        let total_span = (f0_len as usize)
+            .checked_add(f1a_len as usize)
+            .and_then(|n| n.checked_add(f2_len as usize))
+            .and_then(|n| n.checked_add(f1b_len as usize))
+            .and_then(|n| n.checked_add(f3_len as usize))
+            .and_then(|n| n.checked_add((main_sig_units as usize).checked_mul(64)?))
+            .and_then(|n| n.checked_add(c_len as usize))
+            .ok_or("BZV3RES2 total_span overflow")?;
+        if total_span != compressed_len as usize {
             return Err(format!(
-                "BZV3RES2 span sum ({total_span}) != hot.compressed_len ({})",
-                self.locator.hot.compressed_len
+                "BZV3RES2 span sum ({total_span}) != hot.compressed_len ({compressed_len})"
             ));
         }
-        if self.rewards_kind > crate::slot_index::SLOT_INDEX_V3_REWARDS_NONEMPTY {
-            return Err(format!(
-                "BZV3RES2 invalid rewards_kind {}",
-                self.rewards_kind
-            ));
+        if rewards_kind > crate::slot_index::SLOT_INDEX_V3_REWARDS_NONEMPTY {
+            return Err(format!("BZV3RES2 invalid rewards_kind {rewards_kind}"));
         }
-        if (self.row_flags & !crate::slot_index::SLOT_INDEX_V4_KNOWN_ROW_FLAGS) != 0 {
-            return Err(format!("BZV3RES2 unknown row_flags {:#x}", self.row_flags));
+        if (row_flags & !crate::slot_index::SLOT_INDEX_V4_KNOWN_ROW_FLAGS) != 0 {
+            return Err(format!("BZV3RES2 unknown row_flags {row_flags:#x}"));
         }
-        if self.pubkeys.len() > MAX_FAMILY_IDS
-            || self.blockhashes.len() > MAX_FAMILY_IDS
-            || self.vote_hashes.len() > MAX_FAMILY_IDS
-        {
+        if pk_count > MAX_FAMILY_IDS || bh_count > MAX_FAMILY_IDS || vh_count > MAX_FAMILY_IDS {
             return Err("BZV3RES2 table exceeds MAX_FAMILY_IDS".into());
         }
         if locator_bytes.is_empty() || locator_bytes.len() > MAX_LOCATOR_BYTES {
             return Err("BZV3RES2 locator exceeds MAX_LOCATOR_BYTES".into());
         }
-        let est = 160
-            + locator_bytes.len()
-            + (self.pubkeys.len() + self.blockhashes.len() + self.vote_hashes.len()) * 32;
-        let mut out = Vec::with_capacity(est);
+        if let Some(sid) = shard_id
+            && sid >= crate::slot_index::SLOT_INDEX_V3_MAX_SHARDS
+        {
+            return Err("BZV3RES2 shard_id exceeds max shards".into());
+        }
+        let fixed_opt = usize::from(shard_id.is_some()) * 2
+            + usize::from(block_time.is_some()) * 8
+            + usize::from(block_height.is_some()) * 8;
+        let header_len = 8 + 4 + locator_bytes.len() + 32 + 3 + fixed_opt + 32;
+        let arrays_len = 12usize
+            .checked_add(
+                pk_count
+                    .checked_add(bh_count)
+                    .and_then(|n| n.checked_add(vh_count))
+                    .and_then(|n| n.checked_mul(32))
+                    .ok_or("BZV3RES2 arrays byte length overflow")?,
+            )
+            .ok_or("BZV3RES2 total byte length overflow")?;
+        let total_len = header_len
+            .checked_add(arrays_len)
+            .ok_or("BZV3RES2 total byte length overflow")?;
+        if total_len > MAX_RESOLUTION_BYTES {
+            return Err("BZV3RES2 payload exceeds MAX_RESOLUTION_BYTES".into());
+        }
+        out.reserve(total_len);
         out.extend_from_slice(V3_RESOLUTION_V2_MAGIC);
         out.extend_from_slice(&(locator_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(locator_bytes);
-        out.extend_from_slice(&self.f0_len.to_le_bytes());
-        out.extend_from_slice(&self.f1a_len.to_le_bytes());
-        out.extend_from_slice(&self.f2_len.to_le_bytes());
-        out.extend_from_slice(&self.f1b_len.to_le_bytes());
-        out.extend_from_slice(&self.f3_len.to_le_bytes());
-        out.extend_from_slice(&self.c_len.to_le_bytes());
-        out.extend_from_slice(&self.main_sig_units.to_le_bytes());
-        out.extend_from_slice(&self.vote_sig_count.to_le_bytes());
-        out.push(self.rewards_kind);
-        out.push(self.row_flags);
+        out.extend_from_slice(&f0_len.to_le_bytes());
+        out.extend_from_slice(&f1a_len.to_le_bytes());
+        out.extend_from_slice(&f2_len.to_le_bytes());
+        out.extend_from_slice(&f1b_len.to_le_bytes());
+        out.extend_from_slice(&f3_len.to_le_bytes());
+        out.extend_from_slice(&c_len.to_le_bytes());
+        out.extend_from_slice(&main_sig_units.to_le_bytes());
+        out.extend_from_slice(&vote_sig_count.to_le_bytes());
+        out.push(rewards_kind);
+        out.push(row_flags);
         let mut flags = 0u8;
-        if self.block_time.is_some() {
+        if block_time.is_some() {
             flags |= V2_FLAG_HAS_BLOCK_TIME;
         }
-        if self.block_height.is_some() {
+        if block_height.is_some() {
             flags |= V2_FLAG_HAS_BLOCK_HEIGHT;
         }
-        if self.shard_id.is_some() {
+        if shard_id.is_some() {
             flags |= V2_FLAG_SHARDED_BLOCKS;
         }
-        if self.include_votes {
+        if include_votes {
             flags |= V2_FLAG_INCLUDE_VOTES;
         }
-        if self.include_vote_pubkeys && !self.include_votes && !self.consensus_only {
+        if include_vote_pubkeys && !include_votes && !consensus_only {
             flags |= V2_FLAG_INCLUDE_VOTE_PUBKEYS;
         }
-        if self.include_rewards {
+        if include_rewards {
             flags |= V2_FLAG_INCLUDE_REWARDS;
         }
-        if self.blocks_short_name {
+        if blocks_short_name {
             flags |= V2_FLAG_BLOCKS_SHORT_NAME;
         }
-        if self.consensus_only {
+        if consensus_only {
             flags |= V2_FLAG_CONSENSUS_ONLY;
         }
         out.push(flags);
-        if let Some(sid) = self.shard_id {
-            if sid >= crate::slot_index::SLOT_INDEX_V3_MAX_SHARDS {
-                return Err("BZV3RES2 shard_id exceeds max shards".into());
-            }
+        if let Some(sid) = shard_id {
             out.extend_from_slice(&sid.to_le_bytes());
         }
-        if let Some(t) = self.block_time {
+        if let Some(t) = block_time {
             out.extend_from_slice(&t.to_le_bytes());
         }
-        if let Some(h) = self.block_height {
+        if let Some(h) = block_height {
             out.extend_from_slice(&h.to_le_bytes());
         }
-        out.extend_from_slice(&self.refs_sha256);
+        out.extend_from_slice(refs_sha256);
+        Ok(total_len)
+    }
 
+    pub fn encode_with_locator_bytes(&self, locator_bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        Self::write_wire_header_into(
+            &mut out,
+            locator_bytes,
+            self.locator.hot.compressed_len,
+            self.f0_len,
+            self.f1a_len,
+            self.f2_len,
+            self.f1b_len,
+            self.f3_len,
+            self.c_len,
+            self.main_sig_units,
+            self.vote_sig_count,
+            self.rewards_kind,
+            self.row_flags,
+            self.shard_id,
+            self.blocks_short_name,
+            self.include_votes,
+            self.include_vote_pubkeys,
+            self.include_rewards,
+            self.consensus_only,
+            self.block_time,
+            self.block_height,
+            &self.refs_sha256,
+            self.pubkeys.len(),
+            self.blockhashes.len(),
+            self.vote_hashes.len(),
+        )?;
         for slice in [&self.pubkeys, &self.blockhashes, &self.vote_hashes] {
             out.extend_from_slice(&(slice.len() as u32).to_le_bytes());
             if !slice.is_empty() {
@@ -1162,9 +1274,6 @@ impl V3SlotResolutionV2 {
                 };
                 out.extend_from_slice(flat);
             }
-        }
-        if out.len() > MAX_RESOLUTION_BYTES {
-            return Err("BZV3RES2 payload exceeds MAX_RESOLUTION_BYTES".into());
         }
         Ok(out)
     }
@@ -1175,9 +1284,273 @@ impl V3SlotResolutionV2 {
         generation: &str,
         slot: u64,
     ) -> Result<Self, String> {
+        let raw = V3SlotResolutionV2Raw::decode_checked(
+            bytes.to_vec(),
+            source_prefix,
+            generation,
+            slot,
+        )?;
+        Ok(raw.to_owned_v2())
+    }
+}
+
+/// Zero-copy validated `BZV3RES2` view backed directly by the raw wire buffer (`Vec<u8>`).
+///
+/// Eliminates all intermediate `Vec<[u8; 32]>` allocations and copies on Cloudflare Workers:
+/// `.bin` streams the validated `[pubkeys][blockhashes][vote_hashes]` slices verbatim into
+/// `BZV3RSV2` with zero reindexing and zero copies, while `.json` reads `&[[u8; 32]]` in O(1)
+/// directly from the wire buffer (`align_of::<[u8; 32]>() == 1`).
+#[derive(Debug, Clone)]
+pub struct V3SlotResolutionV2Raw {
+    pub locator: LocatorV1,
+    pub f0_len: u32,
+    pub f1a_len: u32,
+    pub f2_len: u32,
+    pub f1b_len: u32,
+    pub f3_len: u32,
+    pub c_len: u32,
+    pub rewards_kind: u8,
+    pub row_flags: u8,
+    pub main_sig_units: u32,
+    pub vote_sig_count: u32,
+    pub shard_id: Option<u16>,
+    pub blocks_short_name: bool,
+    pub include_votes: bool,
+    pub include_vote_pubkeys: bool,
+    pub include_rewards: bool,
+    pub consensus_only: bool,
+    pub block_time: Option<i64>,
+    pub block_height: Option<u64>,
+    pub refs_sha256: [u8; 32],
+    wire: Vec<u8>,
+    pubkeys_range: core::ops::Range<usize>,
+    blockhashes_range: core::ops::Range<usize>,
+    vote_hashes_range: core::ops::Range<usize>,
+}
+
+impl V3SlotResolutionV2Raw {
+    #[inline]
+    pub fn blocks_file_name(&self) -> std::borrow::Cow<'static, str> {
+        v3_blocks_file_name(self.blocks_short_name, self.shard_id)
+    }
+
+    #[inline]
+    pub const fn has_vote_lane(&self) -> bool {
+        (self.row_flags & crate::slot_index::SLOT_INDEX_V4_ROW_FLAG_HAS_VOTE_LANE) != 0
+    }
+
+    #[inline]
+    pub const fn has_consensus_meta(&self) -> bool {
+        (self.row_flags & crate::slot_index::SLOT_INDEX_V4_ROW_FLAG_HAS_CONSENSUS_META) != 0
+    }
+
+    #[inline]
+    pub const fn incomplete_metadata(&self) -> bool {
+        (self.row_flags & crate::slot_index::SLOT_INDEX_V4_ROW_FLAG_INCOMPLETE_METADATA) != 0
+    }
+
+    #[inline]
+    pub const fn has_vote_pubkeys(&self) -> bool {
+        !self.consensus_only && (self.include_votes || self.include_vote_pubkeys)
+    }
+
+    #[inline]
+    pub fn frames_only_len(&self) -> Result<usize, String> {
+        (self.f0_len as usize)
+            .checked_add(self.f1a_len as usize)
+            .and_then(|n| n.checked_add(self.f2_len as usize))
+            .and_then(|n| n.checked_add(self.f1b_len as usize))
+            .and_then(|n| n.checked_add(self.f3_len as usize))
+            .ok_or_else(|| "BZV3RES2 frames_only_len overflow".into())
+    }
+
+    #[inline]
+    pub fn main_sigs_bytes(&self) -> Result<usize, String> {
+        (self.main_sig_units as usize)
+            .checked_mul(64)
+            .ok_or_else(|| "BZV3RES2 main_sigs_bytes overflow".into())
+    }
+
+    #[inline]
+    pub fn main_end(&self) -> Result<usize, String> {
+        self.frames_only_len()?
+            .checked_add(self.main_sigs_bytes()?)
+            .ok_or_else(|| "BZV3RES2 main_end overflow".into())
+    }
+
+    #[inline]
+    pub fn f0_f1a_f2_len(&self) -> Result<usize, String> {
+        (self.f0_len as usize)
+            .checked_add(self.f1a_len as usize)
+            .and_then(|n| n.checked_add(self.f2_len as usize))
+            .ok_or_else(|| "BZV3RES2 f0_f1a_f2_len overflow".into())
+    }
+
+    #[inline]
+    pub fn total_span_len(&self) -> Result<usize, String> {
+        self.main_end()?
+            .checked_add(self.c_len as usize)
+            .ok_or_else(|| "BZV3RES2 total_span_len overflow".into())
+    }
+
+    #[inline]
+    pub fn pubkeys_raw(&self) -> &[u8] {
+        &self.wire[self.pubkeys_range.clone()]
+    }
+
+    #[inline]
+    pub fn blockhashes_raw(&self) -> &[u8] {
+        &self.wire[self.blockhashes_range.clone()]
+    }
+
+    #[inline]
+    pub fn vote_hashes_raw(&self) -> &[u8] {
+        &self.wire[self.vote_hashes_range.clone()]
+    }
+
+    #[inline]
+    pub fn pubkeys_slice(&self) -> &[[u8; 32]] {
+        let raw = self.pubkeys_raw();
+        // SAFETY: `align_of::<[u8; 32]>() == 1`, `size_of::<[u8; 32]>() == 32`, and
+        // `decode_checked` guarantees `raw.len() % 32 == 0`.
+        unsafe { core::slice::from_raw_parts(raw.as_ptr().cast::<[u8; 32]>(), raw.len() / 32) }
+    }
+
+    #[inline]
+    pub fn blockhashes_slice(&self) -> &[[u8; 32]] {
+        let raw = self.blockhashes_raw();
+        unsafe { core::slice::from_raw_parts(raw.as_ptr().cast::<[u8; 32]>(), raw.len() / 32) }
+    }
+
+    #[inline]
+    pub fn vote_hashes_slice(&self) -> &[[u8; 32]] {
+        let raw = self.vote_hashes_raw();
+        unsafe { core::slice::from_raw_parts(raw.as_ptr().cast::<[u8; 32]>(), raw.len() / 32) }
+    }
+
+    pub fn block_context(&self) -> blockzilla_archive_v2::V6BlockContext {
+        let blockhash_id = self.locator.hot.block_id.saturating_add(1);
+        blockzilla_archive_v2::V6BlockContext {
+            slot: self.locator.hot.slot,
+            parent_slot: self.locator.parent_slot,
+            blockhash_id,
+            previous_blockhash_id: blockhash_id.saturating_sub(1),
+            block_time: self.block_time,
+            block_height: self.block_height,
+            rewards_kind: self.rewards_kind,
+            has_vote_lane: self.has_vote_lane(),
+            has_consensus_meta: self.has_consensus_meta(),
+        }
+    }
+
+    pub fn verify_against_frame0_v6(
+        &self,
+        f0: &blockzilla_archive_v2::ArchiveV3Frame0V6,
+    ) -> Result<(), String> {
+        let ctx = self.block_context();
+        if f0.slot != ctx.slot {
+            return Err("BZV3RES2 Frame 0 slot differs from locator".into());
+        }
+        if f0.has_vote_lane() != self.has_vote_lane() {
+            return Err("BZV3RES2 Frame 0 vote-lane flag differs from row_flags".into());
+        }
+        if f0.main_sig_total() != self.main_sig_units {
+            return Err("BZV3RES2 Frame 0 main_sig_total differs from main_sig_units".into());
+        }
+        if f0.vote_sig_total() != self.vote_sig_count {
+            return Err("BZV3RES2 Frame 0 vote_sig_total differs from vote_sig_count".into());
+        }
+        let eff_vote_pks = self.has_vote_pubkeys();
+        let expected_pks = if self.consensus_only {
+            0
+        } else {
+            f0.main_pubkey_ids.len()
+                + if eff_vote_pks {
+                    f0.vote_only_pubkey_ids.len()
+                } else {
+                    0
+                }
+                + if self.include_rewards {
+                    f0.reward_only_pubkey_ids.len()
+                } else {
+                    0
+                }
+        };
+        if self.pubkeys_slice().len() != expected_pks {
+            return Err(format!(
+                "BZV3RES2 pubkey count {} differs from Frame 0 expected {expected_pks}",
+                self.pubkeys_slice().len()
+            ));
+        }
+        let expected_bhs = if self.consensus_only {
+            0
+        } else {
+            f0.block_blockhash_ids.len()
+        };
+        if self.blockhashes_slice().len() != expected_bhs {
+            return Err("BZV3RES2 blockhash count differs from Frame 0".into());
+        }
+        let expected_vhs = if self.include_votes {
+            f0.count_vote_hashes()
+        } else {
+            0
+        };
+        if self.vote_hashes_slice().len() != expected_vhs {
+            return Err("BZV3RES2 vote_hash count differs from Frame 0".into());
+        }
+        let expected_sha = compute_v6_refs_sha256_from_frame0_ex(
+            f0,
+            &ctx,
+            self.include_votes,
+            eff_vote_pks,
+            self.include_rewards,
+            self.consensus_only,
+        );
+        if expected_sha != self.refs_sha256 {
+            return Err("BZV3RES2 refs_sha256 commitment differs from R2 Frame 0".into());
+        }
+        Ok(())
+    }
+
+    pub fn to_owned_v2(&self) -> V3SlotResolutionV2 {
+        V3SlotResolutionV2 {
+            locator: self.locator.clone(),
+            f0_len: self.f0_len,
+            f1a_len: self.f1a_len,
+            f2_len: self.f2_len,
+            f1b_len: self.f1b_len,
+            f3_len: self.f3_len,
+            c_len: self.c_len,
+            rewards_kind: self.rewards_kind,
+            row_flags: self.row_flags,
+            main_sig_units: self.main_sig_units,
+            vote_sig_count: self.vote_sig_count,
+            shard_id: self.shard_id,
+            blocks_short_name: self.blocks_short_name,
+            include_votes: self.include_votes,
+            include_vote_pubkeys: self.include_vote_pubkeys,
+            include_rewards: self.include_rewards,
+            consensus_only: self.consensus_only,
+            block_time: self.block_time,
+            block_height: self.block_height,
+            refs_sha256: self.refs_sha256,
+            pubkeys: self.pubkeys_slice().to_vec(),
+            blockhashes: self.blockhashes_slice().to_vec(),
+            vote_hashes: self.vote_hashes_slice().to_vec(),
+        }
+    }
+
+    pub fn decode_checked(
+        wire: Vec<u8>,
+        source_prefix: &str,
+        generation: &str,
+        slot: u64,
+    ) -> Result<Self, String> {
+        let bytes = wire.as_slice();
         if bytes.len() > MAX_RESOLUTION_BYTES {
             return Err("BZV3RES2 payload exceeds MAX_RESOLUTION_BYTES".into());
         }
+        let base_ptr = bytes.as_ptr() as usize;
         let mut r = bytes;
         if take_bytes(&mut r, 8)? != V3_RESOLUTION_V2_MAGIC {
             return Err("invalid BZV3RES2 magic".into());
@@ -1234,7 +1607,7 @@ impl V3SlotResolutionV2 {
             None
         };
         let refs_sha256: [u8; 32] = take_bytes(&mut r, 32)?.try_into().unwrap();
-        let take_flat_32 = |r: &mut &[u8], label: &str| -> Result<Vec<[u8; 32]>, String> {
+        let take_flat_range = |r: &mut &[u8], label: &str| -> Result<core::ops::Range<usize>, String> {
             let count = take_u32(r)? as usize;
             if count > MAX_FAMILY_IDS {
                 return Err(format!("BZV3RES2 {label} count exceeds bound"));
@@ -1243,22 +1616,12 @@ impl V3SlotResolutionV2 {
                 .checked_mul(32)
                 .ok_or_else(|| format!("BZV3RES2 {label} overflow"))?;
             let raw = take_bytes(r, byte_len)?;
-            let mut out: Vec<[u8; 32]> = Vec::with_capacity(count);
-            if byte_len > 0 {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        raw.as_ptr(),
-                        out.as_mut_ptr().cast::<u8>(),
-                        byte_len,
-                    );
-                    out.set_len(count);
-                }
-            }
-            Ok(out)
+            let start = raw.as_ptr() as usize - base_ptr;
+            Ok(start..start + byte_len)
         };
-        let pubkeys = take_flat_32(&mut r, "pubkey")?;
-        let blockhashes = take_flat_32(&mut r, "blockhash")?;
-        let vote_hashes = take_flat_32(&mut r, "vote_hash")?;
+        let pubkeys_range = take_flat_range(&mut r, "pubkey")?;
+        let blockhashes_range = take_flat_range(&mut r, "blockhash")?;
+        let vote_hashes_range = take_flat_range(&mut r, "vote_hash")?;
         if !r.is_empty() {
             return Err(format!("BZV3RES2 has {} trailing bytes", r.len()));
         }
@@ -1285,9 +1648,10 @@ impl V3SlotResolutionV2 {
             block_time,
             block_height,
             refs_sha256,
-            pubkeys,
-            blockhashes,
-            vote_hashes,
+            wire,
+            pubkeys_range,
+            blockhashes_range,
+            vote_hashes_range,
         };
         if res.total_span_len()? != res.locator.hot.compressed_len as usize {
             return Err("BZV3RES2 frame lengths sum differs from hot.compressed_len".into());

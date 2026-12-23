@@ -326,6 +326,7 @@ pub(super) fn offline_source() -> WorkerSource {
         foundation_lookup: None,
         foundation_prepared: Rc::new(RefCell::new(None)),
         prefetched_r2_block: Rc::new(RefCell::new(None)),
+        prefetched_r2_native: Rc::new(RefCell::new(None)),
         index_mirror: None,
     }
 }
