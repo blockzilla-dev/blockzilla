@@ -94,7 +94,7 @@ enum Command {
         /// Canonical V3 zstd compression level (6 default archival, or 3 / -1).
         #[arg(long, default_value_t = 6, allow_negative_numbers = true)]
         zstd_level: i32,
-        /// Rejected (legacy single-frame V3 is unsupported; Definitive V3 emits 5-frame BZV3 v5).
+        /// Rejected (legacy single-frame V3 is unsupported; Definitive V3 emits BZV3 v6).
         #[arg(long)]
         legacy_single_frame: bool,
         /// Parallel worker threads (0 = auto min(cpus, 8)).

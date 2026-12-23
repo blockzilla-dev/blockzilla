@@ -30,6 +30,93 @@ pub const fn is_compact_vote_instruction_data(data: &ArchiveV2HotInstructionData
     )
 }
 
+/// Returns `true` iff `data` is one of the 8 Solana TowerBFT consensus vote instruction
+/// variants (`Vote=2`, `VoteSwitch=6`, `UpdateVoteState=8`, `UpdateVoteStateSwitch=9`,
+/// `CompactUpdateVoteState=12`, `CompactUpdateVoteStateSwitch=13`, `TowerSync=14`,
+/// `TowerSyncSwitch=15`).
+///
+/// Crucially returns `false` for administrative Vote-program instructions (`InitializeAccount=0`,
+/// `Authorize=1/7/10/11`, `Withdraw=3`, `UpdateValidatorIdentity=4`, `UpdateCommission=5`, etc.)
+/// so `VoteWithdraw` SOL movements stay in the Main Lane and are never hidden by `votes=false`.
+#[inline]
+pub fn is_consensus_vote_instruction_data(data: &ArchiveV2HotInstructionData) -> bool {
+    match data {
+        ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(_)
+        | ArchiveV2HotInstructionData::VoteCompactUpdateVoteStateSwitch { .. }
+        | ArchiveV2HotInstructionData::VoteTowerSync(_)
+        | ArchiveV2HotInstructionData::VoteTowerSyncSwitch { .. } => true,
+        ArchiveV2HotInstructionData::UnknownVote(raw) | ArchiveV2HotInstructionData::Raw(raw) => {
+            if raw.len() < 4 {
+                return false;
+            }
+            let disc = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            matches!(disc, 2 | 6 | 8 | 9 | 12 | 13 | 14 | 15)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` iff the raw Solana Vote program instruction bytes begin with one of the
+/// 8 consensus vote discriminants (`2, 6, 8, 9, 12, 13, 14, 15`).
+#[inline]
+pub fn is_consensus_vote_raw_bytes(raw: &[u8]) -> bool {
+    if raw.len() < 4 {
+        return false;
+    }
+    let disc = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    matches!(disc, 2 | 6 | 8 | 9 | 12 | 13 | 14 | 15)
+}
+
+/// Exact message-side predicate for routing a transaction into `BZV3 v6` Frame `C`'s vote lane:
+/// Legacy message, 1 or 2 signatures, exactly 1 top-level instruction, program == `VOTE_PROGRAM_ID`,
+/// and consensus vote instruction discriminant (`{2, 6, 8, 9, 12, 13, 14, 15}`).
+#[inline]
+pub fn is_consensus_vote_message_shape(
+    is_legacy: bool,
+    sig_count: u8,
+    ix_count: usize,
+    ix0_prog_is_vote: bool,
+    ix0_data: &ArchiveV2HotInstructionData,
+) -> bool {
+    is_legacy
+        && (1..=2).contains(&sig_count)
+        && ix_count == 1
+        && ix0_prog_is_vote
+        && is_consensus_vote_instruction_data(ix0_data)
+}
+
+/// Exact metadata-side lossless eligibility check for `BZV3 v6` Frame `C`'s vote lane.
+/// Ensures Frame `C` never carries loaded LUT addresses, token balances, return data,
+/// tx-level rewards, or non-empty CPI inner instructions (so `main_program_lids` stays
+/// strictly in `7a` and Frame `C`'s vote lane invokes strictly `VOTE_PROGRAM_ID`).
+#[inline]
+pub const fn is_consensus_vote_metadata_eligible(
+    tx_flags: u32,
+    inner_ix_non_empty: bool,
+    tx_rewards_non_empty: bool,
+) -> bool {
+    use super::{
+        ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
+        ARCHIVE_V2_TX_FLAG_HAS_RETURN_DATA, ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES,
+        ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK, ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK,
+    };
+    if (tx_flags & (ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK | ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK))
+        != 0
+    {
+        return false;
+    }
+    if (tx_flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA) == 0 {
+        return true;
+    }
+    (tx_flags
+        & (ARCHIVE_V2_TX_FLAG_HAS_LOADED_ADDRESSES
+            | ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES
+            | ARCHIVE_V2_TX_FLAG_HAS_RETURN_DATA))
+        == 0
+        && !inner_ix_non_empty
+        && !tx_rewards_non_empty
+}
+
 /// Strictly parse a raw `ComputeBudget111111111111111111111111111111` instruction payload
 /// (`tags 0..=4`, exact length, zero heap allocations).
 #[inline]
@@ -1745,5 +1832,40 @@ mod tests {
             compacted_count > 100,
             "expected random generator to exercise valid encodings, got {compacted_count}"
         );
+    }
+
+    #[test]
+    fn consensus_vote_predicate_accepts_only_8_consensus_discriminants() {
+        for disc in 0u32..=20 {
+            let raw = disc.to_le_bytes();
+            let expected = matches!(disc, 2 | 6 | 8 | 9 | 12 | 13 | 14 | 15);
+            assert_eq!(
+                is_consensus_vote_raw_bytes(&raw),
+                expected,
+                "discriminant {disc} mismatch"
+            );
+            let ix = ArchiveV2HotInstructionData::UnknownVote(raw.to_vec());
+            assert_eq!(is_consensus_vote_instruction_data(&ix), expected);
+            assert_eq!(
+                is_consensus_vote_message_shape(true, 1, 1, true, &ix),
+                expected
+            );
+            assert_eq!(
+                is_consensus_vote_message_shape(true, 2, 1, true, &ix),
+                expected
+            );
+            // Non-legacy, >2 sigs, >1 ix, or non-vote program must never enter Frame C vote lane.
+            assert!(!is_consensus_vote_message_shape(false, 1, 1, true, &ix));
+            assert!(!is_consensus_vote_message_shape(true, 0, 1, true, &ix));
+            assert!(!is_consensus_vote_message_shape(true, 3, 1, true, &ix));
+            assert!(!is_consensus_vote_message_shape(true, 1, 2, true, &ix));
+            assert!(!is_consensus_vote_message_shape(true, 1, 1, false, &ix));
+        }
+        // VoteWithdraw (3), Authorize (1), InitializeAccount (0), UpdateCommission (5) stay in Main Lane.
+        for non_consensus in [0u32, 1, 3, 4, 5, 7, 10, 11] {
+            assert!(!is_consensus_vote_raw_bytes(&non_consensus.to_le_bytes()));
+        }
+        // Short (< 4 B) payload stays in Main Lane.
+        assert!(!is_consensus_vote_raw_bytes(&[2, 0, 0]));
     }
 }

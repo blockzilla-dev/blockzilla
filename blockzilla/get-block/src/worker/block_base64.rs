@@ -35,7 +35,21 @@ pub(super) async fn stream_full_value_into(
     let full_access = access
         .full()
         .ok_or("Base64 getBlock requires full block access")?;
-    // The V2 fields of a block with V3 frames are an empty stub. Do not render them.
+    // The V2 fields of a block with V3/V6 frames are an empty stub. Do not render them.
+    if let Some(v6) = fetched.v6_frames.as_ref() {
+        return stream_full_v6_direct_into(
+            source,
+            fetched,
+            v6,
+            access,
+            full_access,
+            config,
+            writer,
+            started,
+            start_len,
+        )
+        .await;
+    }
     if let Some(v3) = fetched.v3_frames.as_ref() {
         return stream_full_v3_direct_into(
             source,
@@ -340,6 +354,153 @@ async fn stream_full_v3_direct_into(
         started,
         writer.len().saturating_sub(start_len) as u64,
         "v3_direct",
+        None,
+    );
+    Ok(())
+}
+
+/// Zero-V2-reserialization `BZV3 v6` direct streaming JSON renderer:
+/// - Streams `V6DirectCursor` (`Full` or `NoVotes`) directly from `[F1a][F2][F1b][F3][C]`.
+/// - O(1) reward skip (`0 ns` when `config.rewards == false`, skipping 1.32M rewards cleanly!).
+/// - O(1) direct `pubkeys[lid - 1]` resolution with zero hash-table probing.
+#[allow(clippy::too_many_arguments)]
+async fn stream_full_v6_direct_into(
+    source: &WorkerSource,
+    fetched: &FetchedHotBlock,
+    v6: &V6DecodedFrames,
+    access: &FetchedAccess,
+    full_access: &FullAccessData,
+    config: GetBlockConfig,
+    writer: &mut JsonByteWriter,
+    started: f64,
+    start_len: usize,
+) -> std::result::Result<(), String> {
+    struct V6ScratchGuard(Option<blockzilla_archive_v2::V6DecodeScratch>);
+    impl Drop for V6ScratchGuard {
+        fn drop(&mut self) {
+            if let Some(s) = self.0.take() {
+                super::put_v6_scratch(s);
+            }
+        }
+    }
+
+    let mut scratch_guard = V6ScratchGuard(Some(super::take_v6_scratch()));
+    let v6_scratch = scratch_guard.0.as_mut().expect("checked");
+    let mut resolver =
+        Resolver::new_v6_for_frame0(source, full_access, &v6.frame0, v6.include_votes);
+    let key_lookup = |pk: CompactPubkey| -> std::result::Result<[u8; 32], String> {
+        match pk {
+            CompactPubkey::Raw(k) => Ok(k),
+            CompactPubkey::Id(id) => super::full_access_lookup_pubkey_for_frame0_v6(
+                full_access,
+                &v6.frame0,
+                v6.include_votes,
+                id,
+            )
+            .ok_or_else(|| format!("missing V6 pubkey id {id}")),
+        }
+    };
+    let cursor_mode = if v6.include_votes {
+        blockzilla_archive_v2::V6DirectCursorMode::Full
+    } else {
+        blockzilla_archive_v2::V6DirectCursorMode::NoVotes
+    };
+    let (mut cursor, rewards_stream) = blockzilla_archive_v2::V6DirectCursor::open(
+        &v6.frame0,
+        v6.ctx.rewards_kind,
+        cursor_mode,
+        &v6.f1a_raw,
+        v6.f2_raw.as_deref(),
+        v6.f1b_raw.as_deref(),
+        v6.f3_raw.as_deref(),
+        v6.frame_c_raw.as_deref(),
+        Some(blockzilla_archive_v2::V3KeySource::Resolver(&key_lookup)),
+        v6_scratch,
+    )?;
+
+    write_block_header_fields(writer, fetched, access);
+    if config.rewards {
+        if let Some(mut rstream) = rewards_stream {
+            writer.raw(b",\"rewards\":");
+            super::stream_v6_rewards_stream(writer, &mut resolver, &mut rstream).await?;
+            super::stream_v6_rewards_partitions(writer, &rstream);
+        } else {
+            writer.raw(b",\"rewards\":[]");
+        }
+    }
+    writer.raw(b",\"transactions\":[");
+
+    let mut wire_scratch = WireScratch {
+        static_keys: Vec::with_capacity(64),
+        lookup_keys: Vec::with_capacity(8),
+        reconstructed_ix: Vec::with_capacity(128),
+        wire_message: Vec::with_capacity(1232),
+        tx_wire: Vec::with_capacity(1536),
+    };
+    let mut msg_scratch = crate::wire_decode::MessageScratch::default();
+    let mut meta_scratch = crate::wire_decode::MetaScratch::default();
+    let mut signature_index = 0usize;
+    let mut emitted = 0usize;
+    let all_sigs = access.signatures();
+
+    while let Some(tx_meta) = cursor.next_tx_into(&mut msg_scratch, &mut meta_scratch)? {
+        if emitted != 0 {
+            writer.raw(b",");
+        }
+        emitted += 1;
+        let required = msg_scratch.header.num_required_signatures;
+        let sig_start = signature_index
+            .checked_mul(SIGNATURE_BYTES as usize)
+            .ok_or("Base64 signature offset overflows")?;
+        let sig_end = sig_start
+            .checked_add(usize::from(required) * SIGNATURE_BYTES as usize)
+            .ok_or("Base64 signature window overflows")?;
+        let signatures = all_sigs
+            .get(sig_start..sig_end)
+            .ok_or("Base64 signature window exceeds fetched signatures")?;
+
+        writer.raw(b"{\"transaction\":[\"");
+        write_message_scratch_tx_base64(
+            writer,
+            &msg_scratch,
+            &mut resolver,
+            signatures,
+            &mut wire_scratch,
+        )?;
+        writer.raw(b"\",\"base64\"],\"meta\":");
+        if tx_meta.has_meta {
+            stream_metadata_scratch_value(writer, &mut resolver, &meta_scratch, config.rewards)?;
+        } else {
+            writer.raw(b"null");
+        }
+        writer.raw(b",\"version\":");
+        match msg_scratch.kind {
+            crate::wire_decode::MessageKind::Legacy => writer.raw(br#""legacy""#),
+            crate::wire_decode::MessageKind::V0 => writer.raw(b"0"),
+            crate::wire_decode::MessageKind::V1 => writer.raw(b"1"),
+        }
+        writer.raw(b"}");
+
+        signature_index = signature_index
+            .checked_add(usize::from(required))
+            .ok_or("Base64 signature ordinal overflows")?;
+        if writer.pending_bytes() >= JSON_STREAM_CHUNK_BYTES {
+            writer.flush_chunk_async().await?;
+        }
+    }
+    if signature_index.checked_mul(SIGNATURE_BYTES as usize) != Some(all_sigs.len()) {
+        return Err("Base64 v6 signature window has trailing bytes".into());
+    }
+    writer.raw(b"]}");
+    source.record_elapsed(
+        "render_base64_get_block",
+        started,
+        writer.len().saturating_sub(start_len) as u64,
+        if v6.include_votes {
+            "v6_direct"
+        } else {
+            "v6_direct_no_votes"
+        },
         None,
     );
     Ok(())
@@ -1348,6 +1509,7 @@ mod tests {
             row,
             decoded_len: message_bytes.len() + metadata_bytes.len(),
             v3_frames: None,
+            v6_frames: None,
             block: HotBlockData::from(ArchiveV2HotBlockBlob {
                 consensus_block_id: None,
                 block_markers: Vec::new(),

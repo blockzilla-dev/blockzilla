@@ -1509,4 +1509,805 @@ mod tests {
         assert_eq!(dec_skip.block_time, None);
         assert!(dec_skip.metadata_bytes.is_empty());
     }
+
+    #[test]
+    fn bzv3frm2_and_bzv3rsv2_roundtrip_and_validate() {
+        let hdr = V3StoredFramesV2Header {
+            slot: 475_200_042,
+            parent_slot: 475_200_041,
+            block_time: Some(1_760_000_123),
+            block_height: Some(390_000_000),
+            f0_len: 120,
+            f1a_len: 80,
+            f2_len: 90,
+            f1b_len: 150,
+            f3_len: 60,
+            c_zstd_len: 210,
+            rewards_kind: crate::ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY,
+            flags: V3_STORED_FRAMES_V2_FLAG_HAS_VOTE_LANE
+                | V3_STORED_FRAMES_V2_FLAG_HAS_CONSENSUS_META,
+        };
+        let enc = encode_v3_stored_frames_v2_header(&hdr).unwrap();
+        assert_eq!(enc.len(), V3_STORED_FRAMES_V2_HEADER_LEN);
+        let mut blob = enc.to_vec();
+        blob.resize(
+            V3_STORED_FRAMES_V2_HEADER_LEN + 120 + 80 + 90 + 150 + 60 + 210,
+            0xAB,
+        );
+        assert!(is_v3_stored_frames_v2(&blob));
+        let dec = decode_v3_stored_frames_v2_header(&blob).unwrap();
+        assert_eq!(dec, hdr);
+
+        // Partial ?votes=false must have c_zstd_len == 0 when HAS_VOTE_LANE
+        let mut partial = hdr;
+        partial.flags |= V3_STORED_FRAMES_V2_FLAG_PARTIAL_NO_VOTES;
+        partial.c_zstd_len = 0;
+        let enc_p = encode_v3_stored_frames_v2_header(&partial).unwrap();
+        let mut pblob = enc_p.to_vec();
+        pblob.resize(
+            V3_STORED_FRAMES_V2_HEADER_LEN + 120 + 80 + 90 + 150 + 60,
+            0xCD,
+        );
+        assert_eq!(decode_v3_stored_frames_v2_header(&pblob).unwrap(), partial);
+
+        // BZV3RSV2 roundtrip (local-ID [7a][7b?][7c?] order -> zero-copy O(1) pubkey(lid))
+        let rsv = V3BlockResolveInfoV2 {
+            flags: V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS
+                | V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS,
+            blockhash: [0x11; 32],
+            previous_blockhash: [0x22; 32],
+            pubkeys: vec![[1u8; 32], [2u8; 32], [3u8; 32]],
+            blockhashes: vec![[0xAA; 32]],
+            vote_hashes: vec![[0xBB; 32], [0xCC; 32]],
+            main_signatures: vec![0x44; 128],
+            vote_signatures: vec![0x55; 64],
+        };
+        let wire = encode_v3_block_resolve_info_v2(&rsv).unwrap();
+        assert!(is_v3_block_resolve_info_v2(&wire));
+        let b = decode_v3_block_resolve_info_v2_borrowed(&wire).unwrap();
+        assert_eq!(b.pubkey_by_local_id(1), Some([1u8; 32]));
+        assert_eq!(b.pubkey_by_local_id(3), Some([3u8; 32]));
+        assert_eq!(b.pubkey_by_local_id(0), None);
+        assert_eq!(b.pubkey_by_local_id(4), None);
+        assert_eq!(b.main_signatures.len(), 128);
+        assert_eq!(b.vote_signatures.len(), 64);
+        assert_eq!(decode_v3_block_resolve_info_v2(&wire).unwrap(), rsv);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `BZV3FRM2` (`64 B` cacheline header for `BZV3 v6` stored-frames delivery)
+// ---------------------------------------------------------------------------
+
+/// Magic prefix for `BZV3 v6` stored-frames `.bin` payloads (`64 B` cacheline header +
+/// verbatim compressed `[F0][F1a][F2][F1b][F3][C_zstd]`).
+pub const V3_STORED_FRAMES_V2_MAGIC: [u8; 8] = *b"BZV3FRM2";
+pub const V3_STORED_FRAMES_V2_HEADER_LEN: usize = 64;
+
+/// Row/delivery flags packed in `f0_len_and_flags` bits `26..=31` (`6` bits):
+pub const V3_STORED_FRAMES_V2_FLAG_HAS_VOTE_LANE: u8 = 1 << 0;
+pub const V3_STORED_FRAMES_V2_FLAG_HAS_CONSENSUS_META: u8 = 1 << 1;
+pub const V3_STORED_FRAMES_V2_FLAG_INCOMPLETE_METADATA: u8 = 1 << 2;
+pub const V3_STORED_FRAMES_V2_FLAG_PARTIAL_NO_VOTES: u8 = 1 << 3;
+pub const V3_STORED_FRAMES_V2_FLAG_PARTIAL_STATE_ONLY: u8 = 1 << 4;
+pub const V3_STORED_FRAMES_V2_FLAG_PARTIAL_CONSENSUS_ONLY: u8 = 1 << 5;
+const V3_STORED_FRAMES_V2_KNOWN_FLAGS: u8 = 0x3F;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V3StoredFramesV2Header {
+    pub slot: u64,
+    pub parent_slot: u64,
+    pub block_time: Option<i64>,
+    pub block_height: Option<u64>,
+    pub f0_len: u32,
+    pub f1a_len: u32,
+    pub f2_len: u32,
+    pub f1b_len: u32,
+    pub f3_len: u32,
+    /// Compressed `C_zstd` byte length (raw vote signatures live in `BZV3RSV2`).
+    pub c_zstd_len: u32,
+    pub rewards_kind: u8,
+    pub flags: u8,
+}
+
+impl V3StoredFramesV2Header {
+    #[inline]
+    pub const fn has_vote_lane(&self) -> bool {
+        (self.flags & V3_STORED_FRAMES_V2_FLAG_HAS_VOTE_LANE) != 0
+    }
+    #[inline]
+    pub const fn has_consensus_meta(&self) -> bool {
+        (self.flags & V3_STORED_FRAMES_V2_FLAG_HAS_CONSENSUS_META) != 0
+    }
+    #[inline]
+    pub const fn incomplete_metadata(&self) -> bool {
+        (self.flags & V3_STORED_FRAMES_V2_FLAG_INCOMPLETE_METADATA) != 0
+    }
+    #[inline]
+    pub const fn is_partial_no_votes(&self) -> bool {
+        (self.flags & V3_STORED_FRAMES_V2_FLAG_PARTIAL_NO_VOTES) != 0
+    }
+    #[inline]
+    pub const fn is_partial_state_only(&self) -> bool {
+        (self.flags & V3_STORED_FRAMES_V2_FLAG_PARTIAL_STATE_ONLY) != 0
+    }
+    #[inline]
+    pub const fn is_partial_consensus_only(&self) -> bool {
+        (self.flags & V3_STORED_FRAMES_V2_FLAG_PARTIAL_CONSENSUS_ONLY) != 0
+    }
+    #[inline]
+    pub const fn payload_len(&self) -> Option<usize> {
+        let sum = (self.f0_len as u64)
+            + (self.f1a_len as u64)
+            + (self.f2_len as u64)
+            + (self.f1b_len as u64)
+            + (self.f3_len as u64)
+            + (self.c_zstd_len as u64);
+        if sum > usize::MAX as u64 {
+            None
+        } else {
+            Some(sum as usize)
+        }
+    }
+}
+
+#[inline]
+pub fn is_v3_stored_frames_v2(bytes: &[u8]) -> bool {
+    bytes.len() >= V3_STORED_FRAMES_V2_HEADER_LEN && bytes[..8] == V3_STORED_FRAMES_V2_MAGIC
+}
+
+pub fn encode_v3_stored_frames_v2_header(
+    hdr: &V3StoredFramesV2Header,
+) -> Result<[u8; V3_STORED_FRAMES_V2_HEADER_LEN], String> {
+    if hdr.f0_len > crate::ARCHIVE_V3_SLOT_OFFSETS_V4_MAX_F0_LEN {
+        return Err("BZV3FRM2 f0_len exceeds 24 bits".into());
+    }
+    if hdr.rewards_kind > crate::ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY {
+        return Err(format!(
+            "BZV3FRM2 invalid rewards_kind {}",
+            hdr.rewards_kind
+        ));
+    }
+    if (hdr.flags & !V3_STORED_FRAMES_V2_KNOWN_FLAGS) != 0 {
+        return Err(format!("BZV3FRM2 unknown flags {:#x}", hdr.flags));
+    }
+    let f0_and_flags =
+        hdr.f0_len | (u32::from(hdr.rewards_kind) << 24) | (u32::from(hdr.flags) << 26);
+    let mut out = [0u8; V3_STORED_FRAMES_V2_HEADER_LEN];
+    out[0..8].copy_from_slice(&V3_STORED_FRAMES_V2_MAGIC);
+    out[8..16].copy_from_slice(&hdr.slot.to_le_bytes());
+    out[16..24].copy_from_slice(&hdr.parent_slot.to_le_bytes());
+    out[24..32].copy_from_slice(&hdr.block_time.unwrap_or(i64::MIN).to_le_bytes());
+    out[32..40].copy_from_slice(&hdr.block_height.unwrap_or(u64::MAX).to_le_bytes());
+    out[40..44].copy_from_slice(&f0_and_flags.to_le_bytes());
+    out[44..48].copy_from_slice(&hdr.f1a_len.to_le_bytes());
+    out[48..52].copy_from_slice(&hdr.f2_len.to_le_bytes());
+    out[52..56].copy_from_slice(&hdr.f1b_len.to_le_bytes());
+    out[56..60].copy_from_slice(&hdr.f3_len.to_le_bytes());
+    out[60..64].copy_from_slice(&hdr.c_zstd_len.to_le_bytes());
+    Ok(out)
+}
+
+pub fn decode_v3_stored_frames_v2_header(bytes: &[u8]) -> Result<V3StoredFramesV2Header, String> {
+    if bytes.len() < V3_STORED_FRAMES_V2_HEADER_LEN || bytes[..8] != V3_STORED_FRAMES_V2_MAGIC {
+        return Err("invalid BZV3FRM2 stored-frames header".into());
+    }
+    let f0_and_flags = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+    let f0_len = f0_and_flags & crate::ARCHIVE_V3_SLOT_OFFSETS_V4_MAX_F0_LEN;
+    let rewards_kind = ((f0_and_flags >> 24) & 0x03) as u8;
+    if rewards_kind > crate::ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY {
+        return Err(format!("BZV3FRM2 invalid rewards_kind {rewards_kind}"));
+    }
+    let flags = ((f0_and_flags >> 26) & 0x3F) as u8;
+    let hdr = V3StoredFramesV2Header {
+        slot: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+        parent_slot: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+        block_time: {
+            let v = i64::from_le_bytes(bytes[24..32].try_into().unwrap());
+            (v != i64::MIN).then_some(v)
+        },
+        block_height: {
+            let v = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+            (v != u64::MAX).then_some(v)
+        },
+        f0_len,
+        f1a_len: u32::from_le_bytes(bytes[44..48].try_into().unwrap()),
+        f2_len: u32::from_le_bytes(bytes[48..52].try_into().unwrap()),
+        f1b_len: u32::from_le_bytes(bytes[52..56].try_into().unwrap()),
+        f3_len: u32::from_le_bytes(bytes[56..60].try_into().unwrap()),
+        c_zstd_len: u32::from_le_bytes(bytes[60..64].try_into().unwrap()),
+        rewards_kind,
+        flags,
+    };
+    let payload_len = hdr
+        .payload_len()
+        .ok_or_else(|| "BZV3FRM2 payload length overflow".to_string())?;
+    let expected = V3_STORED_FRAMES_V2_HEADER_LEN
+        .checked_add(payload_len)
+        .ok_or_else(|| "BZV3FRM2 total length overflow".to_string())?;
+    if bytes.len() != expected {
+        return Err(format!(
+            "BZV3FRM2 length {} differs from expected {expected}",
+            bytes.len()
+        ));
+    }
+    Ok(hdr)
+}
+
+// ---------------------------------------------------------------------------
+// 4. `BZV3RSV2` (`96 B` zero-copy local-ID `[7a][7b?][7c?]` flat resolve info)
+// ---------------------------------------------------------------------------
+
+pub const V3_BLOCK_RESOLVE_INFO_V2_MAGIC: [u8; 8] = *b"BZV3RSV2";
+pub const V3_BLOCK_RESOLVE_INFO_V2_HEADER_LEN: usize = 96;
+
+/// `[7b]` vote-only pubkeys follow `[7a]` in flat `pubkeys`.
+pub const V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS: u32 = 1 << 0;
+/// `[7c]` reward-only pubkeys follow `[7b]` (or `[7a]` if `K_vote == 0`) in flat `pubkeys`.
+pub const V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS: u32 = 1 << 1;
+const V3_BLOCK_RESOLVE_V2_KNOWN_FLAGS: u32 =
+    V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS | V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V3BlockResolveInfoV2 {
+    pub flags: u32,
+    pub blockhash: [u8; 32],
+    pub previous_blockhash: [u8; 32],
+    /// Flat `[u8; 32]` pubkeys in exact `BZV3 v6` local-ID order `[7a][7b?][7c?]`:
+    /// local ID `lid >= 1` indexes `pubkeys[lid - 1]` in O(1) with zero translation!
+    pub pubkeys: Vec<[u8; 32]>,
+    pub blockhashes: Vec<[u8; 32]>,
+    pub vote_hashes: Vec<[u8; 32]>,
+    pub main_signatures: Vec<u8>,
+    pub vote_signatures: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BorrowedV3BlockResolveInfoV2<'a> {
+    pub flags: u32,
+    pub blockhash: [u8; 32],
+    pub previous_blockhash: [u8; 32],
+    pub pubkey_count: usize,
+    pub pubkeys_raw: &'a [u8],
+    pub blockhash_count: usize,
+    pub blockhashes_raw: &'a [u8],
+    pub vote_hash_count: usize,
+    pub vote_hashes_raw: &'a [u8],
+    pub main_signatures: &'a [u8],
+    pub vote_signatures: &'a [u8],
+}
+
+impl<'a> BorrowedV3BlockResolveInfoV2<'a> {
+    #[inline]
+    pub const fn has_vote_pubkeys(&self) -> bool {
+        (self.flags & V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS) != 0
+    }
+    #[inline]
+    pub const fn has_reward_pubkeys(&self) -> bool {
+        (self.flags & V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS) != 0
+    }
+    /// O(1) direct lookup by 1-based `BZV3 v6` local pubkey ID (`1..=pubkey_count`).
+    #[inline]
+    pub fn pubkey_by_local_id(&self, lid: u32) -> Option<[u8; 32]> {
+        let idx = lid.checked_sub(1)? as usize;
+        let off = idx.checked_mul(32)?;
+        self.pubkeys_raw.get(off..off + 32)?.try_into().ok()
+    }
+    #[inline]
+    pub fn blockhash_at(&self, idx: usize) -> Option<[u8; 32]> {
+        let off = idx.checked_mul(32)?;
+        self.blockhashes_raw.get(off..off + 32)?.try_into().ok()
+    }
+    #[inline]
+    pub fn vote_hash_at(&self, idx: usize) -> Option<[u8; 32]> {
+        let off = idx.checked_mul(32)?;
+        self.vote_hashes_raw.get(off..off + 32)?.try_into().ok()
+    }
+}
+
+#[inline]
+pub fn is_v3_block_resolve_info_v2(bytes: &[u8]) -> bool {
+    bytes.len() >= V3_BLOCK_RESOLVE_INFO_V2_HEADER_LEN
+        && bytes[..8] == V3_BLOCK_RESOLVE_INFO_V2_MAGIC
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_v3_block_resolve_info_v2_from_slices(
+    flags: u32,
+    blockhash: [u8; 32],
+    previous_blockhash: [u8; 32],
+    pubkeys: &[[u8; 32]],
+    blockhashes: &[[u8; 32]],
+    vote_hashes: &[[u8; 32]],
+    main_signatures: &[u8],
+    vote_signatures: &[u8],
+) -> Result<Vec<u8>, String> {
+    if (flags & !V3_BLOCK_RESOLVE_V2_KNOWN_FLAGS) != 0 {
+        return Err(format!("BZV3RSV2 unknown flags {flags:#x}"));
+    }
+    if pubkeys.len() > MAX_V3_BLOCK_RESOLVE_ENTRIES
+        || blockhashes.len() > MAX_V3_BLOCK_RESOLVE_ENTRIES
+        || vote_hashes.len() > MAX_V3_BLOCK_RESOLVE_ENTRIES
+    {
+        return Err("BZV3RSV2 entry count exceeds bound".into());
+    }
+    if main_signatures.len() > MAX_V3_BLOCK_RESOLVE_SIGNATURE_BYTES
+        || (main_signatures.len() % 64) != 0
+        || vote_signatures.len() > MAX_V3_BLOCK_RESOLVE_SIGNATURE_BYTES
+        || (vote_signatures.len() % 64) != 0
+        || main_signatures.len().saturating_add(vote_signatures.len())
+            > MAX_V3_BLOCK_RESOLVE_SIGNATURE_BYTES
+    {
+        return Err("BZV3RSV2 signature byte length invalid or exceeds bound".into());
+    }
+    let pk_bytes = pubkeys.len().checked_mul(32).ok_or("BZV3RSV2 overflow")?;
+    let bh_bytes = blockhashes
+        .len()
+        .checked_mul(32)
+        .ok_or("BZV3RSV2 overflow")?;
+    let vh_bytes = vote_hashes
+        .len()
+        .checked_mul(32)
+        .ok_or("BZV3RSV2 overflow")?;
+    let total = V3_BLOCK_RESOLVE_INFO_V2_HEADER_LEN
+        .checked_add(pk_bytes)
+        .and_then(|n| n.checked_add(bh_bytes))
+        .and_then(|n| n.checked_add(vh_bytes))
+        .and_then(|n| n.checked_add(main_signatures.len()))
+        .and_then(|n| n.checked_add(vote_signatures.len()))
+        .ok_or("BZV3RSV2 total length overflow")?;
+
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&V3_BLOCK_RESOLVE_INFO_V2_MAGIC);
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&blockhash);
+    out.extend_from_slice(&previous_blockhash);
+    out.extend_from_slice(&(pubkeys.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(blockhashes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(vote_hashes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(main_signatures.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(vote_signatures.len() as u32).to_le_bytes());
+    for k in pubkeys {
+        out.extend_from_slice(k);
+    }
+    for h in blockhashes {
+        out.extend_from_slice(h);
+    }
+    for v in vote_hashes {
+        out.extend_from_slice(v);
+    }
+    out.extend_from_slice(main_signatures);
+    out.extend_from_slice(vote_signatures);
+    debug_assert_eq!(out.len(), total);
+    Ok(out)
+}
+
+pub fn encode_v3_block_resolve_info_v2(info: &V3BlockResolveInfoV2) -> Result<Vec<u8>, String> {
+    encode_v3_block_resolve_info_v2_from_slices(
+        info.flags,
+        info.blockhash,
+        info.previous_blockhash,
+        &info.pubkeys,
+        &info.blockhashes,
+        &info.vote_hashes,
+        &info.main_signatures,
+        &info.vote_signatures,
+    )
+}
+
+pub fn decode_v3_block_resolve_info_v2_borrowed(
+    bytes: &[u8],
+) -> Result<BorrowedV3BlockResolveInfoV2<'_>, String> {
+    if bytes.len() < V3_BLOCK_RESOLVE_INFO_V2_HEADER_LEN
+        || bytes[..8] != V3_BLOCK_RESOLVE_INFO_V2_MAGIC
+    {
+        return Err("invalid BZV3RSV2 resolve info header".into());
+    }
+    let flags = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if (flags & !V3_BLOCK_RESOLVE_V2_KNOWN_FLAGS) != 0 {
+        return Err(format!("BZV3RSV2 unknown flags {flags:#x}"));
+    }
+    let mut blockhash = [0u8; 32];
+    blockhash.copy_from_slice(&bytes[12..44]);
+    let mut previous_blockhash = [0u8; 32];
+    previous_blockhash.copy_from_slice(&bytes[44..76]);
+    let pubkey_count = u32::from_le_bytes(bytes[76..80].try_into().unwrap()) as usize;
+    let blockhash_count = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
+    let vote_hash_count = u32::from_le_bytes(bytes[84..88].try_into().unwrap()) as usize;
+    let main_sig_bytes = u32::from_le_bytes(bytes[88..92].try_into().unwrap()) as usize;
+    let vote_sig_bytes = u32::from_le_bytes(bytes[92..96].try_into().unwrap()) as usize;
+
+    if pubkey_count > MAX_V3_BLOCK_RESOLVE_ENTRIES
+        || blockhash_count > MAX_V3_BLOCK_RESOLVE_ENTRIES
+        || vote_hash_count > MAX_V3_BLOCK_RESOLVE_ENTRIES
+    {
+        return Err("BZV3RSV2 entry count exceeds bound".into());
+    }
+    if main_sig_bytes > MAX_V3_BLOCK_RESOLVE_SIGNATURE_BYTES
+        || (main_sig_bytes % 64) != 0
+        || vote_sig_bytes > MAX_V3_BLOCK_RESOLVE_SIGNATURE_BYTES
+        || (vote_sig_bytes % 64) != 0
+        || main_sig_bytes.saturating_add(vote_sig_bytes) > MAX_V3_BLOCK_RESOLVE_SIGNATURE_BYTES
+    {
+        return Err("BZV3RSV2 signature byte length invalid or exceeds bound".into());
+    }
+    let pk_start = V3_BLOCK_RESOLVE_INFO_V2_HEADER_LEN;
+    let pk_end = pk_start
+        .checked_add(pubkey_count.checked_mul(32).ok_or("BZV3RSV2 overflow")?)
+        .ok_or("BZV3RSV2 overflow")?;
+    let bh_end = pk_end
+        .checked_add(blockhash_count.checked_mul(32).ok_or("BZV3RSV2 overflow")?)
+        .ok_or("BZV3RSV2 overflow")?;
+    let vh_end = bh_end
+        .checked_add(vote_hash_count.checked_mul(32).ok_or("BZV3RSV2 overflow")?)
+        .ok_or("BZV3RSV2 overflow")?;
+    let ms_end = vh_end
+        .checked_add(main_sig_bytes)
+        .ok_or("BZV3RSV2 overflow")?;
+    let vs_end = ms_end
+        .checked_add(vote_sig_bytes)
+        .ok_or("BZV3RSV2 overflow")?;
+    if vs_end != bytes.len() {
+        return Err(format!(
+            "BZV3RSV2 length {} differs from expected {vs_end}",
+            bytes.len()
+        ));
+    }
+    Ok(BorrowedV3BlockResolveInfoV2 {
+        flags,
+        blockhash,
+        previous_blockhash,
+        pubkey_count,
+        pubkeys_raw: &bytes[pk_start..pk_end],
+        blockhash_count,
+        blockhashes_raw: &bytes[pk_end..bh_end],
+        vote_hash_count,
+        vote_hashes_raw: &bytes[bh_end..vh_end],
+        main_signatures: &bytes[vh_end..ms_end],
+        vote_signatures: &bytes[ms_end..vs_end],
+    })
+}
+
+pub fn decode_v3_block_resolve_info_v2(bytes: &[u8]) -> Result<V3BlockResolveInfoV2, String> {
+    let b = decode_v3_block_resolve_info_v2_borrowed(bytes)?;
+    Ok(V3BlockResolveInfoV2 {
+        flags: b.flags,
+        blockhash: b.blockhash,
+        previous_blockhash: b.previous_blockhash,
+        pubkeys: b
+            .pubkeys_raw
+            .chunks_exact(32)
+            .map(|c| c.try_into().unwrap())
+            .collect(),
+        blockhashes: b
+            .blockhashes_raw
+            .chunks_exact(32)
+            .map(|c| c.try_into().unwrap())
+            .collect(),
+        vote_hashes: b
+            .vote_hashes_raw
+            .chunks_exact(32)
+            .map(|c| c.try_into().unwrap())
+            .collect(),
+        main_signatures: b.main_signatures.to_vec(),
+        vote_signatures: b.vote_signatures.to_vec(),
+    })
+}
+
+/// Flatten sorted `ArchiveV2BlockAccessBlockhash` entries into the exact `f0.block_blockhash_ids`
+/// order required by `BZV3RSV2`.
+pub fn flatten_blockhashes_for_frame0_v6(
+    f0: &crate::ArchiveV3Frame0V6,
+    blockhashes: &[ArchiveV2BlockAccessBlockhash],
+) -> Result<Vec<[u8; 32]>, String> {
+    let mut out = Vec::with_capacity(f0.block_blockhash_ids.len());
+    for &id in &f0.block_blockhash_ids {
+        let pos = blockhashes
+            .binary_search_by_key(&id, |e| e.id)
+            .map_err(|_| format!("BZV3RSV2 missing blockhash id {id}"))?;
+        out.push(blockhashes[pos].blockhash);
+    }
+    Ok(out)
+}
+
+/// Flatten sorted `ArchiveV2BlockAccessVoteHash` entries into the exact `f0.block_vote_refs`
+/// order required by `BZV3RSV2`.
+pub fn flatten_vote_hashes_for_frame0_v6(
+    f0: &crate::ArchiveV3Frame0V6,
+    vote_hashes: &[ArchiveV2BlockAccessVoteHash],
+) -> Result<Vec<[u8; 32]>, String> {
+    let mut out = Vec::with_capacity(f0.count_vote_hashes());
+    for vref in &f0.block_vote_refs {
+        let pos = vote_hashes
+            .binary_search_by_key(&vref.block_id, |e| e.block_id)
+            .map_err(|_| format!("BZV3RSV2 missing vote hash block_id {}", vref.block_id))?;
+        let entry = &vote_hashes[pos];
+        if (vref.presence_mask & 1) != 0 {
+            out.push(entry.bank_hash.ok_or_else(|| {
+                format!("BZV3RSV2 missing bank_hash for block_id {}", vref.block_id)
+            })?);
+        }
+        if (vref.presence_mask & 2) != 0 {
+            out.push(entry.block_id_hash.ok_or_else(|| {
+                format!(
+                    "BZV3RSV2 missing block_id_hash for block_id {}",
+                    vref.block_id
+                )
+            })?);
+        }
+    }
+    Ok(out)
+}
+
+impl<'a> BorrowedV3BlockResolveInfoV2<'a> {
+    /// Extract flat `[7a]` (when `!include_votes`) or `[7a][7b]` (when `include_votes`) `[u8; 32]`
+    /// pubkeys in exact 1-based local-ID order for `V3KeySource::Frame0Resolved`.
+    pub fn resolve_tx_pubkeys_v6(
+        &self,
+        f0: &crate::ArchiveV3Frame0V6,
+        include_votes: bool,
+    ) -> Result<Vec<[u8; 32]>, String> {
+        let k_main = f0.main_pubkey_ids.len();
+        let k_vote = if include_votes && f0.has_vote_lane() {
+            if !self.has_vote_pubkeys() && !f0.vote_only_pubkey_ids.is_empty() {
+                return Err("BZV3RSV2 missing vote pubkeys required for include_votes=true".into());
+            }
+            f0.vote_only_pubkey_ids.len()
+        } else {
+            0
+        };
+        let need = k_main + k_vote;
+        if self.pubkey_count < need {
+            return Err(format!(
+                "BZV3RSV2 pubkey_count {} < required tx pubkeys {need}",
+                self.pubkey_count
+            ));
+        }
+        let mut out = Vec::with_capacity(need);
+        for chunk in self.pubkeys_raw[..need * 32].chunks_exact(32) {
+            out.push(chunk.try_into().unwrap());
+        }
+        Ok(out)
+    }
+
+    /// Reconstruct a sorted `ArchiveV2BlockAccessBlob` from `BZV3RSV2` + `ArchiveV3Frame0V6`,
+    /// interleaving `main_signatures` and `vote_signatures` via `f0.vote_bitmap` when
+    /// `include_votes && f0.has_vote_lane()`.
+    pub fn to_block_access_blob_v6(
+        &self,
+        f0: &crate::ArchiveV3Frame0V6,
+        include_votes: bool,
+    ) -> Result<ArchiveV2BlockAccessBlob, String> {
+        let k_main = f0.main_pubkey_ids.len();
+        let k_vote = if self.has_vote_pubkeys() {
+            f0.vote_only_pubkey_ids.len()
+        } else {
+            0
+        };
+        let k_rew = if self.has_reward_pubkeys() {
+            f0.reward_only_pubkey_ids.len()
+        } else {
+            0
+        };
+        let expected_pks = k_main + k_vote + k_rew;
+        if self.pubkey_count != expected_pks {
+            return Err(format!(
+                "BZV3RSV2 pubkey_count {} differs from Frame 0 expected {expected_pks}",
+                self.pubkey_count
+            ));
+        }
+        if include_votes
+            && f0.has_vote_lane()
+            && !self.has_vote_pubkeys()
+            && !f0.vote_only_pubkey_ids.is_empty()
+        {
+            return Err("BZV3RSV2 missing vote-only pubkeys for full decode".into());
+        }
+
+        let mut pubkeys = Vec::with_capacity(expected_pks);
+        let mut pk_off = 0usize;
+        for &id in &f0.main_pubkey_ids {
+            let pk: [u8; 32] = self.pubkeys_raw[pk_off..pk_off + 32].try_into().unwrap();
+            pubkeys.push(ArchiveV2BlockAccessPubkey { id, pubkey: pk });
+            pk_off += 32;
+        }
+        if self.has_vote_pubkeys() {
+            for &id in &f0.vote_only_pubkey_ids {
+                let pk: [u8; 32] = self.pubkeys_raw[pk_off..pk_off + 32].try_into().unwrap();
+                pubkeys.push(ArchiveV2BlockAccessPubkey { id, pubkey: pk });
+                pk_off += 32;
+            }
+        }
+        if self.has_reward_pubkeys() {
+            for &id in &f0.reward_only_pubkey_ids {
+                let pk: [u8; 32] = self.pubkeys_raw[pk_off..pk_off + 32].try_into().unwrap();
+                pubkeys.push(ArchiveV2BlockAccessPubkey { id, pubkey: pk });
+                pk_off += 32;
+            }
+        }
+        pubkeys.sort_unstable_by_key(|e| e.id);
+
+        if self.blockhash_count != f0.block_blockhash_ids.len() {
+            return Err(format!(
+                "BZV3RSV2 blockhash_count {} differs from Frame 0 {}",
+                self.blockhash_count,
+                f0.block_blockhash_ids.len()
+            ));
+        }
+        let mut blockhashes = Vec::with_capacity(self.blockhash_count);
+        for (idx, &id) in f0.block_blockhash_ids.iter().enumerate() {
+            let off = idx * 32;
+            blockhashes.push(ArchiveV2BlockAccessBlockhash {
+                id,
+                blockhash: self.blockhashes_raw[off..off + 32].try_into().unwrap(),
+            });
+        }
+
+        let mut vote_hashes = Vec::new();
+        if include_votes && f0.has_vote_lane() {
+            let expected_vh = f0.count_vote_hashes();
+            if self.vote_hash_count != expected_vh {
+                return Err(format!(
+                    "BZV3RSV2 vote_hash_count {} differs from Frame 0 expected {expected_vh}",
+                    self.vote_hash_count
+                ));
+            }
+            vote_hashes.reserve(f0.block_vote_refs.len());
+            let mut vh_off = 0usize;
+            for vref in &f0.block_vote_refs {
+                let bank_hash = if (vref.presence_mask & 1) != 0 {
+                    let h: [u8; 32] = self.vote_hashes_raw[vh_off..vh_off + 32]
+                        .try_into()
+                        .unwrap();
+                    vh_off += 32;
+                    Some(h)
+                } else {
+                    None
+                };
+                let block_id_hash = if (vref.presence_mask & 2) != 0 {
+                    let h: [u8; 32] = self.vote_hashes_raw[vh_off..vh_off + 32]
+                        .try_into()
+                        .unwrap();
+                    vh_off += 32;
+                    Some(h)
+                } else {
+                    None
+                };
+                vote_hashes.push(ArchiveV2BlockAccessVoteHash {
+                    block_id: vref.block_id,
+                    bank_hash,
+                    block_id_hash,
+                });
+            }
+        }
+
+        let expected_main_sig_bytes = (f0.main_sig_total() as usize)
+            .checked_mul(64)
+            .ok_or("BZV3RSV2 main_sig_bytes overflow")?;
+        if self.main_signatures.len() != expected_main_sig_bytes {
+            return Err(format!(
+                "BZV3RSV2 main_signatures len {} differs from Frame 0 expected {expected_main_sig_bytes}",
+                self.main_signatures.len()
+            ));
+        }
+
+        let (signature_counts, signatures) = if include_votes && f0.has_vote_lane() {
+            let expected_vote_sig_bytes = (f0.vote_sig_total() as usize)
+                .checked_mul(64)
+                .ok_or("BZV3RSV2 vote_sig_bytes overflow")?;
+            if self.vote_signatures.len() != expected_vote_sig_bytes {
+                return Err(format!(
+                    "BZV3RSV2 vote_signatures len {} differs from Frame 0 expected {expected_vote_sig_bytes}",
+                    self.vote_signatures.len()
+                ));
+            }
+            let counts = f0.all_sig_counts_interleaved();
+            let mut sigs =
+                Vec::with_capacity(self.main_signatures.len() + self.vote_signatures.len());
+            crate::interleave_sigs_by_vote_bitmap(
+                self.main_signatures,
+                self.vote_signatures,
+                f0,
+                &mut sigs,
+            )?;
+            (counts, sigs)
+        } else {
+            (f0.main_sig_counts.clone(), self.main_signatures.to_vec())
+        };
+
+        Ok(ArchiveV2BlockAccessBlob {
+            version: WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
+            flags: 0,
+            blockhash: self.blockhash,
+            previous_blockhash: self.previous_blockhash,
+            signature_counts,
+            signatures,
+            pubkeys,
+            blockhashes,
+            vote_hashes,
+        })
+    }
+}
+
+#[cfg(test)]
+mod v2_wire_tests {
+    use super::*;
+
+    #[test]
+    fn bzv3frm2_and_bzv3rsv2_roundtrip_full_and_no_votes() {
+        let f0 = crate::ArchiveV3Frame0V6 {
+            slot: 345_600_100,
+            f0_flags: crate::F0_V6_FLAG_HAS_VOTE_LANE,
+            main_tx_count: 2,
+            vote_tx_count: 1,
+            max_main_id: 20,
+            main_pubkey_ids: vec![5, 20],
+            main_program_lids: vec![1],
+            block_mints: vec![],
+            max_vote_id: 30,
+            vote_only_pubkey_ids: vec![10, 30],
+            block_blockhash_ids: vec![1, 2],
+            block_vote_refs: vec![crate::CompactVoteRef {
+                block_id: 7,
+                presence_mask: 3,
+            }],
+            main_sig_counts: vec![1, 2],
+            vote_sig_counts: vec![1],
+            vote_bitmap: vec![0b010],
+            reward_only_pubkey_ids: vec![15],
+        };
+        let hdr = V3StoredFramesV2Header {
+            slot: f0.slot,
+            parent_slot: f0.slot - 1,
+            block_time: Some(1_749_449_639),
+            block_height: Some(323_810_930),
+            f0_len: 10,
+            f1a_len: 20,
+            f2_len: 30,
+            f1b_len: 40,
+            f3_len: 50,
+            c_zstd_len: 60,
+            rewards_kind: crate::ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY,
+            flags: V3_STORED_FRAMES_V2_FLAG_HAS_VOTE_LANE,
+        };
+        let mut frm = Vec::new();
+        frm.extend_from_slice(&encode_v3_stored_frames_v2_header(&hdr).unwrap());
+        frm.resize(frm.len() + hdr.payload_len().unwrap(), 0x55);
+        assert!(is_v3_stored_frames_v2(&frm));
+        assert_eq!(decode_v3_stored_frames_v2_header(&frm).unwrap(), hdr);
+
+        let main_sigs = vec![0x11u8; 3 * 64];
+        let vote_sigs = vec![0x22u8; 64];
+        let rsv = encode_v3_block_resolve_info_v2_from_slices(
+            V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS | V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS,
+            [0xaa; 32],
+            [0xbb; 32],
+            &[[5; 32], [20; 32], [10; 32], [30; 32], [15; 32]],
+            &[[0x01; 32], [0x02; 32]],
+            &[[0xc1; 32], [0xc2; 32]],
+            &main_sigs,
+            &vote_sigs,
+        )
+        .unwrap();
+        assert!(is_v3_block_resolve_info_v2(&rsv));
+        let borrowed = decode_v3_block_resolve_info_v2_borrowed(&rsv).unwrap();
+        assert_eq!(borrowed.pubkey_by_local_id(1), Some([5; 32]));
+        assert_eq!(borrowed.pubkey_by_local_id(5), Some([15; 32]));
+        let blob_full = borrowed.to_block_access_blob_v6(&f0, true).unwrap();
+        assert_eq!(blob_full.pubkeys.len(), 5);
+        assert_eq!(
+            blob_full.pubkeys.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![5, 10, 15, 20, 30]
+        );
+        assert_eq!(blob_full.signature_counts, vec![1, 1, 2]);
+        assert_eq!(&blob_full.signatures[0..64], &[0x11u8; 64]);
+        assert_eq!(&blob_full.signatures[64..128], &[0x22u8; 64]);
+        assert_eq!(&blob_full.signatures[128..256], &[0x11u8; 128]);
+        assert_eq!(blob_full.vote_hashes.len(), 1);
+
+        let blob_nv = borrowed.to_block_access_blob_v6(&f0, false).unwrap();
+        assert_eq!(blob_nv.signature_counts, vec![1, 2]);
+        assert_eq!(blob_nv.signatures, main_sigs);
+        assert!(blob_nv.vote_hashes.is_empty());
+    }
 }

@@ -14,10 +14,12 @@ use blockzilla_archive_v2::{
     ARCHIVE_V2_TX_FLAG_HAS_INNER_IX, ARCHIVE_V2_TX_FLAG_HAS_LOGS, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
     ARCHIVE_V2_VOTE_HASH_REGISTRY_FILE, ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN,
     ARCHIVE_V3_BLOCKS_FILE, ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE,
-    ARCHIVE_V3_FRAME0_VERSION_V5, ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD,
-    ARCHIVE_V3_SLOT_OFFSETS_FILE, ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY,
-    ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS, ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED,
-    ARCHIVE_V3_TX_FLAG_LOGS_REPLAY_BACKFILLED, ARCHIVE_V3_TX_FLAG_METADATA_REPLAY_BACKFILLED,
+    ARCHIVE_V3_ENCODER_RULES_V6_DEFINITIVE, ARCHIVE_V3_FRAME0_VERSION_V6,
+    ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD, ARCHIVE_V3_SLOT_OFFSETS_FILE,
+    ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN_V4, ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_FIRST_SEEN_REGISTRY,
+    ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_HAS_REPLAY_BACKFILLED_METADATA,
+    ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED, ARCHIVE_V3_TX_FLAG_LOGS_REPLAY_BACKFILLED,
+    ARCHIVE_V3_TX_FLAG_METADATA_REPLAY_BACKFILLED,
     ARCHIVE_V3_TX_FLAG_TOKEN_BALANCES_REPLAY_BACKFILLED, ArchiveV2HotBlockBlob,
     ArchiveV2HotBlockHeader, ArchiveV2HotBlockIndexRow, ArchiveV2HotInstruction,
     ArchiveV2HotInstructionData, ArchiveV2HotLegacyMessage, ArchiveV2HotMessagePayload,
@@ -35,7 +37,7 @@ use blockzilla_archive_v2::{
     WincodeArchiveV2PohRecord, WincodeArchiveV2PohRecordLegacyNoSignatureCount,
     WincodeArchiveV2ShreddingRecord, archive_v3_blocks_shard_file_name,
     compute_archive_v3_generation_digest, decode_frame0_v3_header,
-    decode_merged_blockhash_registry_header_v3, decode_v3_frame0_with_context,
+    decode_merged_blockhash_registry_header_v3, decode_v6_frame0,
     deserialize_archive_v3_hot_block_blob, encode_v3_frames_from_hot_block_into_scratch,
     frame0_v3_data_offset, frame0_v3_expected_file_len, is_merged_blockhash_registry_v3,
     is_vote_hash_registry_v2, parse_slot_offsets_v3_file, slot_offsets_v3_shard_lengths,
@@ -285,10 +287,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
     let pk_hi: [u8; 32] = sk_hi.verifying_key().to_bytes();
     let pk_dest = [33u8; 32];
     let pk_sys = blockzilla_primitives::SYSTEM_PROGRAM_ID;
-    let pk_vote_prog = [
-        7, 97, 72, 29, 53, 116, 116, 187, 124, 77, 118, 36, 235, 211, 189, 179, 216, 53, 94, 115,
-        209, 16, 67, 252, 13, 163, 83, 128, 128, 128, 128, 128,
-    ];
+    let pk_vote_prog = blockzilla_primitives::VOTE_PROGRAM_ID;
     let pk_mint = [44u8; 32];
     let pk_token_prog = [55u8; 32];
 
@@ -1815,11 +1814,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         let fs_v3 = tmp.path().join("v3-first-seen-e1");
         cleanup.watch(fs_v3.clone());
         copy_dir_writable(&v3_epoch1, &fs_src);
-        // Remove manifest and flip BZSLOF3! header flag to FIRST_SEEN_REGISTRY so source is a valid first-seen Definitive V3 epoch.
+        // Remove manifest and flip BZSLOF3! v4 header flag to FIRST_SEEN_REGISTRY so source is a valid first-seen Definitive V3 epoch.
         fs::remove_file(fs_src.join(ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE)).unwrap();
         let mut so_bytes = fs::read(fs_src.join(ARCHIVE_V3_SLOT_OFFSETS_FILE)).unwrap();
         let old_flags = u16::from_le_bytes(so_bytes[14..16].try_into().unwrap());
-        let new_flags = old_flags | ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY;
+        let new_flags = old_flags | ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_FIRST_SEEN_REGISTRY;
         so_bytes[14..16].copy_from_slice(&new_flags.to_le_bytes());
         fs::write(fs_src.join(ARCHIVE_V3_SLOT_OFFSETS_FILE), &so_bytes).unwrap();
 
@@ -1911,6 +1910,8 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         let mut v2_blocks_out = Vec::new();
         let mut v2_rows = Vec::new();
         let mut off = 0u64;
+        let mut tx_ord = 0u64;
+        let mut sig_ord = 0u64;
         for blk_res in v3_reader.blocks() {
             let b = blk_res.unwrap();
             let mut blob = b.block;
@@ -1945,6 +1946,10 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             row.compressed_offset = off;
             row.compressed_len = comp.len() as u32;
             row.uncompressed_len = raw.len() as u32;
+            row.first_tx_ordinal = tx_ord;
+            row.first_signature_ordinal = sig_ord;
+            tx_ord += u64::from(row.tx_count);
+            sig_ord += u64::from(row.signature_count);
             off += comp.len() as u64;
             v2_blocks_out.extend_from_slice(&comp);
             v2_rows.push(row);
@@ -2225,7 +2230,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
                     frame0_v3_expected_file_len(hdr.row_count, hdr.data_bytes).unwrap()
                 );
                 let data_start = frame0_v3_data_offset(hdr.row_count).unwrap();
-                let (so_hdr, so_ents) = parse_slot_offsets_v3_file(
+                let (_so_hdr, so_ents) = parse_slot_offsets_v3_file(
                     &fs::read(epoch_dir.join(ARCHIVE_V3_SLOT_OFFSETS_FILE)).unwrap(),
                 )
                 .unwrap();
@@ -2243,16 +2248,13 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
                         .unwrap()
                         .unwrap() as usize;
                     let f0_raw = zstd::bulk::decompress(comp, cap).unwrap();
-                    assert_eq!(f0_raw[4], ARCHIVE_V3_FRAME0_VERSION_V5);
-                    let ctx = so_ents[i]
-                        .row
-                        .to_frame0_context(&so_hdr, so_ents[i].slot, so_ents[i].parent_slot)
-                        .unwrap();
-                    let f0 = decode_v3_frame0_with_context(&f0_raw, Some(ctx)).unwrap();
+                    assert_eq!(f0_raw[4], ARCHIVE_V3_FRAME0_VERSION_V6);
+                    let f0 = decode_v6_frame0(&f0_raw, Some(exp_slot)).unwrap();
                     assert_eq!(f0.slot, exp_slot);
-                    assert!(
-                        f0.has_signature_counts(),
-                        "emitted Frame 0 must be BZV3 v5!"
+                    assert_eq!(
+                        f0.main_sig_total(),
+                        so_ents[i].row.signature_count,
+                        "emitted Frame 0 must be BZV3 v6!"
                     );
                 }
             };
@@ -2463,8 +2465,6 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         )
         .unwrap();
         assert_eq!(so_hdr_c.shard_count, 1);
-        let def_blocks =
-            fs::read(v3_e1_coord_fs.join(archive_v3_blocks_shard_file_name(0))).unwrap();
         let coord_reader =
             CompactArchiveReader::open(CompactPinnedSource::new(&v3_e1_coord_fs)).unwrap();
         let mut early_blocks = Vec::new();
@@ -2477,13 +2477,14 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         let mut zc = zstd::bulk::Compressor::new(6).unwrap();
         zc.include_contentsize(true).unwrap();
         for (idx_i, entry) in so_ents_c.iter().enumerate() {
-            let off = entry.row.byte_offset(&so_hdr_c) as usize;
-            let frames_len = entry.row.frames_len().unwrap() as usize;
-            let sig_len = entry.row.signature_bytes() as usize;
-            let sigs = &def_blocks[off + frames_len..off + frames_len + sig_len];
-            early_sigs.extend_from_slice(sigs);
+            let sigs = coord_reader
+                .read_block_signatures_interleaved(idx_i)
+                .unwrap();
+            early_sigs.extend_from_slice(&sigs);
 
             let decoded_blk = coord_reader.read_block(idx_i).unwrap();
+            let total_sigs = decoded_blk.index_row.signature_count;
+            assert_eq!(sigs.len(), total_sigs as usize * 64);
             encode_v3_frames_from_hot_block_into_scratch(
                 &decoded_blk.block,
                 V3EncodeOptions {
@@ -2517,11 +2518,11 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
                 tx_count: f0.tx_count,
                 first_tx_ordinal: tx_ord,
                 first_signature_ordinal: sig_ord,
-                signature_count: entry.row.signature_count,
+                signature_count: total_sigs,
             });
             comp_off += u64::from(clen);
             tx_ord += u64::from(f0.tx_count);
-            sig_ord += u64::from(entry.row.signature_count);
+            sig_ord += u64::from(total_sigs);
         }
         fs::write(early_v3_dir.join(ARCHIVE_V2_BLOCKS_FILE), &early_blocks).unwrap();
         fs::write(early_v3_dir.join(ARCHIVE_V2_SIGNATURES_FILE), &early_sigs).unwrap();
@@ -2641,14 +2642,15 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
                 && splice_ver.source_parity_verified
         );
 
-        // Verify bit 26 (`has_alpenglow_markers`) is set on block 0 (has markers) and clear on block 1,
-        // and that clearing bit 26 on a block with markers is caught immediately by `verify_epoch`!
+        // Verify v4 row bit 27 (`has_consensus_meta_v4`) is set on block 0 (has markers) and clear on block 1,
+        // and that clearing bit 27 on a block with markers is caught immediately by `verify_epoch`!
         let (sp_so_hdr, sp_so_ents) = parse_slot_offsets_v3_file(
             &fs::read(spliced_v3_dir.join(ARCHIVE_V3_SLOT_OFFSETS_FILE)).unwrap(),
         )
         .unwrap();
-        assert!(sp_so_ents[0].row.has_alpenglow_markers());
-        assert!(!sp_so_ents[1].row.has_alpenglow_markers());
+        assert!(sp_so_hdr.is_v4());
+        assert!(sp_so_ents[0].row.has_consensus_meta_v4());
+        assert!(!sp_so_ents[1].row.has_consensus_meta_v4());
 
         let tampered_flag_dir = tmp.path().join("tampered-cleared-alpenglow-flag");
         fs::create_dir_all(&tampered_flag_dir).unwrap();
@@ -2663,13 +2665,15 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         make_tree_writable(&tampered_flag_dir);
         let so_path = tampered_flag_dir.join(ARCHIVE_V3_SLOT_OFFSETS_FILE);
         let mut so_bytes = fs::read(&so_path).unwrap();
-        let b0_off = (sp_so_ents[0].slot - sp_so_hdr.first_slot) as usize * 32 + 128;
-        // Clear bit 26 (`has_alpenglow_markers`) in `sig_count_and_flags` (bytes 28..32 of the 32B row).
-        let mut sig_and_flags =
-            u32::from_le_bytes(so_bytes[b0_off + 28..b0_off + 32].try_into().unwrap());
-        assert_ne!(sig_and_flags & (1u32 << 26), 0);
-        sig_and_flags &= !(1u32 << 26);
-        so_bytes[b0_off + 28..b0_off + 32].copy_from_slice(&sig_and_flags.to_le_bytes());
+        let b0_off = (sp_so_ents[0].slot - sp_so_hdr.first_slot) as usize
+            * ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN_V4
+            + 128;
+        // Clear bit 27 (`HAS_CONSENSUS_META`) in `f0_len_and_flags` (bytes 12..16 of the 40B v4 row).
+        let mut f0_and_flags =
+            u32::from_le_bytes(so_bytes[b0_off + 12..b0_off + 16].try_into().unwrap());
+        assert_ne!(f0_and_flags & (1u32 << 27), 0);
+        f0_and_flags &= !(1u32 << 27);
+        so_bytes[b0_off + 12..b0_off + 16].copy_from_slice(&f0_and_flags.to_le_bytes());
         fs::write(&so_path, &so_bytes).unwrap();
         let flag_err = verify_epoch(VerifyOptions {
             target: tampered_flag_dir,
@@ -2679,9 +2683,10 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
             ..VerifyOptions::default()
         })
         .unwrap_err();
+        let flag_msg = format!("{flag_err:#}");
         assert!(
-            flag_err.to_string().contains("has_alpenglow_markers"),
-            "expected has_alpenglow_markers mismatch error, got: {flag_err:#}"
+            flag_msg.contains("has_consensus_meta") || flag_msg.contains("Frame C"),
+            "expected has_consensus_meta/Frame C mismatch error, got: {flag_msg}"
         );
 
         // -----------------------------------------------------------------
@@ -2729,10 +2734,6 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
         )
         .unwrap();
         assert!(s2_hdr.sharded_blocks());
-        assert_ne!(
-            s2_hdr.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS,
-            0
-        );
         assert_eq!(s2_hdr.shard_count, 2);
         assert_eq!(s2_ents[0].row.shard_id(&s2_hdr).unwrap(), 0);
         assert_eq!(s2_ents[0].row.byte_offset(&s2_hdr), 0);
@@ -3004,9 +3005,7 @@ fn canonical_v3_end_to_end_upgrades_all_9_drifts_and_fails_closed_on_tamper() {
 
 #[test]
 fn fable_b2_x10_x15_interleaved_raw_parity_defer_manifest_and_block1_f1a_tamper() {
-    use blockzilla_archive_v2::{
-        ArchiveV3Frame0Context, encode_slot_offsets_v3_header, encode_slot_offsets_v3_row,
-    };
+    use blockzilla_archive_v2::{encode_slot_offsets_v3_header, encode_slot_offsets_v4_row};
 
     let tmp = TempDir::new().unwrap();
     let mut cleanup = WritableCleanup::new();
@@ -3382,8 +3381,8 @@ fn fable_b2_x10_x15_interleaved_raw_parity_defer_manifest_and_block1_f1a_tamper(
         "X15: --defer-manifest build_id/slot_offsets.bin must match normal run bit-for-bit"
     );
 
-    // B2: Tamper `frame1a_compressed_len` on BLOCK 1 (not block 0!) and confirm BOTH readers
-    // and `verify_epoch` fail closed!
+    // B2: Tamper `f1a_len` / `f2_len` boundary on BLOCK 1 (not block 0!) in `slot_offsets.bin` v4
+    // (keeping total span length equal) and confirm BOTH readers and `verify_epoch` fail closed!
     let tamper_b2 = tmp.path().join("tamper-b2-block1");
     copy_dir_writable(&out_fast, &tamper_b2);
     fs::remove_file(tamper_b2.join(ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE)).unwrap();
@@ -3391,51 +3390,23 @@ fn fable_b2_x10_x15_interleaved_raw_parity_defer_manifest_and_block1_f1a_tamper(
         let so_path = tamper_b2.join(ARCHIVE_V3_SLOT_OFFSETS_FILE);
         let sh_path = tamper_b2.join(&shard0);
         let mut so_bytes = fs::read(&so_path).unwrap();
-        let (mut hdr, ents) = parse_slot_offsets_v3_file(&so_bytes).unwrap();
+        let (hdr, ents) = parse_slot_offsets_v3_file(&so_bytes).unwrap();
         let sh_bytes = fs::read(&sh_path).unwrap();
 
         let b1 = &ents[1];
         let b1_off = b1.row.byte_offset(&hdr) as usize;
         let b1_f0_end = b1_off + b1.row.f0_len as usize;
         let b1_f0_raw = zstd::bulk::decompress(&sh_bytes[b1_off..b1_f0_end], 1 << 20).unwrap();
-        let ctx1 = ArchiveV3Frame0Context {
-            slot: b1.slot,
-            parent_slot: ents[0].slot,
-            blockhash_id: b1.row.block_id + 1,
-            previous_blockhash_id: b1.row.block_id,
-            block_time: b1.row.block_time_opt(&hdr),
-            block_height: hdr.block_height_for(b1.row.block_id),
-            reward_count: b1.row.reward_count_for_frame0(),
-            has_rewards_envelope: b1.row.has_rewards_envelope(),
-            slot_stored_lens: [b1.row.f1_len, b1.row.f2_len, b1.row.f3_len],
-        };
-        let f0 = decode_v3_frame0_with_context(&b1_f0_raw, Some(ctx1)).unwrap();
-        assert_eq!(f0.format_version, ARCHIVE_V3_FRAME0_VERSION_V5);
-        let bad_f1a_len = if f0.frame1a_compressed_len + 1 < b1.row.f1_len {
-            f0.frame1a_compressed_len + 1
-        } else {
-            f0.frame1a_compressed_len - 1
-        };
-        let mut scratch = V3EncodeScratch::default();
-        scratch.frame0 = f0;
-        scratch
-            .encode_frame0_v5_with_f1a_len_into_buf(bad_f1a_len)
-            .unwrap();
-        let bad_f0_z = zstd::bulk::compress(&scratch.frame0_bytes, 6).unwrap();
-
-        let mut new_sh = Vec::new();
-        new_sh.extend_from_slice(&sh_bytes[..b1_off]);
-        new_sh.extend_from_slice(&bad_f0_z);
-        new_sh.extend_from_slice(&sh_bytes[b1_f0_end..]);
-        fs::write(&sh_path, &new_sh).unwrap();
+        assert_eq!(b1_f0_raw[4], ARCHIVE_V3_FRAME0_VERSION_V6);
 
         let mut bad_row = b1.row;
-        bad_row.f0_len = bad_f0_z.len() as u32;
-        hdr.blocks_bytes = new_sh.len() as u64;
-        so_bytes[0..128].copy_from_slice(&encode_slot_offsets_v3_header(&hdr).unwrap());
-        let row_pos = 128 + (b1.slot - hdr.first_slot) as usize * 32;
-        so_bytes[row_pos..row_pos + 32]
-            .copy_from_slice(&encode_slot_offsets_v3_row(&bad_row).unwrap());
+        // Shift 1 byte from f1a_len into f2_len so total span is unchanged, breaking F1a zstd boundary!
+        bad_row.f1a_len = bad_row.f1a_len.saturating_sub(1);
+        bad_row.f2_len = bad_row.f2_len.saturating_add(1);
+        let row_pos =
+            128 + (b1.slot - hdr.first_slot) as usize * ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN_V4;
+        so_bytes[row_pos..row_pos + ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN_V4]
+            .copy_from_slice(&encode_slot_offsets_v4_row(&bad_row).unwrap());
         fs::write(&so_path, &so_bytes).unwrap();
     }
     // Both readers MUST reject block 1 on read (even in `open_trusted` mode without manifest)!
@@ -3455,8 +3426,8 @@ fn fable_b2_x10_x15_interleaved_raw_parity_defer_manifest_and_block1_f1a_tamper(
         .unwrap();
         let err = cr.read_block(1).unwrap_err();
         assert!(
-            format!("{err:?}").contains("frame1a_compressed_len"),
-            "B2 compact reader expected frame1a_compressed_len mismatch on block 1, got: {err:?}"
+            format!("{err:?}").contains("zstd frame") || format!("{err:?}").contains("length"),
+            "B2 compact reader expected zstd frame boundary mismatch on block 1, got: {err:?}"
         );
         // N16: also exercise block iterator `cr.blocks()` across the tampered folder!
         let mut c_iter = cr.blocks();
@@ -3466,8 +3437,9 @@ fn fable_b2_x10_x15_interleaved_raw_parity_defer_manifest_and_block1_f1a_tamper(
         );
         let iter_err = c_iter.next().unwrap().unwrap_err();
         assert!(
-            format!("{iter_err:?}").contains("frame1a_compressed_len"),
-            "N16 compact reader blocks() expected frame1a_compressed_len mismatch on block 1, got: {iter_err:?}"
+            format!("{iter_err:?}").contains("zstd frame")
+                || format!("{iter_err:?}").contains("length"),
+            "N16 compact reader blocks() expected zstd frame boundary mismatch on block 1, got: {iter_err:?}"
         );
 
         let mut s_opts = blockzilla_read_sdk::OpenOptions::default();
@@ -3487,8 +3459,8 @@ fn fable_b2_x10_x15_interleaved_raw_parity_defer_manifest_and_block1_f1a_tamper(
         .unwrap();
         let err = sr.read_block(1).unwrap_err();
         assert!(
-            format!("{err:?}").contains("frame1a_compressed_len"),
-            "B2 read-sdk expected frame1a_compressed_len mismatch on block 1, got: {err:?}"
+            format!("{err:?}").contains("zstd frame") || format!("{err:?}").contains("length"),
+            "B2 read-sdk expected zstd frame boundary mismatch on block 1, got: {err:?}"
         );
         // N16: exercise read-sdk `sr.blocks()` iterator across the tampered folder!
         let mut s_iter = sr.blocks();
@@ -3498,8 +3470,9 @@ fn fable_b2_x10_x15_interleaved_raw_parity_defer_manifest_and_block1_f1a_tamper(
         );
         let s_iter_err = s_iter.next().unwrap().unwrap_err();
         assert!(
-            format!("{s_iter_err:?}").contains("frame1a_compressed_len"),
-            "N16 read-sdk blocks() expected frame1a_compressed_len mismatch on block 1, got: {s_iter_err:?}"
+            format!("{s_iter_err:?}").contains("zstd frame")
+                || format!("{s_iter_err:?}").contains("length"),
+            "N16 read-sdk blocks() expected zstd frame boundary mismatch on block 1, got: {s_iter_err:?}"
         );
 
         let ver_err = verify_epoch(VerifyOptions {
@@ -3512,12 +3485,13 @@ fn fable_b2_x10_x15_interleaved_raw_parity_defer_manifest_and_block1_f1a_tamper(
         })
         .unwrap_err();
         assert!(
-            format!("{ver_err:#}").contains("frame1a_compressed_len"),
-            "N16 verify_epoch expected frame1a_compressed_len error, got: {ver_err:#}"
+            format!("{ver_err:#}").contains("zstd frame")
+                || format!("{ver_err:#}").contains("length"),
+            "N16 verify_epoch expected zstd frame boundary error, got: {ver_err:#}"
         );
     }
 
-    // X10: V3 source with header bit 6 (`HAS_REPLAY_BACKFILLED_METADATA`) set but missing
+    // X10: V3 source with v4 header flag `HAS_REPLAY_BACKFILLED_METADATA` set but missing
     // `generation.json` provenance MUST fail closed in `upgrade_epoch`!
     let tamper_x10 = tmp.path().join("tamper-x10-replay-no-manifest");
     let out_x10 = tmp.path().join("out-x10");
@@ -3527,7 +3501,7 @@ fn fable_b2_x10_x15_interleaved_raw_parity_defer_manifest_and_block1_f1a_tamper(
         let so_path = tamper_x10.join(ARCHIVE_V3_SLOT_OFFSETS_FILE);
         let mut so_bytes = fs::read(&so_path).unwrap();
         let (mut hdr, _) = parse_slot_offsets_v3_file(&so_bytes).unwrap();
-        hdr.flags |= 1u16 << 6; // ARCHIVE_V3_SLOT_OFFSETS_FLAG_HAS_REPLAY_BACKFILLED_METADATA
+        hdr.flags |= ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_HAS_REPLAY_BACKFILLED_METADATA;
         so_bytes[0..128].copy_from_slice(&encode_slot_offsets_v3_header(&hdr).unwrap());
         fs::write(&so_path, &so_bytes).unwrap();
     }
@@ -4045,7 +4019,7 @@ fn fable_g1_canonical_vote_hash_registry_raw_vs_refs_bit_identical() {
 
 #[test]
 fn fable_g3_g4_gap_blocks_full_gap_epochs_n3_n4_n8_n11() {
-    use blockzilla_archive_v2::{ARCHIVE_V3_ENCODER_RULES_V5_DEFINITIVE, V3Frame0BlockFilter};
+    use blockzilla_archive_v2::V3Frame0BlockFilter;
 
     let tmp = TempDir::new().unwrap();
     let mut cleanup = WritableCleanup::new();
@@ -4371,21 +4345,21 @@ fn fable_g3_g4_gap_blocks_full_gap_epochs_n3_n4_n8_n11() {
         })
         .unwrap();
 
-        // Inspect decoded blocks & slot_offsets row bit 27:
-        let (_, entries) =
+        // Inspect decoded blocks & slot_offsets v4 row bit 28 (`INCOMPLETE_METADATA`):
+        let (so_hdr, entries) =
             parse_slot_offsets_v3_file(&fs::read(out.join(ARCHIVE_V3_SLOT_OFFSETS_FILE)).unwrap())
                 .unwrap();
         assert!(
-            entries[0].row.has_incomplete_metadata(),
-            "G3 ({label}): block 0 (0-log,0-CPI) must set bit 27"
+            entries[0].row.has_incomplete_metadata_for(&so_hdr),
+            "G3 ({label}): block 0 (0-log,0-CPI) must set INCOMPLETE_METADATA"
         );
         assert!(
-            !entries[1].row.has_incomplete_metadata(),
-            "G3 ({label}): block 1 (0-log,non-empty CPI) must NOT set bit 27"
+            !entries[1].row.has_incomplete_metadata_for(&so_hdr),
+            "G3 ({label}): block 1 (0-log,non-empty CPI) must NOT set INCOMPLETE_METADATA"
         );
         assert!(
-            !entries[2].row.has_incomplete_metadata(),
-            "G3 ({label}): block 2 (has logs) must NOT set bit 27"
+            !entries[2].row.has_incomplete_metadata_for(&so_hdr),
+            "G3 ({label}): block 2 (has logs) must NOT set INCOMPLETE_METADATA"
         );
 
         let cr = CompactArchiveReader::open(CompactPinnedSource::new(&out)).unwrap();
@@ -4453,7 +4427,7 @@ fn fable_g3_g4_gap_blocks_full_gap_epochs_n3_n4_n8_n11() {
         .unwrap();
         assert_eq!(
             manifest.encoder_rules.as_deref(),
-            Some(ARCHIVE_V3_ENCODER_RULES_V5_DEFINITIVE)
+            Some(ARCHIVE_V3_ENCODER_RULES_V6_DEFINITIVE)
         );
         let mut tampered = manifest.clone();
         tampered.encoder_rules = Some("other-rules".to_owned());
@@ -4579,7 +4553,7 @@ fn fable_g3_g4_gap_blocks_full_gap_epochs_n3_n4_n8_n11() {
         );
         assert_eq!(
             sealed_manifest.encoder_rules.as_deref(),
-            Some(ARCHIVE_V3_ENCODER_RULES_V5_DEFINITIVE),
+            Some(ARCHIVE_V3_ENCODER_RULES_V6_DEFINITIVE),
             "N4: seal must write encoder_rules"
         );
     }
@@ -4608,23 +4582,23 @@ fn fable_g3_g4_gap_blocks_full_gap_epochs_n3_n4_n8_n11() {
             })
             .unwrap();
 
-            let (_, entries) = parse_slot_offsets_v3_file(
+            let (so_hdr, entries) = parse_slot_offsets_v3_file(
                 &fs::read(out.join(ARCHIVE_V3_SLOT_OFFSETS_FILE)).unwrap(),
             )
             .unwrap();
-            // Blocks 0 & 1 had empty logs -> became None -> `mark_absent_logs_incomplete` sets bit 27!
+            // Blocks 0 & 1 had empty logs -> became None -> `mark_absent_logs_incomplete` sets INCOMPLETE_METADATA!
             assert!(
-                entries[0].row.has_incomplete_metadata(),
-                "G4 ep{ep} ({label}) b0 bit 27"
+                entries[0].row.has_incomplete_metadata_for(&so_hdr),
+                "G4 ep{ep} ({label}) b0 INCOMPLETE_METADATA"
             );
             assert!(
-                entries[1].row.has_incomplete_metadata(),
-                "G4 ep{ep} ({label}) b1 bit 27"
+                entries[1].row.has_incomplete_metadata_for(&so_hdr),
+                "G4 ep{ep} ({label}) b1 INCOMPLETE_METADATA"
             );
             assert_eq!(
-                entries[2].row.has_incomplete_metadata(),
+                entries[2].row.has_incomplete_metadata_for(&so_hdr),
                 expect_inner_none_on_b2,
-                "G4 ep{ep} ({label}) b2 bit 27"
+                "G4 ep{ep} ({label}) b2 INCOMPLETE_METADATA"
             );
 
             let cr = CompactArchiveReader::open(CompactPinnedSource::new(&out)).unwrap();
@@ -4735,21 +4709,21 @@ fn fable_g3_g4_gap_blocks_full_gap_epochs_n3_n4_n8_n11() {
             ..UpgradeOptions::default()
         })
         .unwrap();
-        let (_, entries) = parse_slot_offsets_v3_file(
+        let (so_hdr, entries) = parse_slot_offsets_v3_file(
             &fs::read(out_157_rep.join(ARCHIVE_V3_SLOT_OFFSETS_FILE)).unwrap(),
         )
         .unwrap();
-        // Block 0 was fully backfilled (has logs + inner_ix) -> bit 27 is 0! Blocks 1 & 2 still have gaps -> bit 27 is 1!
+        // Block 0 was fully backfilled (has logs + inner_ix) -> INCOMPLETE_METADATA is 0! Blocks 1 & 2 still have gaps -> 1!
         assert!(
-            !entries[0].row.has_incomplete_metadata(),
+            !entries[0].row.has_incomplete_metadata_for(&so_hdr),
             "G4 ep157 replayed b0 should be complete"
         );
         assert!(
-            entries[1].row.has_incomplete_metadata(),
+            entries[1].row.has_incomplete_metadata_for(&so_hdr),
             "G4 ep157 unmerged b1 still incomplete"
         );
         assert!(
-            entries[2].row.has_incomplete_metadata(),
+            entries[2].row.has_incomplete_metadata_for(&so_hdr),
             "G4 ep157 unmerged b2 still incomplete"
         );
         let cr = CompactArchiveReader::open(CompactPinnedSource::new(&out_157_rep)).unwrap();
@@ -4779,4 +4753,686 @@ fn fable_g3_g4_gap_blocks_full_gap_epochs_n3_n4_n8_n11() {
             "N3: B11 flag mismatch MUST fail hard instead of falling back, got: {b11_err:#}"
         );
     }
+}
+
+#[test]
+fn bzv3_v6_vote_lane_main_lane_g1_consensus_only_and_two_stage_filter() {
+    use blockzilla_archive_v2::ArchiveV2ComputeBudgetInstructionData;
+    use blockzilla_primitives::{COMPUTE_BUDGET_PROGRAM_ID, SYSTEM_PROGRAM_ID, VOTE_PROGRAM_ID};
+
+    let tmp = TempDir::new().unwrap();
+    let mut cleanup = WritableCleanup::new();
+    let src = tmp.path().join("src-v6-e10");
+    let out = tmp.path().join("out-v6-e10");
+    cleanup.watch(src.clone());
+    cleanup.watch(out.clone());
+    fs::create_dir_all(&src).unwrap();
+
+    let cfg = wincode_leb128_config();
+    let sk_user = SigningKey::from_bytes(&[101u8; 32]);
+    let sk_vote = SigningKey::from_bytes(&[102u8; 32]);
+    let pk_user: [u8; 32] = sk_user.verifying_key().to_bytes();
+    let pk_vote: [u8; 32] = sk_vote.verifying_key().to_bytes();
+    let pk_dest = [103u8; 32];
+    let pk_vote_acct = [104u8; 32];
+    let pk_vote_only_acct = [105u8; 32];
+
+    // Registry IDs (1-based):
+    // 1=pk_user, 2=pk_dest, 3=SYSTEM_PROGRAM_ID, 4=pk_vote, 5=pk_vote_acct,
+    // 6=VOTE_PROGRAM_ID, 7=COMPUTE_BUDGET_PROGRAM_ID, 8=pk_vote_only_acct
+    let reg_keys = [
+        pk_user,
+        pk_dest,
+        SYSTEM_PROGRAM_ID,
+        pk_vote,
+        pk_vote_acct,
+        VOTE_PROGRAM_ID,
+        COMPUTE_BUDGET_PROGRAM_ID,
+        pk_vote_only_acct,
+    ];
+    let mut reg_bytes = Vec::new();
+    for k in &reg_keys {
+        reg_bytes.extend_from_slice(k);
+    }
+    fs::write(src.join(ARCHIVE_V2_PUBKEY_REGISTRY_FILE), &reg_bytes).unwrap();
+    let mut counts = Vec::new();
+    for _ in 0..reg_keys.len() {
+        counts.extend_from_slice(&10u64.to_le_bytes());
+    }
+    fs::write(src.join(ARCHIVE_V2_PUBKEY_REGISTRY_COUNTS_FILE), &counts).unwrap();
+
+    let genesis_bytes = b"genesis-v6-e2e";
+    let prev_bh: [u8; 32] = Sha256::digest(genesis_bytes).into();
+    let bank_hash_b0 = [0x51u8; 32];
+    let block_id_b0 = [0x52u8; 32];
+    let main_vote_bank_hash = [0x61u8; 32];
+    let main_vote_block_id = [0x62u8; 32];
+
+    // Tx 0 (Main Lane): System transfer (pk_user -> pk_dest), succeeds
+    let tx0_ix = ArchiveV2HotInstructionData::System(ArchiveV2SystemInstructionData::Transfer {
+        lamports: 1_000,
+    });
+    let tx0_ix_raw = reconstruct_instruction_data_canonical(&tx0_ix, None).unwrap();
+    let tx0_sig = sign_tx(
+        &sk_user,
+        &[pk_user, pk_dest, SYSTEM_PROGRAM_ID],
+        prev_bh,
+        &[(2, &[0, 1], &tx0_ix_raw)],
+    );
+    let tx0_msg = wincode::config::serialize(
+        &ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![
+                CompactPubkey::Id(1),
+                CompactPubkey::Id(2),
+                CompactPubkey::Id(3),
+            ],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(0),
+            instructions: vec![ArchiveV2HotInstruction {
+                program_id_index: 2,
+                accounts: vec![0, 1],
+                data: tx0_ix,
+            }],
+        }),
+        cfg,
+    )
+    .unwrap();
+    let tx0_meta = wincode::config::serialize(
+        &CompactMetaV1 {
+            err: None,
+            fee: 5_000,
+            pre_balances: vec![1_000_000, 0, 1],
+            post_balances: vec![994_000, 1_000, 1],
+            inner_instructions: Some(vec![]),
+            logs: Some(parse_logs(
+                &[
+                    "Program 11111111111111111111111111111111 invoke [1]".to_owned(),
+                    "Program 11111111111111111111111111111111 success".to_owned(),
+                ],
+                &KeyIndex::build(vec![]),
+            )),
+            pre_token_balances: vec![],
+            post_token_balances: vec![],
+            rewards: vec![],
+            loaded_writable_addresses: vec![],
+            loaded_readonly_addresses: vec![],
+            return_data: None,
+            compute_units_consumed: Some(150),
+            cost_units: Some(300),
+        },
+        cfg,
+    )
+    .unwrap();
+
+    // Tx 1 (Vote Lane): Pure consensus VoteTowerSync (single ix, legacy, VOTE_PROGRAM_ID, uses pk_vote_only_acct)
+    let tx1_tower = ArchiveV2VoteTowerSync {
+        update: ArchiveV2VoteStateUpdate {
+            root: None,
+            lockout_offsets: vec![ArchiveV2VoteLockoutOffset {
+                offset: 0,
+                confirmation_count: 1,
+            }],
+            hash: ArchiveV2VoteHashRef::Raw(bank_hash_b0),
+            timestamp: Some(1_700_000_000),
+        },
+        block_id_hash: ArchiveV2VoteHashRef::Raw(block_id_b0),
+    };
+    let tx1_ix = ArchiveV2HotInstructionData::VoteTowerSync(tx1_tower);
+    let tx1_ix_raw = reconstruct_instruction_data_canonical(&tx1_ix, None).unwrap();
+    let tx1_sig = sign_tx(
+        &sk_vote,
+        &[pk_vote, pk_vote_only_acct, VOTE_PROGRAM_ID],
+        prev_bh,
+        &[(2, &[1, 0], &tx1_ix_raw)],
+    );
+    let tx1_msg = wincode::config::serialize(
+        &ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![
+                CompactPubkey::Id(4),
+                CompactPubkey::Id(8),
+                CompactPubkey::Id(6),
+            ],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(0),
+            instructions: vec![ArchiveV2HotInstruction {
+                program_id_index: 2,
+                accounts: vec![1, 0],
+                data: tx1_ix,
+            }],
+        }),
+        cfg,
+    )
+    .unwrap();
+    let tx1_meta = wincode::config::serialize(
+        &CompactMetaV1 {
+            err: None,
+            fee: 5_000,
+            pre_balances: vec![500_000, 100_000, 1],
+            post_balances: vec![495_000, 100_000, 1],
+            inner_instructions: Some(vec![]),
+            logs: Some(parse_logs(
+                &[
+                    "Program Vote111111111111111111111111111111111111111 invoke [1]".to_owned(),
+                    "Program Vote111111111111111111111111111111111111111 success".to_owned(),
+                ],
+                &KeyIndex::build(vec![]),
+            )),
+            pre_token_balances: vec![],
+            post_token_balances: vec![],
+            rewards: vec![],
+            loaded_writable_addresses: vec![],
+            loaded_readonly_addresses: vec![],
+            return_data: None,
+            compute_units_consumed: Some(2_100),
+            cost_units: Some(3_428),
+        },
+        cfg,
+    )
+    .unwrap();
+
+    // Tx 2 (Main Lane!): VoteWithdraw (non-consensus discriminant 3 -> MUST stay in Main Lane!)
+    let mut withdraw_bytes = Vec::new();
+    withdraw_bytes.extend_from_slice(&3u32.to_le_bytes()); // VoteWithdraw discriminant = 3
+    withdraw_bytes.extend_from_slice(&500u64.to_le_bytes());
+    let tx2_ix = ArchiveV2HotInstructionData::UnknownVote(withdraw_bytes.clone());
+    let tx2_sig = sign_tx(
+        &sk_vote,
+        &[pk_vote, pk_vote_acct, VOTE_PROGRAM_ID],
+        prev_bh,
+        &[(2, &[1, 0], &withdraw_bytes)],
+    );
+    let tx2_msg = wincode::config::serialize(
+        &ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![
+                CompactPubkey::Id(4),
+                CompactPubkey::Id(5),
+                CompactPubkey::Id(6),
+            ],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(0),
+            instructions: vec![ArchiveV2HotInstruction {
+                program_id_index: 2,
+                accounts: vec![1, 0],
+                data: tx2_ix,
+            }],
+        }),
+        cfg,
+    )
+    .unwrap();
+
+    // Tx 3 (Main Lane!): ComputeBudget + VoteTowerSync (2 ixs -> Main Lane! G1 MUST keep hashes Raw!)
+    // Also fails with an error so `exclude_failed` can distinguish Tx 0/2 from Tx 3!
+    let tx3_cb = ArchiveV2HotInstructionData::ComputeBudget(
+        ArchiveV2ComputeBudgetInstructionData::SetComputeUnitLimit(10_000),
+    );
+    let tx3_cb_raw = reconstruct_instruction_data_canonical(&tx3_cb, None).unwrap();
+    let tx3_tower = ArchiveV2HotInstructionData::VoteTowerSync(ArchiveV2VoteTowerSync {
+        update: ArchiveV2VoteStateUpdate {
+            root: None,
+            lockout_offsets: vec![ArchiveV2VoteLockoutOffset {
+                offset: 0,
+                confirmation_count: 1,
+            }],
+            hash: ArchiveV2VoteHashRef::Raw(main_vote_bank_hash),
+            timestamp: Some(1_700_000_001),
+        },
+        block_id_hash: ArchiveV2VoteHashRef::Raw(main_vote_block_id),
+    });
+    let tx3_tower_raw = reconstruct_instruction_data_canonical(&tx3_tower, None).unwrap();
+    let tx3_sig = sign_tx(
+        &sk_user,
+        &[
+            pk_user,
+            pk_vote_acct,
+            COMPUTE_BUDGET_PROGRAM_ID,
+            VOTE_PROGRAM_ID,
+        ],
+        prev_bh,
+        &[(2, &[], &tx3_cb_raw), (3, &[1, 0], &tx3_tower_raw)],
+    );
+    let tx3_msg = wincode::config::serialize(
+        &ArchiveV2HotMessagePayload::Legacy(ArchiveV2HotLegacyMessage {
+            header: CompactMessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![
+                CompactPubkey::Id(1),
+                CompactPubkey::Id(5),
+                CompactPubkey::Id(7),
+                CompactPubkey::Id(6),
+            ],
+            recent_blockhash: OwnedCompactRecentBlockhash::Id(0),
+            instructions: vec![
+                ArchiveV2HotInstruction {
+                    program_id_index: 2,
+                    accounts: vec![],
+                    data: tx3_cb,
+                },
+                ArchiveV2HotInstruction {
+                    program_id_index: 3,
+                    accounts: vec![1, 0],
+                    data: tx3_tower,
+                },
+            ],
+        }),
+        cfg,
+    )
+    .unwrap();
+    let tx3_meta = wincode::config::serialize(
+        &CompactMetaV1 {
+            err: Some(blockzilla_compact::CompactTransactionError::AccountNotFound),
+            fee: 5_000,
+            pre_balances: vec![994_000, 100_000, 1, 1],
+            post_balances: vec![989_000, 100_000, 1, 1],
+            inner_instructions: Some(vec![]),
+            logs: Some(parse_logs(&[], &KeyIndex::build(vec![]))),
+            pre_token_balances: vec![],
+            post_token_balances: vec![],
+            rewards: vec![],
+            loaded_writable_addresses: vec![],
+            loaded_readonly_addresses: vec![],
+            return_data: None,
+            compute_units_consumed: Some(450),
+            cost_units: Some(900),
+        },
+        cfg,
+    )
+    .unwrap();
+
+    // Combine all 4 txs into Block 0 (hybrid: BOTH Vote Lane AND Alpenglow consensus_block_id + block_markers!)
+    let mut msg_bytes = Vec::new();
+    let mut meta_bytes = Vec::new();
+    let mut tx_rows = Vec::new();
+    let specs = [
+        (
+            &tx0_msg,
+            Some(&tx0_meta),
+            ARCHIVE_V2_TX_FLAG_HAS_METADATA
+                | ARCHIVE_V2_TX_FLAG_HAS_LOGS
+                | ARCHIVE_V2_TX_FLAG_HAS_INNER_IX,
+        ),
+        (
+            &tx1_msg,
+            Some(&tx1_meta),
+            ARCHIVE_V2_TX_FLAG_HAS_METADATA
+                | ARCHIVE_V2_TX_FLAG_HAS_LOGS
+                | ARCHIVE_V2_TX_FLAG_HAS_INNER_IX
+                | ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX,
+        ),
+        (&tx2_msg, None, ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX),
+        (
+            &tx3_msg,
+            Some(&tx3_meta),
+            ARCHIVE_V2_TX_FLAG_HAS_METADATA
+                | ARCHIVE_V2_TX_FLAG_HAS_LOGS
+                | ARCHIVE_V2_TX_FLAG_HAS_INNER_IX
+                | ARCHIVE_V2_TX_FLAG_HAS_ERROR
+                | ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX,
+        ),
+    ];
+    for (ti, (m, meta_opt, flags)) in specs.iter().enumerate() {
+        let moff = msg_bytes.len() as u32;
+        msg_bytes.extend_from_slice(m);
+        let (meta_off, meta_len) = match meta_opt {
+            Some(mb) => {
+                let mo = meta_bytes.len() as u32;
+                meta_bytes.extend_from_slice(mb);
+                (mo, mb.len() as u32)
+            }
+            None => (meta_bytes.len() as u32, 0),
+        };
+        tx_rows.push(ArchiveV2HotTxRow {
+            tx_index: ti as u32,
+            flags: *flags,
+            message_offset: moff,
+            message_len: m.len() as u32,
+            metadata_offset: meta_off,
+            metadata_len: meta_len,
+            signature_count: 1,
+            reserved: [0; 3],
+        });
+    }
+
+    let b0_mixin = signature_mixin([&tx0_sig, &tx1_sig, &tx2_sig, &tx3_sig]).unwrap();
+    let b0_hash = derive_entry_hash(prev_bh, 1, 4, Some(b0_mixin)).unwrap();
+    let b0_consensus_id = [0xC9u8; 32];
+    let b0_markers = vec![vec![0x01, 0x02, 0x03, 0x04]];
+
+    let blob0 = ArchiveV2HotBlockBlob {
+        header: ArchiveV2HotBlockHeader {
+            slot: 0,
+            parent_slot: 0,
+            blockhash_id: 1,
+            previous_blockhash_id: 0,
+            block_time: Some(1_700_000_000),
+            block_height: Some(0),
+            rewards: None,
+        },
+        tx_count: 4,
+        tx_rows,
+        message_bytes: msg_bytes,
+        metadata_bytes: meta_bytes,
+        consensus_block_id: Some(b0_consensus_id),
+        block_markers: b0_markers.clone(),
+    };
+    let raw0 = wincode::config::serialize(&blob0, cfg).unwrap();
+    let comp0 = zstd::bulk::compress(&raw0, 3).unwrap();
+    fs::write(src.join(ARCHIVE_V2_BLOCKS_FILE), &comp0).unwrap();
+    let mut sigs_bin = Vec::new();
+    for s in [tx0_sig, tx1_sig, tx2_sig, tx3_sig] {
+        sigs_bin.extend_from_slice(&s);
+    }
+    fs::write(src.join(ARCHIVE_V2_SIGNATURES_FILE), &sigs_bin).unwrap();
+    write_archive_v2_hot_block_index(
+        &src.join(ARCHIVE_V2_BLOCK_INDEX_FILE),
+        comp0.len() as u64,
+        3,
+        0,
+        &[ArchiveV2HotBlockIndexRow {
+            block_id: 0,
+            slot: 0,
+            compressed_offset: 0,
+            compressed_len: comp0.len() as u32,
+            uncompressed_len: raw0.len() as u32,
+            tx_count: 4,
+            first_tx_ordinal: 0,
+            first_signature_ordinal: 0,
+            signature_count: 4,
+        }],
+    )
+    .unwrap();
+    let mut bhr = Vec::new();
+    bhr.extend_from_slice(&prev_bh);
+    bhr.extend_from_slice(&b0_hash);
+    fs::write(src.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE), &bhr).unwrap();
+    {
+        let mut pw = WincodeLeb128FramedWriter::new(BufWriter::new(
+            File::create(src.join(ARCHIVE_V2_POH_FILE)).unwrap(),
+        ));
+        pw.write(&WincodeArchiveV2PohRecord {
+            block_id: 0,
+            slot: 0,
+            entries: vec![CompactPohEntry {
+                num_hashes: 1,
+                hash: b0_hash,
+                tx_count: 4,
+                signature_count: 4,
+            }],
+        })
+        .unwrap();
+        pw.into_inner().flush().unwrap();
+    }
+    {
+        let mut sw = WincodeLeb128FramedWriter::new(BufWriter::new(
+            File::create(src.join(ARCHIVE_V2_SHREDDING_FILE)).unwrap(),
+        ));
+        sw.write(&WincodeArchiveV2ShreddingRecord {
+            block_id: 0,
+            slot: 0,
+            shredding: vec![CompactShredding {
+                entry_end_idx: 0,
+                shred_end_idx: 0,
+            }],
+        })
+        .unwrap();
+        sw.into_inner().flush().unwrap();
+    }
+    fs::write(src.join("genesis.bin"), genesis_bytes).unwrap();
+    {
+        let mut mw = WincodeLeb128FramedWriter::new(BufWriter::new(
+            File::create(src.join(ARCHIVE_V2_META_FILE)).unwrap(),
+        ));
+        mw.write(&ArchiveV2HotMetaRecord::Header(WincodeArchiveV2Header {
+            version: WINCODE_ARCHIVE_V2_VERSION,
+            flags: WINCODE_ARCHIVE_V2_FLAG_LEB128,
+        }))
+        .unwrap();
+        mw.write(&ArchiveV2HotMetaRecord::Genesis(WincodeArchiveV2Genesis {
+            genesis_hash: prev_bh,
+            genesis_bin_len: genesis_bytes.len() as u64,
+            creation_time_unix: 1_699_999_999,
+            cluster_id: 0,
+            ticks_per_slot: TICKS_PER_SLOT,
+            poh_params: WincodeArchiveV2GenesisPohParams {
+                tick_duration_secs: 0,
+                tick_duration_nanos: 400_000,
+                tick_count: Some(TICKS_PER_SLOT),
+                hashes_per_tick: Some(HASHES_PER_TICK),
+            },
+            fees: WincodeArchiveV2GenesisFeeParams {
+                target_lamports_per_sig: 10_000,
+                target_sigs_per_slot: 20_000,
+                min_lamports_per_sig: 5_000,
+                max_lamports_per_sig: 100_000,
+                burn_percent: 50,
+            },
+            rent: WincodeArchiveV2GenesisRentParams {
+                lamports_per_byte_year: 3480,
+                exemption_threshold: 2.0,
+                burn_percent: 50,
+            },
+            inflation: WincodeArchiveV2GenesisInflationParams {
+                initial: 0.08,
+                terminal: 0.015,
+                taper: 0.15,
+                foundation: 0.05,
+                foundation_term: 7.0,
+                padding: [0; 8],
+            },
+            epoch_schedule: WincodeArchiveV2GenesisEpochSchedule {
+                slots_per_epoch: SLOTS_PER_EPOCH,
+                leader_schedule_slot_offset: SLOTS_PER_EPOCH,
+                warmup: false,
+                first_normal_epoch: 0,
+                first_normal_slot: 0,
+            },
+            accounts: vec![],
+            builtins: vec![],
+            reward_pools: vec![],
+        }))
+        .unwrap();
+        mw.write(&ArchiveV2HotMetaRecord::Footer(WincodeArchiveV2Footer {
+            blocks: 1,
+            transactions: 4,
+            entries: 1,
+            ..Default::default()
+        }))
+        .unwrap();
+        mw.into_inner().flush().unwrap();
+    }
+
+    // Upgrade V2 -> BZSLOF3! v4 + BZV3 v6 (1-pass FirstSeen)
+    let up = upgrade_epoch(UpgradeOptions {
+        source: src.clone(),
+        target: out.clone(),
+        epoch: Some(0),
+        slots_per_epoch: Some(SLOTS_PER_EPOCH),
+        genesis_bin: Some(src.join("genesis.bin")),
+        zstd_level: 6,
+        threads: 2,
+        registry_order: RegistryOrderMode::FirstSeen,
+        emit_frame0: true,
+        source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
+        ..UpgradeOptions::default()
+    })
+    .unwrap();
+    assert!(up.definitive_v3 && up.fast_path_one_pass);
+    assert_eq!(up.vote_hash_row_len, 64);
+
+    // Full verify: Ed25519 + PoH + source parity + Frame 0 filter audit + votes=false + consensus_only!
+    let ver = verify_epoch(VerifyOptions {
+        target: out.clone(),
+        epoch: Some(0),
+        slots_per_epoch: Some(SLOTS_PER_EPOCH),
+        compare_v2_source: Some(src.clone()),
+        verify_ed25519: true,
+        verify_poh_hashes: true,
+        poh_ticks_per_slot: Some(TICKS_PER_SLOT),
+        poh_hashes_per_tick: Some(HASHES_PER_TICK),
+        v2_source_message_schema: blockzilla_canonical_v3::SourceMessageSchemaOverride::Current,
+        ..VerifyOptions::default()
+    })
+    .unwrap();
+    assert!(
+        ver.sealed && ver.ed25519_verified && ver.poh_hashes_verified && ver.source_parity_verified
+    );
+
+    // Inspect BZSLOF3! v4 row + BZV3 v6 Frame 0 + readers!
+    let (so_hdr, so_ents) =
+        parse_slot_offsets_v3_file(&fs::read(out.join(ARCHIVE_V3_SLOT_OFFSETS_FILE)).unwrap())
+            .unwrap();
+    assert!(so_hdr.is_v4() && so_hdr.frame0_v6());
+    assert!(so_ents[0].row.has_vote_lane_v4());
+    assert!(so_ents[0].row.has_consensus_meta_v4());
+    // Main lane has Tx 0, Tx 2 (VoteWithdraw), Tx 3 (ComputeBudget+VoteTowerSync) = 3 sigs!
+    assert_eq!(so_ents[0].row.signature_count, 3);
+
+    let cr = CompactArchiveReader::open(CompactPinnedSource::new(&out)).unwrap();
+    let sr = ReadSdkArchiveReader::open(
+        SdkPinnedSource::open_directory(&out.canonicalize().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert!(cr.is_v6_definitive() && sr.is_v6_definitive());
+
+    // 1. Frame 0: main_tx_count=3, vote_tx_count=1 (Tx 1 ONLY!), pk_vote_only_acct in 7b (NOT 7a!)
+    let f0 = cr.read_v3_frame0_v6(0).unwrap().unwrap();
+    assert_eq!(f0.main_tx_count, 3);
+    assert_eq!(f0.vote_tx_count, 1);
+    assert!(!f0.is_vote_tx(0));
+    assert!(f0.is_vote_tx(1));
+    assert!(!f0.is_vote_tx(2));
+    assert!(!f0.is_vote_tx(3));
+    // Vote hash registry ref must ONLY be from Vote-Lane Tx 1 (block_id 0)!
+    assert_eq!(f0.block_vote_refs.len(), 1);
+    assert_eq!(f0.block_vote_refs[0].block_id, 0);
+
+    // 2. `votes=false` (`read_block_without_votes`): 3 Main-Lane txs (Tx 0, Tx 2 VoteWithdraw, Tx 3 CB+Vote)
+    let no_votes_c = cr.read_block_without_votes(0).unwrap();
+    let no_votes_s = sr.read_block_without_votes(0).unwrap();
+    assert_eq!(no_votes_c.block.tx_count, 3);
+    assert_eq!(no_votes_s.block.tx_count, 3);
+    assert_eq!(
+        no_votes_c.block.message_bytes,
+        no_votes_s.block.message_bytes
+    );
+    // Main-Lane Tx 3 kept its raw vote hashes intact (zero vote_hash_registry dependency for votes=false!)
+    let tx3_r = &no_votes_c.block.tx_rows[2];
+    let tx3_dec: ArchiveV2HotMessagePayload = wincode::config::deserialize(
+        &no_votes_c.block.message_bytes
+            [tx3_r.message_offset as usize..(tx3_r.message_offset + tx3_r.message_len) as usize],
+        cfg,
+    )
+    .unwrap();
+    let ArchiveV2HotMessagePayload::Legacy(ref tx3_leg) = tx3_dec else {
+        panic!("expected legacy tx3");
+    };
+    let ArchiveV2HotInstructionData::VoteTowerSync(ref t3) = tx3_leg.instructions[1].data else {
+        panic!("expected VoteTowerSync on tx3");
+    };
+    assert_eq!(
+        t3.update.hash,
+        ArchiveV2VoteHashRef::Raw(main_vote_bank_hash)
+    );
+    assert_eq!(
+        t3.block_id_hash,
+        ArchiveV2VoteHashRef::Raw(main_vote_block_id)
+    );
+
+    // 3. `mode=consensus` (`read_block_consensus_only`): extracts Alpenglow block_id + markers directly!
+    let cmeta_c = cr.read_block_consensus_only(0).unwrap().unwrap();
+    let cmeta_s = sr.read_block_consensus_only(0).unwrap().unwrap();
+    assert_eq!(cmeta_c, cmeta_s);
+    assert_eq!(cmeta_c.consensus_block_id, Some(b0_consensus_id));
+    assert_eq!(cmeta_c.block_markers, b0_markers);
+    assert!(cmeta_c.has_vote_lane);
+
+    // 4. Surgical O(1) signature reads on BOTH Main-Lane (0, 2, 3) and Vote-Lane (1) txs!
+    let expected_sigs = [tx0_sig, tx1_sig, tx2_sig, tx3_sig];
+    for (ti, exp) in expected_sigs.iter().enumerate() {
+        assert_eq!(
+            cr.read_transaction_signatures_by_row(0, ti).unwrap(),
+            vec![*exp]
+        );
+        assert_eq!(
+            sr.read_transaction_signatures_by_row(0, ti).unwrap(),
+            vec![*exp]
+        );
+    }
+    let (_, all_sigs_c) = cr.read_block_with_signatures(0).unwrap();
+    let (_, all_sigs_s) = sr.read_block_with_signatures(0).unwrap();
+    assert_eq!(all_sigs_c, expected_sigs);
+    assert_eq!(all_sigs_s, expected_sigs);
+
+    // 5. Two-Stage Account Filter (`find_v6_block_matching_txs`):
+    let reg_out = fs::read(out.join(ARCHIVE_V2_PUBKEY_REGISTRY_FILE)).unwrap();
+    let find_eid = |pk: [u8; 32]| -> u32 {
+        reg_out
+            .chunks_exact(32)
+            .position(|c| c == pk)
+            .expect("pubkey in output registry") as u32
+            + 1
+    };
+    let eid_user = find_eid(pk_user);
+    let eid_vote = find_eid(pk_vote);
+    let eid_vote_only = find_eid(pk_vote_only_acct);
+    assert!(f0.vote_only_pubkey_ids.contains(&eid_vote_only));
+    assert!(!f0.main_pubkey_ids.contains(&eid_vote_only));
+
+    // pk_user appears in Tx 0 (success) and Tx 3 (failed)!
+    assert_eq!(
+        cr.find_v6_block_matching_txs(0, &[eid_user], false, false)
+            .unwrap(),
+        vec![0, 3]
+    );
+    assert_eq!(
+        cr.find_v6_block_matching_txs(0, &[eid_user], false, true)
+            .unwrap(),
+        vec![0]
+    );
+    assert_eq!(
+        sr.find_v6_block_matching_txs(0, &[eid_user], false, true)
+            .unwrap(),
+        vec![0]
+    );
+    // pk_vote appears in Tx 1 (Vote Lane) and Tx 2 (Main Lane VoteWithdraw)!
+    assert_eq!(
+        cr.find_v6_block_matching_txs(0, &[eid_vote], false, false)
+            .unwrap(),
+        vec![2]
+    );
+    assert_eq!(
+        cr.find_v6_block_matching_txs(0, &[eid_vote], true, false)
+            .unwrap(),
+        vec![1, 2]
+    );
+    // pk_vote_only_acct appears ONLY in Tx 1 (Vote Lane)!
+    assert_eq!(
+        cr.find_v6_block_matching_txs(0, &[eid_vote_only], false, false)
+            .unwrap(),
+        Vec::<u32>::new()
+    );
+    assert_eq!(
+        cr.find_v6_block_matching_txs(0, &[eid_vote_only], true, false)
+            .unwrap(),
+        vec![1]
+    );
+    assert_eq!(
+        sr.find_v6_block_matching_txs(0, &[eid_vote_only], true, false)
+            .unwrap(),
+        vec![1]
+    );
 }

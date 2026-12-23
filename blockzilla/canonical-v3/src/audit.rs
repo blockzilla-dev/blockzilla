@@ -30,14 +30,15 @@ use blockzilla_archive_v2::{
     decode_merged_blockhash_registry_header_v3, decode_poh_v3_header,
     decode_prev_blockhash_tail_v3, decode_shredding_v3_header,
     decode_v3_concat_uncompressed_with_context_and_scratch,
-    decode_v3_concat_uncompressed_with_scratch, decode_vote_hash_registry_header_v2,
-    definitive_v3_nas_required_files_for_shards, deserialize_archive_v2_hot_block_blob,
-    deserialize_archive_v3_hot_block_blob, frame0_v3_expected_file_len,
-    is_canonical_v3_allowed_file, is_definitive_v3_allowed_file, is_merged_blockhash_registry_v3,
-    is_poh_v3_header, is_prev_blockhash_tail_v3, is_shredding_v3_header, is_v3_frame0,
-    is_valid_archive_v3_zstd_level, is_vote_hash_registry_v2,
+    decode_v3_concat_uncompressed_with_scratch, decode_v6_frame_c_consensus_only, decode_v6_frame0,
+    decode_vote_hash_registry_header_v2, definitive_v3_nas_required_files_for_shards,
+    deserialize_archive_v2_hot_block_blob, deserialize_archive_v3_hot_block_blob,
+    frame0_v3_expected_file_len, is_canonical_v3_allowed_file, is_definitive_v3_allowed_file,
+    is_merged_blockhash_registry_v3, is_poh_v3_header, is_prev_blockhash_tail_v3,
+    is_shredding_v3_header, is_v3_frame0, is_valid_archive_v3_zstd_level, is_vote_hash_registry_v2,
     parse_archive_v3_blocks_shard_file_name, parse_slot_offsets_v3_file,
     read_archive_v2_hot_block_index_file, slot_offsets_v3_shard_lengths,
+    split_v6_frame_c_compressed, split_v6_frame1a_sections,
 };
 use blockzilla_compact_v2_reader::{
     COMPACT_V2_CURRENT_MESSAGE_SCHEMA_MARKER_FILE, COMPACT_V2_LEGACY_METADATA_SCHEMA_MARKER_FILE,
@@ -741,7 +742,7 @@ fn audit_definitive_v3_epoch_dir(
             if !hdr.canonical_v3()
                 || !hdr.compact_hot_payload()
                 || !hdr.inline_signatures()
-                || !(hdr.frame0_v4() || hdr.frame0_v5())
+                || !(hdr.frame0_v4() || hdr.frame0_v5() || hdr.frame0_v6())
             {
                 drifts.push("slot-offsets-missing-definitive-flags".to_owned());
             }
@@ -1103,10 +1104,9 @@ fn audit_definitive_v3_epoch_dir(
     // or >1,048,576 accounts when `scan_missing_metadata` decodes Frame 0).
     const SERVING_COMPRESSED_BYTES_WARN: u64 = 48 << 20;
     let mut blocks_above_serving_limits = Vec::new();
-    if let Some(ref so_entries) = so_entries_opt {
+    if let (Some(so_hdr), Some(so_entries)) = (&so_hdr_opt, &so_entries_opt) {
         for entry in so_entries {
-            let fl = entry.row.frames_len().unwrap_or(0) as u64;
-            let total_comp = fl.saturating_add(u64::from(entry.row.signature_count) * 64);
+            let total_comp = entry.row.compressed_len_for(so_hdr).unwrap_or(0) as u64;
             if total_comp > SERVING_COMPRESSED_BYTES_WARN {
                 blocks_above_serving_limits.push(ServingLimitBlock {
                     slot: entry.slot,
@@ -1147,7 +1147,11 @@ fn audit_definitive_v3_epoch_dir(
         definitive_v3: true,
         shard_count,
         block_count,
-        index_version: Some(ARCHIVE_V3_SLOT_OFFSETS_VERSION),
+        index_version: Some(
+            so_hdr_opt
+                .as_ref()
+                .map_or(ARCHIVE_V3_SLOT_OFFSETS_VERSION, |h| h.version),
+        ),
         zstd_level,
         index_flags,
         compact_hot_payload,
@@ -1211,6 +1215,111 @@ fn scan_missing_metadata_counts_definitive_v3(
             open_shard_id = shard_id;
         }
         let bf = blocks_file.as_mut().expect("opened block shard");
+        if header.is_v4() {
+            // `BZV3 v6`: `tx_flags: [u16 LE; M]` live at byte 0 of `F1a` and `vote_tx_flags`
+            // live inside `C_zstd`, so we skip decompressing `F1b`, `F2`, and `F3` completely!
+            let f0_len = entry.row.f0_len as usize;
+            let f1a_len = entry.row.f1a_len as usize;
+            comp.resize(f0_len + f1a_len, 0);
+            bf.seek(SeekFrom::Start(entry.row.byte_offset(header)))?;
+            bf.read_exact(&mut comp)?;
+            let f0_cap = zstd::zstd_safe::get_frame_content_size(&comp[..f0_len])
+                .ok()
+                .flatten()
+                .unwrap_or(1 << 20) as usize;
+            raw.clear();
+            raw.reserve(f0_cap + 64);
+            decomp.decompress_to_buffer(&comp[..f0_len], &mut raw)?;
+            let f0 = decode_v6_frame0(&raw, Some(entry.slot)).map_err(anyhow::Error::msg)?;
+            let acct_count = f0.all_pubkey_count();
+            if acct_count > SERVING_ACCOUNT_LIMIT_WARN {
+                large_acct_blocks.push(ServingLimitBlock {
+                    slot: entry.slot,
+                    compressed_total_bytes: entry.row.compressed_len_for(header).unwrap_or(0)
+                        as u64,
+                    account_count: Some(acct_count),
+                });
+            }
+            let mut tally_flags = |flags_bytes: &[u8]| {
+                for ch in flags_bytes.chunks_exact(2) {
+                    let flags = u32::from(u16::from_le_bytes([ch[0], ch[1]]));
+                    counts.total_transactions += 1;
+                    if flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA == 0 {
+                        counts.missing_metadata_txs += 1;
+                    } else {
+                        if flags & ARCHIVE_V2_TX_FLAG_HAS_INNER_IX == 0 {
+                            counts.missing_inner_ix_txs += 1;
+                        }
+                        if flags & ARCHIVE_V2_TX_FLAG_HAS_LOGS == 0 {
+                            counts.missing_logs_txs += 1;
+                        }
+                        if flags & ARCHIVE_V2_TX_FLAG_HAS_TOKEN_BALANCES == 0 {
+                            counts.missing_token_balances_txs += 1;
+                        }
+                    }
+                }
+            };
+            if f1a_len > 0 {
+                let f1a_cap = zstd::zstd_safe::get_frame_content_size(&comp[f0_len..])
+                    .ok()
+                    .flatten()
+                    .unwrap_or(4 << 20) as usize;
+                raw.clear();
+                raw.reserve(f1a_cap + 64);
+                decomp.decompress_to_buffer(&comp[f0_len..], &mut raw)?;
+                let (flags_bytes, _, _) = split_v6_frame1a_sections(&raw, f0.main_tx_count)
+                    .map_err(anyhow::Error::msg)?;
+                tally_flags(flags_bytes);
+            }
+            if entry.row.has_vote_lane_v4() && entry.row.c_len > 0 {
+                let (c_rel, c_len) = entry
+                    .row
+                    .consensus_c_range_for(header)
+                    .map_err(anyhow::Error::msg)?;
+                comp.resize(c_len as usize, 0);
+                bf.seek(SeekFrom::Start(
+                    entry.row.byte_offset(header) + u64::from(c_rel),
+                ))?;
+                bf.read_exact(&mut comp)?;
+                let (c_zstd, _) = split_v6_frame_c_compressed(&comp, f0.vote_sig_total())
+                    .map_err(anyhow::Error::msg)?;
+                let c_cap = zstd::zstd_safe::get_frame_content_size(c_zstd)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(4 << 20) as usize;
+                raw.clear();
+                raw.reserve(c_cap + 64);
+                decomp.decompress_to_buffer(c_zstd, &mut raw)?;
+                // `decode_v6_frame_c_consensus_only` validates prefix; locate vote_tx_flags
+                // directly right after consensus header (c_flags + optional block_id + markers).
+                let _ = decode_v6_frame_c_consensus_only(&raw).map_err(anyhow::Error::msg)?;
+                let mut pos = 1usize;
+                let c_flags = raw[0];
+                if (c_flags & blockzilla_archive_v2::C_FLAG_HAS_CONSENSUS_BLOCK_ID) != 0 {
+                    pos += 32;
+                }
+                if (c_flags & blockzilla_archive_v2::C_FLAG_HAS_BLOCK_MARKERS) != 0 {
+                    let mut r = &raw[pos..];
+                    let cnt = blockzilla_primitives::framed::read_u32_varint(&mut r)?
+                        .context("truncated markers")? as usize;
+                    for _ in 0..cnt {
+                        let mlen = blockzilla_primitives::framed::read_u32_varint(&mut r)?
+                            .context("truncated marker len")?
+                            as usize;
+                        r = &r[mlen..];
+                    }
+                    pos = raw.len() - r.len();
+                }
+                let vbytes = (f0.vote_tx_count as usize) * 2;
+                ensure!(
+                    pos + vbytes <= raw.len(),
+                    "audit v6 Frame C vote_tx_flags truncated at slot {}",
+                    entry.slot
+                );
+                tally_flags(&raw[pos..pos + vbytes]);
+            }
+            continue;
+        }
         // `I11`: Frame 2 holds real `tx.flags` (`HAS_METADATA` / `HAS_INNER_IX` / `HAS_LOGS` /
         // `HAS_TOKEN_BALANCES`); read `f0 + f1 + f2` and pass `include_state = true, include_trace = false`
         // (needs no Frame 3 decode and no `V3KeySource`!).

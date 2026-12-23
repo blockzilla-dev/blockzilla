@@ -154,7 +154,10 @@ pub fn encode_frame(refs: &SlotReferences, out: &mut Vec<u8>) -> Result<()> {
     put_varint(out, refs.pubkeys.len() as u64);
     let mut prev_pk = 0u32;
     for &id in &refs.pubkeys {
-        ensure!(id > prev_pk, "slot-refs pubkey IDs must be strictly ascending");
+        ensure!(
+            id > prev_pk,
+            "slot-refs pubkey IDs must be strictly ascending"
+        );
         put_varint(out, u64::from(id - prev_pk));
         prev_pk = id;
     }
@@ -166,7 +169,10 @@ pub fn encode_frame(refs: &SlotReferences, out: &mut Vec<u8>) -> Result<()> {
         let mut prev_bh = i64::from(first);
         for &id in rest {
             let cur = i64::from(id);
-            ensure!(cur > prev_bh, "slot-refs blockhash IDs must be strictly ascending");
+            ensure!(
+                cur > prev_bh,
+                "slot-refs blockhash IDs must be strictly ascending"
+            );
             put_varint(out, (cur - prev_bh) as u64);
             prev_bh = cur;
         }
@@ -203,8 +209,8 @@ pub fn decode_frame(slot: u64, input: &[u8]) -> Result<SlotReferences> {
     let previous_blockhash_id = u32::try_from(get_varint(input, &mut cursor)?)
         .context("slot-refs previous_blockhash_id overflows u32")?;
 
-    let tx_count = usize::try_from(get_varint(input, &mut cursor)?)
-        .context("slot-refs tx_count overflows")?;
+    let tx_count =
+        usize::try_from(get_varint(input, &mut cursor)?).context("slot-refs tx_count overflows")?;
     ensure!(
         tx_count <= MAX_TRANSACTIONS,
         "slot-refs tx_count exceeds bound"
@@ -214,7 +220,11 @@ pub fn decode_frame(slot: u64, input: &[u8]) -> Result<SlotReferences> {
         let run = usize::try_from(get_varint(input, &mut cursor)?)
             .context("slot-refs RLE run overflows")?;
         ensure!(
-            run > 0 && signature_counts.len().checked_add(run).is_some_and(|n| n <= tx_count),
+            run > 0
+                && signature_counts
+                    .len()
+                    .checked_add(run)
+                    .is_some_and(|n| n <= tx_count),
             "slot-refs RLE run exceeds tx_count"
         );
         let val = *input
@@ -226,7 +236,10 @@ pub fn decode_frame(slot: u64, input: &[u8]) -> Result<SlotReferences> {
 
     let pk_len = usize::try_from(get_varint(input, &mut cursor)?)
         .context("slot-refs pubkeys len overflows")?;
-    ensure!(pk_len <= MAX_FAMILY_IDS, "slot-refs pubkeys len exceeds bound");
+    ensure!(
+        pk_len <= MAX_FAMILY_IDS,
+        "slot-refs pubkeys len exceeds bound"
+    );
     let mut pubkeys = Vec::with_capacity(pk_len);
     let mut prev_pk = 0u32;
     for _ in 0..pk_len {
@@ -285,7 +298,10 @@ pub fn decode_frame(slot: u64, input: &[u8]) -> Result<SlotReferences> {
             .get(cursor)
             .ok_or_else(|| anyhow!("truncated vote flags in slot-refs frame"))?;
         cursor += 1;
-        ensure!(flags != 0 && (flags & !3) == 0, "invalid slot-refs vote flags");
+        ensure!(
+            flags != 0 && (flags & !3) == 0,
+            "invalid slot-refs vote flags"
+        );
         votes.push(VoteReference {
             block_id,
             bank_hash: (flags & 1) != 0,
@@ -343,6 +359,10 @@ mod tests {
         encode_frame(&refs, &mut buf).unwrap();
         let decoded = decode_frame(refs.slot, &buf).unwrap();
         assert_eq!(decoded, refs);
-        assert!(buf.len() < 64, "expected compact encoding, got {}B", buf.len());
+        assert!(
+            buf.len() < 64,
+            "expected compact encoding, got {}B",
+            buf.len()
+        );
     }
 }

@@ -80,9 +80,18 @@ impl<'a> V3KeySource<'a> {
         frame0: &ArchiveV3Frame0Header,
         out: &mut Vec<[u8; 32]>,
     ) -> Result<(), String> {
-        let tx_id_len = frame0.block_pubkey_ids.len();
-        let tx_raw_len = frame0.block_pubkey_raws.len();
-        let total = tx_id_len + tx_raw_len;
+        self.resolve_epoch_id_slices(&[&frame0.block_pubkey_ids], &frame0.block_pubkey_raws, out)
+    }
+
+    /// Resolve one or more slices of epoch registry pubkey IDs (e.g. `[7a]` or `[7a, 7b]` in `BZV3 v6`)
+    /// into `out` in order, for O(1) Frame 3 key expansion & `VOTE_PROGRAM_ID` validation.
+    pub fn resolve_epoch_id_slices(
+        self,
+        id_slices: &[&[u32]],
+        raws: &[[u8; 32]],
+        out: &mut Vec<[u8; 32]>,
+    ) -> Result<(), String> {
+        let total: usize = id_slices.iter().map(|s| s.len()).sum::<usize>() + raws.len();
         out.clear();
         if out.capacity() < total {
             out.reserve(total - out.capacity());
@@ -91,14 +100,80 @@ impl<'a> V3KeySource<'a> {
             Self::Frame0Resolved(slice) => {
                 if slice.len() < total {
                     return Err(format!(
-                        "V3KeySource::Frame0Resolved len {} < frame0 tx pubkey count {total}",
+                        "V3KeySource::Frame0Resolved len {} < required tx pubkey count {total}",
                         slice.len()
                     ));
                 }
                 out.extend_from_slice(&slice[..total]);
             }
             Self::PostRemapRegistry(reg) => {
-                for &eid in &frame0.block_pubkey_ids {
+                for &ids in id_slices {
+                    for &eid in ids {
+                        let idx = eid
+                            .checked_sub(1)
+                            .ok_or_else(|| "epoch pubkey id 0 is invalid".to_string())?
+                            as usize;
+                        let off = idx
+                            .checked_mul(32)
+                            .ok_or_else(|| "registry byte offset overflow".to_string())?;
+                        let slice = reg.get(off..off + 32).ok_or_else(|| {
+                            format!(
+                                "epoch pubkey id {eid} out of bounds for registry ({} bytes)",
+                                reg.len()
+                            )
+                        })?;
+                        out.push(slice.try_into().unwrap());
+                    }
+                }
+                out.extend_from_slice(raws);
+            }
+            Self::PreRemapWithReverse {
+                src_registry,
+                new_to_old,
+            } => {
+                for &ids in id_slices {
+                    for &new_id in ids {
+                        let nidx = new_id
+                            .checked_sub(1)
+                            .ok_or_else(|| "new pubkey id 0 is invalid".to_string())?
+                            as usize;
+                        let old_id = *new_to_old.get(nidx).ok_or_else(|| {
+                            format!("new pubkey id {new_id} missing from reverse map")
+                        })?;
+                        let oidx = old_id.checked_sub(1).ok_or_else(|| {
+                            format!("reverse map yielded invalid old_id 0 for {new_id}")
+                        })? as usize;
+                        let off = oidx
+                            .checked_mul(32)
+                            .ok_or_else(|| "src registry byte offset overflow".to_string())?;
+                        let slice = src_registry.get(off..off + 32).ok_or_else(|| {
+                            format!("old pubkey id {old_id} out of bounds for src registry")
+                        })?;
+                        out.push(slice.try_into().unwrap());
+                    }
+                }
+                out.extend_from_slice(raws);
+            }
+            Self::Resolver(f) => {
+                for &ids in id_slices {
+                    for &eid in ids {
+                        out.push(f(CompactPubkey::Id(eid))?);
+                    }
+                }
+                out.extend_from_slice(raws);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve a single post-remap epoch `CompactPubkey` -> `[u8; 32]` (returns `None` for
+    /// `Frame0Resolved`, which is indexed by local ID rather than epoch ID).
+    pub fn resolve_epoch_pubkey(self, pk: CompactPubkey) -> Result<Option<[u8; 32]>, String> {
+        match pk {
+            CompactPubkey::Raw(raw) => Ok(Some(raw)),
+            CompactPubkey::Id(eid) => match self {
+                Self::Frame0Resolved(_) => Ok(None),
+                Self::PostRemapRegistry(reg) => {
                     let idx = eid
                         .checked_sub(1)
                         .ok_or_else(|| "epoch pubkey id 0 is invalid".to_string())?
@@ -112,43 +187,34 @@ impl<'a> V3KeySource<'a> {
                             reg.len()
                         )
                     })?;
-                    out.push(slice.try_into().unwrap());
+                    Ok(Some(slice.try_into().unwrap()))
                 }
-                out.extend_from_slice(&frame0.block_pubkey_raws);
-            }
-            Self::PreRemapWithReverse {
-                src_registry,
-                new_to_old,
-            } => {
-                for &new_id in &frame0.block_pubkey_ids {
-                    let nidx = new_id
+                Self::PreRemapWithReverse {
+                    src_registry,
+                    new_to_old,
+                } => {
+                    let nidx = eid
                         .checked_sub(1)
                         .ok_or_else(|| "new pubkey id 0 is invalid".to_string())?
                         as usize;
-                    let old_id = *new_to_old.get(nidx).ok_or_else(|| {
-                        format!("new pubkey id {new_id} missing from reverse map")
-                    })?;
-                    let oidx = old_id.checked_sub(1).ok_or_else(|| {
-                        format!("reverse map yielded invalid old_id 0 for {new_id}")
-                    })? as usize;
+                    let old_id = *new_to_old
+                        .get(nidx)
+                        .ok_or_else(|| format!("new pubkey id {eid} missing from reverse map"))?;
+                    let oidx = old_id
+                        .checked_sub(1)
+                        .ok_or_else(|| format!("reverse map yielded invalid old_id 0 for {eid}"))?
+                        as usize;
                     let off = oidx
                         .checked_mul(32)
                         .ok_or_else(|| "src registry byte offset overflow".to_string())?;
                     let slice = src_registry.get(off..off + 32).ok_or_else(|| {
                         format!("old pubkey id {old_id} out of bounds for src registry")
                     })?;
-                    out.push(slice.try_into().unwrap());
+                    Ok(Some(slice.try_into().unwrap()))
                 }
-                out.extend_from_slice(&frame0.block_pubkey_raws);
-            }
-            Self::Resolver(f) => {
-                for &eid in &frame0.block_pubkey_ids {
-                    out.push(f(CompactPubkey::Id(eid))?);
-                }
-                out.extend_from_slice(&frame0.block_pubkey_raws);
-            }
+                Self::Resolver(f) => Ok(Some(f(CompactPubkey::Id(eid))?)),
+            },
         }
-        Ok(())
     }
 }
 
@@ -1680,6 +1746,33 @@ pub fn decode_v5_logs_to_wincode(
     patches: &mut Vec<(u32, u32)>,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
+    decode_v5_logs_to_wincode_with_resolver(
+        r,
+        |pk| frame0.resolve_tx_local_cpk(pk),
+        all_keys,
+        frame0_tx_keys,
+        top_prog_lids,
+        cpi_trace,
+        log_state,
+        patches,
+        out,
+    )
+}
+
+/// Generic V5/V6 `Option<CompactLogStream>` decoder into standard Wincode bytes using a caller-supplied
+/// local-to-epoch pubkey resolver closure.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_v5_logs_to_wincode_with_resolver(
+    r: &mut &[u8],
+    mut resolve_local: impl FnMut(CompactPubkey) -> Result<CompactPubkey, String>,
+    all_keys: &[CompactPubkey],
+    frame0_tx_keys: &[[u8; 32]],
+    top_prog_lids: &[u32],
+    cpi_trace: &[V5CpiTraceEntry],
+    log_state: &mut V5LogState,
+    patches: &mut Vec<(u32, u32)>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     let tag = *r.first().ok_or("EOF reading v5 logs")?;
     *r = &r[1..];
     match tag {
@@ -1703,7 +1796,7 @@ pub fn decode_v5_logs_to_wincode(
                             log_state.predict_invoke(top_prog_lids, cpi_trace);
                         let lid = exp_lid.ok_or("v5 InvokePredicted with no predicted program")?;
                         log_state.on_invoke(lid, exp_depth, top_prog_lids, cpi_trace);
-                        let epk = frame0.resolve_tx_local_id(lid)?;
+                        let epk = resolve_local(CompactPubkey::Id(lid))?;
                         write_u32_leb(out, 14);
                         write_cpk_v5(out, epk);
                         out.push(exp_depth);
@@ -1713,7 +1806,7 @@ pub fn decode_v5_logs_to_wincode(
                             .top_prog()
                             .ok_or("v5 SuccessPredicted with empty call stack")?;
                         log_state.on_pop(lid);
-                        let epk = frame0.resolve_tx_local_id(lid)?;
+                        let epk = resolve_local(CompactPubkey::Id(lid))?;
                         write_u32_leb(out, 18);
                         write_cpk_v5(out, epk);
                     }
@@ -1750,7 +1843,7 @@ pub fn decode_v5_logs_to_wincode(
                             _ => unreachable!(),
                         };
                         log_state.on_consumed(used, limit);
-                        let epk = frame0.resolve_tx_local_id(lid)?;
+                        let epk = resolve_local(CompactPubkey::Id(lid))?;
                         write_u32_leb(out, 16);
                         write_cpk_v5(out, epk);
                         write_u32_leb(out, used);
@@ -1775,7 +1868,7 @@ pub fn decode_v5_logs_to_wincode(
                             V5_LOG_TAG_RETURN_PREDICTED => 30,
                             _ => unreachable!(),
                         };
-                        let epk = frame0.resolve_tx_local_id(lid)?;
+                        let epk = resolve_local(CompactPubkey::Id(lid))?;
                         write_u32_leb(out, real_tag);
                         write_cpk_v5(out, epk);
                         write_u32_leb(out, v);
@@ -1790,7 +1883,7 @@ pub fn decode_v5_logs_to_wincode(
                             CompactPubkey::Raw(_) => 0,
                         };
                         log_state.on_invoke(lid, depth, top_prog_lids, cpi_trace);
-                        let epk = frame0.resolve_tx_local_cpk(lpk)?;
+                        let epk = resolve_local(lpk)?;
                         write_u32_leb(out, 14);
                         write_cpk_v5(out, epk);
                         out.push(depth);
@@ -1801,7 +1894,7 @@ pub fn decode_v5_logs_to_wincode(
                         let used = read_u32_strict(r)?;
                         let limit = read_u32_strict(r)?;
                         log_state.on_consumed(used, limit);
-                        let epk = frame0.resolve_tx_local_cpk(lpk)?;
+                        let epk = resolve_local(lpk)?;
                         write_u32_leb(out, 16);
                         write_cpk_v5(out, epk);
                         write_u32_leb(out, used);
@@ -1813,7 +1906,7 @@ pub fn decode_v5_logs_to_wincode(
                         if let CompactPubkey::Id(lid) = lpk {
                             log_state.on_pop(lid);
                         }
-                        let epk = frame0.resolve_tx_local_cpk(lpk)?;
+                        let epk = resolve_local(lpk)?;
                         write_u32_leb(out, 18);
                         write_cpk_v5(out, epk);
                     }
@@ -1826,7 +1919,7 @@ pub fn decode_v5_logs_to_wincode(
                         {
                             log_state.on_pop(lid);
                         }
-                        let epk = frame0.resolve_tx_local_cpk(lpk)?;
+                        let epk = resolve_local(lpk)?;
                         write_u32_leb(out, ev_tag);
                         write_cpk_v5(out, epk);
                         write_u32_leb(out, v);
@@ -1853,20 +1946,20 @@ pub fn decode_v5_logs_to_wincode(
                     3 | 4 | 15 | 19 | 24 | 25 | 26 | 27 | 40 | 41 | 42 => {
                         let lpk = read_cpk_strict_v5(r)?;
                         write_u32_leb(out, ev_tag);
-                        write_cpk_v5(out, frame0.resolve_tx_local_cpk(lpk)?);
+                        write_cpk_v5(out, resolve_local(lpk)?);
                     }
                     // Other CompactPubkey + u32
                     21 | 23 => {
                         let lpk = read_cpk_strict_v5(r)?;
                         let v = read_u32_strict(r)?;
                         write_u32_leb(out, ev_tag);
-                        write_cpk_v5(out, frame0.resolve_tx_local_cpk(lpk)?);
+                        write_cpk_v5(out, resolve_local(lpk)?);
                         write_u32_leb(out, v);
                     }
                     // Option<CompactPubkey>
                     34 | 35 => {
                         let opt = read_opt_cpk_strict_v5(r)?;
-                        let resolved = opt.map(|p| frame0.resolve_tx_local_cpk(p)).transpose()?;
+                        let resolved = opt.map(&mut resolve_local).transpose()?;
                         write_u32_leb(out, ev_tag);
                         match resolved {
                             None => out.push(0),
@@ -1883,7 +1976,7 @@ pub fn decode_v5_logs_to_wincode(
                             blockzilla_primitives::BoundedWincodeLeb128Config<{ 32 * 1024 * 1024 }>,
                         >>::get(&mut *r)
                         .map_err(|e| format!("decode v5 LogEvent {ev_tag}: {e}"))?;
-                        ev.try_map_pubkeys_in_place(&mut |p| frame0.resolve_tx_local_cpk(p))?;
+                        ev.try_map_pubkeys_in_place(&mut resolve_local)?;
                         wincode::config::serialize_into(&mut *out, &ev, write_cfg)
                             .map_err(|e| format!("encode v5 LogEvent {ev_tag}: {e}"))?;
                     }

@@ -71,6 +71,7 @@ pub(super) fn decode(
         decoded_len,
         block,
         v3_frames: None,
+        v6_frames: None,
         access: Some(FetchedAccess::Full(access)),
         message_schema: MessageSchema::Current,
         metadata_schema: MetadataSchema::Current,

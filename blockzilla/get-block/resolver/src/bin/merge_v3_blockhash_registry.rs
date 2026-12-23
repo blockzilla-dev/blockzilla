@@ -79,7 +79,8 @@ fn upgrade_epoch(ep_dir: &Path, epoch: u64, remove_tail: bool) -> Result<(u64, S
     let tail_path = ep_dir.join(ARCHIVE_V2_PREV_BLOCKHASH_TAIL_FILE);
     let old_bh = fs::read(&bh_path)?;
     if is_merged_blockhash_registry_v3(&old_bh) {
-        let hdr = decode_merged_blockhash_registry_header_v3(&old_bh, Some(epoch), SLOTS_PER_EPOCH)?;
+        let hdr =
+            decode_merged_blockhash_registry_header_v3(&old_bh, Some(epoch), SLOTS_PER_EPOCH)?;
         ensure!(
             hdr.expected_file_bytes(block_count) == Some(old_bh.len() as u64),
             "existing BZBHR001 size mismatch"
@@ -96,7 +97,10 @@ fn upgrade_epoch(ep_dir: &Path, epoch: u64, remove_tail: bool) -> Result<(u64, S
         return Ok((old_bh.len() as u64, hex));
     }
 
-    ensure!(old_bh.len() % 32 == 0, "legacy blockhash_registry.bin not 32B aligned");
+    ensure!(
+        old_bh.len() % 32 == 0,
+        "legacy blockhash_registry.bin not 32B aligned"
+    );
     let old_records = (old_bh.len() / 32) as u64;
     let boundary_shifted = if old_records == block_count + 1 {
         true
@@ -140,7 +144,9 @@ fn upgrade_epoch(ep_dir: &Path, epoch: u64, remove_tail: bool) -> Result<(u64, S
     };
 
     if boundary_shifted {
-        let tail_last = tail_hashes.last().context("boundary shifted requires tail")?;
+        let tail_last = tail_hashes
+            .last()
+            .context("boundary shifted requires tail")?;
         ensure!(
             &old_bh[..32] == tail_last,
             "epoch-{epoch}: old blockhash_registry[0] differs from prev_blockhash_tail[-1]!"
@@ -152,7 +158,10 @@ fn upgrade_epoch(ep_dir: &Path, epoch: u64, remove_tail: bool) -> Result<(u64, S
         .chunks_exact(32)
         .map(|c| c.try_into().unwrap())
         .collect();
-    ensure!(epoch_hashes.len() as u64 == block_count, "epoch hash count mismatch");
+    ensure!(
+        epoch_hashes.len() as u64 == block_count,
+        "epoch hash count mismatch"
+    );
 
     let header = ArchiveV3BlockhashRegistryHeader {
         epoch,
@@ -164,10 +173,12 @@ fn upgrade_epoch(ep_dir: &Path, epoch: u64, remove_tail: bool) -> Result<(u64, S
         },
         prev_last_slot,
     };
-    let merged = encode_merged_blockhash_registry_v3(&header, &tail_hashes, &epoch_hashes, SLOTS_PER_EPOCH)?;
+    let merged =
+        encode_merged_blockhash_registry_v3(&header, &tail_hashes, &epoch_hashes, SLOTS_PER_EPOCH)?;
 
     // Exhaustive bit-for-bit verification of EVERY signed ID (-tail_count ..= block_count)!
-    let decoded = decode_merged_blockhash_registry_header_v3(&merged, Some(epoch), SLOTS_PER_EPOCH)?;
+    let decoded =
+        decode_merged_blockhash_registry_header_v3(&merged, Some(epoch), SLOTS_PER_EPOCH)?;
     ensure!(decoded == header, "header roundtrip mismatch");
     if epoch >= 1 {
         for neg in 1..=tail_hashes.len() {
@@ -249,7 +260,8 @@ fn main() -> Result<()> {
                         if o.get("name").and_then(|n| n.as_str())
                             == Some(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE)
                         {
-                            if let Some(ident) = o.get_mut("identity").and_then(|v| v.as_object_mut())
+                            if let Some(ident) =
+                                o.get_mut("identity").and_then(|v| v.as_object_mut())
                             {
                                 ident.insert("length".to_string(), serde_json::json!(new_len));
                                 ident.insert(

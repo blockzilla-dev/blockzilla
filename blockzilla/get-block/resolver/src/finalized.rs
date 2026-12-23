@@ -221,7 +221,13 @@ pub(super) async fn block(
                 .insert("x-bz-foundation-cache", "BYPASS".parse().unwrap());
             reply
         }
-        Ok((None, None, _, Some(crate::chunk_archive::ChunkOutcome::R2Bundle(chunk_bundle)), None)) => {
+        Ok((
+            None,
+            None,
+            _,
+            Some(crate::chunk_archive::ChunkOutcome::R2Bundle(chunk_bundle)),
+            None,
+        )) => {
             state.counters.recent_misses.fetch_add(1, Ordering::Relaxed);
             let raw = Bytes::from(
                 serde_json::to_vec(&json!({
@@ -264,7 +270,13 @@ pub(super) async fn block(
                 .insert("x-bz-foundation-cache", "BYPASS".parse().unwrap());
             reply
         }
-        Ok((None, None, _, Some(crate::chunk_archive::ChunkOutcome::LocalBundle(ledger)), None))
+        Ok((
+            None,
+            None,
+            _,
+            Some(crate::chunk_archive::ChunkOutcome::LocalBundle(ledger)),
+            None,
+        ))
         | Ok((None, None, _, None, Some(ledger))) => {
             state.counters.recent_hits.fetch_add(1, Ordering::Relaxed);
             let mut reply = response(

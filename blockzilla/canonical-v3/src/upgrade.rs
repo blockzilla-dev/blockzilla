@@ -24,20 +24,18 @@ use blockzilla_archive_v2::{
     ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO, ARCHIVE_V3_BLOCKHASH_REGISTRY_HEADER_LEN,
     ARCHIVE_V3_BLOCKS_FILE, ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_FILE,
     ARCHIVE_V3_DEFINITIVE_GENERATION_MANIFEST_SCHEMA_VERSION,
-    ARCHIVE_V3_ENCODER_RULES_V5_DEFINITIVE, ARCHIVE_V3_FRAME0_VERSION_V4,
-    ARCHIVE_V3_FRAME0_VERSION_V5, ARCHIVE_V3_GENERATION_FORMAT_VERSION,
-    ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD, ARCHIVE_V3_HOT_INDEX_VERSION,
-    ARCHIVE_V3_REGISTRY_ORDER_FIRST_SEEN, ARCHIVE_V3_REGISTRY_ORDER_USAGE_SORTED,
-    ARCHIVE_V3_REWARD_COUNT_DEFERRED, ARCHIVE_V3_SLOT_OFFSETS_FILE,
-    ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO, ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3,
-    ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD,
-    ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY, ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V5,
-    ARCHIVE_V3_SLOT_OFFSETS_FLAG_HAS_REPLAY_BACKFILLED_METADATA,
-    ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES, ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS,
+    ARCHIVE_V3_ENCODER_RULES_V6_DEFINITIVE, ARCHIVE_V3_FRAME0_VERSION_V6,
+    ARCHIVE_V3_GENERATION_FORMAT_VERSION, ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD,
+    ARCHIVE_V3_HOT_INDEX_VERSION, ARCHIVE_V3_REGISTRY_ORDER_FIRST_SEEN,
+    ARCHIVE_V3_REGISTRY_ORDER_USAGE_SORTED, ARCHIVE_V3_SLOT_OFFSETS_FILE,
     ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS, ARCHIVE_V3_SLOT_OFFSETS_REWARDS_EMPTY,
     ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE, ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY,
-    ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS,
-    ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_INCOMPLETE_METADATA, ARCHIVE_V3_SLOT_OFFSETS_SHARD_MAX_BYTES,
+    ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN_V4, ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_HAS_CONSENSUS_META,
+    ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_HAS_VOTE_LANE,
+    ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_INCOMPLETE_METADATA,
+    ARCHIVE_V3_SLOT_OFFSETS_SHARD_MAX_BYTES, ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_FIRST_SEEN_REGISTRY,
+    ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_HAS_REPLAY_BACKFILLED_METADATA,
+    ARCHIVE_V3_SLOT_OFFSETS_VERSION_V4, ARCHIVE_V3_STORED_FRAMES_FULL,
     ARCHIVE_V3_TX_FLAG_INNER_IX_REPLAY_BACKFILLED, ARCHIVE_V3_TX_FLAG_LOGS_REPLAY_BACKFILLED,
     ARCHIVE_V3_TX_FLAG_METADATA_REPLAY_BACKFILLED,
     ARCHIVE_V3_TX_FLAG_TOKEN_BALANCES_REPLAY_BACKFILLED, ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN,
@@ -47,14 +45,14 @@ use blockzilla_archive_v2::{
     ArchiveV2HotMessagePayload, ArchiveV2HotMetaRecord, ArchiveV2HotTxRow, ArchiveV2VoteHashRef,
     ArchiveV2VoteStateUpdate, ArchiveV2WireReferenceClass, ArchiveV2WireRewriteLimits,
     ArchiveV2WireRewriteVisitor, ArchiveV3BlockhashRegistryHeader, ArchiveV3Frame0Context,
-    ArchiveV3GenerationManifest, ArchiveV3PohWriter, ArchiveV3SeedProvenance,
+    ArchiveV3Frame0V6, ArchiveV3GenerationManifest, ArchiveV3PohWriter, ArchiveV3SeedProvenance,
     ArchiveV3ShreddingWriter, ArchiveV3SlotOffsetsEntry, ArchiveV3SlotOffsetsHeader,
     ArchiveV3SlotOffsetsRow, ArchiveV3VoteHashRegistryHeader, BorrowedArchiveV2HotBlockBlob,
     CAR_SLOT_META_FILE, CanonicalVoteHashSlot, FRAME0_SIDECAR_DATA, PohRecordSchema,
     ReplayMetadataOverlayReader, ReplayMetadataOverlayRecord, ReplayOverlayProvenance,
-    V3BlockPrescan, V3CompactIxProgramKeys, V3DecodeScratch, V3EncodeOptions, V3EncodeScratch,
-    V3Frame0VerifyScratch, V3KeyScanScratch, V3KeySource, V3PubkeyIdRemap, V3PubkeyRemap,
-    WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY,
+    V3BlockPrescan, V3CompactIxProgramKeys, V3DecodeScratch, V3EncodeOptions, V3KeyScanScratch,
+    V3KeySource, V3PubkeyIdRemap, V3PubkeyRemap, V6BlockContext, V6DecodeScratch, V6EncodeScratch,
+    V6Frame0VerifyScratch, WINCODE_ARCHIVE_V2_FLAG_FIRST_SEEN_REGISTRY,
     WINCODE_ARCHIVE_V3_FLAG_HAS_REPLAY_BACKFILLED_METADATA, WINCODE_ARCHIVE_V3_VERSION,
     WincodeArchiveV2Genesis, WincodeArchiveV2Header, WincodeArchiveV2PohRecord,
     WincodeArchiveV2PohRecordLegacyNoSignatureCount, WincodeArchiveV2ShreddingRecord,
@@ -62,28 +60,27 @@ use blockzilla_archive_v2::{
     compute_archive_v3_generation_digest, decode_archive_v2_historical_source_metadata_owned,
     decode_merged_blockhash_registry_header_v3, decode_poh_v3_header,
     decode_prev_blockhash_tail_v3, decode_shredding_v3_header,
-    decode_v3_concat_uncompressed_into_with_keys_and_scratch,
-    decode_v3_concat_uncompressed_with_context_and_scratch,
-    decode_v3_concat_uncompressed_with_keys_and_scratch, decode_v3_frame0,
-    decode_v3_frame1_has_block_markers, decode_vote_hash_registry_header_v2,
+    decode_v3_concat_uncompressed_with_keys_and_scratch, decode_v6_frame0, decode_v6_frame0_into,
+    decode_v6_frames_to_hot_block_into, decode_vote_hash_registry_header_v2,
     decode_vote_hash_row_v2, definitive_v3_nas_required_files_for_shards,
     deserialize_archive_v2_hot_block_blob, deserialize_archive_v2_hot_block_blob_borrowed_current,
     deserialize_archive_v2_poh_record_with_schema, deserialize_archive_v3_hot_block_blob,
     empty_hot_block_blob, encode_frame0_v3_header_with_build_id,
-    encode_merged_blockhash_registry_v3, encode_slot_offsets_v3_header, encode_slot_offsets_v3_row,
-    encode_v3_frames_from_hot_block_into_scratch,
-    encode_v3_frames_from_prescanned_v2_blob_into_scratch,
-    encode_v3_frames_from_v2_blob_into_scratch, encode_vote_hash_registry_header_v2,
-    encode_vote_hash_row_v2, frame0_v3_data_offset, frame0_v3_expected_file_len,
-    hot_block_empty_logs_and_inner_ix_gaps, hot_block_has_incomplete_metadata,
-    is_merged_blockhash_registry_v3, is_poh_v3_header, is_prev_blockhash_tail_v3,
-    is_shredding_v3_header, is_v3_frame0, is_valid_archive_v3_zstd_level, is_vote_hash_registry_v2,
-    parse_slot_offsets_v3_file, read_archive_hot_block_index_file_with_version,
-    render_canonical_hot_instruction_data_into, rewrite_archive_v2_current_metadata_wire,
-    rewrite_archive_v2_hot_message_wire, scan_v2_blob_pubkeys_ordered,
-    scan_v2_blob_pubkeys_ordered_with_prescan, serialize_archive_v3_hot_block_blob,
-    slot_offsets_v3_shard_lengths, try_compact_canonical_vote_instruction_data_raw_hashes,
-    verify_v3_frame0_filters_against_block_with_scratch,
+    encode_merged_blockhash_registry_v3, encode_slot_offsets_v3_header, encode_slot_offsets_v4_row,
+    encode_v6_frames_from_hot_block_into_scratch, encode_v6_frames_from_v2_blob_into_scratch,
+    encode_vote_hash_registry_header_v2, encode_vote_hash_row_v2, frame0_v3_data_offset,
+    frame0_v3_expected_file_len, hot_block_empty_logs_and_inner_ix_gaps,
+    hot_block_has_incomplete_metadata, interleave_sigs_by_vote_bitmap,
+    is_consensus_vote_instruction_data, is_consensus_vote_metadata_eligible,
+    is_consensus_vote_raw_bytes, is_merged_blockhash_registry_v3, is_poh_v3_header,
+    is_prev_blockhash_tail_v3, is_shredding_v3_header, is_v3_frame0,
+    is_valid_archive_v3_zstd_level, is_vote_hash_registry_v2, parse_slot_offsets_v3_file,
+    read_archive_hot_block_index_file_with_version, render_canonical_hot_instruction_data_into,
+    rewrite_archive_v2_current_metadata_wire, rewrite_archive_v2_hot_message_wire,
+    scan_v2_blob_pubkeys_ordered, scan_v2_blob_pubkeys_ordered_with_prescan,
+    serialize_archive_v3_hot_block_blob, slot_offsets_v3_shard_lengths,
+    split_v6_frame_c_compressed, try_compact_canonical_vote_instruction_data_raw_hashes,
+    verify_v6_frame0_filters_against_block_with_scratch,
     wire_message_equal_with_remap_and_bh_shift_ex, wire_metadata_equal_with_remap,
 };
 use blockzilla_compact::{CompactMetaV1, OwnedCompactRecentBlockhash};
@@ -477,11 +474,19 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             let frames_len = entry.row.frames_len().map_err(anyhow::Error::msg)?;
             let sid = entry.row.shard_id(&so_hdr).unwrap_or(0);
             let byte_off = entry.row.byte_offset(&so_hdr);
+            let comp_len = if so_hdr.is_v4() {
+                entry
+                    .row
+                    .compressed_len_for(&so_hdr)
+                    .map_err(anyhow::Error::msg)?
+            } else {
+                frames_len
+            };
             rows.push(ArchiveV2HotBlockIndexRow {
                 block_id: entry.row.block_id,
                 slot: entry.slot,
                 compressed_offset: byte_off,
-                compressed_len: frames_len,
+                compressed_len: comp_len,
                 uncompressed_len: 0,
                 tx_count: 0,
                 first_tx_ordinal: 0,
@@ -491,11 +496,23 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             if so_hdr.sharded_blocks() {
                 row_shards.push(sid);
             }
-            sig_entries.push((
-                sid,
-                byte_off + u64::from(frames_len),
-                entry.row.signature_count,
-            ));
+            if so_hdr.is_v4() && entry.row.has_vote_lane_v4() {
+                sig_entries.push(SigSourceEntry::SplitV4 {
+                    file_idx: sid,
+                    span_offset: byte_off,
+                    slot: entry.slot,
+                    f0_len: entry.row.f0_len,
+                    main_frames_len: frames_len,
+                    main_sig_count: entry.row.signature_count,
+                    c_len: entry.row.c_len,
+                });
+            } else {
+                sig_entries.push(SigSourceEntry::Contiguous {
+                    file_idx: sid,
+                    offset: byte_off + u64::from(frames_len),
+                    sig_count: entry.row.signature_count,
+                });
+            }
             sig_ord += u64::from(entry.row.signature_count);
         }
         let sig_layout = SignatureSourceLayout {
@@ -573,10 +590,14 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             "signatures.bin length mismatch ({sigs_file_len} != {})",
             expected_sigs * 64
         );
-        let sig_entries: Vec<(u16, u64, u32)> = src_index
+        let sig_entries: Vec<SigSourceEntry> = src_index
             .rows
             .iter()
-            .map(|r| (0u16, r.first_signature_ordinal * 64, r.signature_count))
+            .map(|r| SigSourceEntry::Contiguous {
+                file_idx: 0u16,
+                offset: r.first_signature_ordinal * 64,
+                sig_count: r.signature_count,
+            })
             .collect();
         let sig_layout = SignatureSourceLayout {
             paths: vec![src_sigs_path],
@@ -931,10 +952,6 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             }
         };
 
-    // Definitive V3 now emits BZV3 v5 (`O1` + `O3` + `I1` slot + `I8` reward-only split),
-    // so Early-V3 v3->v4 verbatim F1/F2/F3 splicing is disabled.
-    let use_early_v3_splice = false;
-
     let first_seen_fast_eligible = effective_order == RegistryOrderMode::FirstSeen
         && overlay_provenance.is_none()
         && !has_replay_overlay;
@@ -944,7 +961,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         && base_fast_eligible
         && !src_has_legacy_meta_marker
         && !is_src_compact_v3;
-    let used_fast_one_pass = use_early_v3_splice || can_preserve_registry || use_1pass_first_seen;
+    let used_fast_one_pass = can_preserve_registry || use_1pass_first_seen;
 
     let effective_verify_stride = if options.inline_verify {
         options.verify_stride
@@ -983,7 +1000,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
     let out_is_first_seen: bool;
     let emitted_blocks: EmittedBlocksFiles;
     let mut shredding_done = false;
-    let mut early_v3_spliced = false;
+    let early_v3_spliced = false;
     let mut precomputed_hashes: HashMap<String, (u64, String)> = HashMap::new();
 
     // `G1`: load source `vote_hash_registry.bin` rows (if present) and initialize the canonical
@@ -997,63 +1014,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
     );
     let mut vote_hash_builder = CanonicalVoteHashBuilder::new(epoch, slots_per_epoch, &src_rows);
 
-    if use_early_v3_splice {
-        // ===================================================================
-        // PATH 0: ZERO-RECOMPRESSION EARLY-V3 -> DEFINITIVE-V3 NAS SPLICER
-        // Decompresses ONLY Frame 0 v3 + Frame 1 (~15% of bytes), compresses ONLY
-        // Frame 0 v4 (~1% of bytes), copies compressed [F1][F2][F3] + raw sigs
-        // verbatim into `blocks-NNN.zstd` / `blocks.zstd` with parallel inline SHA-256!
-        // ===================================================================
-        early_v3_spliced = true;
-        registry_entries = src_registry_entries;
-        out_is_first_seen = src_is_first_seen;
-        if src_bh_is_bzbhr001 && src_bh_bytes == new_bh_raw {
-            hard_link_or_copy(
-                &src_bh_path,
-                &final_stage.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE),
-                options.hardlink_unchanged,
-            )?;
-        } else {
-            std::fs::write(
-                work_stage.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE),
-                &new_bh_raw,
-            )?;
-        }
-        precomputed_hashes.insert(
-            ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE.to_owned(),
-            (new_bh_len, new_bh_sha.clone()),
-        );
-
-        let stats = run_early_v3_splice_pipeline(
-            epoch,
-            threads,
-            &src_blocks,
-            &work_stage,
-            options.shard_max_bytes,
-            sig_layout,
-            &src_rows,
-            options.zstd_level,
-            effective_verify_stride,
-            compute_blocks_sha,
-            &mut slot_records,
-            frame0_writer.as_mut(),
-        )?;
-        emitted_blocks = stats.emitted_blocks;
-        total_transactions = stats.total_transactions;
-        inline_verified_blocks = stats.inline_verified_blocks;
-        shredding_done = true;
-
-        // Hardlink unchanged canonical files directly into final_stage!
-        for (src_f, name) in [
-            (&src_reg_path, ARCHIVE_V2_PUBKEY_REGISTRY_FILE),
-            (&src_counts_path, ARCHIVE_V2_PUBKEY_REGISTRY_COUNTS_FILE),
-            (&src_mphf_path, ARCHIVE_V2_PUBKEY_REGISTRY_INDEX_FILE),
-            (&src_poh, ARCHIVE_V2_POH_FILE),
-            (&src_shred, ARCHIVE_V2_SHREDDING_FILE),
-        ] {
-            hard_link_or_copy(src_f, &final_stage.join(name), options.hardlink_unchanged)?;
-        }
-    } else if can_preserve_registry {
+    if can_preserve_registry {
         // ===================================================================
         // PATH 1: 1-PASS PRESERVED-REGISTRY 3-STAGE PIPELINE
         // (Reader -> Persistent Zero-Alloc Workers -> Ordered Writer + Lockstep PoH)
@@ -1501,6 +1462,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         }
 
         let mut p1_dec_scratch = V3DecodeScratch::default();
+        let mut p1_v6_dec_scratch = V6DecodeScratch::default();
         let mut p1_decomp = zstd::bulk::Decompressor::new()?;
         let mut p1_comp_buf = Vec::with_capacity(512 << 10);
         let mut p1_raw_buf = Vec::with_capacity(2 << 20);
@@ -1531,19 +1493,20 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                 p1_last_evict = 0;
             }
             let blocks_file = p1_blocks_file.as_mut().expect("p1 blocks file");
-            let src_f0_ctx = frame0_context_for_source_block(src_slot_offsets.as_ref(), block_idx)?;
             let mut blob = read_source_block_reusing(
                 blocks_file,
                 &mut p1_cur_off,
                 row,
                 is_src_v3,
                 is_src_compact_v3,
-                src_f0_ctx,
+                src_slot_offsets.as_ref(),
+                block_idx,
                 Some(V3KeySource::PostRemapRegistry(keys_as_bytes(src_registry))),
                 &mut p1_decomp,
                 &mut p1_comp_buf,
                 &mut p1_raw_buf,
                 &mut p1_dec_scratch,
+                &mut p1_v6_dec_scratch,
             )?;
             if let Some(ref car_ov) = car_repair_overlay
                 && car_ov.has_slot(row.slot)
@@ -1766,12 +1729,15 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
         let mut sig_prefetch = AsyncSignaturePrefetcher::spawn(sig_layout);
         let mut comp = DirectZstdCompressor::new(options.zstd_level)?;
         let mut decomp = zstd::bulk::Decompressor::new()?;
-        let mut enc_scratch = V3EncodeScratch::default();
+        let mut enc_scratch = V6EncodeScratch::default();
         let mut dec_scratch = V3DecodeScratch::default();
-        let mut f0_verify_scratch = V3Frame0VerifyScratch::default();
+        let mut v6_dec_scratch = V6DecodeScratch::default();
+        let mut f0_verify_scratch = V6Frame0VerifyScratch::default();
         let mut verify_buf = Vec::with_capacity(2 << 20);
         let mut compressed_blob = Vec::with_capacity(512 << 10);
         let mut sig_counts_scratch = Vec::with_capacity(4096);
+        let mut main_sigs_scratch = Vec::with_capacity(64 << 10);
+        let mut vote_sigs_scratch = Vec::with_capacity(64 << 10);
         let mut p2_open_blk_shard: Option<u16> = None;
         let mut p2_blocks_file: Option<BufReader<File>> = None;
         let mut p2_last_evict = 0u64;
@@ -1802,19 +1768,20 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                 p2_last_evict = 0;
             }
             let blocks_file = p2_blocks_file.as_mut().expect("p2 blocks file");
-            let src_f0_ctx = frame0_context_for_source_block(src_slot_offsets.as_ref(), block_idx)?;
             let mut blob = read_source_block_reusing(
                 blocks_file,
                 &mut p2_cur_off,
                 src_row,
                 is_src_v3,
                 is_src_compact_v3,
-                src_f0_ctx,
+                src_slot_offsets.as_ref(),
+                block_idx,
                 Some(V3KeySource::PostRemapRegistry(keys_as_bytes(src_registry))),
                 &mut decomp,
                 &mut p1_comp_buf,
                 &mut p1_raw_buf,
                 &mut dec_scratch,
+                &mut v6_dec_scratch,
             )?;
             if let Some(ref car_ov) = car_repair_overlay
                 && car_ov.has_slot(src_row.slot)
@@ -1847,7 +1814,6 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                 }
             }
             let rewards_kind = rewards_kind_from_opt(&blob.header.rewards);
-            let has_alpenglow_markers = !blob.block_markers.is_empty();
 
             let mut new_tx_rows = Vec::with_capacity(blob.tx_rows.len());
             let mut new_msg_bytes = Vec::with_capacity(blob.message_bytes.len());
@@ -1872,6 +1838,20 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                     "metadata",
                 )?;
 
+                let overlay_rec = match p2_overlay_cursor.as_mut() {
+                    Some(cur) => cur.take_for(src_row.slot, tx.tx_index)?,
+                    None => None,
+                };
+                let (merged_meta_opt, mut new_flags, ov_stats) = build_merged_metadata(
+                    meta_slice,
+                    tx.flags,
+                    overlay_rec.as_ref(),
+                    src_row.slot,
+                    tx.tx_index,
+                    p2_empty_logs_absent,
+                    p2_empty_inner_absent,
+                )?;
+
                 let mut msg = decode_compact_v2_message(src_msg_schema, msg_slice)?;
                 shift_recent_blockhash(&mut msg, bh_shift);
                 let src_msg_for_verify = msg.clone();
@@ -1879,7 +1859,18 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                     resolve_src_pubkey(&src_registry, &pk).map_err(|e| e.to_string())
                 })
                 .map_err(anyhow::Error::msg)?;
-                let _ = vote_hash_builder.canonicalize_message(&mut msg, &src_vote_rows)?;
+                let tx_is_vote_lane = is_owned_tx_consensus_vote_lane(
+                    &msg,
+                    tx.signature_count,
+                    new_flags,
+                    merged_meta_opt.as_ref(),
+                    &src_registry,
+                )?;
+                let _ = vote_hash_builder.canonicalize_message(
+                    &mut msg,
+                    &src_vote_rows,
+                    tx_is_vote_lane,
+                )?;
                 verify_canonical_message_instructions_against_source(
                     &src_msg_for_verify,
                     &msg,
@@ -1913,20 +1904,6 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                             | ArchiveV2HotInstructionData::VoteTowerSyncSwitch { .. }
                     )
                 });
-
-                let overlay_rec = match p2_overlay_cursor.as_mut() {
-                    Some(cur) => cur.take_for(src_row.slot, tx.tx_index)?,
-                    None => None,
-                };
-                let (merged_meta_opt, mut new_flags, ov_stats) = build_merged_metadata(
-                    meta_slice,
-                    tx.flags,
-                    overlay_rec.as_ref(),
-                    src_row.slot,
-                    tx.tx_index,
-                    p2_empty_logs_absent,
-                    p2_empty_inner_absent,
-                )?;
                 if has_compact_vote {
                     new_flags |= ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX;
                 } else {
@@ -2011,7 +1988,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                 && (u64::from(src_row.block_id).is_multiple_of(effective_verify_stride)
                     || src_row.block_id == 0
                     || src_row.block_id as usize + 1 == total_rows);
-            let (cmeta, has_incomplete_meta, has_vote_refs) = compress_hot_block_v3_into(
+            let (cmeta, summary, has_incomplete_meta, has_vote_refs) = compress_hot_block_v6_into(
                 &new_blob,
                 should_verify,
                 gap_policy,
@@ -2019,7 +1996,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                 &mut comp,
                 &mut decomp,
                 &mut enc_scratch,
-                &mut dec_scratch,
+                &mut v6_dec_scratch,
                 &mut f0_verify_scratch,
                 &mut verify_buf,
                 &mut compressed_blob,
@@ -2028,8 +2005,24 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             if should_verify {
                 inline_verified_blocks += 1;
             }
-            let raw_sigs = sig_prefetch.next_block_sigs(block_idx, src_row.signature_count)?;
-            let compressed_offset = out_blocks_writer.write_block(&compressed_blob, raw_sigs)?;
+            let total_block_sigs = summary.main_sig_count + summary.vote_sig_count;
+            let raw_sigs = sig_prefetch.next_block_sigs(block_idx, total_block_sigs)?;
+            let (compressed_offset, actual_c_len) = out_blocks_writer.write_block_v6(
+                &compressed_blob,
+                cmeta.f0_len,
+                cmeta.f1a_len,
+                cmeta.f2_len,
+                cmeta.f1b_len,
+                cmeta.f3_len,
+                cmeta.c_zstd_len,
+                raw_sigs,
+                summary.has_vote_lane,
+                &enc_scratch.frame0.main_sig_counts,
+                &enc_scratch.frame0.vote_sig_counts,
+                &enc_scratch.frame0.vote_bitmap,
+                &mut main_sigs_scratch,
+                &mut vote_sigs_scratch,
+            )?;
             if let Some(ref mut f0w) = frame0_writer {
                 f0w.write_block(&compressed_blob[..cmeta.f0_len as usize])?;
             }
@@ -2037,6 +2030,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                 block_idx,
                 src_row,
                 new_blob.tx_count,
+                total_block_sigs,
                 &sig_counts_scratch,
             )?;
 
@@ -2048,12 +2042,15 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
                 block_time,
                 block_height,
                 f0_len: cmeta.f0_len,
-                f1_len: cmeta.f1_len,
+                f1a_len: cmeta.f1a_len,
                 f2_len: cmeta.f2_len,
+                f1b_len: cmeta.f1b_len,
                 f3_len: cmeta.f3_len,
-                signature_count: src_row.signature_count,
+                c_len: actual_c_len,
+                main_sig_count: summary.main_sig_count,
                 rewards_kind,
-                has_alpenglow_markers,
+                has_vote_lane: summary.has_vote_lane,
+                has_consensus_meta: summary.has_consensus_meta,
                 has_incomplete_metadata: has_incomplete_meta,
             });
         }
@@ -2366,7 +2363,7 @@ pub fn upgrade_epoch(options: UpgradeOptions) -> Result<UpgradeReport> {
             seed: seed_provenance,
             converter_version: Some(converter_version),
             verify_stride: Some(effective_verify_stride),
-            encoder_rules: Some(ARCHIVE_V3_ENCODER_RULES_V5_DEFINITIVE.to_owned()),
+            encoder_rules: Some(ARCHIVE_V3_ENCODER_RULES_V6_DEFINITIVE.to_owned()),
             files: manifest_files,
         };
         manifest.generation_digest = compute_archive_v3_generation_digest(&manifest)?;
@@ -2492,35 +2489,53 @@ struct FastBlockOut {
     slot: u64,
     parent_slot: u64,
     tx_count: u32,
-    signature_count: u32,
+    main_sig_count: u32,
+    vote_sig_count: u32,
     block_time: Option<i64>,
     block_height: Option<u64>,
     rewards_kind: u8,
-    has_alpenglow_markers: bool,
+    has_vote_lane: bool,
+    has_consensus_meta: bool,
     has_incomplete_metadata: bool,
     has_vote_refs: bool,
     reward_count: u64,
     tx_cnt: u64,
     msg_bytes_len: u64,
     meta_bytes_len: u64,
+    /// Interleaved block-order signature counts (used by lockstep PoH rewriter).
     sig_counts: Vec<u8>,
+    /// Lane-split signature counts & vote bitmap (non-empty only when `has_vote_lane`).
+    main_sig_counts: Vec<u8>,
+    vote_sig_counts: Vec<u8>,
+    vote_bitmap: Vec<u8>,
+    /// Concatenated compressed frames `[F0][F1a][F2][F1b][F3][C_zstd]` (empty frames elided).
     compressed_blob: Vec<u8>,
     uncompressed_len: u32,
     f0_len: u32,
-    f1_len: u32,
+    f1a_len: u32,
     f2_len: u32,
+    f1b_len: u32,
     f3_len: u32,
+    c_zstd_len: u32,
     verified: bool,
 }
 
+impl FastBlockOut {
+    #[inline]
+    fn total_sig_count(&self) -> u32 {
+        self.main_sig_count + self.vote_sig_count
+    }
+}
+
 #[derive(Clone, Copy, Default)]
-struct CompressedV3BlockMeta {
-    raw_total: usize,
+struct CompressedV6BlockMeta {
     uncompressed_len: u32,
     f0_len: u32,
-    f1_len: u32,
+    f1a_len: u32,
     f2_len: u32,
+    f1b_len: u32,
     f3_len: u32,
+    c_zstd_len: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -2532,21 +2547,23 @@ struct SlotOffsetsBlockRecord {
     block_time: Option<i64>,
     block_height: Option<u64>,
     f0_len: u32,
-    f1_len: u32,
+    f1a_len: u32,
     f2_len: u32,
+    f1b_len: u32,
     f3_len: u32,
-    signature_count: u32,
+    c_len: u32,
+    main_sig_count: u32,
     rewards_kind: u8,
-    has_alpenglow_markers: bool,
+    has_vote_lane: bool,
+    has_consensus_meta: bool,
     has_incomplete_metadata: bool,
 }
 
 /// Zero-copy `zstd_safe::CCtx` compressor that appends compressed frames directly into a
 /// caller-owned `Vec<u8>` via `std::io::Cursor<&mut Vec<u8>>` with RFC 8878 `Frame_Content_Size`
-/// enabled — eliminating intermediate `z1/z2/z3` temporary buffers and ~62 GiB/epoch of `memcpy`.
+/// enabled — zero intermediate buffers and zero Frame-0 re-encoding on `BZV3 v6`.
 struct DirectZstdCompressor {
     cctx: zstd::zstd_safe::CCtx<'static>,
-    f1a_zstd_buf: Vec<u8>,
 }
 
 impl DirectZstdCompressor {
@@ -2566,25 +2583,7 @@ impl DirectZstdCompressor {
                     zstd::zstd_safe::get_error_name(code)
                 )
             })?;
-        Ok(Self {
-            cctx,
-            f1a_zstd_buf: Vec::with_capacity(64 * 1024),
-        })
-    }
-
-    #[inline]
-    fn compress_into_f1a_buf(&mut self, src: &[u8]) -> Result<usize> {
-        let bound = zstd::zstd_safe::compress_bound(src.len());
-        self.f1a_zstd_buf.clear();
-        self.f1a_zstd_buf.reserve(bound);
-        let mut cursor = std::io::Cursor::new(&mut self.f1a_zstd_buf);
-        let written = self.cctx.compress2(&mut cursor, src).map_err(|code| {
-            anyhow::anyhow!(
-                "zstd compress2 (F1a) failed: {}",
-                zstd::zstd_safe::get_error_name(code)
-            )
-        })?;
-        Ok(written)
+        Ok(Self { cctx })
     }
 
     #[inline]
@@ -2837,12 +2836,40 @@ impl AsyncHashingDontNeedWriter {
         Ok(())
     }
 
-    /// Write one block (`[F0..F3][raw_sigs]`), rotating to the next `< 4 GiB` shard when needed,
-    /// and return the exact `BZSLOF3!` 42-bit `compressed_offset` (packed `(shard_id << 32) | off`
-    /// when sharded, or flat offset when monolithic).
+    /// Write one `BZV3 v6` block span (`[F0][F1a][F2][F1b][F3][main_raw_sigs][C_zstd][vote_raw_sigs]`),
+    /// rotating to the next `< 4 GiB` shard when needed, and return `(packed_offset, actual_c_len)`.
+    /// Zero-copy when `!has_vote_lane` (all Alpenglow epochs and vote-free blocks).
+    #[allow(clippy::too_many_arguments)]
     #[inline]
-    fn write_block(&mut self, frames: &[u8], raw_sigs: &[u8]) -> Result<u64> {
-        let span = (frames.len() as u64)
+    fn write_block_v6(
+        &mut self,
+        compressed_blob: &[u8],
+        f0_len: u32,
+        f1a_len: u32,
+        f2_len: u32,
+        f1b_len: u32,
+        f3_len: u32,
+        c_zstd_len: u32,
+        raw_sigs: &[u8],
+        has_vote_lane: bool,
+        main_sig_counts: &[u8],
+        vote_sig_counts: &[u8],
+        vote_bitmap: &[u8],
+        main_sigs_scratch: &mut Vec<u8>,
+        vote_sigs_scratch: &mut Vec<u8>,
+    ) -> Result<(u64, u32)> {
+        let main_frames_end = (f0_len as usize)
+            .checked_add(f1a_len as usize)
+            .and_then(|n| n.checked_add(f2_len as usize))
+            .and_then(|n| n.checked_add(f1b_len as usize))
+            .and_then(|n| n.checked_add(f3_len as usize))
+            .context("v6 main_frames_end overflow")?;
+        ensure!(
+            main_frames_end + (c_zstd_len as usize) == compressed_blob.len(),
+            "v6 compressed_blob len {} != main_frames ({main_frames_end}) + c_zstd ({c_zstd_len})",
+            compressed_blob.len()
+        );
+        let span = (compressed_blob.len() as u64)
             .checked_add(raw_sigs.len() as u64)
             .context("block byte span overflow")?;
         if self.shard_max_bytes > 0 {
@@ -2889,13 +2916,63 @@ impl AsyncHashingDontNeedWriter {
         } else {
             self.cur_shard_offset
         };
-        self.write_all(frames)?;
-        if !raw_sigs.is_empty() {
-            self.write_all(raw_sigs)?;
-        }
+
+        let main_frames = &compressed_blob[..main_frames_end];
+        let c_zstd = &compressed_blob[main_frames_end..];
+        let actual_c_len = if !has_vote_lane {
+            self.write_all(main_frames)?;
+            if !raw_sigs.is_empty() {
+                self.write_all(raw_sigs)?;
+            }
+            if !c_zstd.is_empty() {
+                self.write_all(c_zstd)?;
+            }
+            c_zstd_len
+        } else {
+            main_sigs_scratch.clear();
+            vote_sigs_scratch.clear();
+            let total_tx = main_sig_counts.len() + vote_sig_counts.len();
+            let mut off = 0usize;
+            let mut mi = 0usize;
+            let mut vi = 0usize;
+            for ti in 0..total_tx {
+                let is_vote = ((vote_bitmap[ti >> 3] >> (ti & 7)) & 1) != 0;
+                if is_vote {
+                    let n = usize::from(vote_sig_counts[vi]) * 64;
+                    vi += 1;
+                    vote_sigs_scratch.extend_from_slice(&raw_sigs[off..off + n]);
+                    off += n;
+                } else {
+                    let n = usize::from(main_sig_counts[mi]) * 64;
+                    mi += 1;
+                    main_sigs_scratch.extend_from_slice(&raw_sigs[off..off + n]);
+                    off += n;
+                }
+            }
+            ensure!(
+                off == raw_sigs.len() && mi == main_sig_counts.len() && vi == vote_sig_counts.len(),
+                "v6 signature split length mismatch: off={off} raw={} mi={mi}/{} vi={vi}/{}",
+                raw_sigs.len(),
+                main_sig_counts.len(),
+                vote_sig_counts.len()
+            );
+            self.write_all(main_frames)?;
+            if !main_sigs_scratch.is_empty() {
+                self.write_all(main_sigs_scratch)?;
+            }
+            if !c_zstd.is_empty() {
+                self.write_all(c_zstd)?;
+            }
+            if !vote_sigs_scratch.is_empty() {
+                self.write_all(vote_sigs_scratch)?;
+            }
+            c_zstd_len
+                .checked_add(u32::try_from(vote_sigs_scratch.len())?)
+                .context("v6 c_len overflow")?
+        };
         self.cur_shard_offset += span;
         self.total_bytes += span;
-        Ok(packed_offset)
+        Ok((packed_offset, actual_c_len))
     }
 
     #[inline]
@@ -2994,12 +3071,40 @@ impl SourceBlockFiles {
     }
 }
 
+/// Per-block raw signature source descriptor: contiguous (`signatures.bin` / v3 inline / v4 no-vote)
+/// or split across `main_raw_sigs` + Frame `C` trailing `vote_raw_sigs` on `BZSLOF3! v4` sources with votes.
+#[derive(Clone, Copy)]
+enum SigSourceEntry {
+    Contiguous {
+        file_idx: u16,
+        offset: u64,
+        sig_count: u32,
+    },
+    SplitV4 {
+        file_idx: u16,
+        span_offset: u64,
+        slot: u64,
+        f0_len: u32,
+        main_frames_len: u32,
+        main_sig_count: u32,
+        c_len: u32,
+    },
+}
+
+impl SigSourceEntry {
+    #[inline]
+    const fn file_idx(self) -> u16 {
+        match self {
+            Self::Contiguous { file_idx, .. } | Self::SplitV4 { file_idx, .. } => file_idx,
+        }
+    }
+}
+
 /// Exact per-block raw signature locations in the source archive (either separate `signatures.bin`
-/// or inline trailing raw signatures in monolithic/sharded Definitive V3 block files).
+/// or inline raw signatures in monolithic/sharded Definitive V3 v3/v4 block files).
 struct SignatureSourceLayout {
     paths: Vec<PathBuf>,
-    /// `(file_idx, file_byte_offset, signature_count)` for every block `0..block_count`.
-    entries: Vec<(u16, u64, u32)>,
+    entries: Vec<SigSourceEntry>,
 }
 
 struct PrefetchedSigChunk {
@@ -3043,6 +3148,12 @@ impl AsyncSignaturePrefetcher {
                 let mut pos = 0usize;
                 let mut cur_file_off = 0u64;
                 let mut last_evict = 0u64;
+                let mut v4_decomp: Option<zstd::bulk::Decompressor<'_>> = None;
+                let mut v4_f0_comp = Vec::new();
+                let mut v4_f0_raw = Vec::new();
+                let mut v4_main_sigs = Vec::new();
+                let mut v4_c_region = Vec::new();
+                let mut v4_interleaved = Vec::new();
 
                 while pos < total && !cancel_bg.load(Ordering::Relaxed) {
                     let mut buf = match recycle_rx.recv() {
@@ -3052,9 +3163,9 @@ impl AsyncSignaturePrefetcher {
                     buf.clear();
                     let first_block = pos;
                     let mut block_offsets = Vec::with_capacity(2048);
-                    let mut chunk_bytes = 0usize;
 
-                    let (first_file_idx, first_file_off, _) = layout.entries[pos];
+                    let first_entry = layout.entries[pos];
+                    let first_file_idx = first_entry.file_idx();
                     if first_file_idx != cur_file_idx {
                         if cur_file_off > last_evict {
                             advise_file_dontneed_range(
@@ -3073,63 +3184,156 @@ impl AsyncSignaturePrefetcher {
                         last_evict = 0;
                     }
 
-                    // Determine how many blocks within this file fit in one ~16 MiB chunk.
+                    // Fast contiguous batch when all entries in chunk are `Contiguous`.
                     let mut end = pos;
-                    let mut is_contiguous = true;
-                    let mut expected_file_off = first_file_off;
-                    while end < total {
-                        let (fidx, off, sc) = layout.entries[end];
-                        if fidx != first_file_idx {
-                            break;
-                        }
-                        let nbytes = (sc as usize) * 64;
-                        if end > pos && chunk_bytes + nbytes > SIG_PREFETCH_CHUNK_BYTES {
-                            break;
-                        }
-                        if nbytes > 0 && off != expected_file_off {
-                            is_contiguous = false;
+                    if let SigSourceEntry::Contiguous {
+                        offset: first_file_off,
+                        ..
+                    } = first_entry
+                    {
+                        let mut chunk_bytes = 0usize;
+                        let mut is_contiguous = true;
+                        let mut expected_file_off = first_file_off;
+                        while end < total {
+                            let SigSourceEntry::Contiguous {
+                                file_idx: fidx,
+                                offset: off,
+                                sig_count: sc,
+                            } = layout.entries[end]
+                            else {
+                                break;
+                            };
+                            if fidx != first_file_idx {
+                                break;
+                            }
+                            let nbytes = (sc as usize) * 64;
+                            if end > pos && chunk_bytes + nbytes > SIG_PREFETCH_CHUNK_BYTES {
+                                break;
+                            }
+                            if nbytes > 0 && off != expected_file_off {
+                                is_contiguous = false;
+                            }
+                            block_offsets.push(chunk_bytes);
+                            chunk_bytes += nbytes;
+                            if nbytes > 0 {
+                                expected_file_off = off + nbytes as u64;
+                            }
+                            end += 1;
                         }
                         block_offsets.push(chunk_bytes);
-                        chunk_bytes += nbytes;
-                        if nbytes > 0 {
-                            expected_file_off = off + nbytes as u64;
-                        }
-                        end += 1;
-                    }
-                    block_offsets.push(chunk_bytes);
-                    buf.resize(chunk_bytes, 0);
+                        buf.resize(chunk_bytes, 0);
 
-                    if chunk_bytes > 0 {
-                        if is_contiguous {
-                            if first_file_off != cur_file_off {
-                                file.seek(SeekFrom::Start(first_file_off))?;
-                                cur_file_off = first_file_off;
-                            }
-                            file.read_exact(&mut buf)?;
-                            cur_file_off += chunk_bytes as u64;
-                        } else {
-                            for (i, &(_, off, sc)) in layout.entries[pos..end].iter().enumerate() {
-                                let nbytes = (sc as usize) * 64;
-                                if nbytes == 0 {
-                                    continue;
+                        if chunk_bytes > 0 {
+                            if is_contiguous {
+                                if first_file_off != cur_file_off {
+                                    file.seek(SeekFrom::Start(first_file_off))?;
+                                    cur_file_off = first_file_off;
                                 }
-                                if off != cur_file_off {
-                                    file.seek(SeekFrom::Start(off))?;
-                                    cur_file_off = off;
+                                file.read_exact(&mut buf)?;
+                                cur_file_off += chunk_bytes as u64;
+                            } else {
+                                for (i, entry) in layout.entries[pos..end].iter().enumerate() {
+                                    let SigSourceEntry::Contiguous {
+                                        offset: off,
+                                        sig_count: sc,
+                                        ..
+                                    } = *entry
+                                    else {
+                                        unreachable!()
+                                    };
+                                    let nbytes = (sc as usize) * 64;
+                                    if nbytes == 0 {
+                                        continue;
+                                    }
+                                    if off != cur_file_off {
+                                        file.seek(SeekFrom::Start(off))?;
+                                        cur_file_off = off;
+                                    }
+                                    let dst_start = block_offsets[i];
+                                    file.read_exact(&mut buf[dst_start..dst_start + nbytes])?;
+                                    cur_file_off += nbytes as u64;
                                 }
-                                let dst_start = block_offsets[i];
-                                file.read_exact(&mut buf[dst_start..dst_start + nbytes])?;
-                                cur_file_off += nbytes as u64;
                             }
                         }
-                        if cur_file_off.saturating_sub(last_evict) >= DONTNEED_FLUSH_BYTES {
-                            advise_file_dontneed_range(
-                                &file,
-                                last_evict,
-                                cur_file_off - last_evict,
-                            );
-                            last_evict = cur_file_off;
+                    } else {
+                        // `SplitV4` source block with Vote Lane: read F0 + main_sigs + C_region
+                        // and re-interleave exact block-order signatures via `vote_bitmap`.
+                        let decomp = match v4_decomp.as_mut() {
+                            Some(d) => d,
+                            None => v4_decomp.insert(zstd::bulk::Decompressor::new()?),
+                        };
+                        while end < total {
+                            let SigSourceEntry::SplitV4 {
+                                file_idx: fidx,
+                                span_offset,
+                                slot,
+                                f0_len,
+                                main_frames_len,
+                                main_sig_count,
+                                c_len,
+                            } = layout.entries[end]
+                            else {
+                                break;
+                            };
+                            if fidx != first_file_idx {
+                                break;
+                            }
+                            if end > pos && buf.len() >= SIG_PREFETCH_CHUNK_BYTES {
+                                break;
+                            }
+                            block_offsets.push(buf.len());
+                            v4_f0_comp.resize(f0_len as usize, 0);
+                            if span_offset != cur_file_off {
+                                file.seek(SeekFrom::Start(span_offset))?;
+                                cur_file_off = span_offset;
+                            }
+                            file.read_exact(&mut v4_f0_comp)?;
+                            cur_file_off += u64::from(f0_len);
+                            decompress_into_auto(decomp, &v4_f0_comp, 0, &mut v4_f0_raw)?;
+                            let f0 = decode_v6_frame0(&v4_f0_raw, Some(slot))
+                                .map_err(anyhow::Error::msg)?;
+
+                            let main_sig_off = span_offset + u64::from(main_frames_len);
+                            let main_sig_bytes = (main_sig_count as usize) * 64;
+                            v4_main_sigs.resize(main_sig_bytes, 0);
+                            if main_sig_bytes > 0 {
+                                if main_sig_off != cur_file_off {
+                                    file.seek(SeekFrom::Start(main_sig_off))?;
+                                    cur_file_off = main_sig_off;
+                                }
+                                file.read_exact(&mut v4_main_sigs)?;
+                                cur_file_off += main_sig_bytes as u64;
+                            }
+
+                            let c_off = main_sig_off + main_sig_bytes as u64;
+                            v4_c_region.resize(c_len as usize, 0);
+                            if c_len > 0 {
+                                if c_off != cur_file_off {
+                                    file.seek(SeekFrom::Start(c_off))?;
+                                    cur_file_off = c_off;
+                                }
+                                file.read_exact(&mut v4_c_region)?;
+                                cur_file_off += u64::from(c_len);
+                            }
+                            let (_c_zstd, vote_sigs) =
+                                split_v6_frame_c_compressed(&v4_c_region, f0.vote_sig_total())
+                                    .map_err(anyhow::Error::msg)?;
+                            interleave_sigs_by_vote_bitmap(
+                                &v4_main_sigs,
+                                vote_sigs,
+                                &f0,
+                                &mut v4_interleaved,
+                            )
+                            .map_err(anyhow::Error::msg)?;
+                            buf.extend_from_slice(&v4_interleaved);
+                            end += 1;
                         }
+                        block_offsets.push(buf.len());
+                    }
+
+                    if cur_file_off.saturating_sub(last_evict) >= DONTNEED_FLUSH_BYTES {
+                        advise_file_dontneed_range(&file, last_evict, cur_file_off - last_evict);
+                        last_evict = cur_file_off;
                     }
 
                     let chunk = PrefetchedSigChunk {
@@ -3473,26 +3677,22 @@ fn write_slot_offsets_v3_file(
         }
     };
 
-    let mut flags = ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3
-        | ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD
-        | ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES
-        | ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V5
-        | ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO;
+    let mut flags = 0u16;
     if is_first_seen {
-        flags |= ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY;
+        flags |= ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_FIRST_SEEN_REGISTRY;
     }
     if has_replay_backfilled {
-        flags |= ARCHIVE_V3_SLOT_OFFSETS_FLAG_HAS_REPLAY_BACKFILLED_METADATA;
+        flags |= ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_HAS_REPLAY_BACKFILLED_METADATA;
     }
     if shard_count > 0 {
         ensure!(
             shard_count <= ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS,
             "BZSLOF3! shard_count {shard_count} exceeds max {ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS}"
         );
-        flags |= ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS;
     }
 
     let header = ArchiveV3SlotOffsetsHeader {
+        version: ARCHIVE_V3_SLOT_OFFSETS_VERSION_V4,
         flags,
         epoch: epoch_u32,
         slot_count,
@@ -3512,6 +3712,8 @@ fn write_slot_offsets_v3_file(
         registry_sha256_prefix,
         blockhash_registry_sha256_prefix,
         vote_hash_registry_sha256_prefix,
+        block_version: ARCHIVE_V3_FRAME0_VERSION_V6,
+        stored_frames_mask: ARCHIVE_V3_STORED_FRAMES_FULL,
     };
     let header_bytes = encode_slot_offsets_v3_header(&header).map_err(anyhow::Error::msg)?;
 
@@ -3523,7 +3725,7 @@ fn write_slot_offsets_v3_file(
     writer.write_all(&header_bytes)?;
     hasher.update(header_bytes);
 
-    let zero_row = [0u8; 32];
+    let zero_row = [0u8; ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN_V4];
     let mut next_rec_idx = 0usize;
     for slot_rel in 0..slots_per_epoch {
         let slot = first_slot + slot_rel;
@@ -3537,22 +3739,29 @@ fn write_slot_offsets_v3_file(
                 compressed_offset: rec.compressed_offset,
                 block_time_delta,
                 f0_len: rec.f0_len,
-                f1_len: rec.f1_len,
+                f1_len: rec.f1a_len.saturating_add(rec.f1b_len),
+                f1a_len: rec.f1a_len,
+                f1b_len: rec.f1b_len,
                 f2_len: rec.f2_len,
                 f3_len: rec.f3_len,
-                signature_count: rec.signature_count,
+                c_len: rec.c_len,
+                signature_count: rec.main_sig_count,
                 rewards_kind: rec.rewards_kind,
-                row_flags: (if rec.has_alpenglow_markers {
-                    ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS
+                row_flags: (if rec.has_vote_lane {
+                    ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_HAS_VOTE_LANE
+                } else {
+                    0
+                }) | (if rec.has_consensus_meta {
+                    ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_HAS_CONSENSUS_META
                 } else {
                     0
                 }) | (if rec.has_incomplete_metadata {
-                    ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_INCOMPLETE_METADATA
+                    ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_INCOMPLETE_METADATA
                 } else {
                     0
                 }),
             };
-            let row_bytes = encode_slot_offsets_v3_row(&row).map_err(anyhow::Error::msg)?;
+            let row_bytes = encode_slot_offsets_v4_row(&row).map_err(anyhow::Error::msg)?;
             writer.write_all(&row_bytes)?;
             hasher.update(row_bytes);
             next_rec_idx += 1;
@@ -3740,6 +3949,10 @@ struct ScannedVoteIx {
     block_id_hash: Option<[u8; 32]>,
     src_block_id_ref: Option<ArchiveV2VoteHashRef>,
     from_raw: bool,
+    /// `true` iff this transaction belongs to Frame `C` Vote Lane (only Vote-Lane consensus votes
+    /// may populate `vote_hash_registry.bin` and emit `ArchiveV2VoteHashRef::Block`; Main-Lane
+    /// votes MUST stay `Raw`/`Zero` so `votes=false` NEVER reads `vote_hash_registry.bin`).
+    is_vote_lane: bool,
 }
 
 /// Canonical `G1` per-vote-instruction hash reference assignment + resolved 32-byte ground truth
@@ -3841,6 +4054,9 @@ impl CanonicalVoteHashBuilder {
     /// Process one block's extracted votes in strict `(tx, ix)` order. Returns `true` iff any
     /// vote instruction in the block requires rewriting (either compacted from `Raw` or its
     /// canonical `VoteHashRef` differs from the source wire representation).
+    ///
+    /// Enforces the `BZV3 v6` G1 lane invariant: ONLY Vote-Lane consensus votes register rows in
+    /// `vote_hash_registry.bin` and emit `Block(bid)`; Main-Lane compact votes force `Raw`/`Zero`.
     fn process_block_votes(
         &mut self,
         scanned: &[ScannedVoteIx],
@@ -3853,10 +4069,18 @@ impl CanonicalVoteHashBuilder {
         overrides_out.reserve(scanned.len());
         let mut changed = false;
         for e in scanned {
-            let bank_ref = self.ref_bank_hash(e.last_slot, e.bank_hash);
-            let block_id_ref = e
-                .block_id_hash
-                .map(|h| self.ref_block_id_hash(e.last_slot, h));
+            let (bank_ref, block_id_ref) = if e.is_vote_lane {
+                (
+                    self.ref_bank_hash(e.last_slot, e.bank_hash),
+                    e.block_id_hash
+                        .map(|h| self.ref_block_id_hash(e.last_slot, h)),
+                )
+            } else {
+                (
+                    Self::ref_aux_hash(e.bank_hash),
+                    e.block_id_hash.map(Self::ref_aux_hash),
+                )
+            };
             if e.from_raw || bank_ref != e.src_bank_ref || block_id_ref != e.src_block_id_ref {
                 changed = true;
             }
@@ -3877,6 +4101,7 @@ impl CanonicalVoteHashBuilder {
         &mut self,
         msg: &mut ArchiveV2HotMessagePayload,
         src_rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
+        is_vote_lane: bool,
     ) -> Result<bool> {
         let ixs = match msg {
             ArchiveV2HotMessagePayload::Legacy(m) => &mut m.instructions[..],
@@ -3888,7 +4113,11 @@ impl CanonicalVoteHashBuilder {
             match &mut ix.data {
                 ArchiveV2HotInstructionData::VoteCompactUpdateVoteState(u) => {
                     let (last_slot, bank) = resolve_vote_update_bank_hash(u, src_rows)?;
-                    let new_ref = self.ref_bank_hash(last_slot, bank);
+                    let new_ref = if is_vote_lane {
+                        self.ref_bank_hash(last_slot, bank)
+                    } else {
+                        Self::ref_aux_hash(bank)
+                    };
                     if u.hash != new_ref {
                         u.hash = new_ref;
                         changed = true;
@@ -3899,7 +4128,11 @@ impl CanonicalVoteHashBuilder {
                     switch_proof_hash,
                 } => {
                     let (last_slot, bank) = resolve_vote_update_bank_hash(update, src_rows)?;
-                    let new_ref = self.ref_bank_hash(last_slot, bank);
+                    let new_ref = if is_vote_lane {
+                        self.ref_bank_hash(last_slot, bank)
+                    } else {
+                        Self::ref_aux_hash(bank)
+                    };
                     if update.hash != new_ref {
                         update.hash = new_ref;
                         changed = true;
@@ -3913,7 +4146,11 @@ impl CanonicalVoteHashBuilder {
                 }
                 ArchiveV2HotInstructionData::VoteTowerSync(t) => {
                     let (last_slot, bank) = resolve_vote_update_bank_hash(&t.update, src_rows)?;
-                    let new_bank = self.ref_bank_hash(last_slot, bank);
+                    let new_bank = if is_vote_lane {
+                        self.ref_bank_hash(last_slot, bank)
+                    } else {
+                        Self::ref_aux_hash(bank)
+                    };
                     if t.update.hash != new_bank {
                         t.update.hash = new_bank;
                         changed = true;
@@ -3923,7 +4160,11 @@ impl CanonicalVoteHashBuilder {
                         CanonicalVoteHashSlot::BlockId,
                         src_rows,
                     )?;
-                    let new_bid = self.ref_block_id_hash(last_slot, bid);
+                    let new_bid = if is_vote_lane {
+                        self.ref_block_id_hash(last_slot, bid)
+                    } else {
+                        Self::ref_aux_hash(bid)
+                    };
                     if t.block_id_hash != new_bid {
                         t.block_id_hash = new_bid;
                         changed = true;
@@ -3934,7 +4175,11 @@ impl CanonicalVoteHashBuilder {
                     switch_proof_hash,
                 } => {
                     let (last_slot, bank) = resolve_vote_update_bank_hash(&tower.update, src_rows)?;
-                    let new_bank = self.ref_bank_hash(last_slot, bank);
+                    let new_bank = if is_vote_lane {
+                        self.ref_bank_hash(last_slot, bank)
+                    } else {
+                        Self::ref_aux_hash(bank)
+                    };
                     if tower.update.hash != new_bank {
                         tower.update.hash = new_bank;
                         changed = true;
@@ -3944,7 +4189,11 @@ impl CanonicalVoteHashBuilder {
                         CanonicalVoteHashSlot::BlockId,
                         src_rows,
                     )?;
-                    let new_bid = self.ref_block_id_hash(last_slot, bid);
+                    let new_bid = if is_vote_lane {
+                        self.ref_block_id_hash(last_slot, bid)
+                    } else {
+                        Self::ref_aux_hash(bid)
+                    };
                     if tower.block_id_hash != new_bid {
                         tower.block_id_hash = new_bid;
                         changed = true;
@@ -4158,8 +4407,83 @@ fn resolve_vote_update_bank_hash(
     Ok((last_slot, bank))
 }
 
+/// Exact `BZV3 v6` Vote-Lane predicate for an owned normalized transaction (Path 4 replay/slow path).
+fn is_owned_tx_consensus_vote_lane(
+    msg: &ArchiveV2HotMessagePayload,
+    signature_count: u8,
+    tx_flags: u32,
+    meta: Option<&CompactMetaV1>,
+    src_reg_keys: &[[u8; 32]],
+) -> Result<bool> {
+    let ArchiveV2HotMessagePayload::Legacy(m) = msg else {
+        return Ok(false);
+    };
+    if !(1..=2).contains(&m.header.num_required_signatures)
+        || signature_count != m.header.num_required_signatures
+        || m.instructions.len() != 1
+    {
+        return Ok(false);
+    }
+    let ix = &m.instructions[0];
+    let Some(prog_pk) = m.account_keys.get(usize::from(ix.program_id_index)) else {
+        return Ok(false);
+    };
+    if resolve_src_pubkey(src_reg_keys, prog_pk)? != VOTE_PROGRAM_ID {
+        return Ok(false);
+    }
+    if !is_consensus_vote_instruction_data(&ix.data) {
+        return Ok(false);
+    }
+    let (inner_non_empty, tx_rewards_non_empty) = match meta {
+        Some(cm) => (
+            cm.inner_instructions
+                .as_ref()
+                .is_some_and(|v| !v.is_empty()),
+            !cm.rewards.is_empty(),
+        ),
+        None => (false, false),
+    };
+    Ok(is_consensus_vote_metadata_eligible(
+        tx_flags,
+        inner_non_empty,
+        tx_rewards_non_empty,
+    ))
+}
+
+/// Inspect a Current-schema `CompactMetaV1` wire slice ONLY for consensus-vote-shaped txs to
+/// determine `(inner_instructions_non_empty, tx_rewards_non_empty)` without allocating.
+fn v2_meta_consensus_vote_eligible(tx_flags: u32, dslice: &[u8]) -> Result<bool> {
+    if !is_consensus_vote_metadata_eligible(tx_flags, false, false) {
+        return Ok(false);
+    }
+    if (tx_flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA) == 0 {
+        return Ok(true);
+    }
+    if let Ok((inner_non_empty, tx_rewards_non_empty)) =
+        blockzilla_archive_v2::wire_decode::scan_meta_inner_and_rewards_non_empty_current(dslice)
+    {
+        return Ok(is_consensus_vote_metadata_eligible(
+            tx_flags,
+            inner_non_empty,
+            tx_rewards_non_empty,
+        ));
+    }
+    let (meta, _) = decode_archive_v2_historical_source_metadata_owned(dslice)?;
+    let inner_non_empty = meta
+        .inner_instructions
+        .as_ref()
+        .is_some_and(|v| !v.is_empty());
+    let tx_rewards_non_empty = !meta.rewards.is_empty();
+    Ok(is_consensus_vote_metadata_eligible(
+        tx_flags,
+        inner_non_empty,
+        tx_rewards_non_empty,
+    ))
+}
+
 /// Extract all canonical/typed `Vote*` (`tags 5..=8` or compactable `Raw` targeting `VOTE_PROGRAM_ID`)
-/// instructions from one current-schema V2 block in strict `(tx, ix)` order (`G1`).
+/// instructions from one current-schema V2 block in strict `(tx, ix)` order (`G1`), tagged with
+/// exact `is_vote_lane` classification matching `v3_v6.rs` 100%.
 /// Zero work on blocks where `VOTE_PROGRAM_ID` does not appear (e.g. post-Alpenglow epochs).
 fn scan_v2_blob_vote_ixs(
     raw_v2_buf: &[u8],
@@ -4169,128 +4493,222 @@ fn scan_v2_blob_vote_ixs(
     out: &mut Vec<ScannedVoteIx>,
 ) -> Result<()> {
     out.clear();
-    let borrowed = deserialize_archive_v2_hot_block_blob_borrowed_current(raw_v2_buf);
-    let owned_fallback;
-    let (rows_vec, message_bytes): (Vec<ArchiveV2HotTxRow>, &[u8]) = match &borrowed {
-        Ok(b) => (b.tx_rows().collect(), b.message_bytes),
-        Err(_) => {
-            owned_fallback = deserialize_archive_v2_hot_block_blob(raw_v2_buf)?;
-            (
-                owned_fallback.tx_rows.clone(),
-                owned_fallback.message_bytes.as_slice(),
-            )
-        }
-    };
-
-    let mut msg_scratch = blockzilla_archive_v2::wire_decode::MessageScratch::default();
-    for row in rows_vec {
-        if (row.flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK) != 0 {
-            continue;
-        }
-        let m_start = row.message_offset as usize;
-        let m_end = m_start + row.message_len as usize;
-        let mslice = message_bytes
-            .get(m_start..m_end)
-            .context("vote scan message slice out of bounds")?;
-        let mut r = mslice;
-        if msg_scratch.decode_current_prefix(&mut r).is_err() || !r.is_empty() {
-            let owned = decode_compact_v2_message(CompactV2MessageSchema::Current, mslice)?;
-            let (acct_keys, ixs) = match &owned {
-                ArchiveV2HotMessagePayload::Legacy(m) => (&m.account_keys[..], &m.instructions[..]),
-                ArchiveV2HotMessagePayload::V0(m) => (&m.account_keys[..], &m.instructions[..]),
-                ArchiveV2HotMessagePayload::V1(m) => (&m.account_keys[..], &m.instructions[..]),
-            };
-            for ix in ixs {
-                collect_vote_from_owned_ix(
-                    ix,
-                    acct_keys,
-                    src_reg_keys,
-                    src_vote_rows,
-                    vote_src_id,
-                    out,
-                )?;
+    fn scan_rows<'a>(
+        rows: impl Iterator<Item = ArchiveV2HotTxRow>,
+        message_bytes: &'a [u8],
+        metadata_bytes: &'a [u8],
+        src_reg_keys: &[[u8; 32]],
+        src_vote_rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
+        vote_src_id: Option<u32>,
+        out: &mut Vec<ScannedVoteIx>,
+    ) -> Result<()> {
+        let mut msg_scratch = blockzilla_archive_v2::wire_decode::MessageScratch::<'a>::default();
+        for row in rows {
+            if (row.flags & ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK) != 0 {
+                continue;
             }
-            continue;
-        }
-        // Quick skip when neither HAS_COMPACT_VOTE_IX nor VOTE_PROGRAM_ID is in static account_keys!
-        let has_vote_prog_key = msg_scratch.account_keys.iter().any(|&pk| match pk {
-            CompactPubkey::Id(id) => vote_src_id == Some(id),
-            CompactPubkey::Raw(raw) => raw == VOTE_PROGRAM_ID,
-        });
-        if (row.flags & ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX) == 0 && !has_vote_prog_key {
-            continue;
-        }
-        for ix in &msg_scratch.instructions {
-            match &ix.data {
-                blockzilla_archive_v2::wire_decode::ScratchIxData::Raw(raw) => {
-                    if let Some(&pk) = msg_scratch.account_keys.get(usize::from(ix.program_id_index))
+            let m_start = row.message_offset as usize;
+            let m_end = m_start + row.message_len as usize;
+            let mslice = message_bytes
+                .get(m_start..m_end)
+                .context("vote scan message slice out of bounds")?;
+            let d_start = row.metadata_offset as usize;
+            let d_end = d_start + row.metadata_len as usize;
+            let dslice = metadata_bytes
+                .get(d_start..d_end)
+                .context("vote scan metadata slice out of bounds")?;
+            let mut r = mslice;
+            if msg_scratch.decode_current_prefix(&mut r).is_err() || !r.is_empty() {
+                let owned = decode_compact_v2_message(CompactV2MessageSchema::Current, mslice)?;
+                let is_vote_lane = match &owned {
+                    ArchiveV2HotMessagePayload::Legacy(m)
+                        if (1..=2).contains(&m.header.num_required_signatures)
+                            && row.signature_count == m.header.num_required_signatures
+                            && m.instructions.len() == 1 =>
                     {
-                        let is_vote = match pk {
-                            CompactPubkey::Id(id) => vote_src_id == Some(id),
-                            CompactPubkey::Raw(k) => k == VOTE_PROGRAM_ID,
-                        };
-                        if is_vote
-                            && let Some(compacted) =
-                                try_compact_canonical_vote_instruction_data_raw_hashes(raw)
+                        let ix = &m.instructions[0];
+                        let is_vp = m
+                            .account_keys
+                            .get(usize::from(ix.program_id_index))
+                            .is_some_and(|pk| match pk {
+                                CompactPubkey::Id(id) => {
+                                    vote_src_id == Some(*id)
+                                        || src_reg_keys
+                                            .get((*id - 1) as usize)
+                                            .is_some_and(|k| *k == VOTE_PROGRAM_ID)
+                                }
+                                CompactPubkey::Raw(k) => *k == VOTE_PROGRAM_ID,
+                            });
+                        is_vp
+                            && is_consensus_vote_instruction_data(&ix.data)
+                            && v2_meta_consensus_vote_eligible(row.flags, dslice)?
+                    }
+                    _ => false,
+                };
+                let (acct_keys, ixs) = match &owned {
+                    ArchiveV2HotMessagePayload::Legacy(m) => {
+                        (&m.account_keys[..], &m.instructions[..])
+                    }
+                    ArchiveV2HotMessagePayload::V0(m) => (&m.account_keys[..], &m.instructions[..]),
+                    ArchiveV2HotMessagePayload::V1(m) => (&m.account_keys[..], &m.instructions[..]),
+                };
+                for ix in ixs {
+                    collect_vote_from_owned_ix(
+                        ix,
+                        acct_keys,
+                        src_reg_keys,
+                        src_vote_rows,
+                        vote_src_id,
+                        is_vote_lane,
+                        out,
+                    )?;
+                }
+                continue;
+            }
+            // Quick skip when neither HAS_COMPACT_VOTE_IX nor VOTE_PROGRAM_ID is in static account_keys!
+            let has_vote_prog_key = msg_scratch.account_keys.iter().any(|&pk| match pk {
+                CompactPubkey::Id(id) => vote_src_id == Some(id),
+                CompactPubkey::Raw(raw) => raw == VOTE_PROGRAM_ID,
+            });
+            if (row.flags & ARCHIVE_V2_TX_FLAG_HAS_COMPACT_VOTE_IX) == 0 && !has_vote_prog_key {
+                continue;
+            }
+            let is_vote_lane = if msg_scratch.kind
+                == blockzilla_archive_v2::wire_decode::MessageKind::Legacy
+                && (1..=2).contains(&msg_scratch.header.num_required_signatures)
+                && row.signature_count == msg_scratch.header.num_required_signatures
+                && msg_scratch.instructions.len() == 1
+            {
+                let ix0 = &msg_scratch.instructions[0];
+                let is_vp = msg_scratch
+                    .account_keys
+                    .get(usize::from(ix0.program_id_index))
+                    .is_some_and(|pk| match pk {
+                        CompactPubkey::Id(id) => vote_src_id == Some(*id),
+                        CompactPubkey::Raw(k) => *k == VOTE_PROGRAM_ID,
+                    });
+                let is_cons_ix = match &ix0.data {
+                    blockzilla_archive_v2::wire_decode::ScratchIxData::Raw(raw)
+                    | blockzilla_archive_v2::wire_decode::ScratchIxData::UnknownVote(raw) => {
+                        is_consensus_vote_raw_bytes(raw)
+                    }
+                    blockzilla_archive_v2::wire_decode::ScratchIxData::VoteCompactUpdateVoteState(_)
+                    | blockzilla_archive_v2::wire_decode::ScratchIxData::VoteCompactUpdateVoteStateSwitch { .. }
+                    | blockzilla_archive_v2::wire_decode::ScratchIxData::VoteTowerSync { .. }
+                    | blockzilla_archive_v2::wire_decode::ScratchIxData::VoteTowerSyncSwitch { .. } => {
+                        true
+                    }
+                    _ => false,
+                };
+                is_vp && is_cons_ix && v2_meta_consensus_vote_eligible(row.flags, dslice)?
+            } else {
+                false
+            };
+            for ix in &msg_scratch.instructions {
+                match &ix.data {
+                    blockzilla_archive_v2::wire_decode::ScratchIxData::Raw(raw) => {
+                        if let Some(&pk) =
+                            msg_scratch.account_keys.get(usize::from(ix.program_id_index))
                         {
-                            push_scanned_vote_from_typed(&compacted, src_vote_rows, true, out)?;
+                            let is_vote = match pk {
+                                CompactPubkey::Id(id) => vote_src_id == Some(id),
+                                CompactPubkey::Raw(k) => k == VOTE_PROGRAM_ID,
+                            };
+                            if is_vote
+                                && let Some(compacted) =
+                                    try_compact_canonical_vote_instruction_data_raw_hashes(raw)
+                            {
+                                push_scanned_vote_from_typed(
+                                    &compacted,
+                                    src_vote_rows,
+                                    true,
+                                    is_vote_lane,
+                                    out,
+                                )?;
+                            }
                         }
                     }
+                    blockzilla_archive_v2::wire_decode::ScratchIxData::VoteCompactUpdateVoteState(u)
+                    | blockzilla_archive_v2::wire_decode::ScratchIxData::VoteCompactUpdateVoteStateSwitch {
+                        update: u,
+                        ..
+                    } => {
+                        let last_slot = scratch_vote_last_slot(u, &msg_scratch.lockouts)?;
+                        let bank_hash = resolve_vote_hash_with_rows(
+                            u.hash,
+                            CanonicalVoteHashSlot::Bank,
+                            src_vote_rows,
+                        )?;
+                        out.push(ScannedVoteIx {
+                            last_slot,
+                            bank_hash,
+                            src_bank_ref: u.hash,
+                            block_id_hash: None,
+                            src_block_id_ref: None,
+                            from_raw: false,
+                            is_vote_lane,
+                        });
+                    }
+                    blockzilla_archive_v2::wire_decode::ScratchIxData::VoteTowerSync {
+                        update: u,
+                        block_id_hash,
+                    }
+                    | blockzilla_archive_v2::wire_decode::ScratchIxData::VoteTowerSyncSwitch {
+                        update: u,
+                        block_id_hash,
+                        ..
+                    } => {
+                        let last_slot = scratch_vote_last_slot(u, &msg_scratch.lockouts)?;
+                        let bank_hash = resolve_vote_hash_with_rows(
+                            u.hash,
+                            CanonicalVoteHashSlot::Bank,
+                            src_vote_rows,
+                        )?;
+                        let bid_hash = resolve_vote_hash_with_rows(
+                            *block_id_hash,
+                            CanonicalVoteHashSlot::BlockId,
+                            src_vote_rows,
+                        )?;
+                        out.push(ScannedVoteIx {
+                            last_slot,
+                            bank_hash,
+                            src_bank_ref: u.hash,
+                            block_id_hash: Some(bid_hash),
+                            src_block_id_ref: Some(*block_id_hash),
+                            from_raw: false,
+                            is_vote_lane,
+                        });
+                    }
+                    _ => {}
                 }
-                blockzilla_archive_v2::wire_decode::ScratchIxData::VoteCompactUpdateVoteState(u)
-                | blockzilla_archive_v2::wire_decode::ScratchIxData::VoteCompactUpdateVoteStateSwitch {
-                    update: u,
-                    ..
-                } => {
-                    let last_slot = scratch_vote_last_slot(u, &msg_scratch.lockouts)?;
-                    let bank_hash = resolve_vote_hash_with_rows(
-                        u.hash,
-                        CanonicalVoteHashSlot::Bank,
-                        src_vote_rows,
-                    )?;
-                    out.push(ScannedVoteIx {
-                        last_slot,
-                        bank_hash,
-                        src_bank_ref: u.hash,
-                        block_id_hash: None,
-                        src_block_id_ref: None,
-                        from_raw: false,
-                    });
-                }
-                blockzilla_archive_v2::wire_decode::ScratchIxData::VoteTowerSync {
-                    update: u,
-                    block_id_hash,
-                }
-                | blockzilla_archive_v2::wire_decode::ScratchIxData::VoteTowerSyncSwitch {
-                    update: u,
-                    block_id_hash,
-                    ..
-                } => {
-                    let last_slot = scratch_vote_last_slot(u, &msg_scratch.lockouts)?;
-                    let bank_hash = resolve_vote_hash_with_rows(
-                        u.hash,
-                        CanonicalVoteHashSlot::Bank,
-                        src_vote_rows,
-                    )?;
-                    let bid_hash = resolve_vote_hash_with_rows(
-                        *block_id_hash,
-                        CanonicalVoteHashSlot::BlockId,
-                        src_vote_rows,
-                    )?;
-                    out.push(ScannedVoteIx {
-                        last_slot,
-                        bank_hash,
-                        src_bank_ref: u.hash,
-                        block_id_hash: Some(bid_hash),
-                        src_block_id_ref: Some(*block_id_hash),
-                        from_raw: false,
-                    });
-                }
-                _ => {}
             }
         }
+        Ok(())
     }
-    Ok(())
+
+    match deserialize_archive_v2_hot_block_blob_borrowed_current(raw_v2_buf) {
+        Ok(b) => scan_rows(
+            b.tx_rows(),
+            b.message_bytes,
+            b.metadata_bytes,
+            src_reg_keys,
+            src_vote_rows,
+            vote_src_id,
+            out,
+        ),
+        Err(_) => {
+            let owned = deserialize_archive_v2_hot_block_blob(raw_v2_buf)?;
+            scan_rows(
+                owned.tx_rows.iter().copied(),
+                &owned.message_bytes,
+                &owned.metadata_bytes,
+                src_reg_keys,
+                src_vote_rows,
+                vote_src_id,
+                out,
+            )
+        }
+    }
 }
 
 #[inline]
@@ -4318,6 +4736,7 @@ fn push_scanned_vote_from_typed(
     data: &ArchiveV2HotInstructionData,
     src_vote_rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
     from_raw: bool,
+    is_vote_lane: bool,
     out: &mut Vec<ScannedVoteIx>,
 ) -> Result<()> {
     match data {
@@ -4331,6 +4750,7 @@ fn push_scanned_vote_from_typed(
                 block_id_hash: None,
                 src_block_id_ref: None,
                 from_raw,
+                is_vote_lane,
             });
         }
         ArchiveV2HotInstructionData::VoteTowerSync(t)
@@ -4348,6 +4768,7 @@ fn push_scanned_vote_from_typed(
                 block_id_hash: Some(bid_hash),
                 src_block_id_ref: Some(t.block_id_hash),
                 from_raw,
+                is_vote_lane,
             });
         }
         _ => {}
@@ -4361,6 +4782,7 @@ fn collect_vote_from_owned_ix(
     src_reg_keys: &[[u8; 32]],
     src_vote_rows: &[(Option<[u8; 32]>, Option<[u8; 32]>)],
     vote_src_id: Option<u32>,
+    is_vote_lane: bool,
     out: &mut Vec<ScannedVoteIx>,
 ) -> Result<()> {
     match &ix.data {
@@ -4379,11 +4801,17 @@ fn collect_vote_from_owned_ix(
                     && let Some(compacted) =
                         try_compact_canonical_vote_instruction_data_raw_hashes(raw)
                 {
-                    push_scanned_vote_from_typed(&compacted, src_vote_rows, true, out)?;
+                    push_scanned_vote_from_typed(
+                        &compacted,
+                        src_vote_rows,
+                        true,
+                        is_vote_lane,
+                        out,
+                    )?;
                 }
             }
         }
-        other => push_scanned_vote_from_typed(other, src_vote_rows, false, out)?,
+        other => push_scanned_vote_from_typed(other, src_vote_rows, false, is_vote_lane, out)?,
     }
     Ok(())
 }
@@ -4429,6 +4857,7 @@ fn collect_epoch_vote_hash_plan(
                 let res: Result<()> = (|| {
                     let mut decomp = zstd::bulk::Decompressor::new()?;
                     let mut dec_scratch = V3DecodeScratch::default();
+                    let mut v6_dec_scratch = V6DecodeScratch::default();
                     let mut raw_buf = Vec::with_capacity(1 << 20);
                     let mut votes_scratch = Vec::with_capacity(128);
                     loop {
@@ -4449,28 +4878,45 @@ fn collect_epoch_vote_hash_plan(
                         for src_row in ws.rows {
                             let rel = (src_row.compressed_offset - base_off) as usize;
                             let src_comp = &buf_ref[rel..rel + src_row.compressed_len as usize];
-                            decompress_into_auto(
-                                &mut decomp,
-                                src_comp,
-                                src_row.uncompressed_len as usize,
-                                &mut raw_buf,
-                            )?;
-                            if is_src_compact_v3 || is_v3_frame0(&raw_buf) {
-                                let src_f0_ctx = frame0_context_for_source_block(
-                                    src_slot_offsets,
-                                    src_row.block_id as usize,
+                            if let Some((so_hdr, so_entries)) = src_slot_offsets
+                                && so_hdr.is_v4()
+                            {
+                                let entry = &so_entries[src_row.block_id as usize];
+                                let blob = decode_v4_span_to_hot_block_blob(
+                                    src_comp,
+                                    so_hdr,
+                                    entry,
+                                    Some(V3KeySource::PostRemapRegistry(keys_as_bytes(
+                                        src_reg_keys,
+                                    ))),
+                                    &mut decomp,
+                                    &mut v6_dec_scratch,
                                 )?;
-                                normalize_source_block_to_current_wire(
+                                raw_buf = serialize_archive_v3_hot_block_blob(&blob)?;
+                            } else {
+                                decompress_into_auto(
+                                    &mut decomp,
+                                    src_comp,
+                                    src_row.uncompressed_len as usize,
                                     &mut raw_buf,
-                                    src_row.slot,
-                                    is_src_v3,
-                                    is_src_compact_v3,
-                                    src_f0_ctx,
-                                    CompactV2MessageSchema::Current,
-                                    None,
-                                    src_reg_keys,
-                                    &mut dec_scratch,
                                 )?;
+                                if is_src_compact_v3 || is_v3_frame0(&raw_buf) {
+                                    let src_f0_ctx = frame0_context_for_source_block(
+                                        src_slot_offsets,
+                                        src_row.block_id as usize,
+                                    )?;
+                                    normalize_source_block_to_current_wire(
+                                        &mut raw_buf,
+                                        src_row.slot,
+                                        is_src_v3,
+                                        is_src_compact_v3,
+                                        src_f0_ctx,
+                                        CompactV2MessageSchema::Current,
+                                        None,
+                                        src_reg_keys,
+                                        &mut dec_scratch,
+                                    )?;
+                                }
                             }
                             scan_v2_blob_vote_ixs(
                                 &raw_buf,
@@ -4906,515 +5352,91 @@ fn frame0_context_for_source_block(
     Ok(Some(ctx))
 }
 
-/// Checks whether an Early-V3 source directory can take the Zero-Recompression NAS Splice path:
-/// - `poh.wincode` has a valid `BZPOH001` header for `(epoch, block_count)`
-/// - `shredding.wincode` has a valid `BZSHR001` header for `(epoch, block_count)`
-/// - Block 0's Frame 0 is `BZV3 v3` with inline `signature_counts` and zero inline raw pubkeys.
-#[allow(dead_code)]
-fn is_early_v3_splice_eligible(
-    src_blocks_path: &Path,
-    first_row: &ArchiveV2HotBlockIndexRow,
-    src_poh: &Path,
-    src_shred: &Path,
-    epoch: u64,
-    block_count: u64,
-) -> bool {
-    let poh_ok = File::open(src_poh)
-        .ok()
-        .and_then(|mut f| {
-            let mut hdr = [0u8; 40];
-            f.read_exact(&mut hdr).ok()?;
-            decode_poh_v3_header(&hdr).ok()
-        })
-        .is_some_and(|h| h.epoch == epoch && h.block_count == block_count);
-    if !poh_ok {
-        return false;
-    }
-    let shred_ok = File::open(src_shred)
-        .ok()
-        .and_then(|mut f| {
-            let mut hdr = [0u8; 32];
-            f.read_exact(&mut hdr).ok()?;
-            decode_shredding_v3_header(&hdr).ok()
-        })
-        .is_some_and(|h| h.epoch == epoch && h.block_count == block_count);
-    if !shred_ok {
-        return false;
-    }
-    let f0_ok = (|| -> Result<bool> {
-        let mut f = File::open(src_blocks_path)?;
-        f.seek(SeekFrom::Start(first_row.compressed_offset))?;
-        let mut comp = vec![0u8; first_row.compressed_len as usize];
-        f.read_exact(&mut comp)?;
-        let f0_zlen = zstd::zstd_safe::find_frame_compressed_size(&comp)
-            .map_err(|_| anyhow::anyhow!("bad f0 frame"))?;
-        let mut decomp = zstd::bulk::Decompressor::new()?;
-        let mut raw = Vec::new();
-        decompress_into_auto(&mut decomp, &comp[..f0_zlen], 0, &mut raw)?;
-        let f0 = decode_v3_frame0(&raw).map_err(anyhow::Error::msg)?;
-        Ok(f0.has_signature_counts()
-            && f0.block_pubkey_raws.is_empty()
-            && f0.block_program_raws.is_empty())
-    })()
-    .unwrap_or(false);
-    f0_ok
-}
-
-/// Zero-Recompression Early-V3 -> Definitive-V3 NAS Splicer:
-/// - Decompresses ONLY Frame 0 v3 (~3 KiB) + Frame 1 (~30 KiB) per block (Frames 2 & 3 are NEVER
-///   decompressed or recompressed!).
-/// - Re-encodes Frame 0 v3 -> stripped `BZV3 v4`, compresses ONLY Frame 0 v4, and splices
-///   `[F0 v4][F1 verbatim][F2 verbatim][F3 verbatim][raw_sigs verbatim]` straight into `blocks.zstd`
-///   with parallel streaming SHA-256!
-#[allow(clippy::too_many_arguments)]
-fn run_early_v3_splice_pipeline(
-    epoch: u64,
-    threads: usize,
-    src_blocks: &SourceBlockFiles,
-    out_dir: &Path,
-    shard_max_bytes: u64,
-    sig_layout: SignatureSourceLayout,
-    all_rows: &[ArchiveV2HotBlockIndexRow],
-    zstd_level: i32,
-    effective_verify_stride: u64,
-    compute_blocks_sha: bool,
-    slot_records: &mut Vec<SlotOffsetsBlockRecord>,
-    mut frame0_writer: Option<&mut Frame0V3SidecarWriter>,
-) -> Result<PipelineStats> {
-    let mut out_blocks_writer =
-        AsyncHashingDontNeedWriter::open(out_dir, shard_max_bytes, compute_blocks_sha)?;
-    let mut sig_prefetch = AsyncSignaturePrefetcher::spawn(sig_layout);
-    let mut stats = PipelineStats::default();
-
-    let total_rows = all_rows.len();
-    let pipe_start = Instant::now();
-    let prof_snap_start = crate::profile::alloc_snapshot();
-    let mut src_comp_bytes_done = 0u64;
-    if total_rows >= 1000 {
-        eprintln!(
-            "[canonical-v3 e{epoch} splice] START | blocks={total_rows} | threads={threads} | zstd_L={zstd_level} | verify_stride={effective_verify_stride} | zero-recompress F1/F2/F3"
-        );
-    }
-
-    let cancel = AtomicBool::new(false);
-    let cancel_ref = &cancel;
-    std::thread::scope(|s| -> Result<()> {
-        let (work_tx, work_rx) = mpsc::sync_channel::<WorkSlice<'_>>((threads * 4).max(8));
-        let work_rx = Arc::new(Mutex::new(work_rx));
-
-        let out_pool_cap = threads * 4 + 16;
-        let (out_pool_tx, out_pool_rx) = mpsc::sync_channel::<Vec<FastBlockOut>>(out_pool_cap);
-        for _ in 0..out_pool_cap {
-            let mut slots = Vec::with_capacity(WORK_SLICE_BLOCKS);
-            for _ in 0..WORK_SLICE_BLOCKS {
-                slots.push(FastBlockOut::default());
-            }
-            let _ = out_pool_tx.send(slots);
-        }
-        let out_pool_rx = Arc::new(Mutex::new(out_pool_rx));
-        let out_pool_tx_opt = Some(out_pool_tx);
-
-        let (res_tx, res_rx) = mpsc::channel::<Result<SliceOut>>();
-        let mut res_rx_opt = Some(res_rx);
-
-        let reader_handle =
-            spawn_coalesced_block_reader(s, src_blocks.clone(), all_rows, work_tx, cancel_ref);
-
-        let mut worker_handles = Vec::with_capacity(threads);
-        for _ in 0..threads {
-            let wrx = Arc::clone(&work_rx);
-            let orx = Arc::clone(&out_pool_rx);
-            let rtx = res_tx.clone();
-            worker_handles.push(s.spawn(move || {
-                let worker_res: Result<()> = (|| {
-                    let mut decomp = zstd::bulk::Decompressor::new()?;
-                    let mut comp = DirectZstdCompressor::new(zstd_level)?;
-                    let mut dec_scratch = V3DecodeScratch::default();
-                    let mut f0_v3_raw = Vec::with_capacity(64 << 10);
-                    let mut f1_raw = Vec::with_capacity(256 << 10);
-                    let mut f0_v4_raw = Vec::with_capacity(64 << 10);
-                    let mut verify_buf = Vec::with_capacity(2 << 20);
-
-                    loop {
-                        if cancel_ref.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let mut blocks = {
-                            let guard = orx
-                                .lock()
-                                .map_err(|_| anyhow::anyhow!("splice out_pool_rx lock poisoned"))?;
-                            match guard.recv() {
-                                Ok(b) => b,
-                                Err(_) => break,
-                            }
-                        };
-                        let ws = {
-                            let guard = wrx
-                                .lock()
-                                .map_err(|_| anyhow::anyhow!("splice work_rx lock poisoned"))?;
-                            match guard.recv() {
-                                Ok(ws) => ws,
-                                Err(_) => break,
-                            }
-                        };
-                        if cancel_ref.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if blocks.len() < ws.rows.len() {
-                            blocks.resize_with(ws.rows.len(), FastBlockOut::default);
-                        }
-
-                        let buf_ref = &ws.chunk.buf;
-                        let base_off = ws.chunk.base_offset;
-                        for (slot_idx, src_row) in ws.rows.iter().enumerate() {
-                            let rel = (src_row.compressed_offset - base_off) as usize;
-                            let src_comp = &buf_ref[rel..rel + src_row.compressed_len as usize];
-
-                            // Split the 4 Zstd frames and validate RFC 8878 content sizes without
-                            // decompressing Frames 2 & 3!
-                            let f0_v3_zlen = zstd::zstd_safe::find_frame_compressed_size(src_comp)
-                                .map_err(|c| {
-                                    anyhow::anyhow!(
-                                        "splice slot {} bad F0 frame: {}",
-                                        src_row.slot,
-                                        zstd::zstd_safe::get_error_name(c)
-                                    )
-                                })?;
-                            let rest1 = &src_comp[f0_v3_zlen..];
-                            let f1_zlen = zstd::zstd_safe::find_frame_compressed_size(rest1)
-                                .map_err(|c| {
-                                    anyhow::anyhow!(
-                                        "splice slot {} bad F1 frame: {}",
-                                        src_row.slot,
-                                        zstd::zstd_safe::get_error_name(c)
-                                    )
-                                })?;
-                            let rest2 = &rest1[f1_zlen..];
-                            let f2_zlen = zstd::zstd_safe::find_frame_compressed_size(rest2)
-                                .map_err(|c| {
-                                    anyhow::anyhow!(
-                                        "splice slot {} bad F2 frame: {}",
-                                        src_row.slot,
-                                        zstd::zstd_safe::get_error_name(c)
-                                    )
-                                })?;
-                            let rest3 = &rest2[f2_zlen..];
-                            let f3_zlen = zstd::zstd_safe::find_frame_compressed_size(rest3)
-                                .map_err(|c| {
-                                    anyhow::anyhow!(
-                                        "splice slot {} bad F3 frame: {}",
-                                        src_row.slot,
-                                        zstd::zstd_safe::get_error_name(c)
-                                    )
-                                })?;
-                            ensure!(
-                                f0_v3_zlen + f1_zlen + f2_zlen + f3_zlen == src_comp.len(),
-                                "splice slot {} trailing bytes after 4 Zstd frames",
-                                src_row.slot
-                            );
-                            for (fi, slice) in [
-                                (1usize, &rest1[..f1_zlen]),
-                                (2usize, &rest2[..f2_zlen]),
-                                (3usize, &rest3[..f3_zlen]),
-                            ] {
-                                ensure!(
-                                    matches!(
-                                        zstd::zstd_safe::get_frame_content_size(slice),
-                                        Ok(Some(_))
-                                    ),
-                                    "splice slot {} frame {fi} missing RFC 8878 Frame_Content_Size",
-                                    src_row.slot
-                                );
-                            }
-
-                            // Decompress ONLY Frame 0 v3 and Frame 1!
-                            decompress_into_auto(
-                                &mut decomp,
-                                &src_comp[..f0_v3_zlen],
-                                0,
-                                &mut f0_v3_raw,
-                            )
-                            .with_context(|| {
-                                format!("splice decompress F0 slot {}", src_row.slot)
-                            })?;
-                            decompress_into_auto(&mut decomp, &rest1[..f1_zlen], 0, &mut f1_raw)
-                                .with_context(|| {
-                                    format!("splice decompress F1 slot {}", src_row.slot)
-                                })?;
-
-                            let f0 = decode_v3_frame0(&f0_v3_raw).map_err(|e| {
-                                anyhow::anyhow!("splice decode F0 slot {}: {e}", src_row.slot)
-                            })?;
-                            ensure!(
-                                f0.slot == src_row.slot
-                                    && f0.tx_count == src_row.tx_count
-                                    && f0.blockhash_id == src_row.block_id + 1
-                                    && f0.previous_blockhash_id == src_row.block_id
-                                    && f0.slot_stored_lens
-                                        == [f1_zlen as u32, f2_zlen as u32, f3_zlen as u32]
-                                    && f0.has_signature_counts(),
-                                "splice slot {} Frame 0 v3 header invariant mismatch",
-                                src_row.slot
-                            );
-                            let sig_sum: u32 =
-                                f0.signature_counts.iter().map(|&s| u32::from(s)).sum();
-                            ensure!(
-                                sig_sum == src_row.signature_count,
-                                "splice slot {} Frame 0 sig_sum {sig_sum} != index {}",
-                                src_row.slot,
-                                src_row.signature_count
-                            );
-
-                            let has_alpenglow_markers =
-                                decode_v3_frame1_has_block_markers(&f1_raw, f0.tx_count).map_err(
-                                    |e| {
-                                        anyhow::anyhow!(
-                                            "splice inspect F1 markers slot {}: {e}",
-                                            src_row.slot
-                                        )
-                                    },
-                                )?;
-                            let rewards_kind = if !f0.has_rewards_envelope {
-                                ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE
-                            } else if f0.reward_count == 0 {
-                                ARCHIVE_V3_SLOT_OFFSETS_REWARDS_EMPTY
-                            } else {
-                                ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY
-                            };
-
-                            // Re-encode ONLY Frame 0 as stripped BZV3 v4, compress ONLY Frame 0 v4,
-                            // and copy compressed [F1][F2][F3] verbatim!
-                            f0_v4_raw.clear();
-                            f0.encode_v4_into(&mut f0_v4_raw).map_err(|e| {
-                                anyhow::anyhow!("splice encode F0 v4 slot {}: {e}", src_row.slot)
-                            })?;
-
-                            let out_slot = &mut blocks[slot_idx];
-                            out_slot.compressed_blob.clear();
-                            let f0_bound = zstd::zstd_safe::compress_bound(f0_v4_raw.len());
-                            let tail_zlen = f1_zlen + f2_zlen + f3_zlen;
-                            if out_slot.compressed_blob.capacity() < f0_bound + tail_zlen {
-                                out_slot.compressed_blob.reserve(f0_bound + tail_zlen);
-                            }
-                            let f0_v4_zlen =
-                                comp.compress_append(&f0_v4_raw, &mut out_slot.compressed_blob)?;
-                            out_slot.compressed_blob.extend_from_slice(rest1);
-
-                            let should_verify = effective_verify_stride > 0
-                                && (u64::from(src_row.block_id)
-                                    .is_multiple_of(effective_verify_stride)
-                                    || src_row.block_id == 0
-                                    || src_row.block_id as usize + 1 == total_rows);
-                            if should_verify {
-                                let ctx = ArchiveV3Frame0Context {
-                                    slot: f0.slot,
-                                    parent_slot: f0.parent_slot,
-                                    blockhash_id: f0.blockhash_id,
-                                    previous_blockhash_id: f0.previous_blockhash_id,
-                                    block_time: f0.block_time,
-                                    block_height: f0.block_height,
-                                    reward_count: if rewards_kind
-                                        == ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY
-                                    {
-                                        ARCHIVE_V3_REWARD_COUNT_DEFERRED
-                                    } else {
-                                        0
-                                    },
-                                    has_rewards_envelope: f0.has_rewards_envelope,
-                                    slot_stored_lens: [
-                                        f1_zlen as u32,
-                                        f2_zlen as u32,
-                                        f3_zlen as u32,
-                                    ],
-                                };
-                                decompress_into_auto(
-                                    &mut decomp,
-                                    &out_slot.compressed_blob,
-                                    0,
-                                    &mut verify_buf,
-                                )?;
-                                let (dec_f0, _dec_blob) =
-                                    decode_v3_concat_uncompressed_with_context_and_scratch(
-                                        &verify_buf,
-                                        Some(ctx),
-                                        true,
-                                        true,
-                                        &mut dec_scratch,
-                                    )
-                                    .map_err(|e| {
-                                        anyhow::anyhow!("splice verify slot {}: {e}", src_row.slot)
-                                    })?;
-                                ensure!(
-                                    verify_buf.get(4) == Some(&ARCHIVE_V3_FRAME0_VERSION_V4)
-                                        && dec_f0.tx_count == f0.tx_count
-                                        && dec_f0.block_pubkey_ids == f0.block_pubkey_ids
-                                        && dec_f0.block_program_ids == f0.block_program_ids
-                                        && dec_f0.block_blockhash_ids == f0.block_blockhash_ids
-                                        && dec_f0.block_vote_refs == f0.block_vote_refs
-                                        && dec_f0.block_mints == f0.block_mints
-                                        && dec_f0.signature_counts == f0.signature_counts,
-                                    "splice verify Frame 0 v4 mismatch at slot {}",
-                                    src_row.slot
-                                );
-                            }
-
-                            out_slot.block_id = src_row.block_id;
-                            out_slot.slot = f0.slot;
-                            out_slot.parent_slot = f0.parent_slot;
-                            out_slot.tx_count = f0.tx_count;
-                            out_slot.signature_count = src_row.signature_count;
-                            out_slot.block_time = f0.block_time;
-                            out_slot.block_height = f0.block_height;
-                            out_slot.rewards_kind = rewards_kind;
-                            out_slot.has_alpenglow_markers = has_alpenglow_markers;
-                            out_slot.tx_cnt = u64::from(f0.tx_count);
-                            out_slot.f0_len = u32::try_from(f0_v4_zlen)?;
-                            out_slot.f1_len = u32::try_from(f1_zlen)?;
-                            out_slot.f2_len = u32::try_from(f2_zlen)?;
-                            out_slot.f3_len = u32::try_from(f3_zlen)?;
-                            out_slot.verified = should_verify;
-                        }
-
-                        if rtx
-                            .send(Ok(SliceOut {
-                                slice_id: ws.slice_id,
-                                used_len: ws.rows.len(),
-                                blocks,
-                            }))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = worker_res {
-                    cancel_ref.store(true, Ordering::Relaxed);
-                    let _ = rtx.send(Err(err));
-                }
-            }));
-        }
-        drop(res_tx);
-
-        let mut pending: BTreeMap<usize, SliceOut> = BTreeMap::new();
-        let mut next_slice_id = 0usize;
-        let mut next_block_idx = 0usize;
-        let mut writer_err: Option<anyhow::Error> = None;
-
-        if let Some(rx) = res_rx_opt.take() {
-            'recv_loop: for item in rx {
-                let slice = match item {
-                    Ok(s) => s,
-                    Err(e) => {
-                        cancel_ref.store(true, Ordering::Relaxed);
-                        writer_err = Some(e);
-                        break 'recv_loop;
-                    }
-                };
-                pending.insert(slice.slice_id, slice);
-                while let Some(s_out) = pending.remove(&next_slice_id) {
-                    for b in &s_out.blocks[..s_out.used_len] {
-                        let res: Result<()> = (|| {
-                            let raw_sigs =
-                                sig_prefetch.next_block_sigs(next_block_idx, b.signature_count)?;
-                            let compressed_offset =
-                                out_blocks_writer.write_block(&b.compressed_blob, raw_sigs)?;
-                            if let Some(ref mut f0w) = frame0_writer {
-                                f0w.write_block(&b.compressed_blob[..b.f0_len as usize])?;
-                            }
-                            slot_records.push(SlotOffsetsBlockRecord {
-                                block_id: b.block_id,
-                                slot: b.slot,
-                                parent_slot: b.parent_slot,
-                                compressed_offset,
-                                block_time: b.block_time,
-                                block_height: b.block_height,
-                                f0_len: b.f0_len,
-                                f1_len: b.f1_len,
-                                f2_len: b.f2_len,
-                                f3_len: b.f3_len,
-                                signature_count: b.signature_count,
-                                rewards_kind: b.rewards_kind,
-                                has_alpenglow_markers: b.has_alpenglow_markers,
-                                has_incomplete_metadata: b.has_incomplete_metadata,
-                            });
-                            let src_row = &all_rows[next_block_idx];
-                            stats.total_transactions += b.tx_cnt;
-                            stats.any_vote_refs |= b.has_vote_refs;
-                            if b.verified {
-                                stats.inline_verified_blocks += 1;
-                            }
-                            src_comp_bytes_done += u64::from(src_row.compressed_len);
-                            next_block_idx += 1;
-                            if total_rows >= 1000
-                                && (next_block_idx % 50_000 == 0 || next_block_idx == total_rows)
-                            {
-                                let dt = pipe_start.elapsed().as_secs_f64().max(1e-6);
-                                let blk_s = next_block_idx as f64 / dt;
-                                let total_out = out_blocks_writer.total_bytes_written();
-                                let out_mib_s = (total_out as f64 / (1024.0 * 1024.0)) / dt;
-                                let pct = 100.0 * next_block_idx as f64 / total_rows as f64;
-                                let out_g = total_out as f64 / (1024.0 * 1024.0 * 1024.0);
-                                let eta = (total_rows - next_block_idx) as f64 / blk_s.max(1e-6);
-                                eprintln!(
-                                    "[canonical-v3 e{epoch} splice] {next_block_idx}/{total_rows} ({pct:.1}%) | out={out_g:.2}G | {blk_s:.0} blk/s | {out_mib_s:.1} MiB/s_out | ver={} | elapsed={dt:.1}s | ETA {eta:.0}s",
-                                    stats.inline_verified_blocks
-                                );
-                            }
-                            Ok(())
-                        })();
-                        if let Err(e) = res {
-                            cancel_ref.store(true, Ordering::Relaxed);
-                            writer_err = Some(e);
-                            break 'recv_loop;
-                        }
-                    }
-                    if let Some(ref ptx) = out_pool_tx_opt {
-                        let _ = ptx.send(s_out.blocks);
-                    }
-                    next_slice_id += 1;
-                }
-            }
-        }
-
-        drop(out_pool_tx_opt);
-        drop(pending);
-
-        let reader_res = reader_handle
-            .join()
-            .map_err(|_| anyhow::anyhow!("splice reader thread panicked"))?;
-        for h in worker_handles {
-            h.join()
-                .map_err(|_| anyhow::anyhow!("splice worker thread panicked"))?;
-        }
-        if let Some(err) = writer_err {
-            return Err(err);
-        }
-        reader_res?;
-        ensure!(
-            next_block_idx == total_rows,
-            "splice pipeline wrote {next_block_idx} blocks != expected {total_rows}"
-        );
-        Ok(())
-    })?;
-
-    sig_prefetch.finish()?;
-    stats.emitted_blocks = out_blocks_writer.finish()?;
-    let _ = crate::profile::log_phase(
-        "early_v3_splice_total",
-        pipe_start.elapsed().as_secs_f64(),
-        prof_snap_start,
+/// Decode one compressed `BZSLOF3! v4` / `BZV3 v6` block span
+/// (`[F0][F1a][F2][F1b][F3][main_raw_sigs][C_zstd][vote_raw_sigs]`) back into an owned
+/// `ArchiveV2HotBlockBlob` (with epoch pubkey IDs, full Main + Vote lanes interleaved).
+fn decode_v4_span_to_hot_block_blob(
+    span: &[u8],
+    header: &ArchiveV3SlotOffsetsHeader,
+    entry: &ArchiveV3SlotOffsetsEntry,
+    key_source: Option<V3KeySource<'_>>,
+    decomp: &mut zstd::bulk::Decompressor<'_>,
+    dec_scratch: &mut V6DecodeScratch,
+) -> Result<ArchiveV2HotBlockBlob> {
+    let row = &entry.row;
+    let f0_end = row.f0_len as usize;
+    let f1a_end = f0_end + row.f1a_len as usize;
+    let f2_end = f1a_end + row.f2_len as usize;
+    let f1b_end = f2_end + row.f1b_len as usize;
+    let f3_end = f1b_end + row.f3_len as usize;
+    let main_sigs_end = f3_end + row.main_sigs_bytes_for(header) as usize;
+    let c_end = main_sigs_end + row.c_len as usize;
+    ensure!(
+        c_end == span.len(),
+        "v4 source span len {} != expected {c_end} at slot {}",
+        span.len(),
+        entry.slot
     );
-    Ok(stats)
+
+    let mut f0_raw = Vec::new();
+    let mut f1a_raw = Vec::new();
+    let mut f2_raw = Vec::new();
+    let mut f1b_raw = Vec::new();
+    let mut f3_raw = Vec::new();
+    let mut c_raw = Vec::new();
+
+    decompress_into_auto(decomp, &span[..f0_end], 0, &mut f0_raw)?;
+    if row.f1a_len > 0 {
+        decompress_into_auto(decomp, &span[f0_end..f1a_end], 0, &mut f1a_raw)?;
+    }
+    if row.f2_len > 0 {
+        decompress_into_auto(decomp, &span[f1a_end..f2_end], 0, &mut f2_raw)?;
+    }
+    if row.f1b_len > 0 {
+        decompress_into_auto(decomp, &span[f2_end..f1b_end], 0, &mut f1b_raw)?;
+    }
+    if row.f3_len > 0 {
+        decompress_into_auto(decomp, &span[f1b_end..f3_end], 0, &mut f3_raw)?;
+    }
+    let f0 = decode_v6_frame0(&f0_raw, Some(entry.slot)).map_err(anyhow::Error::msg)?;
+    if row.c_len > 0 {
+        let (c_zstd, _vote_sigs) =
+            split_v6_frame_c_compressed(&span[main_sigs_end..c_end], f0.vote_sig_total())
+                .map_err(anyhow::Error::msg)?;
+        if !c_zstd.is_empty() {
+            decompress_into_auto(decomp, c_zstd, 0, &mut c_raw)?;
+        }
+    }
+
+    let ctx = V6BlockContext::from_slot_offsets(header, row, entry.slot, entry.parent_slot)
+        .map_err(anyhow::Error::msg)?;
+    let mut out = empty_hot_block_blob();
+    decode_v6_frames_to_hot_block_into(
+        &f0,
+        ctx,
+        &f1a_raw,
+        &f2_raw,
+        &f1b_raw,
+        &f3_raw,
+        (!c_raw.is_empty()).then_some(c_raw.as_slice()),
+        true,
+        key_source,
+        dec_scratch,
+        &mut out,
+    )
+    .map_err(anyhow::Error::msg)?;
+    Ok(out)
 }
 
 #[derive(Default)]
 struct Stage3ThreadTimers {
     v3_encode_ns: u64,
-    zstd_f1_ns: u64,
-    zstd_f2_ns: u64,
-    zstd_f3_ns: u64,
     zstd_f0_ns: u64,
+    zstd_f1a_ns: u64,
+    zstd_f2_ns: u64,
+    zstd_f1b_ns: u64,
+    zstd_f3_ns: u64,
+    zstd_c_ns: u64,
     verify_ns: u64,
     ver_dec_ns: u64,
     ver_f0_ns: u64,
@@ -5424,6 +5446,7 @@ struct Stage3ThreadTimers {
     ver_fb_flags: u64,
     ver_fb_msg: u64,
     ver_fb_meta: u64,
+    owned_norm_blocks: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5447,9 +5470,10 @@ fn encode_single_raw_block_into_out_slot(
     prescan: Option<(&[(u32, u32)], &[([u8; 32], u32)], &V3BlockPrescan)>,
     comp: &mut DirectZstdCompressor,
     decomp: &mut zstd::bulk::Decompressor<'_>,
-    enc_scratch: &mut V3EncodeScratch,
+    enc_scratch: &mut V6EncodeScratch,
     dec_scratch: &mut V3DecodeScratch,
-    f0_verify_scratch: &mut V3Frame0VerifyScratch,
+    v6_dec_scratch: &mut V6DecodeScratch,
+    f0_verify_scratch: &mut V6Frame0VerifyScratch,
     verify_buf: &mut Vec<u8>,
     verify_blob: &mut ArchiveV2HotBlockBlob,
     out_slot: &mut FastBlockOut,
@@ -5465,10 +5489,8 @@ fn encode_single_raw_block_into_out_slot(
         || src_has_legacy_meta_marker
         || gap_policy.needs_block_gap_normalization()
         || vote_overrides.is_some();
-    let use_prescan_src_reg = pubkey_remap.is_active()
-        && post_remap_reg_keys.is_none()
-        && !needs_owned_norm
-        && prescan.is_some_and(|(_, _, ps)| !ps.has_large_rewards());
+    let use_src_reg_direct =
+        pubkey_remap.is_active() && post_remap_reg_keys.is_none() && !needs_owned_norm;
 
     let build_per_block_rev = || -> Vec<(u32, [u8; 32])> {
         let mut rev: Vec<(u32, [u8; 32])> = Vec::new();
@@ -5491,7 +5513,7 @@ fn encode_single_raw_block_into_out_slot(
     };
 
     let per_block_rev: Vec<(u32, [u8; 32])> =
-        if pubkey_remap.is_active() && post_remap_reg_keys.is_none() && !use_prescan_src_reg {
+        if pubkey_remap.is_active() && post_remap_reg_keys.is_none() && !use_src_reg_direct {
             build_per_block_rev()
         } else {
             Vec::new()
@@ -5505,9 +5527,9 @@ fn encode_single_raw_block_into_out_slot(
                 .map_err(|_| format!("new pubkey id {nid} missing from per-block reverse map")),
         }
     };
-    let v5_key_source: Option<V3KeySource<'_>> = if let Some(post_keys) = post_remap_reg_keys {
+    let v6_key_source: Option<V3KeySource<'_>> = if let Some(post_keys) = post_remap_reg_keys {
         Some(V3KeySource::PostRemapRegistry(keys_as_bytes(post_keys)))
-    } else if use_prescan_src_reg {
+    } else if use_src_reg_direct {
         None
     } else if pubkey_remap.is_active() {
         Some(V3KeySource::Resolver(&rev_lookup))
@@ -5521,8 +5543,8 @@ fn encode_single_raw_block_into_out_slot(
         canonicalize_v3_tx_flags: true,
         pubkey_remap,
         emit_v5: true,
-        key_source: v5_key_source,
-        src_registry_bytes: if use_prescan_src_reg {
+        key_source: v6_key_source,
+        src_registry_bytes: if use_src_reg_direct {
             Some(keys_as_bytes(src_reg_keys))
         } else {
             None
@@ -5532,40 +5554,17 @@ fn encode_single_raw_block_into_out_slot(
         compact_raw_instructions: true,
     };
 
-    let (
-        parent_slot,
-        block_time,
-        block_height,
-        rewards_kind,
-        has_alpenglow_markers,
-        has_incomplete_metadata,
-        has_vote_refs,
-        tx_count,
-        reward_count,
-        msg_bytes_len,
-        meta_bytes_len,
-        cmeta,
-    ) = if !needs_owned_norm {
+    let (summary, has_incomplete_metadata, has_vote_refs, cmeta) = if !needs_owned_norm {
         let t_enc = timers.as_ref().map(|_| Instant::now());
-        let enc_res = if let Some((ordered_ids, ordered_raws, ps)) = prescan {
-            encode_v3_frames_from_prescanned_v2_blob_into_scratch(
-                raw_v2_buf,
-                encode_opts,
-                ordered_ids,
-                ordered_raws,
-                ps,
-                enc_scratch,
-            )
-        } else {
-            encode_v3_frames_from_v2_blob_into_scratch(raw_v2_buf, encode_opts, enc_scratch)
-        };
+        let enc_res =
+            encode_v6_frames_from_v2_blob_into_scratch(raw_v2_buf, encode_opts, enc_scratch);
         match enc_res {
             Ok(summary) => {
                 if let (Some(tm), Some(t0)) = (timers.as_deref_mut(), t_enc) {
                     tm.v3_encode_ns += t0.elapsed().as_nanos() as u64;
                 }
-                let has_vote_refs = !enc_scratch.frame0.block_vote_refs.is_empty();
-                let cmeta = compress_scratch_4frames_v5_into_timed(
+                let has_vote_refs = summary.has_vote_refs;
+                let cmeta = compress_scratch_v6_into_timed(
                     enc_scratch,
                     comp,
                     &mut out_slot.compressed_blob,
@@ -5573,31 +5572,23 @@ fn encode_single_raw_block_into_out_slot(
                 )?;
                 if should_verify {
                     let t_ver = timers.as_ref().map(|_| Instant::now());
-                    let ctx = ArchiveV3Frame0Context {
+                    let ctx = V6BlockContext {
                         slot: summary.slot,
                         parent_slot: summary.parent_slot,
                         blockhash_id: src_row.block_id + 1,
                         previous_blockhash_id: src_row.block_id,
                         block_time: summary.block_time,
                         block_height: summary.block_height,
-                        reward_count: if summary.rewards_kind
-                            == ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY
-                        {
-                            ARCHIVE_V3_REWARD_COUNT_DEFERRED
-                        } else {
-                            0
-                        },
-                        has_rewards_envelope: summary.rewards_kind
-                            != ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE,
-                        slot_stored_lens: [cmeta.f1_len, cmeta.f2_len, cmeta.f3_len],
+                        rewards_kind: summary.rewards_kind,
+                        has_vote_lane: summary.has_vote_lane,
+                        has_consensus_meta: summary.has_consensus_meta,
                     };
-                    let decode_keys: Option<V3KeySource<'_>> =
-                        Some(V3KeySource::Frame0Resolved(enc_scratch.v5_frame0_tx_keys()));
+                    let decode_keys = V3KeySource::Frame0Resolved(enc_scratch.v6_frame0_tx_keys());
                     if pubkey_remap.is_active() {
-                        verify_v3_compressed_with_remap(
+                        verify_v6_compressed_with_remap(
                             raw_v2_buf,
                             &out_slot.compressed_blob,
-                            cmeta.raw_total,
+                            cmeta,
                             ctx,
                             src_row.block_id,
                             src_row.slot,
@@ -5607,17 +5598,17 @@ fn encode_single_raw_block_into_out_slot(
                             decode_keys,
                             enc_scratch,
                             decomp,
-                            dec_scratch,
+                            v6_dec_scratch,
                             f0_verify_scratch,
                             verify_buf,
                             verify_blob,
                             timers.as_deref_mut(),
                         )?;
                     } else {
-                        verify_v3_compressed_against_v2_zero_alloc(
+                        verify_v6_compressed_against_v2_zero_alloc(
                             raw_v2_buf,
                             &out_slot.compressed_blob,
-                            cmeta.raw_total,
+                            cmeta,
                             ctx,
                             src_row.block_id,
                             src_row.slot,
@@ -5626,7 +5617,7 @@ fn encode_single_raw_block_into_out_slot(
                             decode_keys,
                             enc_scratch,
                             decomp,
-                            dec_scratch,
+                            v6_dec_scratch,
                             f0_verify_scratch,
                             verify_buf,
                             verify_blob,
@@ -5636,22 +5627,10 @@ fn encode_single_raw_block_into_out_slot(
                         tm.verify_ns += t0.elapsed().as_nanos() as u64;
                     }
                 }
-                out_slot.sig_counts.clear();
-                out_slot
-                    .sig_counts
-                    .extend_from_slice(&enc_scratch.block_sig_counts);
                 (
-                    summary.parent_slot,
-                    summary.block_time,
-                    summary.block_height,
-                    summary.rewards_kind,
-                    summary.has_alpenglow_markers,
+                    summary,
                     summary.has_incomplete_metadata,
                     has_vote_refs,
-                    summary.tx_count,
-                    summary.reward_count,
-                    summary.msg_source_bytes,
-                    summary.meta_source_bytes,
                     cmeta,
                 )
             }
@@ -5659,7 +5638,7 @@ fn encode_single_raw_block_into_out_slot(
                 // `N3`: NEVER silently swallow B11 flag mismatches or Canonical V3 corruption!
                 if is_fatal_direct_encode_error(&direct_err) {
                     bail!(
-                        "direct V3 encoder rejected slot {} (N3/B11): {direct_err}",
+                        "direct V3 v6 encoder rejected slot {} (N3/B11): {direct_err}",
                         src_row.slot
                     );
                 }
@@ -5667,7 +5646,7 @@ fn encode_single_raw_block_into_out_slot(
                     let prev = cnt.fetch_add(1, Ordering::Relaxed);
                     if prev < 5 {
                         eprintln!(
-                            "[canonical-v3] direct encoder fallback at slot {} (#{}): {direct_err}",
+                            "[canonical-v3] direct v6 encoder fallback at slot {} (#{}): {direct_err}",
                             src_row.slot,
                             prev + 1
                         );
@@ -5692,7 +5671,7 @@ fn encode_single_raw_block_into_out_slot(
                 if pubkey_remap.is_active() {
                     remap_hot_block_with_v3_remap(&mut blob, pubkey_remap)?;
                 }
-                let fallback_rev: Vec<(u32, [u8; 32])> = if use_prescan_src_reg {
+                let fallback_rev: Vec<(u32, [u8; 32])> = if use_src_reg_direct {
                     build_per_block_rev()
                 } else {
                     Vec::new()
@@ -5709,12 +5688,12 @@ fn encode_single_raw_block_into_out_slot(
                                 }),
                         }
                     };
-                let fb_key_source = if use_prescan_src_reg {
+                let fb_key_source = if use_src_reg_direct {
                     Some(V3KeySource::Resolver(&fallback_rev_lookup))
                 } else {
-                    v5_key_source
+                    v6_key_source
                 };
-                let (cmeta, has_inc, has_vref) = compress_hot_block_v3_into(
+                let (cmeta, summary, has_inc, has_vref) = compress_hot_block_v6_into(
                     &blob,
                     should_verify,
                     gap_policy,
@@ -5722,35 +5701,18 @@ fn encode_single_raw_block_into_out_slot(
                     comp,
                     decomp,
                     enc_scratch,
-                    dec_scratch,
+                    v6_dec_scratch,
                     f0_verify_scratch,
                     verify_buf,
                     &mut out_slot.compressed_blob,
                 )?;
-                out_slot.sig_counts.clear();
-                out_slot
-                    .sig_counts
-                    .extend(blob.tx_rows.iter().map(|t| t.signature_count));
-                (
-                    blob.header.parent_slot,
-                    blob.header.block_time,
-                    blob.header.block_height,
-                    rewards_kind_from_opt(&blob.header.rewards),
-                    !blob.block_markers.is_empty(),
-                    has_inc,
-                    has_vref,
-                    blob.tx_count,
-                    blob.header
-                        .rewards
-                        .as_ref()
-                        .map_or(0u64, |r| r.decoded.len() as u64),
-                    blob.message_bytes.len() as u64,
-                    blob.metadata_bytes.len() as u64,
-                    cmeta,
-                )
+                (summary, has_inc, has_vref, cmeta)
             }
         }
     } else {
+        if let Some(tm) = timers.as_deref_mut() {
+            tm.owned_norm_blocks += 1;
+        }
         let mut blob = if src_is_4frame {
             decode_v3_concat_uncompressed_with_keys_and_scratch(
                 raw_v2_buf,
@@ -5781,62 +5743,74 @@ fn encode_single_raw_block_into_out_slot(
         if pubkey_remap.is_active() {
             remap_hot_block_with_v3_remap(&mut blob, pubkey_remap)?;
         }
-        let (cmeta, has_inc, has_vref) = compress_hot_block_v3_into(
+        let (cmeta, summary, has_inc, has_vref) = compress_hot_block_v6_into(
             &blob,
             should_verify,
             gap_policy,
-            v5_key_source,
+            v6_key_source,
             comp,
             decomp,
             enc_scratch,
-            dec_scratch,
+            v6_dec_scratch,
             f0_verify_scratch,
             verify_buf,
             &mut out_slot.compressed_blob,
         )?;
-        out_slot.sig_counts.clear();
-        out_slot
-            .sig_counts
-            .extend(blob.tx_rows.iter().map(|t| t.signature_count));
-        (
-            blob.header.parent_slot,
-            blob.header.block_time,
-            blob.header.block_height,
-            rewards_kind_from_opt(&blob.header.rewards),
-            !blob.block_markers.is_empty(),
-            has_inc,
-            has_vref,
-            blob.tx_count,
-            blob.header
-                .rewards
-                .as_ref()
-                .map_or(0u64, |r| r.decoded.len() as u64),
-            blob.message_bytes.len() as u64,
-            blob.metadata_bytes.len() as u64,
-            cmeta,
-        )
+        (summary, has_inc, has_vref, cmeta)
     };
 
+    // Populate lane-split signature counts & interleaved block-order signature counts for PoH!
+    out_slot.sig_counts.clear();
+    if !summary.has_vote_lane {
+        out_slot
+            .sig_counts
+            .extend_from_slice(&enc_scratch.frame0.main_sig_counts);
+        out_slot.main_sig_counts.clear();
+        out_slot.vote_sig_counts.clear();
+        out_slot.vote_bitmap.clear();
+    } else {
+        out_slot
+            .sig_counts
+            .extend_from_slice(&enc_scratch.frame0.all_sig_counts_interleaved());
+        out_slot.main_sig_counts.clear();
+        out_slot
+            .main_sig_counts
+            .extend_from_slice(&enc_scratch.frame0.main_sig_counts);
+        out_slot.vote_sig_counts.clear();
+        out_slot
+            .vote_sig_counts
+            .extend_from_slice(&enc_scratch.frame0.vote_sig_counts);
+        out_slot.vote_bitmap.clear();
+        out_slot
+            .vote_bitmap
+            .extend_from_slice(&enc_scratch.frame0.vote_bitmap);
+    }
+
+    let total_tx = summary.main_tx_count + summary.vote_tx_count;
     out_slot.block_id = src_row.block_id;
     out_slot.slot = src_row.slot;
-    out_slot.parent_slot = parent_slot;
-    out_slot.tx_count = tx_count;
-    out_slot.signature_count = src_row.signature_count;
-    out_slot.block_time = block_time;
-    out_slot.block_height = block_height;
-    out_slot.rewards_kind = rewards_kind;
-    out_slot.has_alpenglow_markers = has_alpenglow_markers;
+    out_slot.parent_slot = summary.parent_slot;
+    out_slot.tx_count = total_tx;
+    out_slot.main_sig_count = summary.main_sig_count;
+    out_slot.vote_sig_count = summary.vote_sig_count;
+    out_slot.block_time = summary.block_time;
+    out_slot.block_height = summary.block_height;
+    out_slot.rewards_kind = summary.rewards_kind;
+    out_slot.has_vote_lane = summary.has_vote_lane;
+    out_slot.has_consensus_meta = summary.has_consensus_meta;
     out_slot.has_incomplete_metadata = has_incomplete_metadata;
     out_slot.has_vote_refs = has_vote_refs;
-    out_slot.reward_count = reward_count;
-    out_slot.tx_cnt = u64::from(tx_count);
-    out_slot.msg_bytes_len = msg_bytes_len;
-    out_slot.meta_bytes_len = meta_bytes_len;
+    out_slot.reward_count = summary.reward_count;
+    out_slot.tx_cnt = u64::from(total_tx);
+    out_slot.msg_bytes_len = summary.msg_source_bytes;
+    out_slot.meta_bytes_len = summary.meta_source_bytes;
     out_slot.uncompressed_len = cmeta.uncompressed_len;
     out_slot.f0_len = cmeta.f0_len;
-    out_slot.f1_len = cmeta.f1_len;
+    out_slot.f1a_len = cmeta.f1a_len;
     out_slot.f2_len = cmeta.f2_len;
+    out_slot.f1b_len = cmeta.f1b_len;
     out_slot.f3_len = cmeta.f3_len;
+    out_slot.c_zstd_len = cmeta.c_zstd_len;
     out_slot.verified = should_verify;
     Ok(())
 }
@@ -5956,9 +5930,10 @@ fn run_parallel_encode_pipeline(
                 let worker_res: Result<()> = (|| {
                     let mut decomp = zstd::bulk::Decompressor::new()?;
                     let mut comp = DirectZstdCompressor::new(zstd_level)?;
-                    let mut enc_scratch = V3EncodeScratch::default();
+                    let mut enc_scratch = V6EncodeScratch::default();
                     let mut dec_scratch = V3DecodeScratch::default();
-                    let mut f0_verify_scratch = V3Frame0VerifyScratch::default();
+                    let mut v6_dec_scratch = V6DecodeScratch::default();
+                    let mut f0_verify_scratch = V6Frame0VerifyScratch::default();
                     let mut raw_v2_buf = Vec::with_capacity(2 << 20);
                     let mut verify_buf = Vec::with_capacity(2 << 20);
                     let mut verify_blob = empty_hot_block_blob();
@@ -5998,26 +5973,50 @@ fn run_parallel_encode_pipeline(
                         for (slot_idx, src_row) in ws.rows.iter().enumerate() {
                             let rel = (src_row.compressed_offset - base_off) as usize;
                             let src_comp = &buf_ref[rel..rel + src_row.compressed_len as usize];
-                            decompress_into_auto(
-                                &mut decomp,
-                                src_comp,
-                                src_row.uncompressed_len as usize,
-                                &mut raw_v2_buf,
-                            )
-                            .with_context(|| format!("decompress source slot {}", src_row.slot))?;
-                            if src_row.uncompressed_len > 0 {
-                                ensure!(
-                                    raw_v2_buf.len() == src_row.uncompressed_len as usize,
-                                    "slot {} uncompressed len {} != index {}",
-                                    src_row.slot,
-                                    raw_v2_buf.len(),
-                                    src_row.uncompressed_len
-                                );
-                            }
-                            let src_f0_ctx = frame0_context_for_source_block(
-                                src_slot_offsets,
-                                src_row.block_id as usize,
-                            )?;
+                            let (block_is_src_compact_v3, src_f0_ctx) =
+                                if let Some((so_hdr, so_entries)) = src_slot_offsets
+                                    && so_hdr.is_v4()
+                                {
+                                    let entry = &so_entries[src_row.block_id as usize];
+                                    let blob = decode_v4_span_to_hot_block_blob(
+                                        src_comp,
+                                        so_hdr,
+                                        entry,
+                                        Some(V3KeySource::PostRemapRegistry(keys_as_bytes(
+                                            src_reg_keys,
+                                        ))),
+                                        &mut decomp,
+                                        &mut v6_dec_scratch,
+                                    )?;
+                                    raw_v2_buf = serialize_archive_v3_hot_block_blob(&blob)?;
+                                    (false, None)
+                                } else {
+                                    decompress_into_auto(
+                                        &mut decomp,
+                                        src_comp,
+                                        src_row.uncompressed_len as usize,
+                                        &mut raw_v2_buf,
+                                    )
+                                    .with_context(|| {
+                                        format!("decompress source slot {}", src_row.slot)
+                                    })?;
+                                    if src_row.uncompressed_len > 0 {
+                                        ensure!(
+                                            raw_v2_buf.len() == src_row.uncompressed_len as usize,
+                                            "slot {} uncompressed len {} != index {}",
+                                            src_row.slot,
+                                            raw_v2_buf.len(),
+                                            src_row.uncompressed_len
+                                        );
+                                    }
+                                    (
+                                        is_src_compact_v3,
+                                        frame0_context_for_source_block(
+                                            src_slot_offsets,
+                                            src_row.block_id as usize,
+                                        )?,
+                                    )
+                                };
 
                             let block_vote_ov = vote_overrides_per_block
                                 .and_then(|v| v.get(src_row.block_id as usize))
@@ -6028,7 +6027,7 @@ fn run_parallel_encode_pipeline(
                                 src_f0_ctx,
                                 total_rows,
                                 is_src_v3,
-                                is_src_compact_v3,
+                                block_is_src_compact_v3,
                                 src_has_legacy_meta_marker,
                                 bh_shift,
                                 effective_verify_stride,
@@ -6044,6 +6043,7 @@ fn run_parallel_encode_pipeline(
                                 &mut decomp,
                                 &mut enc_scratch,
                                 &mut dec_scratch,
+                                &mut v6_dec_scratch,
                                 &mut f0_verify_scratch,
                                 &mut verify_buf,
                                 &mut verify_blob,
@@ -6077,6 +6077,8 @@ fn run_parallel_encode_pipeline(
         let mut next_slice_id = 0usize;
         let mut next_block_idx = 0usize;
         let mut writer_err: Option<anyhow::Error> = None;
+        let mut main_sigs_scratch = Vec::with_capacity(64 << 10);
+        let mut vote_sigs_scratch = Vec::with_capacity(64 << 10);
 
         if let Some(rx) = res_rx_opt.take() {
             'recv_loop: for item in rx {
@@ -6092,10 +6094,26 @@ fn run_parallel_encode_pipeline(
                 while let Some(s_out) = pending.remove(&next_slice_id) {
                     for b in &s_out.blocks[..s_out.used_len] {
                         let res: Result<()> = (|| {
+                            let total_sigs = b.total_sig_count();
                             let raw_sigs =
-                                sig_prefetch.next_block_sigs(next_block_idx, b.signature_count)?;
-                            let compressed_offset =
-                                out_blocks_writer.write_block(&b.compressed_blob, raw_sigs)?;
+                                sig_prefetch.next_block_sigs(next_block_idx, total_sigs)?;
+                            let (compressed_offset, actual_c_len) = out_blocks_writer
+                                .write_block_v6(
+                                    &b.compressed_blob,
+                                    b.f0_len,
+                                    b.f1a_len,
+                                    b.f2_len,
+                                    b.f1b_len,
+                                    b.f3_len,
+                                    b.c_zstd_len,
+                                    raw_sigs,
+                                    b.has_vote_lane,
+                                    &b.main_sig_counts,
+                                    &b.vote_sig_counts,
+                                    &b.vote_bitmap,
+                                    &mut main_sigs_scratch,
+                                    &mut vote_sigs_scratch,
+                                )?;
                             if let Some(ref mut f0w) = frame0_writer {
                                 f0w.write_block(&b.compressed_blob[..b.f0_len as usize])?;
                             }
@@ -6104,6 +6122,7 @@ fn run_parallel_encode_pipeline(
                                 next_block_idx,
                                 src_row,
                                 b.tx_count,
+                                total_sigs,
                                 &b.sig_counts,
                             )?;
                             slot_records.push(SlotOffsetsBlockRecord {
@@ -6114,12 +6133,15 @@ fn run_parallel_encode_pipeline(
                                 block_time: b.block_time,
                                 block_height: b.block_height,
                                 f0_len: b.f0_len,
-                                f1_len: b.f1_len,
+                                f1a_len: b.f1a_len,
                                 f2_len: b.f2_len,
+                                f1b_len: b.f1b_len,
                                 f3_len: b.f3_len,
-                                signature_count: b.signature_count,
+                                c_len: actual_c_len,
+                                main_sig_count: b.main_sig_count,
                                 rewards_kind: b.rewards_kind,
-                                has_alpenglow_markers: b.has_alpenglow_markers,
+                                has_vote_lane: b.has_vote_lane,
+                                has_consensus_meta: b.has_consensus_meta,
                                 has_incomplete_metadata: b.has_incomplete_metadata,
                             });
                             stats.total_transactions += b.tx_cnt;
@@ -7040,10 +7062,12 @@ fn run_1pass_first_seen_pipeline(
         s25_send_ns: AtomicU64,
         s3_wait_ns: AtomicU64,
         s3_v3_encode_ns: AtomicU64,
-        s3_zstd_f1_ns: AtomicU64,
-        s3_zstd_f2_ns: AtomicU64,
-        s3_zstd_f3_ns: AtomicU64,
         s3_zstd_f0_ns: AtomicU64,
+        s3_zstd_f1a_ns: AtomicU64,
+        s3_zstd_f2_ns: AtomicU64,
+        s3_zstd_f1b_ns: AtomicU64,
+        s3_zstd_f3_ns: AtomicU64,
+        s3_zstd_c_ns: AtomicU64,
         s3_verify_ns: AtomicU64,
         s3_ver_dec_ns: AtomicU64,
         s3_ver_f0_ns: AtomicU64,
@@ -7053,6 +7077,7 @@ fn run_1pass_first_seen_pipeline(
         s3_ver_fb_flags: AtomicU64,
         s3_ver_fb_msg: AtomicU64,
         s3_ver_fb_meta: AtomicU64,
+        s3_owned_norm_blocks: AtomicU64,
         s3_send_ns: AtomicU64,
         s4_wait_ns: AtomicU64,
         s4_sig_ns: AtomicU64,
@@ -7132,22 +7157,23 @@ fn run_1pass_first_seen_pipeline(
                 let res: Result<()> = (|| {
                     let mut decomp = zstd::bulk::Decompressor::new()?;
                     let mut dec_scratch = V3DecodeScratch::default();
+                    let mut v6_dec_scratch = V6DecodeScratch::default();
                     let mut scan_scratch = V3KeyScanScratch::default();
                     let mut seen_id_pos = Stage2SeenIdMap::new();
                     let mut seen_raw_pos: HashMap<[u8; 32], u32> = HashMap::new();
                     let (mut t_wait, mut t_dec, mut t_norm, mut t_scan, mut t_send) =
                         (0u64, 0u64, 0u64, 0u64, 0u64);
 
-                    loop {
+                    'stage2: loop {
                         if cancel_ref.load(Ordering::Relaxed) {
-                            break;
+                            break 'stage2;
                         }
                         let tw = prof.then(Instant::now);
                         // Acquire ScannedSlice BEFORE WorkSlice to guarantee deadlock freedom;
                         // poll cancel_ref via recv_timeout (`N14`) so Stage 2 never hangs on error!
                         let mut scanned = loop {
                             if cancel_ref.load(Ordering::Relaxed) {
-                                return Ok(());
+                                break 'stage2;
                             }
                             let guard = srx
                                 .lock()
@@ -7155,12 +7181,12 @@ fn run_1pass_first_seen_pipeline(
                             match guard.recv_timeout(Duration::from_millis(50)) {
                                 Ok(ss) => break ss,
                                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break 'stage2,
                             }
                         };
                         let ws = loop {
                             if cancel_ref.load(Ordering::Relaxed) {
-                                return Ok(());
+                                break 'stage2;
                             }
                             let guard = wrx
                                 .lock()
@@ -7168,7 +7194,7 @@ fn run_1pass_first_seen_pipeline(
                             match guard.recv_timeout(Duration::from_millis(50)) {
                                 Ok(ws) => break ws,
                                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break 'stage2,
                             }
                         };
                         if let Some(t) = tw {
@@ -7201,22 +7227,44 @@ fn run_1pass_first_seen_pipeline(
                             let td = prof.then(Instant::now);
                             let rel = (src_row.compressed_offset - base_off) as usize;
                             let src_comp = &buf_ref[rel..rel + src_row.compressed_len as usize];
-                            decompress_into_auto(
-                                &mut decomp,
-                                src_comp,
-                                src_row.uncompressed_len as usize,
-                                &mut sb.raw_v2_buf,
-                            )
-                            .with_context(|| format!("decompress source slot {}", src_row.slot))?;
-                            if src_row.uncompressed_len > 0 {
-                                ensure!(
-                                    sb.raw_v2_buf.len() == src_row.uncompressed_len as usize,
-                                    "slot {} uncompressed len {} != index {}",
-                                    src_row.slot,
-                                    sb.raw_v2_buf.len(),
-                                    src_row.uncompressed_len
-                                );
-                            }
+                            let src_was_v4_decoded = if let Some((so_hdr, so_entries)) =
+                                src_slot_offsets
+                                && so_hdr.is_v4()
+                            {
+                                let entry = &so_entries[src_row.block_id as usize];
+                                let blob = decode_v4_span_to_hot_block_blob(
+                                    src_comp,
+                                    so_hdr,
+                                    entry,
+                                    Some(V3KeySource::PostRemapRegistry(keys_as_bytes(
+                                        src_reg_keys,
+                                    ))),
+                                    &mut decomp,
+                                    &mut v6_dec_scratch,
+                                )?;
+                                sb.raw_v2_buf = serialize_archive_v3_hot_block_blob(&blob)?;
+                                true
+                            } else {
+                                decompress_into_auto(
+                                    &mut decomp,
+                                    src_comp,
+                                    src_row.uncompressed_len as usize,
+                                    &mut sb.raw_v2_buf,
+                                )
+                                .with_context(|| {
+                                    format!("decompress source slot {}", src_row.slot)
+                                })?;
+                                if src_row.uncompressed_len > 0 {
+                                    ensure!(
+                                        sb.raw_v2_buf.len() == src_row.uncompressed_len as usize,
+                                        "slot {} uncompressed len {} != index {}",
+                                        src_row.slot,
+                                        sb.raw_v2_buf.len(),
+                                        src_row.uncompressed_len
+                                    );
+                                }
+                                false
+                            };
                             if let Some(t) = td {
                                 t_dec += t.elapsed().as_nanos() as u64;
                             }
@@ -7227,21 +7275,25 @@ fn run_1pass_first_seen_pipeline(
                             let tn = prof.then(Instant::now);
                             let has_car_repair =
                                 car_repair_overlay.is_some_and(|ov| ov.has_slot(src_row.slot));
-                            let need_stage2_norm = is_src_compact_v3
-                                || is_v3_frame0(&sb.raw_v2_buf)
+                            let need_stage2_norm = (!src_was_v4_decoded
+                                && (is_src_compact_v3 || is_v3_frame0(&sb.raw_v2_buf)))
                                 || src_msg_schema != CompactV2MessageSchema::Current
                                 || src_has_legacy_meta_marker
                                 || has_car_repair;
                             if need_stage2_norm {
-                                let src_f0_ctx = frame0_context_for_source_block(
-                                    src_slot_offsets,
-                                    src_row.block_id as usize,
-                                )?;
+                                let src_f0_ctx = if src_was_v4_decoded {
+                                    None
+                                } else {
+                                    frame0_context_for_source_block(
+                                        src_slot_offsets,
+                                        src_row.block_id as usize,
+                                    )?
+                                };
                                 normalize_source_block_to_current_wire(
                                     &mut sb.raw_v2_buf,
                                     src_row.slot,
-                                    is_src_v3,
-                                    is_src_compact_v3,
+                                    is_src_v3 || src_was_v4_decoded,
+                                    !src_was_v4_decoded && is_src_compact_v3,
                                     src_f0_ctx,
                                     src_msg_schema,
                                     car_repair_overlay,
@@ -7558,24 +7610,25 @@ fn run_1pass_first_seen_pipeline(
                 let worker_res: Result<()> = (|| {
                     let mut decomp = zstd::bulk::Decompressor::new()?;
                     let mut comp = DirectZstdCompressor::new(zstd_level)?;
-                    let mut enc_scratch = V3EncodeScratch::default();
+                    let mut enc_scratch = V6EncodeScratch::default();
                     let mut dec_scratch = V3DecodeScratch::default();
-                    let mut f0_verify_scratch = V3Frame0VerifyScratch::default();
+                    let mut v6_dec_scratch = V6DecodeScratch::default();
+                    let mut f0_verify_scratch = V6Frame0VerifyScratch::default();
                     let mut verify_buf = Vec::with_capacity(2 << 20);
                     let mut verify_blob = empty_hot_block_blob();
                     let mut s3_timers = Stage3ThreadTimers::default();
                     let (mut t_wait, mut t_send) = (0u64, 0u64);
 
-                    loop {
+                    'stage3: loop {
                         if cancel_ref.load(Ordering::Relaxed) {
-                            break;
+                            break 'stage3;
                         }
                         let tw = prof.then(Instant::now);
                         // Acquire output buffer BEFORE pulling scanned slice; poll cancel_ref via
                         // recv_timeout (`N14`) so Stage 3 never blocks on error cancellation!
                         let mut blocks = loop {
                             if cancel_ref.load(Ordering::Relaxed) {
-                                return Ok(());
+                                break 'stage3;
                             }
                             let guard = orx
                                 .lock()
@@ -7583,12 +7636,12 @@ fn run_1pass_first_seen_pipeline(
                             match guard.recv_timeout(Duration::from_millis(50)) {
                                 Ok(b) => break b,
                                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break 'stage3,
                             }
                         };
                         let scanned = loop {
                             if cancel_ref.load(Ordering::Relaxed) {
-                                return Ok(());
+                                break 'stage3;
                             }
                             let guard = erx
                                 .lock()
@@ -7596,7 +7649,7 @@ fn run_1pass_first_seen_pipeline(
                             match guard.recv_timeout(Duration::from_millis(50)) {
                                 Ok(sl) => break sl,
                                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break 'stage3,
                             }
                         };
                         if let Some(t) = tw {
@@ -7644,6 +7697,7 @@ fn run_1pass_first_seen_pipeline(
                                 &mut decomp,
                                 &mut enc_scratch,
                                 &mut dec_scratch,
+                                &mut v6_dec_scratch,
                                 &mut f0_verify_scratch,
                                 &mut verify_buf,
                                 &mut verify_blob,
@@ -7674,17 +7728,23 @@ fn run_1pass_first_seen_pipeline(
                             .s3_v3_encode_ns
                             .fetch_add(s3_timers.v3_encode_ns, Ordering::Relaxed);
                         fs_prof_ref
-                            .s3_zstd_f1_ns
-                            .fetch_add(s3_timers.zstd_f1_ns, Ordering::Relaxed);
+                            .s3_zstd_f0_ns
+                            .fetch_add(s3_timers.zstd_f0_ns, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_zstd_f1a_ns
+                            .fetch_add(s3_timers.zstd_f1a_ns, Ordering::Relaxed);
                         fs_prof_ref
                             .s3_zstd_f2_ns
                             .fetch_add(s3_timers.zstd_f2_ns, Ordering::Relaxed);
                         fs_prof_ref
+                            .s3_zstd_f1b_ns
+                            .fetch_add(s3_timers.zstd_f1b_ns, Ordering::Relaxed);
+                        fs_prof_ref
                             .s3_zstd_f3_ns
                             .fetch_add(s3_timers.zstd_f3_ns, Ordering::Relaxed);
                         fs_prof_ref
-                            .s3_zstd_f0_ns
-                            .fetch_add(s3_timers.zstd_f0_ns, Ordering::Relaxed);
+                            .s3_zstd_c_ns
+                            .fetch_add(s3_timers.zstd_c_ns, Ordering::Relaxed);
                         fs_prof_ref
                             .s3_verify_ns
                             .fetch_add(s3_timers.verify_ns, Ordering::Relaxed);
@@ -7712,6 +7772,9 @@ fn run_1pass_first_seen_pipeline(
                         fs_prof_ref
                             .s3_ver_fb_meta
                             .fetch_add(s3_timers.ver_fb_meta, Ordering::Relaxed);
+                        fs_prof_ref
+                            .s3_owned_norm_blocks
+                            .fetch_add(s3_timers.owned_norm_blocks, Ordering::Relaxed);
                         fs_prof_ref.s3_send_ns.fetch_add(t_send, Ordering::Relaxed);
                     }
                     Ok(())
@@ -7730,6 +7793,8 @@ fn run_1pass_first_seen_pipeline(
         let mut next_slice_id = 0usize;
         let mut next_block_idx = 0usize;
         let mut writer_err: Option<anyhow::Error> = None;
+        let mut main_sigs_scratch = Vec::with_capacity(64 << 10);
+        let mut vote_sigs_scratch = Vec::with_capacity(64 << 10);
 
         if let Some(rx) = res_rx_opt.take() {
             let (mut tw_wait, mut tw_sig, mut tw_blk, mut tw_f0, mut tw_poh, mut tw_misc) =
@@ -7755,15 +7820,31 @@ fn run_1pass_first_seen_pipeline(
                 while let Some(s_out) = pending.remove(&next_slice_id) {
                     for b in &s_out.blocks[..s_out.used_len] {
                         let res: Result<()> = (|| {
+                            let total_sigs = b.total_sig_count();
                             let ts = prof.then(Instant::now);
                             let raw_sigs =
-                                sig_prefetch.next_block_sigs(next_block_idx, b.signature_count)?;
+                                sig_prefetch.next_block_sigs(next_block_idx, total_sigs)?;
                             if let Some(t) = ts {
                                 tw_sig += t.elapsed().as_nanos() as u64;
                             }
                             let tb = prof.then(Instant::now);
-                            let compressed_offset =
-                                out_blocks_writer.write_block(&b.compressed_blob, raw_sigs)?;
+                            let (compressed_offset, actual_c_len) = out_blocks_writer
+                                .write_block_v6(
+                                    &b.compressed_blob,
+                                    b.f0_len,
+                                    b.f1a_len,
+                                    b.f2_len,
+                                    b.f1b_len,
+                                    b.f3_len,
+                                    b.c_zstd_len,
+                                    raw_sigs,
+                                    b.has_vote_lane,
+                                    &b.main_sig_counts,
+                                    &b.vote_sig_counts,
+                                    &b.vote_bitmap,
+                                    &mut main_sigs_scratch,
+                                    &mut vote_sigs_scratch,
+                                )?;
                             if let Some(t) = tb {
                                 tw_blk += t.elapsed().as_nanos() as u64;
                             }
@@ -7780,6 +7861,7 @@ fn run_1pass_first_seen_pipeline(
                                 next_block_idx,
                                 src_row,
                                 b.tx_count,
+                                total_sigs,
                                 &b.sig_counts,
                             )?;
                             if let Some(t) = tp {
@@ -7794,12 +7876,15 @@ fn run_1pass_first_seen_pipeline(
                                 block_time: b.block_time,
                                 block_height: b.block_height,
                                 f0_len: b.f0_len,
-                                f1_len: b.f1_len,
+                                f1a_len: b.f1a_len,
                                 f2_len: b.f2_len,
+                                f1b_len: b.f1b_len,
                                 f3_len: b.f3_len,
-                                signature_count: b.signature_count,
+                                c_len: actual_c_len,
+                                main_sig_count: b.main_sig_count,
                                 rewards_kind: b.rewards_kind,
-                                has_alpenglow_markers: b.has_alpenglow_markers,
+                                has_vote_lane: b.has_vote_lane,
+                                has_consensus_meta: b.has_consensus_meta,
                                 has_incomplete_metadata: b.has_incomplete_metadata,
                             });
                             stats.total_transactions += b.tx_cnt;
@@ -7914,26 +7999,30 @@ fn run_1pass_first_seen_pipeline(
             100.0 * s(&fs_prof.s25_assign_ns) / pipe_wall_s.max(1e-6),
         );
         let s3_busy = s(&fs_prof.s3_v3_encode_ns)
-            + s(&fs_prof.s3_zstd_f1_ns)
-            + s(&fs_prof.s3_zstd_f2_ns)
-            + s(&fs_prof.s3_zstd_f3_ns)
             + s(&fs_prof.s3_zstd_f0_ns)
+            + s(&fs_prof.s3_zstd_f1a_ns)
+            + s(&fs_prof.s3_zstd_f2_ns)
+            + s(&fs_prof.s3_zstd_f1b_ns)
+            + s(&fs_prof.s3_zstd_f3_ns)
+            + s(&fs_prof.s3_zstd_c_ns)
             + s(&fs_prof.s3_verify_ns);
         eprintln!(
-            "[bz-profile] Stage3(n={threads}) sum_cpu: wait={:.2}s v3_enc={:.2}s zstd_f0={:.2}s zstd_f1={:.2}s zstd_f2={:.2}s zstd_f3={:.2}s ver={:.2}s send={:.2}s (avg/thr: wait={:.1}% busy={:.1}%)",
+            "[bz-profile] Stage3(n={threads}) sum_cpu: wait={:.2}s v6_enc={:.2}s zstd_f0={:.2}s zstd_f1a={:.2}s zstd_f2={:.2}s zstd_f1b={:.2}s zstd_f3={:.2}s zstd_c={:.2}s ver={:.2}s send={:.2}s (avg/thr: wait={:.1}% busy={:.1}%)",
             s(&fs_prof.s3_wait_ns),
             s(&fs_prof.s3_v3_encode_ns),
             s(&fs_prof.s3_zstd_f0_ns),
-            s(&fs_prof.s3_zstd_f1_ns),
+            s(&fs_prof.s3_zstd_f1a_ns),
             s(&fs_prof.s3_zstd_f2_ns),
+            s(&fs_prof.s3_zstd_f1b_ns),
             s(&fs_prof.s3_zstd_f3_ns),
+            s(&fs_prof.s3_zstd_c_ns),
             s(&fs_prof.s3_verify_ns),
             s(&fs_prof.s3_send_ns),
             100.0 * s(&fs_prof.s3_wait_ns) / (pipe_wall_s * threads as f64).max(1e-6),
             100.0 * s3_busy / (pipe_wall_s * threads as f64).max(1e-6),
         );
         eprintln!(
-            "[bz-profile] Stage3 ver_detail: dec={:.2}s f0_chk={:.2}s cmp_fb={:.2}s | fast_ok={} fb_borrow={} fb_flags={} fb_msg={} fb_meta={}",
+            "[bz-profile] Stage3 ver_detail: dec={:.2}s f0_chk={:.2}s cmp_fb={:.2}s | fast_ok={} fb_borrow={} fb_flags={} fb_msg={} fb_meta={} owned_norm={}",
             s(&fs_prof.s3_ver_dec_ns),
             s(&fs_prof.s3_ver_f0_ns),
             s(&fs_prof.s3_ver_cmp_ns),
@@ -7942,6 +8031,7 @@ fn run_1pass_first_seen_pipeline(
             fs_prof.s3_ver_fb_flags.load(Ordering::Relaxed),
             fs_prof.s3_ver_fb_msg.load(Ordering::Relaxed),
             fs_prof.s3_ver_fb_meta.load(Ordering::Relaxed),
+            fs_prof.s3_owned_norm_blocks.load(Ordering::Relaxed),
         );
         eprintln!(
             "[bz-profile] Stage4(n=1) cpu: wait={:.2}s sig={:.2}s write_blk={:.2}s write_f0={:.2}s poh={:.2}s misc={:.2}s (busy={:.1}%)",
@@ -8175,73 +8265,60 @@ fn remap_hot_block_with_v3_remap(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_v3_compressed_with_remap(
+fn verify_v6_compressed_with_remap(
     raw_v2_buf: &[u8],
     compressed_blob: &[u8],
-    raw_total: usize,
-    ctx: ArchiveV3Frame0Context,
+    cmeta: CompressedV6BlockMeta,
+    ctx: V6BlockContext,
     block_id: u32,
     slot: u64,
     bh_shift: i32,
     remap: V3PubkeyRemap<'_>,
     src_reg_keys: &[[u8; 32]],
-    decode_keys: Option<V3KeySource<'_>>,
-    enc_scratch: &V3EncodeScratch,
+    decode_keys: V3KeySource<'_>,
+    enc_scratch: &V6EncodeScratch,
     decomp: &mut zstd::bulk::Decompressor<'_>,
-    dec_scratch: &mut V3DecodeScratch,
-    f0_verify_scratch: &mut V3Frame0VerifyScratch,
+    dec_scratch: &mut V6DecodeScratch,
+    f0_verify_scratch: &mut V6Frame0VerifyScratch,
     verify_buf: &mut Vec<u8>,
     verify_blob: &mut ArchiveV2HotBlockBlob,
     mut timers: Option<&mut Stage3ThreadTimers>,
 ) -> Result<()> {
     let t0 = timers.as_ref().map(|_| Instant::now());
-    decompress_into_auto(decomp, compressed_blob, raw_total, verify_buf)?;
-    verify_concat_matches_scratch_frames(verify_buf, enc_scratch, slot)?;
-    let dec_f0 = decode_v3_concat_uncompressed_into_with_keys_and_scratch(
-        verify_buf,
-        Some(ctx),
-        true,
-        true,
-        decode_keys,
-        dec_scratch,
-        verify_blob,
-    )
-    .map_err(|e| anyhow::anyhow!("inline verify remapped V3 decode slot {slot}: {e}"))?;
-    let dec_blob = &*verify_blob;
-    ensure!(
-        verify_buf.get(4) == Some(&ARCHIVE_V3_FRAME0_VERSION_V5)
-            && dec_f0.slot == slot
-            && dec_f0.slot_stored_lens == ctx.slot_stored_lens
-            && dec_f0.frame1a_compressed_len == enc_scratch.frame0.frame1a_compressed_len,
-        "inline verify remapped V3 slot {slot} Frame 0 v5 metadata mismatch"
-    );
-    verify_v5_split_frame1_boundary(
+    let dec_f0 = decompress_and_decode_v6_for_verify(
         compressed_blob,
-        dec_f0.frame1a_compressed_len,
-        ctx.slot_stored_lens[0],
-        slot,
+        cmeta,
+        ctx,
+        decode_keys,
+        enc_scratch,
+        decomp,
+        dec_scratch,
+        verify_buf,
+        verify_blob,
     )?;
-    ensure!(
-        dec_f0.has_signature_counts() && dec_f0.signature_counts == enc_scratch.block_sig_counts,
-        "inline verify remapped V3 slot {slot} Frame 0 v5 signature_counts mismatch"
-    );
+    let dec_blob = &*verify_blob;
     let t1 = timers.as_ref().map(|_| Instant::now());
     if let (Some(tm), Some(s), Some(e)) = (timers.as_deref_mut(), t0, t1) {
         tm.ver_dec_ns += e.duration_since(s).as_nanos() as u64;
     }
-    verify_v3_frame0_filters_against_block_with_scratch(&dec_f0, &dec_blob, f0_verify_scratch)
-        .map_err(|e| anyhow::anyhow!("inline verify Frame 0 filters slot {slot}: {e}"))?;
+    verify_v6_frame0_filters_against_block_with_scratch(
+        &dec_f0,
+        dec_blob,
+        decode_keys,
+        f0_verify_scratch,
+    )
+    .map_err(|e| anyhow::anyhow!("inline verify Frame 0 v6 filters slot {slot}: {e}"))?;
     let t2 = timers.as_ref().map(|_| Instant::now());
     if let (Some(tm), Some(s), Some(e)) = (timers.as_deref_mut(), t1, t2) {
         tm.ver_f0_ns += e.duration_since(s).as_nanos() as u64;
     }
 
-    let compact_ix_pks = enc_scratch.v5_compact_ix_program_pks();
+    let compact_ix_pks = enc_scratch.builtin_program_pks();
     match deserialize_archive_v2_hot_block_blob_borrowed_current(raw_v2_buf) {
         Ok(borrowed) => {
             if verify_borrowed_v2_vs_decoded_v3_with_remap(
                 &borrowed,
-                &dec_blob,
+                dec_blob,
                 bh_shift,
                 block_id,
                 remap,
@@ -8277,7 +8354,7 @@ fn verify_v3_compressed_with_remap(
         None,
     )?;
     remap_hot_block_with_v3_remap(&mut expected, remap)?;
-    let res = assert_hot_blobs_equal(&expected, &dec_blob);
+    let res = assert_hot_blobs_equal(&expected, dec_blob);
     if let (Some(tm), Some(s)) = (timers.as_deref_mut(), t2) {
         tm.ver_cmp_ns += s.elapsed().as_nanos() as u64;
     }
@@ -9007,88 +9084,241 @@ fn decompress_into_auto(
     Ok(())
 }
 
-/// Zero-copy split-Frame-1 (`1b-2F`) Definitive V3 (`BZV3 v5`) encoder: compresses `F1a` first so
-/// Frame 0 v5 embeds its exact `frame1a_compressed_len`, then writes concatenated Zstd frames
-/// `[F0 v5][F1a][F1b][F2 v5][F3 v5]` directly into `out_buf` via `DirectZstdCompressor`.
-fn compress_scratch_4frames_v5_into_timed(
-    enc_scratch: &mut V3EncodeScratch,
+/// Zero-copy `BZV3 v6` 6-frame encoder: compresses non-empty frames directly in physical span
+/// order `[F0][F1a][F2][F1b][F3][C_zstd]` with canonical empty-frame elision (`0 B` whenever
+/// uncompressed frame is empty) and ZERO Frame-0 re-encoding!
+fn compress_scratch_v6_into_timed(
+    enc_scratch: &V6EncodeScratch,
     comp: &mut DirectZstdCompressor,
     out_buf: &mut Vec<u8>,
     mut timers: Option<&mut Stage3ThreadTimers>,
-) -> Result<CompressedV3BlockMeta> {
-    let slot = enc_scratch.frame0.slot;
-    let t1a = timers.as_ref().map(|_| Instant::now());
-    let f1a_zlen = comp.compress_into_f1a_buf(enc_scratch.frame1a_bytes())?;
-    let f1a_zlen_u32 = u32::try_from(f1a_zlen)?;
-    if let (Some(tm), Some(ts)) = (timers.as_deref_mut(), t1a) {
-        tm.zstd_f1_ns += ts.elapsed().as_nanos() as u64;
-    }
-
-    let t0f = timers.as_ref().map(|_| Instant::now());
-    enc_scratch
-        .encode_frame0_v5_with_f1a_len_into_buf(f1a_zlen_u32)
-        .map_err(|e| anyhow::anyhow!("encode V3 Frame 0 v5 slot {slot}: {e}"))?;
-
+) -> Result<CompressedV6BlockMeta> {
     out_buf.clear();
+
+    let t0 = timers.as_ref().map(|_| Instant::now());
     let f0_zlen = comp.compress_append(&enc_scratch.frame0_bytes, out_buf)?;
-    if let (Some(tm), Some(ts)) = (timers.as_deref_mut(), t0f) {
+    if let (Some(tm), Some(ts)) = (timers.as_deref_mut(), t0) {
         tm.zstd_f0_ns += ts.elapsed().as_nanos() as u64;
     }
 
-    let t1b = timers.as_ref().map(|_| Instant::now());
-    out_buf.extend_from_slice(&comp.f1a_zstd_buf);
-    let f1b_zlen = comp.compress_append(enc_scratch.frame1b_bytes(), out_buf)?;
-    let f1_zlen = f1a_zlen
-        .checked_add(f1b_zlen)
-        .context("V3 split Frame 1 compressed length overflow")?;
-    if let (Some(tm), Some(ts)) = (timers.as_deref_mut(), t1b) {
-        tm.zstd_f1_ns += ts.elapsed().as_nanos() as u64;
+    let t1a = timers.as_ref().map(|_| Instant::now());
+    let f1a_zlen = if enc_scratch.frame1a_bytes.is_empty() {
+        0
+    } else {
+        comp.compress_append(&enc_scratch.frame1a_bytes, out_buf)?
+    };
+    if let (Some(tm), Some(ts)) = (timers.as_deref_mut(), t1a) {
+        tm.zstd_f1a_ns += ts.elapsed().as_nanos() as u64;
     }
 
     let t2 = timers.as_ref().map(|_| Instant::now());
-    let f2_zlen = comp.compress_append(&enc_scratch.frame2_bytes, out_buf)?;
+    let f2_zlen = if enc_scratch.frame2_bytes.is_empty() {
+        0
+    } else {
+        comp.compress_append(&enc_scratch.frame2_bytes, out_buf)?
+    };
     if let (Some(tm), Some(ts)) = (timers.as_deref_mut(), t2) {
         tm.zstd_f2_ns += ts.elapsed().as_nanos() as u64;
     }
 
+    let t1b = timers.as_ref().map(|_| Instant::now());
+    let f1b_zlen = if enc_scratch.frame1b_bytes.is_empty() {
+        0
+    } else {
+        comp.compress_append(&enc_scratch.frame1b_bytes, out_buf)?
+    };
+    if let (Some(tm), Some(ts)) = (timers.as_deref_mut(), t1b) {
+        tm.zstd_f1b_ns += ts.elapsed().as_nanos() as u64;
+    }
+
     let t3 = timers.as_ref().map(|_| Instant::now());
-    let f3_zlen = comp.compress_append(&enc_scratch.frame3_bytes, out_buf)?;
+    let f3_zlen = if enc_scratch.frame3_bytes.is_empty() {
+        0
+    } else {
+        comp.compress_append(&enc_scratch.frame3_bytes, out_buf)?
+    };
     if let (Some(tm), Some(ts)) = (timers.as_deref_mut(), t3) {
         tm.zstd_f3_ns += ts.elapsed().as_nanos() as u64;
+    }
+
+    let tc = timers.as_ref().map(|_| Instant::now());
+    let c_zstd_len = if enc_scratch.frame_c_bytes.is_empty() {
+        0
+    } else {
+        comp.compress_append(&enc_scratch.frame_c_bytes, out_buf)?
+    };
+    if let (Some(tm), Some(ts)) = (timers.as_deref_mut(), tc) {
+        tm.zstd_c_ns += ts.elapsed().as_nanos() as u64;
     }
 
     let raw_total = enc_scratch
         .frame0_bytes
         .len()
-        .checked_add(enc_scratch.frame1_bytes.len())
+        .checked_add(enc_scratch.frame1a_bytes.len())
         .and_then(|n| n.checked_add(enc_scratch.frame2_bytes.len()))
+        .and_then(|n| n.checked_add(enc_scratch.frame1b_bytes.len()))
         .and_then(|n| n.checked_add(enc_scratch.frame3_bytes.len()))
-        .context("V3 4-frame uncompressed length overflow")?;
+        .and_then(|n| n.checked_add(enc_scratch.frame_c_bytes.len()))
+        .context("BZV3 v6 uncompressed length overflow")?;
     let uncompressed_len = u32::try_from(raw_total)?;
-    Ok(CompressedV3BlockMeta {
-        raw_total,
+    Ok(CompressedV6BlockMeta {
         uncompressed_len,
         f0_len: u32::try_from(f0_zlen)?,
-        f1_len: u32::try_from(f1_zlen)?,
+        f1a_len: u32::try_from(f1a_zlen)?,
         f2_len: u32::try_from(f2_zlen)?,
+        f1b_len: u32::try_from(f1b_zlen)?,
         f3_len: u32::try_from(f3_zlen)?,
+        c_zstd_len: u32::try_from(c_zstd_len)?,
     })
 }
 
+/// Decompress every present `BZV3 v6` frame in `compressed_blob` into one flat reusable `verify_buf`,
+/// assert exact byte-for-byte zstd roundtrip equality against `enc_scratch`, and decode full block
+/// (`include_votes = true`) into `verify_blob`.
 #[allow(clippy::too_many_arguments)]
-fn compress_hot_block_v3_into(
+fn decompress_and_decode_v6_for_verify(
+    compressed_blob: &[u8],
+    cmeta: CompressedV6BlockMeta,
+    ctx: V6BlockContext,
+    decode_keys: V3KeySource<'_>,
+    enc_scratch: &V6EncodeScratch,
+    decomp: &mut zstd::bulk::Decompressor<'_>,
+    dec_scratch: &mut V6DecodeScratch,
+    verify_buf: &mut Vec<u8>,
+    verify_blob: &mut ArchiveV2HotBlockBlob,
+) -> Result<ArchiveV3Frame0V6> {
+    let slot = ctx.slot;
+    let f0_end = cmeta.f0_len as usize;
+    let f1a_end = f0_end + cmeta.f1a_len as usize;
+    let f2_end = f1a_end + cmeta.f2_len as usize;
+    let f1b_end = f2_end + cmeta.f1b_len as usize;
+    let f3_end = f1b_end + cmeta.f3_len as usize;
+    let c_end = f3_end + cmeta.c_zstd_len as usize;
+    ensure!(
+        c_end == compressed_blob.len(),
+        "inline verify v6 slot {slot} compressed_blob len {} != {c_end}",
+        compressed_blob.len()
+    );
+
+    // Decompress all present frames consecutively into `verify_buf` (1 single zstd concat pass!)
+    let raw_total = enc_scratch.frame0_bytes.len()
+        + enc_scratch.frame1a_bytes.len()
+        + enc_scratch.frame2_bytes.len()
+        + enc_scratch.frame1b_bytes.len()
+        + enc_scratch.frame3_bytes.len()
+        + enc_scratch.frame_c_bytes.len();
+    decompress_into_auto(decomp, compressed_blob, raw_total, verify_buf)?;
+    ensure!(
+        verify_buf.len() == raw_total,
+        "inline verify v6 slot {slot} decompressed len {} != {raw_total}",
+        verify_buf.len()
+    );
+
+    // Also verify each non-empty frame is an exact single RFC-8878 zstd frame with content size!
+    for (label, slice) in [
+        ("F0", &compressed_blob[..f0_end]),
+        ("F1a", &compressed_blob[f0_end..f1a_end]),
+        ("F2", &compressed_blob[f1a_end..f2_end]),
+        ("F1b", &compressed_blob[f2_end..f1b_end]),
+        ("F3", &compressed_blob[f1b_end..f3_end]),
+        ("C", &compressed_blob[f3_end..c_end]),
+    ] {
+        if !slice.is_empty() {
+            let fl = zstd::zstd_safe::find_frame_compressed_size(slice).map_err(|code| {
+                anyhow::anyhow!(
+                    "inline verify v6 slot {slot} {label} zstd frame invalid: {}",
+                    zstd::zstd_safe::get_error_name(code)
+                )
+            })?;
+            ensure!(
+                fl == slice.len(),
+                "inline verify v6 slot {slot} {label} zstd frame boundary {fl} != {}",
+                slice.len()
+            );
+            ensure!(
+                matches!(zstd::zstd_safe::get_frame_content_size(slice), Ok(Some(_))),
+                "inline verify v6 slot {slot} {label} missing RFC 8878 content size"
+            );
+        }
+    }
+
+    let l0 = enc_scratch.frame0_bytes.len();
+    let l1a = enc_scratch.frame1a_bytes.len();
+    let l2 = enc_scratch.frame2_bytes.len();
+    let l1b = enc_scratch.frame1b_bytes.len();
+    let l3 = enc_scratch.frame3_bytes.len();
+    let o1a = l0;
+    let o2 = o1a + l1a;
+    let o1b = o2 + l2;
+    let o3 = o1b + l1b;
+    let oc = o3 + l3;
+
+    let raw_f0 = &verify_buf[..o1a];
+    let raw_f1a = &verify_buf[o1a..o2];
+    let raw_f2 = &verify_buf[o2..o1b];
+    let raw_f1b = &verify_buf[o1b..o3];
+    let raw_f3 = &verify_buf[o3..oc];
+    let raw_c = &verify_buf[oc..];
+
+    ensure!(
+        raw_f0 == enc_scratch.frame0_bytes.as_slice()
+            && raw_f1a == enc_scratch.frame1a_bytes.as_slice()
+            && raw_f2 == enc_scratch.frame2_bytes.as_slice()
+            && raw_f1b == enc_scratch.frame1b_bytes.as_slice()
+            && raw_f3 == enc_scratch.frame3_bytes.as_slice()
+            && raw_c == enc_scratch.frame_c_bytes.as_slice(),
+        "inline verify v6 slot {slot} zstd round-trip byte mismatch"
+    );
+    ensure!(
+        raw_f0.get(4) == Some(&ARCHIVE_V3_FRAME0_VERSION_V6),
+        "inline verify v6 slot {slot} Frame 0 version {:?} != 6",
+        raw_f0.get(4)
+    );
+
+    let mut dec_f0 = ArchiveV3Frame0V6::default();
+    decode_v6_frame0_into(raw_f0, Some(slot), &mut dec_f0)
+        .map_err(|e| anyhow::anyhow!("inline verify v6 Frame 0 decode slot {slot}: {e}"))?;
+    ensure!(
+        dec_f0 == enc_scratch.frame0,
+        "inline verify v6 slot {slot} decoded Frame 0 differs from encoded Frame 0"
+    );
+
+    decode_v6_frames_to_hot_block_into(
+        &dec_f0,
+        ctx,
+        raw_f1a,
+        raw_f2,
+        raw_f1b,
+        raw_f3,
+        (!raw_c.is_empty()).then_some(raw_c),
+        true,
+        Some(decode_keys),
+        dec_scratch,
+        verify_blob,
+    )
+    .map_err(|e| anyhow::anyhow!("inline verify v6 full decode slot {slot}: {e}"))?;
+    Ok(dec_f0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compress_hot_block_v6_into(
     blob: &ArchiveV2HotBlockBlob,
     inline_verify: bool,
     gap_policy: EpochGapPolicy,
     key_source: Option<V3KeySource<'_>>,
     comp: &mut DirectZstdCompressor,
     decomp: &mut zstd::bulk::Decompressor<'_>,
-    enc_scratch: &mut V3EncodeScratch,
-    dec_scratch: &mut V3DecodeScratch,
-    f0_verify_scratch: &mut V3Frame0VerifyScratch,
+    enc_scratch: &mut V6EncodeScratch,
+    dec_scratch: &mut V6DecodeScratch,
+    f0_verify_scratch: &mut V6Frame0VerifyScratch,
     verify_buf: &mut Vec<u8>,
     out_buf: &mut Vec<u8>,
-) -> Result<(CompressedV3BlockMeta, bool, bool)> {
+) -> Result<(
+    CompressedV6BlockMeta,
+    blockzilla_archive_v2::V6EncodedBlockSummary,
+    bool,
+    bool,
+)> {
     let encode_opts = V3EncodeOptions {
         canonicalize_v3_tx_flags: true,
         emit_v5: true,
@@ -9098,196 +9328,100 @@ fn compress_hot_block_v3_into(
         compact_raw_instructions: true,
         ..Default::default()
     };
-    let summary = encode_v3_frames_from_hot_block_into_scratch(blob, encode_opts, enc_scratch)
-        .map_err(|e| anyhow::anyhow!("encode V3 4-frame slot {}: {e}", blob.header.slot))?;
-    let has_vote_refs = !enc_scratch.frame0.block_vote_refs.is_empty();
-    // `G3` + `G4`: row bit 27 flows directly from the `None` fields encoded into the block!
+    let summary = encode_v6_frames_from_hot_block_into_scratch(blob, encode_opts, enc_scratch)
+        .map_err(|e| anyhow::anyhow!("encode BZV3 v6 slot {}: {e}", blob.header.slot))?;
+    let has_vote_refs = summary.has_vote_refs;
+    // `G3` + `G4`: row bit 28 flows directly from the `None` fields encoded into the block!
     let has_incomplete_meta = summary.has_incomplete_metadata
         || hot_block_has_incomplete_metadata(blob).map_err(anyhow::Error::msg)?;
-    let cmeta = compress_scratch_4frames_v5_into_timed(enc_scratch, comp, out_buf, None)?;
+    let cmeta = compress_scratch_v6_into_timed(enc_scratch, comp, out_buf, None)?;
 
     if inline_verify {
-        decompress_into_auto(decomp, out_buf, cmeta.raw_total, verify_buf)?;
-        ensure!(
-            verify_buf.len() == cmeta.raw_total,
-            "inline verify V3 slot {} uncompressed len {} != {}",
-            blob.header.slot,
-            verify_buf.len(),
-            cmeta.raw_total
-        );
-        verify_concat_matches_scratch_frames(verify_buf, enc_scratch, blob.header.slot)?;
-        let ctx = ArchiveV3Frame0Context {
+        let ctx = V6BlockContext {
             slot: blob.header.slot,
             parent_slot: blob.header.parent_slot,
             blockhash_id: blob.header.blockhash_id,
             previous_blockhash_id: blob.header.previous_blockhash_id,
             block_time: blob.header.block_time,
             block_height: blob.header.block_height,
-            reward_count: if summary.rewards_kind == ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY {
-                ARCHIVE_V3_REWARD_COUNT_DEFERRED
-            } else {
-                0
-            },
-            has_rewards_envelope: summary.rewards_kind != ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE,
-            slot_stored_lens: [cmeta.f1_len, cmeta.f2_len, cmeta.f3_len],
+            rewards_kind: summary.rewards_kind,
+            has_vote_lane: summary.has_vote_lane,
+            has_consensus_meta: summary.has_consensus_meta,
         };
-        let (dec_f0, dec_blob) = decode_v3_concat_uncompressed_with_keys_and_scratch(
-            verify_buf,
-            Some(ctx),
-            true,
-            true,
-            key_source,
-            dec_scratch,
-        )
-        .map_err(|e| anyhow::anyhow!("inline verify V3 decode slot {}: {e}", blob.header.slot))?;
-        ensure!(
-            verify_buf.get(4) == Some(&ARCHIVE_V3_FRAME0_VERSION_V5)
-                && dec_f0.slot == blob.header.slot
-                && dec_f0.slot_stored_lens == ctx.slot_stored_lens
-                && dec_f0.frame1a_compressed_len == enc_scratch.frame0.frame1a_compressed_len,
-            "inline verify V3 slot {} Frame 0 v5 metadata mismatch",
-            blob.header.slot
-        );
-        verify_v5_split_frame1_boundary(
+        let decode_keys = V3KeySource::Frame0Resolved(enc_scratch.v6_frame0_tx_keys());
+        let mut dec_blob = empty_hot_block_blob();
+        let dec_f0 = decompress_and_decode_v6_for_verify(
             out_buf,
-            dec_f0.frame1a_compressed_len,
-            ctx.slot_stored_lens[0],
-            blob.header.slot,
+            cmeta,
+            ctx,
+            decode_keys,
+            enc_scratch,
+            decomp,
+            dec_scratch,
+            verify_buf,
+            &mut dec_blob,
         )?;
-        ensure!(
-            dec_f0.has_signature_counts()
-                && dec_f0.signature_counts == enc_scratch.block_sig_counts,
-            "inline verify V3 slot {} Frame 0 v5 signature_counts mismatch",
-            blob.header.slot
-        );
-        verify_v3_frame0_filters_against_block_with_scratch(&dec_f0, &dec_blob, f0_verify_scratch)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "inline verify Frame 0 filters slot {}: {e}",
-                    blob.header.slot
-                )
-            })?;
+        verify_v6_frame0_filters_against_block_with_scratch(
+            &dec_f0,
+            &dec_blob,
+            decode_keys,
+            f0_verify_scratch,
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "inline verify Frame 0 v6 filters slot {}: {e}",
+                blob.header.slot
+            )
+        })?;
         assert_hot_blobs_equal(blob, &dec_blob)?;
     }
 
-    Ok((cmeta, has_incomplete_meta, has_vote_refs))
-}
-
-#[inline]
-fn verify_v5_split_frame1_boundary(
-    compressed_blob: &[u8],
-    f1a_zlen: u32,
-    f1_zlen: u32,
-    slot: u64,
-) -> Result<()> {
-    let f0_zlen = zstd::zstd_safe::find_frame_compressed_size(compressed_blob).map_err(|code| {
-        anyhow::anyhow!(
-            "inline verify V3 slot {slot} F0 zstd frame boundary failed: {}",
-            zstd::zstd_safe::get_error_name(code)
-        )
-    })?;
-    let rest1 = compressed_blob
-        .get(f0_zlen..)
-        .context("inline verify V3 F0 zstd length exceeds blob")?;
-    let actual_f1a = zstd::zstd_safe::find_frame_compressed_size(rest1).map_err(|code| {
-        anyhow::anyhow!(
-            "inline verify V3 slot {slot} F1a zstd frame boundary failed: {}",
-            zstd::zstd_safe::get_error_name(code)
-        )
-    })?;
-    let rest1b = rest1
-        .get(actual_f1a..)
-        .context("inline verify V3 F1a zstd length exceeds blob")?;
-    let actual_f1b = zstd::zstd_safe::find_frame_compressed_size(rest1b).map_err(|code| {
-        anyhow::anyhow!(
-            "inline verify V3 slot {slot} F1b zstd frame boundary failed: {}",
-            zstd::zstd_safe::get_error_name(code)
-        )
-    })?;
-    ensure!(
-        actual_f1a == f1a_zlen as usize && actual_f1a + actual_f1b == f1_zlen as usize,
-        "inline verify V3 slot {slot} split F1 boundary mismatch: actual ({actual_f1a} + {actual_f1b}) != expected ({f1a_zlen} / {f1_zlen})"
-    );
-    Ok(())
-}
-
-#[inline]
-fn verify_concat_matches_scratch_frames(
-    concat: &[u8],
-    enc_scratch: &V3EncodeScratch,
-    slot: u64,
-) -> Result<()> {
-    let l0 = enc_scratch.frame0_bytes.len();
-    let l1 = enc_scratch.frame1_bytes.len();
-    let l2 = enc_scratch.frame2_bytes.len();
-    let l3 = enc_scratch.frame3_bytes.len();
-    ensure!(
-        concat.len() == l0 + l1 + l2 + l3
-            && &concat[..l0] == enc_scratch.frame0_bytes.as_slice()
-            && &concat[l0..l0 + l1] == enc_scratch.frame1_bytes.as_slice()
-            && &concat[l0 + l1..l0 + l1 + l2] == enc_scratch.frame2_bytes.as_slice()
-            && &concat[l0 + l1 + l2..] == enc_scratch.frame3_bytes.as_slice(),
-        "inline verify V3 slot {slot} zstd round-trip byte mismatch"
-    );
-    Ok(())
+    Ok((cmeta, summary, has_incomplete_meta, has_vote_refs))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_v3_compressed_against_v2_zero_alloc(
+fn verify_v6_compressed_against_v2_zero_alloc(
     raw_v2_buf: &[u8],
     compressed_blob: &[u8],
-    raw_total: usize,
-    ctx: ArchiveV3Frame0Context,
+    cmeta: CompressedV6BlockMeta,
+    ctx: V6BlockContext,
     block_id: u32,
     slot: u64,
     bh_shift: i32,
     src_reg_keys: &[[u8; 32]],
-    decode_keys: Option<V3KeySource<'_>>,
-    enc_scratch: &V3EncodeScratch,
+    decode_keys: V3KeySource<'_>,
+    enc_scratch: &V6EncodeScratch,
     decomp: &mut zstd::bulk::Decompressor<'_>,
-    dec_scratch: &mut V3DecodeScratch,
-    f0_verify_scratch: &mut V3Frame0VerifyScratch,
+    dec_scratch: &mut V6DecodeScratch,
+    f0_verify_scratch: &mut V6Frame0VerifyScratch,
     verify_buf: &mut Vec<u8>,
     verify_blob: &mut ArchiveV2HotBlockBlob,
 ) -> Result<()> {
-    decompress_into_auto(decomp, compressed_blob, raw_total, verify_buf)?;
-    verify_concat_matches_scratch_frames(verify_buf, enc_scratch, slot)?;
-    let dec_f0 = decode_v3_concat_uncompressed_into_with_keys_and_scratch(
-        verify_buf,
-        Some(ctx),
-        true,
-        true,
-        decode_keys,
-        dec_scratch,
-        verify_blob,
-    )
-    .map_err(|e| anyhow::anyhow!("inline verify V3 decode slot {slot}: {e}"))?;
-    let dec_blob = &*verify_blob;
-    ensure!(
-        verify_buf.get(4) == Some(&ARCHIVE_V3_FRAME0_VERSION_V5)
-            && dec_f0.slot == slot
-            && dec_f0.slot_stored_lens == ctx.slot_stored_lens
-            && dec_f0.frame1a_compressed_len == enc_scratch.frame0.frame1a_compressed_len,
-        "inline verify V3 slot {slot} Frame 0 v5 metadata mismatch"
-    );
-    verify_v5_split_frame1_boundary(
+    let dec_f0 = decompress_and_decode_v6_for_verify(
         compressed_blob,
-        dec_f0.frame1a_compressed_len,
-        ctx.slot_stored_lens[0],
-        slot,
+        cmeta,
+        ctx,
+        decode_keys,
+        enc_scratch,
+        decomp,
+        dec_scratch,
+        verify_buf,
+        verify_blob,
     )?;
-    ensure!(
-        dec_f0.has_signature_counts() && dec_f0.signature_counts == enc_scratch.block_sig_counts,
-        "inline verify V3 slot {slot} Frame 0 v5 signature_counts mismatch"
-    );
-    verify_v3_frame0_filters_against_block_with_scratch(&dec_f0, &dec_blob, f0_verify_scratch)
-        .map_err(|e| anyhow::anyhow!("inline verify Frame 0 filters slot {slot}: {e}"))?;
+    let dec_blob = &*verify_blob;
+    verify_v6_frame0_filters_against_block_with_scratch(
+        &dec_f0,
+        dec_blob,
+        decode_keys,
+        f0_verify_scratch,
+    )
+    .map_err(|e| anyhow::anyhow!("inline verify Frame 0 v6 filters slot {slot}: {e}"))?;
 
-    let compact_ix_pks = enc_scratch.v5_compact_ix_program_pks();
+    let compact_ix_pks = enc_scratch.builtin_program_pks();
     if let Ok(borrowed) = deserialize_archive_v2_hot_block_blob_borrowed_current(raw_v2_buf)
         && verify_borrowed_v2_vs_decoded_v3(
             &borrowed,
-            &dec_blob,
+            dec_blob,
             bh_shift,
             block_id,
             compact_ix_pks,
@@ -9310,7 +9444,7 @@ fn verify_v3_compressed_against_v2_zero_alloc(
         &[],
         None,
     )?;
-    assert_hot_blobs_equal(&expected, &dec_blob)
+    assert_hot_blobs_equal(&expected, dec_blob)
 }
 
 /// Zero-alloc fast byte-for-byte verifier comparing a borrowed V2 source block against a
@@ -9566,12 +9700,14 @@ fn read_source_block_reusing(
     row: &ArchiveV2HotBlockIndexRow,
     is_v3: bool,
     is_compact_v3: bool,
-    src_frame0_ctx: Option<ArchiveV3Frame0Context>,
+    src_slot_offsets: Option<&(ArchiveV3SlotOffsetsHeader, Vec<ArchiveV3SlotOffsetsEntry>)>,
+    block_idx: usize,
     src_key_source: Option<V3KeySource<'_>>,
     decomp: &mut zstd::bulk::Decompressor<'_>,
     comp_buf: &mut Vec<u8>,
     raw_buf: &mut Vec<u8>,
     v3_scratch: &mut V3DecodeScratch,
+    v6_scratch: &mut V6DecodeScratch,
 ) -> Result<ArchiveV2HotBlockBlob> {
     comp_buf.resize(row.compressed_len as usize, 0);
     if row.compressed_offset != *cur_file_off {
@@ -9580,6 +9716,21 @@ fn read_source_block_reusing(
     }
     blocks_file.read_exact(comp_buf)?;
     *cur_file_off += u64::from(row.compressed_len);
+    if let Some((so_hdr, so_entries)) = src_slot_offsets
+        && so_hdr.is_v4()
+    {
+        let entry = so_entries
+            .get(block_idx)
+            .with_context(|| format!("source BZSLOF3! v4 missing block_idx {block_idx}"))?;
+        return decode_v4_span_to_hot_block_blob(
+            comp_buf,
+            so_hdr,
+            entry,
+            src_key_source,
+            decomp,
+            v6_scratch,
+        );
+    }
     decompress_into_auto(decomp, comp_buf, row.uncompressed_len as usize, raw_buf)?;
     if row.uncompressed_len > 0 {
         ensure!(
@@ -9591,6 +9742,7 @@ fn read_source_block_reusing(
         );
     }
     if is_compact_v3 || is_v3_frame0(raw_buf) {
+        let src_frame0_ctx = frame0_context_for_source_block(src_slot_offsets, block_idx)?;
         let (_f0, blob) = decode_v3_concat_uncompressed_with_keys_and_scratch(
             raw_buf,
             src_frame0_ctx,
@@ -10384,6 +10536,7 @@ impl LockstepPohRewriter {
         idx: usize,
         row: &ArchiveV2HotBlockIndexRow,
         tx_count: u32,
+        expected_total_sigs: u32,
         sig_counts: &[u8],
     ) -> Result<()> {
         ensure!(
@@ -10424,7 +10577,7 @@ impl LockstepPohRewriter {
             .sum();
         let needs_derive = prev_schema == PohRecordSchema::LegacyNoSignatureCount
             || self.poh_schema == PohRecordSchema::LegacyNoSignatureCount
-            || (row.signature_count > 0 && sum_sig_counts == 0);
+            || (expected_total_sigs > 0 && sum_sig_counts == 0);
         if needs_derive {
             let mut tx_pos = 0usize;
             for entry in &mut rec.entries {
@@ -10438,9 +10591,8 @@ impl LockstepPohRewriter {
             }
         } else {
             ensure!(
-                sum_sig_counts == u64::from(row.signature_count),
-                "PoH signature_count sum {sum_sig_counts} != block signature_count {}",
-                row.signature_count
+                sum_sig_counts == u64::from(expected_total_sigs),
+                "PoH signature_count sum {sum_sig_counts} != block signature_count {expected_total_sigs}"
             );
         }
         self.total_entries += rec.entries.len() as u64;

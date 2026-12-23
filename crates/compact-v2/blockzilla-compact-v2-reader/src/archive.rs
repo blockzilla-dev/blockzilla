@@ -1749,7 +1749,10 @@ fn scan_v3_filtered_transactions_inner<S: RangeSource>(
         let mut pending: Vec<(u32, u8, ExecutionStatus, usize)> = Vec::new();
         let slot: u64;
 
-        if kind == V3TransactionMatchKind::RequiredSigner && reader.is_compact_hot_payload() {
+        if kind == V3TransactionMatchKind::RequiredSigner
+            && reader.is_compact_hot_payload()
+            && !reader.is_v6_definitive()
+        {
             // Fast zero-materialization F0+F1-only path (`31%` of block bytes, zero Frame 2/3
             // Zstd decompression, zero `ArchiveV2HotBlockBlob` / Wincode re-materialization!).
             let target_epoch_pk = match key_id {
@@ -1803,7 +1806,13 @@ fn scan_v3_filtered_transactions_inner<S: RangeSource>(
             slot = slot_res;
         } else {
             let mode = match kind {
-                V3TransactionMatchKind::RequiredSigner => V3FrameMode::StateWithoutTrace,
+                V3TransactionMatchKind::RequiredSigner => {
+                    if reader.is_v6_definitive() {
+                        V3FrameMode::LedgerOnly
+                    } else {
+                        V3FrameMode::StateWithoutTrace
+                    }
+                }
                 V3TransactionMatchKind::InvokedProgram => V3FrameMode::Full,
             };
             let decoded = reader
@@ -2251,162 +2260,302 @@ fn scan_v3_account_txs_inner<S: RangeSource>(
         let mut touched_slots: Vec<usize> = Vec::new();
         let mut sig_offset_in_block = 0usize;
 
-        let fetch_f2 = options.include_token_balances
-            || !reader
-                .slot_offsets_v3()
-                .is_some_and(|s| s.header.frame0_v5());
-        let (slot, block_time) = reader
-            .visit_v3_block_tx_accounts_borrowed(
-                row_idx,
-                scan_mode,
-                fetch_f2,
-                |f0, tx| {
-                    let cur_sig_offset = sig_offset_in_block;
-                    sig_offset_in_block =
-                        sig_offset_in_block.saturating_add(usize::from(tx.signature_count));
-                    if tx.is_raw_tx {
-                        return Ok(());
+        let (slot, block_time) = if reader.is_v6_definitive() {
+            let mode = if options.include_token_balances {
+                V3FrameMode::StateWithoutTrace
+            } else {
+                V3FrameMode::StateWithoutTrace
+            };
+            let decoded = reader
+                .read_block_frames(row_idx, mode)
+                .map_err(Error::Reader)?;
+            let msg_proj =
+                CompactV2MessageProjector::new(reader.message_schema(), reader.registry_entries());
+            let mut sorted_targets: Vec<(CompactPubkey, usize)> = target_epoch_pks
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, pk)| (pk, i))
+                .collect();
+            sorted_targets.sort_unstable_by_key(|&(pk, _)| match pk {
+                CompactPubkey::Id(id) => (0u8, id, [0u8; 32]),
+                CompactPubkey::Raw(r) => (1u8, 0u32, r),
+            });
+            if role_bits.len() != sorted_targets.len() {
+                role_bits.resize(sorted_targets.len(), 0);
+            }
+            for tx_row in &decoded.block.tx_rows {
+                let cur_sig_offset = sig_offset_in_block;
+                sig_offset_in_block =
+                    sig_offset_in_block.saturating_add(usize::from(tx_row.signature_count));
+                if (tx_row.flags & blockzilla_archive_v2::ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK) != 0 {
+                    continue;
+                }
+                let msg_start = tx_row.message_offset as usize;
+                let msg_end = msg_start + tx_row.message_len as usize;
+                let msg = msg_proj
+                    .project_with_instruction_data_for_programs(
+                        &decoded.block.message_bytes[msg_start..msg_end],
+                        &[],
+                        None,
+                    )
+                    .map_err(|e| {
+                        Error::Geometry(format!(
+                            "slot {} tx {} msg: {e}",
+                            decoded.block.header.slot, tx_row.tx_index
+                        ))
+                    })?;
+                touched_slots.clear();
+                let mut mark = |pk: CompactPubkey, bit: u8| {
+                    for (i, &(tpk, _)) in sorted_targets.iter().enumerate() {
+                        if tpk == pk {
+                            if role_bits[i] == 0 {
+                                touched_slots.push(i);
+                            }
+                            role_bits[i] |= bit;
+                        }
                     }
-                    let targets = local_targets.get_or_insert_with(|| {
-                        let mut v = Vec::new();
-                        for (slot_idx, &epk) in target_epoch_pks.iter().enumerate() {
-                            if let Some(lid) = f0.find_local_id(epk) {
-                                v.push((lid, slot_idx));
+                };
+                let req_sigs = msg.required_signers();
+                for &pk in req_sigs {
+                    mark(
+                        pk,
+                        V3AccountTxRoles::SIGNER | V3AccountTxRoles::STATIC_ACCOUNT,
+                    );
+                }
+                for &pk in &msg.static_account_keys()[req_sigs.len()..] {
+                    mark(pk, V3AccountTxRoles::STATIC_ACCOUNT);
+                }
+                let mut loaded_w: Vec<CompactPubkey> = Vec::new();
+                let mut loaded_r: Vec<CompactPubkey> = Vec::new();
+                if (tx_row.flags & blockzilla_archive_v2::ARCHIVE_V2_TX_FLAG_HAS_METADATA) != 0
+                    && (tx_row.flags
+                        & blockzilla_archive_v2::ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK)
+                        == 0
+                    && tx_row.metadata_len > 0
+                {
+                    let ms = tx_row.metadata_offset as usize;
+                    let me = ms + tx_row.metadata_len as usize;
+                    if let Ok(meta) = crate::decode_compact_v2_metadata(
+                        reader.metadata_schema(),
+                        &decoded.block.metadata_bytes[ms..me],
+                    ) {
+                        for &pk in &meta.loaded_writable_addresses {
+                            mark(pk, V3AccountTxRoles::LOADED_WRITABLE);
+                        }
+                        for &pk in &meta.loaded_readonly_addresses {
+                            mark(pk, V3AccountTxRoles::LOADED_READONLY);
+                        }
+                        loaded_w = meta.loaded_writable_addresses;
+                        loaded_r = meta.loaded_readonly_addresses;
+                        if options.include_token_balances {
+                            for tb in meta
+                                .pre_token_balances
+                                .iter()
+                                .chain(meta.post_token_balances.iter())
+                            {
+                                if let Some(owner) = tb.owner {
+                                    mark(owner, V3AccountTxRoles::TOKEN_OWNER);
+                                }
+                                if let Some(mint) = tb.mint {
+                                    mark(mint, V3AccountTxRoles::TOKEN_MINT);
+                                }
                             }
                         }
-                        v.sort_unstable();
-                        v
-                    });
-                    if targets.is_empty() {
-                        return Ok(());
                     }
-
-                    if targets.len() == 1 {
-                        let (t_lid, account_slot) = targets[0];
-                        let t_pk = CompactPubkey::Id(t_lid);
-                        let mut bits = 0u8;
-                        let req_sigs = tx.required_signers();
-                        if req_sigs.contains(&t_pk) {
-                            bits |= V3AccountTxRoles::SIGNER | V3AccountTxRoles::STATIC_ACCOUNT;
-                        } else if tx.static_keys[req_sigs.len()..].contains(&t_pk) {
-                            bits |= V3AccountTxRoles::STATIC_ACCOUNT;
-                        }
-                        if tx.loaded_writable.contains(&t_pk) {
-                            bits |= V3AccountTxRoles::LOADED_WRITABLE;
-                        }
-                        if tx.loaded_readonly.contains(&t_pk) {
-                            bits |= V3AccountTxRoles::LOADED_READONLY;
-                        }
-                        if tx
-                            .outer_program_indices
-                            .iter()
-                            .any(|&idx| tx.account_at(usize::from(idx)) == Some(t_pk))
-                        {
-                            bits |= V3AccountTxRoles::OUTER_PROGRAM;
-                        }
-                        if tx.token_owners.contains(&t_pk) {
-                            bits |= V3AccountTxRoles::TOKEN_OWNER;
-                        }
-                        if tx.token_mints.contains(&t_pk) {
-                            bits |= V3AccountTxRoles::TOKEN_MINT;
-                        }
-                        if bits != 0 {
-                            pending.push((
-                                tx.tx_index,
-                                tx.signature_count,
-                                cur_sig_offset,
-                                account_slot,
-                                execution_status_from_tx_flags(tx.flags),
-                                V3AccountTxRoles(bits),
-                            ));
-                        }
-                        return Ok(());
+                }
+                let static_keys = msg.static_account_keys();
+                for ix in msg.instructions() {
+                    let idx = usize::from(ix.program_id_index());
+                    let pk = if idx < static_keys.len() {
+                        Some(static_keys[idx])
+                    } else if idx - static_keys.len() < loaded_w.len() {
+                        Some(loaded_w[idx - static_keys.len()])
+                    } else {
+                        loaded_r
+                            .get(idx - static_keys.len() - loaded_w.len())
+                            .copied()
+                    };
+                    if let Some(p) = pk {
+                        mark(p, V3AccountTxRoles::OUTER_PROGRAM);
                     }
-
-                    if role_bits.len() != targets.len() {
-                        role_bits.resize(targets.len(), 0);
+                }
+                if !touched_slots.is_empty() {
+                    touched_slots.sort_unstable_by_key(|&i| sorted_targets[i].1);
+                    let status = execution_status_from_tx_flags(tx_row.flags);
+                    for &i in &touched_slots {
+                        let bits = role_bits[i];
+                        role_bits[i] = 0;
+                        pending.push((
+                            tx_row.tx_index,
+                            tx_row.signature_count,
+                            cur_sig_offset,
+                            sorted_targets[i].1,
+                            status,
+                            V3AccountTxRoles(bits),
+                        ));
                     }
-                    touched_slots.clear();
-                    let min_lid = targets[0].0;
-                    let max_lid = targets[targets.len() - 1].0;
-                    let linear_mode = targets.len() <= 8;
-                    let mut mark = |pk: CompactPubkey, bit: u8| {
-                        if let CompactPubkey::Id(lid) = pk {
-                            if lid < min_lid || lid > max_lid {
-                                return;
+                }
+            }
+            (decoded.block.header.slot, decoded.block.header.block_time)
+        } else {
+            let fetch_f2 = options.include_token_balances
+                || !reader
+                    .slot_offsets_v3()
+                    .is_some_and(|s| s.header.frame0_v5());
+            reader
+                .visit_v3_block_tx_accounts_borrowed(
+                    row_idx,
+                    scan_mode,
+                    fetch_f2,
+                    |f0, tx| {
+                        let cur_sig_offset = sig_offset_in_block;
+                        sig_offset_in_block =
+                            sig_offset_in_block.saturating_add(usize::from(tx.signature_count));
+                        if tx.is_raw_tx {
+                            return Ok(());
+                        }
+                        let targets = local_targets.get_or_insert_with(|| {
+                            let mut v = Vec::new();
+                            for (slot_idx, &epk) in target_epoch_pks.iter().enumerate() {
+                                if let Some(lid) = f0.find_local_id(epk) {
+                                    v.push((lid, slot_idx));
+                                }
                             }
-                            if linear_mode {
-                                for (i, &(tid, _)) in targets.iter().enumerate() {
-                                    if tid == lid {
+                            v.sort_unstable();
+                            v
+                        });
+                        if targets.is_empty() {
+                            return Ok(());
+                        }
+
+                        if targets.len() == 1 {
+                            let (t_lid, account_slot) = targets[0];
+                            let t_pk = CompactPubkey::Id(t_lid);
+                            let mut bits = 0u8;
+                            let req_sigs = tx.required_signers();
+                            if req_sigs.contains(&t_pk) {
+                                bits |= V3AccountTxRoles::SIGNER | V3AccountTxRoles::STATIC_ACCOUNT;
+                            } else if tx.static_keys[req_sigs.len()..].contains(&t_pk) {
+                                bits |= V3AccountTxRoles::STATIC_ACCOUNT;
+                            }
+                            if tx.loaded_writable.contains(&t_pk) {
+                                bits |= V3AccountTxRoles::LOADED_WRITABLE;
+                            }
+                            if tx.loaded_readonly.contains(&t_pk) {
+                                bits |= V3AccountTxRoles::LOADED_READONLY;
+                            }
+                            if tx
+                                .outer_program_indices
+                                .iter()
+                                .any(|&idx| tx.account_at(usize::from(idx)) == Some(t_pk))
+                            {
+                                bits |= V3AccountTxRoles::OUTER_PROGRAM;
+                            }
+                            if tx.token_owners.contains(&t_pk) {
+                                bits |= V3AccountTxRoles::TOKEN_OWNER;
+                            }
+                            if tx.token_mints.contains(&t_pk) {
+                                bits |= V3AccountTxRoles::TOKEN_MINT;
+                            }
+                            if bits != 0 {
+                                pending.push((
+                                    tx.tx_index,
+                                    tx.signature_count,
+                                    cur_sig_offset,
+                                    account_slot,
+                                    execution_status_from_tx_flags(tx.flags),
+                                    V3AccountTxRoles(bits),
+                                ));
+                            }
+                            return Ok(());
+                        }
+
+                        if role_bits.len() != targets.len() {
+                            role_bits.resize(targets.len(), 0);
+                        }
+                        touched_slots.clear();
+                        let min_lid = targets[0].0;
+                        let max_lid = targets[targets.len() - 1].0;
+                        let linear_mode = targets.len() <= 8;
+                        let mut mark = |pk: CompactPubkey, bit: u8| {
+                            if let CompactPubkey::Id(lid) = pk {
+                                if lid < min_lid || lid > max_lid {
+                                    return;
+                                }
+                                if linear_mode {
+                                    for (i, &(tid, _)) in targets.iter().enumerate() {
+                                        if tid == lid {
+                                            if role_bits[i] == 0 {
+                                                touched_slots.push(i);
+                                            }
+                                            role_bits[i] |= bit;
+                                        } else if tid > lid {
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    let pos = targets.partition_point(|&(id, _)| id < lid);
+                                    let mut i = pos;
+                                    while i < targets.len() && targets[i].0 == lid {
                                         if role_bits[i] == 0 {
                                             touched_slots.push(i);
                                         }
                                         role_bits[i] |= bit;
-                                    } else if tid > lid {
-                                        break;
+                                        i += 1;
                                     }
-                                }
-                            } else {
-                                let pos = targets.partition_point(|&(id, _)| id < lid);
-                                let mut i = pos;
-                                while i < targets.len() && targets[i].0 == lid {
-                                    if role_bits[i] == 0 {
-                                        touched_slots.push(i);
-                                    }
-                                    role_bits[i] |= bit;
-                                    i += 1;
                                 }
                             }
+                        };
+                        let req_sigs = tx.required_signers();
+                        for &pk in req_sigs {
+                            mark(
+                                pk,
+                                V3AccountTxRoles::SIGNER | V3AccountTxRoles::STATIC_ACCOUNT,
+                            );
                         }
-                    };
-                    let req_sigs = tx.required_signers();
-                    for &pk in req_sigs {
-                        mark(
-                            pk,
-                            V3AccountTxRoles::SIGNER | V3AccountTxRoles::STATIC_ACCOUNT,
-                        );
-                    }
-                    for &pk in &tx.static_keys[req_sigs.len()..] {
-                        mark(pk, V3AccountTxRoles::STATIC_ACCOUNT);
-                    }
-                    for &pk in tx.loaded_writable {
-                        mark(pk, V3AccountTxRoles::LOADED_WRITABLE);
-                    }
-                    for &pk in tx.loaded_readonly {
-                        mark(pk, V3AccountTxRoles::LOADED_READONLY);
-                    }
-                    for &idx in tx.outer_program_indices {
-                        if let Some(pk) = tx.account_at(usize::from(idx)) {
-                            mark(pk, V3AccountTxRoles::OUTER_PROGRAM);
+                        for &pk in &tx.static_keys[req_sigs.len()..] {
+                            mark(pk, V3AccountTxRoles::STATIC_ACCOUNT);
                         }
-                    }
-                    for &pk in tx.token_owners {
-                        mark(pk, V3AccountTxRoles::TOKEN_OWNER);
-                    }
-                    for &pk in tx.token_mints {
-                        mark(pk, V3AccountTxRoles::TOKEN_MINT);
-                    }
-                    if !touched_slots.is_empty() {
-                        touched_slots.sort_unstable_by_key(|&i| targets[i].1);
-                        let status = execution_status_from_tx_flags(tx.flags);
-                        for &i in &touched_slots {
-                            let bits = role_bits[i];
-                            role_bits[i] = 0;
-                            pending.push((
-                                tx.tx_index,
-                                tx.signature_count,
-                                cur_sig_offset,
-                                targets[i].1,
-                                status,
-                                V3AccountTxRoles(bits),
-                            ));
+                        for &pk in tx.loaded_writable {
+                            mark(pk, V3AccountTxRoles::LOADED_WRITABLE);
                         }
-                    }
-                    Ok(())
-                },
-                |f0| (f0.slot, f0.block_time),
-            )
-            .map_err(Error::Reader)?;
+                        for &pk in tx.loaded_readonly {
+                            mark(pk, V3AccountTxRoles::LOADED_READONLY);
+                        }
+                        for &idx in tx.outer_program_indices {
+                            if let Some(pk) = tx.account_at(usize::from(idx)) {
+                                mark(pk, V3AccountTxRoles::OUTER_PROGRAM);
+                            }
+                        }
+                        for &pk in tx.token_owners {
+                            mark(pk, V3AccountTxRoles::TOKEN_OWNER);
+                        }
+                        for &pk in tx.token_mints {
+                            mark(pk, V3AccountTxRoles::TOKEN_MINT);
+                        }
+                        if !touched_slots.is_empty() {
+                            touched_slots.sort_unstable_by_key(|&i| targets[i].1);
+                            let status = execution_status_from_tx_flags(tx.flags);
+                            for &i in &touched_slots {
+                                let bits = role_bits[i];
+                                role_bits[i] = 0;
+                                pending.push((
+                                    tx.tx_index,
+                                    tx.signature_count,
+                                    cur_sig_offset,
+                                    targets[i].1,
+                                    status,
+                                    V3AccountTxRoles(bits),
+                                ));
+                            }
+                        }
+                        Ok(())
+                    },
+                    |f0| (f0.slot, f0.block_time),
+                )
+                .map_err(Error::Reader)?
+        };
 
         if pending.is_empty() {
             return Ok(Vec::new());

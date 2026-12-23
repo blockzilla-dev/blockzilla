@@ -220,6 +220,7 @@ pub async fn render_resolution_parts_json_profiled(
         decoded_len,
         block,
         v3_frames: None,
+        v6_frames: None,
         access: Some(FetchedAccess::Full(access)),
         message_schema: match locator.message_schema {
             slot_resolution::MESSAGE_CURRENT => MessageSchema::Current,

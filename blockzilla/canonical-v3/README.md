@@ -1,6 +1,6 @@
 # `blockzilla-canonical-v3`
 
-Audit, upgrade, verify, seal, and extract CAR sidecars/repairs for **Definitive Compact V3 (`BZV3 v5`)** epochs (`BZSLOF3!`, 4 GiB `blocks-NNN.zstd` shards with inline signatures, 5-Zstd-frame split-Frame-1 `[F0 v5][F1a][F1b][F2 v5][F3 v5]`, `BZF003`, `BZBHR001`, `BZVHR002`, `registry.mphf` v3, and `generation.json` `schema_version = 3`).
+Audit, upgrade, verify, seal, and extract CAR sidecars/repairs for **Definitive Lean V3 (`BZSLOF3! v4` + `BZV3 v6`)** epochs (`40 B` dense slot index rows, 4 GiB `blocks-NNN.zstd` shards with inline signatures, 1-RTT prefix span order `[F0 v6][F1a SoA][F2 flipped][F1b][F3][main_raw_sigs][C]`, Dedicated Consensus Frame `C` `[C_zstd][raw_vote_sigs]`, `BZF003`, `BZBHR001`, `BZVHR002`, `registry.mphf` v3, and `generation.json` `schema_version = 3` with `encoder_rules = "v6-f1a-soa-f2-order-frame-c"`).
 
 See [`docs/definitive-v3-file-format.md`](../../docs/definitive-v3-file-format.md) (byte-level format spec) and [`docs/canonical-archive-v3-spec.md`](../../docs/canonical-archive-v3-spec.md) (migration runbook).
 
@@ -82,7 +82,7 @@ blockzilla-canonical-v3 seal \
   --prev-epoch-dir /volume1/blockzilla/v3/epoch-799
 ```
 
-Validates Definitive V3 structure and lockstep flags, computes SHA-256 of every file in parallel, writes `generation.json` (`schema_version = 3`, populating `converter_version` and `encoder_rules = "v5-f1a-fee-g1-g3-g4"`) atomically, and freezes `0444` / `0555` permissions. *(Note: `seal` omits `source_v2_digest`/`seed`/`verify_stride` and refuses epochs with replay metadata provenance.)*
+Validates Definitive V3 structure and lockstep flags, computes SHA-256 of every file in parallel, writes `generation.json` (`schema_version = 3`, populating `converter_version` and `encoder_rules = "v6-f1a-soa-f2-order-frame-c"` for `BZSLOF3! v4`/`BZV3 v6` or `"v5-f1a-fee-g1-g3-g4"` for `v3`/`v5`) atomically, and freezes `0444` / `0555` permissions. *(Note: `seal` omits `source_v2_digest`/`seed`/`verify_stride` and refuses epochs with replay metadata provenance.)*
 
 ### 5. CAR Extractors (`extract-car-poh-shredding` & `extract-car-repairs`)
 

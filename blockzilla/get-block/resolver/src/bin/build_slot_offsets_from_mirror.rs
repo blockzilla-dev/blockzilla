@@ -38,7 +38,9 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(about = "Build dense O(1) archive-v2-slot-offsets.v1.index files from a local V2/V3 mirror")]
+#[command(
+    about = "Build dense O(1) archive-v2-slot-offsets.v1.index files from a local V2/V3 mirror"
+)]
 struct Args {
     /// Mirror root containing `epoch-{N}/` directories.
     #[arg(long)]
@@ -218,27 +220,41 @@ impl SidecarSource {
     ) -> Result<(u64, u64, u32, u32)> {
         match self {
             Self::Frame0 { index, data } => {
-                let row_off = FRAME0_SIDECAR_INDEX_HEADER_LEN + ordinal * FRAME0_SIDECAR_INDEX_ROW_LEN;
-                let row = decode_frame0_index_row(&index[row_off..row_off + FRAME0_SIDECAR_INDEX_ROW_LEN]);
-                let comp = &data[row.offset as usize..row.offset as usize + row.compressed_len as usize];
+                let row_off =
+                    FRAME0_SIDECAR_INDEX_HEADER_LEN + ordinal * FRAME0_SIDECAR_INDEX_ROW_LEN;
+                let row = decode_frame0_index_row(
+                    &index[row_off..row_off + FRAME0_SIDECAR_INDEX_ROW_LEN],
+                );
+                let comp =
+                    &data[row.offset as usize..row.offset as usize + row.compressed_len as usize];
                 scratch.clear();
                 scratch.resize(row.uncompressed_len as usize, 0);
                 let n = decomp
                     .decompress_to_buffer(comp, scratch)
-                    .with_context(|| format!("decompress frame0 ord={ordinal} slot={expected_slot}"))?;
+                    .with_context(|| {
+                        format!("decompress frame0 ord={ordinal} slot={expected_slot}")
+                    })?;
                 ensure!(n == row.uncompressed_len as usize, "frame0 len mismatch");
                 let f0 = decode_v3_frame0(&scratch[..n]).map_err(|e| anyhow!(e))?;
-                Ok((f0.slot, f0.parent_slot, f0.blockhash_id, f0.previous_blockhash_id))
+                Ok((
+                    f0.slot,
+                    f0.parent_slot,
+                    f0.blockhash_id,
+                    f0.previous_blockhash_id,
+                ))
             }
             Self::SlotRefs { index, data } => {
                 let row_off = SLOT_REFS_INDEX_HEADER_LEN + ordinal * SLOT_REFS_INDEX_ROW_LEN;
                 let row = decode_index_row(&index[row_off..row_off + SLOT_REFS_INDEX_ROW_LEN]);
-                let comp = &data[row.offset as usize..row.offset as usize + row.compressed_len as usize];
+                let comp =
+                    &data[row.offset as usize..row.offset as usize + row.compressed_len as usize];
                 scratch.clear();
                 scratch.resize(row.uncompressed_len as usize, 0);
                 let n = decomp
                     .decompress_to_buffer(comp, scratch)
-                    .with_context(|| format!("decompress slot-refs ord={ordinal} slot={expected_slot}"))?;
+                    .with_context(|| {
+                        format!("decompress slot-refs ord={ordinal} slot={expected_slot}")
+                    })?;
                 ensure!(n == row.uncompressed_len as usize, "slot-refs len mismatch");
                 let refs = decode_frame(expected_slot, &scratch[..n])?;
                 Ok((
@@ -280,8 +296,13 @@ fn build_epoch(
         .ok_or_else(|| anyhow!("epoch overflow"))?;
     let slot_count = MAX_SLOT_COUNT;
 
-    let idx_bytes = fs::read(ep_dir.join(ARCHIVE_V2_BLOCK_INDEX_FILE))
-        .with_context(|| format!("read {} in {}", ARCHIVE_V2_BLOCK_INDEX_FILE, ep_dir.display()))?;
+    let idx_bytes = fs::read(ep_dir.join(ARCHIVE_V2_BLOCK_INDEX_FILE)).with_context(|| {
+        format!(
+            "read {} in {}",
+            ARCHIVE_V2_BLOCK_INDEX_FILE,
+            ep_dir.display()
+        )
+    })?;
     ensure!(
         idx_bytes.len() >= ARCHIVE_V2_HOT_INDEX_HEADER_LEN,
         "truncated hot index"
@@ -305,8 +326,8 @@ fn build_epoch(
             exp
         );
     }
-    let expected_idx_len = ARCHIVE_V2_HOT_INDEX_HEADER_LEN as u64
-        + block_count * ARCHIVE_V2_HOT_INDEX_ROW_LEN as u64;
+    let expected_idx_len =
+        ARCHIVE_V2_HOT_INDEX_HEADER_LEN as u64 + block_count * ARCHIVE_V2_HOT_INDEX_ROW_LEN as u64;
     ensure!(
         idx_bytes.len() as u64 == expected_idx_len,
         "epoch {}: index len {} != expected {expected_idx_len}",
@@ -316,8 +337,8 @@ fn build_epoch(
     let source_index_sha256: [u8; 32] = Sha256::digest(&idx_bytes).into();
 
     // Derive signatures_bytes from last row and cross-check catalog if provided.
-    let last_off = ARCHIVE_V2_HOT_INDEX_HEADER_LEN
-        + (block_count as usize - 1) * ARCHIVE_V2_HOT_INDEX_ROW_LEN;
+    let last_off =
+        ARCHIVE_V2_HOT_INDEX_HEADER_LEN + (block_count as usize - 1) * ARCHIVE_V2_HOT_INDEX_ROW_LEN;
     let last_hot = decode_hot_row(&idx_bytes[last_off..last_off + ARCHIVE_V2_HOT_INDEX_ROW_LEN]);
     let signatures_bytes = last_hot
         .first_signature_ordinal
@@ -337,13 +358,13 @@ fn build_epoch(
     let registry_bytes = fs::metadata(ep_dir.join(ARCHIVE_V2_PUBKEY_REGISTRY_FILE))?.len();
     let hashes_bytes = fs::read(ep_dir.join(ARCHIVE_V2_BLOCKHASH_REGISTRY_FILE))?;
     let blockhash_registry_bytes = hashes_bytes.len() as u64;
-    ensure!(blockhash_registry_bytes % 32 == 0, "invalid blockhash_registry.bin");
+    ensure!(
+        blockhash_registry_bytes % 32 == 0,
+        "invalid blockhash_registry.bin"
+    );
     let merged_bh = if is_merged_blockhash_registry_v3(&hashes_bytes) {
-        let hdr = decode_merged_blockhash_registry_header_v3(
-            &hashes_bytes,
-            Some(job.epoch),
-            slot_count,
-        )?;
+        let hdr =
+            decode_merged_blockhash_registry_header_v3(&hashes_bytes, Some(job.epoch), slot_count)?;
         let expected = hdr
             .expected_file_bytes(block_count)
             .context("BZBHR001 expected file bytes overflow")?;
@@ -373,7 +394,10 @@ fn build_epoch(
         if let Some(off) = hdr.prev_last_hash_byte_offset() {
             let off = off as usize;
             let hash: [u8; 32] = hashes_bytes[off..off + 32].try_into().unwrap();
-            Some((hash, (hdr.prev_last_slot != 0).then_some(hdr.prev_last_slot)))
+            Some((
+                hash,
+                (hdr.prev_last_slot != 0).then_some(hdr.prev_last_slot),
+            ))
         } else {
             None
         }
@@ -431,7 +455,8 @@ fn build_epoch(
     let mut next_tx = 0u64;
 
     for ordinal in 0..block_count {
-        let off = ARCHIVE_V2_HOT_INDEX_HEADER_LEN + (ordinal as usize) * ARCHIVE_V2_HOT_INDEX_ROW_LEN;
+        let off =
+            ARCHIVE_V2_HOT_INDEX_HEADER_LEN + (ordinal as usize) * ARCHIVE_V2_HOT_INDEX_ROW_LEN;
         let hot = decode_hot_row(&idx_bytes[off..off + ARCHIVE_V2_HOT_INDEX_ROW_LEN]);
         ensure!(u64::from(hot.block_id) == ordinal, "wrong block_id");
         ensure!(
@@ -470,8 +495,12 @@ fn build_epoch(
             );
             [0u8; 32]
         } else if blockhash_id == 0 && previous_blockhash_id == 0 {
-            let (hash, tail_slot) = previous_tail
-                .ok_or_else(|| anyhow!("epoch {}: missing prev_blockhash_tail for first block", job.epoch))?;
+            let (hash, tail_slot) = previous_tail.ok_or_else(|| {
+                anyhow!(
+                    "epoch {}: missing prev_blockhash_tail for first block",
+                    job.epoch
+                )
+            })?;
             ensure!(
                 tail_slot.is_none_or(|s| s == parent_slot),
                 "epoch {}: tail slot {:?} != parent_slot {parent_slot}",
@@ -534,7 +563,12 @@ fn build_epoch(
     drop(f);
     fs::rename(&tmp_path, &out_path)?;
 
-    Ok((job.epoch, block_count, buf.len(), started.elapsed().as_millis()))
+    Ok((
+        job.epoch,
+        block_count,
+        buf.len(),
+        started.elapsed().as_millis(),
+    ))
 }
 
 fn main() -> Result<()> {
@@ -605,29 +639,31 @@ fn main() -> Result<()> {
 
     std::thread::scope(|s| {
         for _ in 0..threads {
-            s.spawn(|| loop {
-                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if i >= jobs.len() {
-                    break;
-                }
-                if first_err.lock().unwrap().is_some() {
-                    break;
-                }
-                match build_epoch(&args.mirror_root, &out_root, &jobs[i], args.overwrite) {
-                    Ok(res) => {
-                        println!(
-                            "epoch-{:<4}: OK ({} blocks, {} B, {} ms)",
-                            res.0, res.1, res.2, res.3
-                        );
-                        results.lock().unwrap().push(res);
-                    }
-                    Err(e) => {
-                        eprintln!("epoch-{}: FAILED: {e:#}", jobs[i].epoch);
-                        let mut guard = first_err.lock().unwrap();
-                        if guard.is_none() {
-                            *guard = Some(e);
-                        }
+            s.spawn(|| {
+                loop {
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= jobs.len() {
                         break;
+                    }
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    match build_epoch(&args.mirror_root, &out_root, &jobs[i], args.overwrite) {
+                        Ok(res) => {
+                            println!(
+                                "epoch-{:<4}: OK ({} blocks, {} B, {} ms)",
+                                res.0, res.1, res.2, res.3
+                            );
+                            results.lock().unwrap().push(res);
+                        }
+                        Err(e) => {
+                            eprintln!("epoch-{}: FAILED: {e:#}", jobs[i].epoch);
+                            let mut guard = first_err.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            break;
+                        }
                     }
                 }
             });

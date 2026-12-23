@@ -11,7 +11,7 @@ use super::*;
 pub(super) use crate::foundation_protocol::PendingLocatorV1;
 use crate::foundation_protocol::ResolveRequestV1;
 use crate::slot_resolution::{self, CheckedResolution, LocatorV1};
-use crate::v3_resolution::{V3_RESOLUTION_CONTENT_TYPE, V3SlotResolutionV1};
+use crate::v3_resolution::{AnyV3SlotResolution, V3_RESOLUTION_CONTENT_TYPE};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::time::Duration;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -89,7 +89,7 @@ pub(super) enum Outcome {
         bytes: Vec<u8>,
     },
     V3Resolution {
-        resolution: V3SlotResolutionV1,
+        resolution: AnyV3SlotResolution,
     },
     /// A cache miss is not evidence that an archive slot is absent.
     NotCached {
@@ -397,14 +397,36 @@ impl Config {
             .await
     }
 
-    /// Lookup preferring compact V3-native `BZV3RES1` packed resolution (`Accept: application/vnd.blockzilla.v3-slot-resolution`),
+    /// Lookup preferring compact V3-native `BZV3RES1`/`BZV3RES2` packed resolution (`Accept: application/vnd.blockzilla.v3-slot-resolution`),
     /// seamlessly falling back to `SlotResolutionV1` / `Complete` / `NotCached` when the resolver lacks `frame0.{index,zstd}`.
     pub(super) async fn lookup_v3(
         &self,
         source: &WorkerSource,
         slot: u64,
     ) -> std::result::Result<Outcome, String> {
-        let (url, mut headers) = self.plan(slot, read_mode(source))?;
+        self.lookup_v3_with_options(source, slot, true, true).await
+    }
+
+    pub(super) async fn lookup_v3_with_options(
+        &self,
+        source: &WorkerSource,
+        slot: u64,
+        include_votes: bool,
+        include_rewards: bool,
+    ) -> std::result::Result<Outcome, String> {
+        let (mut url, mut headers) = self.plan(slot, read_mode(source))?;
+        if !include_votes || !include_rewards {
+            let mut sep = if url.contains('?') { '&' } else { '?' };
+            if !include_votes {
+                url.push(sep);
+                url.push_str("votes=false");
+                sep = '&';
+            }
+            if !include_rewards {
+                url.push(sep);
+                url.push_str("rewards=false");
+            }
+        }
         if let Some((_, accept)) = headers.iter_mut().find(|(name, _)| *name == "Accept") {
             *accept = format!(
                 "{V3_RESOLUTION_CONTENT_TYPE}, {BUNDLE_TYPE}, {RESOLUTION_TYPE}, application/json"
@@ -678,17 +700,16 @@ impl Config {
                 let page_start = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as u64;
                 let page_slots = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
                 let hdr_end = 32 + crate::slot_index::SLOT_INDEX_HEADER_LEN;
-                let expected_len = hdr_end.checked_add(
-                    page_slots.checked_mul(crate::slot_index::SLOT_INDEX_V3_ROW_LEN)?,
-                )?;
-                if bytes.len() != expected_len {
-                    return None;
-                }
                 let crate::slot_index::AnySlotIndexHeader::V3(header) =
                     crate::slot_index::parse_any_header(&bytes[32..hdr_end]).ok()?
                 else {
                     return None;
                 };
+                let expected_len =
+                    hdr_end.checked_add(page_slots.checked_mul(header.row_len())?)?;
+                if bytes.len() != expected_len {
+                    return None;
+                }
                 if header.blocks_bytes != blocks_bytes {
                     return None;
                 }
@@ -1257,13 +1278,13 @@ impl Config {
         }
         if let Some(locator) = locator {
             if is_v3_packed {
-                let v3_res = V3SlotResolutionV1::decode_checked(
+                let v3_res = AnyV3SlotResolution::decode_checked(
                     &bytes,
                     &self.prefix,
                     &self.generation,
                     slot,
                 )?;
-                if &v3_res.locator != locator {
+                if v3_res.locator() != locator {
                     return Err("Foundation V3 resolution differs from its locator header".into());
                 }
                 source.record_elapsed(

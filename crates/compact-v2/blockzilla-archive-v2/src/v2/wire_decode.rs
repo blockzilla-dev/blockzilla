@@ -1171,6 +1171,185 @@ impl<'de> MessageScratch<'de> {
         )?;
         Ok(())
     }
+
+    /// Decode a `BZV3 v6` Main-Lane `F1b` body (`decode_v5_split_body` + strict `G1` guard
+    /// forbidding `ArchiveV2VoteHashRef::Block(_)` inside Main Lane so `votes=false` never needs
+    /// `vote_hash_registry.bin`).
+    pub fn decode_v6_main_split_body(
+        &mut self,
+        outer_progs: &[u8],
+        fee_meta: crate::v3_v5::V5F1aFeeMeta,
+        r: &mut &'de [u8],
+    ) -> Result<(), String> {
+        self.decode_v5_split_body(outer_progs, fee_meta, r)?;
+        for ix in &self.instructions {
+            let has_block_ref = match &ix.data {
+                ScratchIxData::VoteCompactUpdateVoteState(u) => {
+                    matches!(u.hash, ArchiveV2VoteHashRef::Block(_))
+                }
+                ScratchIxData::VoteCompactUpdateVoteStateSwitch {
+                    update,
+                    switch_proof_hash,
+                } => {
+                    matches!(update.hash, ArchiveV2VoteHashRef::Block(_))
+                        || matches!(switch_proof_hash, ArchiveV2VoteHashRef::Block(_))
+                }
+                ScratchIxData::VoteTowerSync {
+                    update,
+                    block_id_hash,
+                } => {
+                    matches!(update.hash, ArchiveV2VoteHashRef::Block(_))
+                        || matches!(block_id_hash, ArchiveV2VoteHashRef::Block(_))
+                }
+                ScratchIxData::VoteTowerSyncSwitch {
+                    update,
+                    block_id_hash,
+                    switch_proof_hash,
+                } => {
+                    matches!(update.hash, ArchiveV2VoteHashRef::Block(_))
+                        || matches!(block_id_hash, ArchiveV2VoteHashRef::Block(_))
+                        || matches!(switch_proof_hash, ArchiveV2VoteHashRef::Block(_))
+                }
+                _ => false,
+            };
+            if has_block_ref {
+                return Err(
+                    "BZV3 v6 Main Lane F1b forbids ArchiveV2VoteHashRef::Block references"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero-alloc decoder for a single `BZV3 v6` Frame `C` vote-lane transaction directly into
+    /// `self` (`Legacy`, `1..=2` sigs from Frame 0 `vote_sig_counts`, `1` consensus vote ix).
+    pub fn decode_v6_vote_tx(
+        &mut self,
+        sig_count: u8,
+        max_vote_local_id: u32,
+        r: &mut &'de [u8],
+    ) -> Result<bool, String> {
+        if !(1..=2).contains(&sig_count) {
+            return Err(format!(
+                "BZV3 v6 Frame C vote tx invalid sig_count {sig_count} (expected 1 or 2)"
+            ));
+        }
+        self.kind = MessageKind::Legacy;
+        self.config = None;
+        self.account_keys.clear();
+        self.instructions.clear();
+        self.lookups.clear();
+        self.lockouts.clear();
+
+        let h1 = read_u8(r)?;
+        let h2 = read_u8(r)?;
+        self.header = CompactMessageHeader {
+            num_required_signatures: sig_count,
+            num_readonly_signed_accounts: h1,
+            num_readonly_unsigned_accounts: h2,
+        };
+        let static_len = read_u32(r)? as usize;
+        if static_len == 0 || static_len > 256 || usize::from(sig_count) > static_len {
+            return Err(format!(
+                "BZV3 v6 Frame C vote tx invalid static_len {static_len} for sig_count {sig_count}"
+            ));
+        }
+        self.account_keys.reserve(static_len);
+        for _ in 0..static_len {
+            let lid = read_u32(r)?;
+            if lid == 0 || lid > max_vote_local_id {
+                return Err(format!(
+                    "BZV3 v6 Frame C vote tx local pubkey id {lid} out of bounds 1..={max_vote_local_id}"
+                ));
+            }
+            self.account_keys.push(CompactPubkey::Id(lid));
+        }
+        self.recent_blockhash = read_recent_blockhash(r)?;
+        let program_id_index = read_u8(r)?;
+        if usize::from(program_id_index) >= static_len {
+            return Err(format!(
+                "BZV3 v6 Frame C vote tx program_id_index {program_id_index} >= static_len {static_len}"
+            ));
+        }
+        let accounts = read_byte_slice(r)?;
+        let data_tag = read_u32(r)?;
+        let (is_compact_vote, data) = match data_tag {
+            0 => {
+                let raw = read_byte_slice(r)?;
+                if !crate::v2::is_consensus_vote_raw_bytes(raw) {
+                    return Err(
+                        "BZV3 v6 Frame C vote tx Raw instruction is not a consensus vote"
+                            .to_string(),
+                    );
+                }
+                (false, ScratchIxData::Raw(raw))
+            }
+            2 => {
+                let raw = read_byte_slice(r)?;
+                if !crate::v2::is_consensus_vote_raw_bytes(raw) {
+                    return Err(
+                        "BZV3 v6 Frame C vote tx UnknownVote instruction is not a consensus vote"
+                            .to_string(),
+                    );
+                }
+                (false, ScratchIxData::UnknownVote(raw))
+            }
+            5 => (
+                true,
+                ScratchIxData::VoteCompactUpdateVoteState(read_vote_update_into(
+                    r,
+                    &mut self.lockouts,
+                )?),
+            ),
+            6 => {
+                let update = read_vote_update_into(r, &mut self.lockouts)?;
+                let switch_proof_hash = read_vote_hash_ref(r)?;
+                (
+                    true,
+                    ScratchIxData::VoteCompactUpdateVoteStateSwitch {
+                        update,
+                        switch_proof_hash,
+                    },
+                )
+            }
+            7 => {
+                let update = read_vote_update_into(r, &mut self.lockouts)?;
+                let block_id_hash = read_vote_hash_ref(r)?;
+                (
+                    true,
+                    ScratchIxData::VoteTowerSync {
+                        update,
+                        block_id_hash,
+                    },
+                )
+            }
+            8 => {
+                let update = read_vote_update_into(r, &mut self.lockouts)?;
+                let block_id_hash = read_vote_hash_ref(r)?;
+                let switch_proof_hash = read_vote_hash_ref(r)?;
+                (
+                    true,
+                    ScratchIxData::VoteTowerSyncSwitch {
+                        update,
+                        block_id_hash,
+                        switch_proof_hash,
+                    },
+                )
+            }
+            other => {
+                return Err(format!(
+                    "BZV3 v6 Frame C vote tx invalid instruction tag {other}"
+                ));
+            }
+        };
+        self.instructions.push(ScratchInstruction {
+            program_id_index,
+            accounts,
+            data,
+        });
+        Ok(is_compact_vote)
+    }
 }
 
 #[inline]
@@ -1457,6 +1636,69 @@ impl<'de> MetaScratch<'de> {
         self.cost_units = read_option_u64(&mut r)?;
         check_eof(r)
     }
+}
+
+/// Zero-allocation stack-only scan of Current-schema `CompactMetaV1` returning
+/// `(inner_instructions_non_empty, rewards_non_empty)` for consensus vote-lane eligibility.
+/// Short-circuits immediately when `inner_instructions` is non-empty.
+pub fn scan_meta_inner_and_rewards_non_empty_current(bytes: &[u8]) -> Result<(bool, bool), String> {
+    check_size(bytes)?;
+    let mut r = bytes;
+    if read_option_tag(&mut r)? {
+        let _ = read_val::<CompactTransactionError>(&mut r)?;
+    }
+    let _fee = read_u64(&mut r)?;
+
+    let pre_len = read_seq_len::<u64>(&mut r)?;
+    for _ in 0..pre_len {
+        let _ = read_u64(&mut r)?;
+    }
+
+    let post_len = read_seq_len::<u64>(&mut r)?;
+    for _ in 0..post_len {
+        let _ = read_u64(&mut r)?;
+    }
+
+    if read_option_tag(&mut r)? {
+        let group_count = read_seq_len::<ScratchInnerGroup>(&mut r)?;
+        if group_count > 0 {
+            return Ok((true, false));
+        }
+    }
+
+    if read_option_tag(&mut r)? {
+        let ev_count = read_seq_len::<LogEvent>(&mut r)?;
+        for _ in 0..ev_count {
+            let _ = read_log_event(&mut r)?;
+        }
+        let str_lens = read_seq_len::<u32>(&mut r)?;
+        for _ in 0..str_lens {
+            let _ = read_u32(&mut r)?;
+        }
+        let _str_bytes = read_byte_slice(&mut r)?;
+        let arr_len = read_seq_len::<DataArray>(&mut r)?;
+        for _ in 0..arr_len {
+            let _ = read_u32(&mut r)?;
+        }
+        let chunk_len = read_seq_len::<u32>(&mut r)?;
+        for _ in 0..chunk_len {
+            let _ = read_u32(&mut r)?;
+        }
+        let _data_bytes = read_byte_slice(&mut r)?;
+    }
+
+    let pre_tb = read_seq_len::<CompactTokenBalance>(&mut r)?;
+    for _ in 0..pre_tb {
+        let _ = read_token_balance(&mut r)?;
+    }
+
+    let post_tb = read_seq_len::<CompactTokenBalance>(&mut r)?;
+    for _ in 0..post_tb {
+        let _ = read_token_balance(&mut r)?;
+    }
+
+    let rew_len = read_seq_len::<CompactReward>(&mut r)?;
+    Ok((false, rew_len > 0))
 }
 
 #[cfg(test)]

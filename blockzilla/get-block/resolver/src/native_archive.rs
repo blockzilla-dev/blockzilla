@@ -173,4 +173,3 @@ fn record(db: &Connection, sql: &str, slot: Option<u64>) -> Result<Option<String
     ensure!(rows.next()?.is_none(), "native_archive_record_ambiguous");
     Ok(Some(raw))
 }
-

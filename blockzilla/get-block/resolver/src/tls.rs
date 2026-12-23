@@ -47,7 +47,9 @@ pub fn build_tls_acceptor(
         {
             let cert =
                 cert.with_context(|| format!("parse mTLS client CA PEM {}", ca_path.display()))?;
-            roots.add(cert).context("add mTLS client CA to RootCertStore")?;
+            roots
+                .add(cert)
+                .context("add mTLS client CA to RootCertStore")?;
             added += 1;
         }
         ensure!(

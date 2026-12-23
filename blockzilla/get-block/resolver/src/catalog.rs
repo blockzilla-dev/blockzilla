@@ -1,6 +1,6 @@
 //! Immutable, local ID tables with source-bound remote block descriptors.
 use crate::{
-    Frame0Read, Resolved, ResolvedV3,
+    Frame0Payload, Frame0Read, Resolved, ResolvedV3,
     direct::{decompress_zstd_bounded, decompress_zstd_framed_into_tls, decompress_zstd_into_tls},
     slot_refs::{
         MAX_SLOT_REFS_FRAME_BYTES, SLOT_REFS_DATA, SLOT_REFS_INDEX, SLOT_REFS_INDEX_HEADER_LEN,
@@ -15,11 +15,11 @@ use blockzilla_archive_v2::{
     ARCHIVE_V3_HOT_INDEX_KNOWN_FLAGS, ARCHIVE_V3_HOT_INDEX_VERSION,
     ARCHIVE_V3_PREV_BLOCKHASH_TAIL_HEADER_LEN, ARCHIVE_V3_VOTE_HASH_REGISTRY_HEADER_LEN,
     ArchiveV2HotBlockIndexRow, ArchiveV3BlockhashRegistryHeader, ArchiveV3Frame0Context,
-    ArchiveV3Frame0Header, ArchiveV3VoteHashRegistryHeader, FRAME0_SIDECAR_DATA,
+    ArchiveV3Frame0Header, ArchiveV3Frame0V6, ArchiveV3VoteHashRegistryHeader, FRAME0_SIDECAR_DATA,
     FRAME0_SIDECAR_INDEX, FRAME0_SIDECAR_INDEX_HEADER_LEN, FRAME0_SIDECAR_INDEX_ROW_LEN,
     FRAME0_SIDECAR_V3_HEADER_LEN, decode_frame0_index_header, decode_frame0_index_row,
     decode_frame0_v2_header, decode_frame0_v3_header, decode_merged_blockhash_registry_header_v3,
-    decode_prev_blockhash_tail_v3, decode_v3_frame0_with_context,
+    decode_prev_blockhash_tail_v3, decode_v3_frame0_with_context, decode_v6_frame0,
     decode_vote_hash_registry_header_v2, decode_vote_hash_row_v2, frame0_index_row_offset,
     frame0_v2_data_offset, frame0_v3_data_offset, frame0_v3_expected_file_len,
     frame0_v3_offset_entry_pos, is_frame0_v2, is_frame0_v3, is_merged_blockhash_registry_v3,
@@ -30,13 +30,16 @@ use blockzilla_get_block::{
     foundation_protocol::{PendingLocatorV1, ResolveRequestV1},
     slot_index::{
         AnySlotIndexHeader, SLOT_INDEX_FILE, SLOT_INDEX_HEADER_LEN, SLOT_INDEX_V2_FILE,
-        SLOT_INDEX_V2_ROW_LEN, SLOT_INDEX_V3_ROW_LEN, SlotIndexHeaderV2, SlotIndexHeaderV3,
-        SlotIndexRowV3, parse_any_header, parse_row_v2, parse_row_v3, row_offset_v2, row_offset_v3,
-        validate_row_v2, validate_row_v3,
+        SLOT_INDEX_V2_ROW_LEN, SLOT_INDEX_V4_ROW_LEN, SlotIndexHeaderV2, SlotIndexHeaderV3,
+        SlotIndexRowV3, parse_any_header, parse_row_v2, parse_row_v3_for_header,
+        row_is_produced_for_header, row_offset_v2, row_offset_v3, validate_row_v2, validate_row_v3,
     },
     slot_references::{self, MAX_FAMILY_IDS, MAX_TRANSACTIONS, TailSchema},
     slot_resolution::{LocatorV1, MAX_RESOLUTION_BYTES, NamedSourceObject, SourceObjectIdentity},
-    v3_resolution::{V3_BLOCKS_SHORT_NAME, V3SlotResolutionV1, compute_v3_refs_sha256},
+    v3_resolution::{
+        AnyV3SlotResolution, V3_BLOCKS_SHORT_NAME, V3SlotResolutionV1, V3SlotResolutionV2,
+        compute_v3_refs_sha256, compute_v6_refs_sha256_from_frame0,
+    },
 };
 use blockzilla_registry::registry::FileBackedKeyIndex;
 use rustc_hash::FxHashMap;
@@ -592,12 +595,13 @@ impl HotIndex {
         slot: u64,
     ) -> Result<Option<SlotIndexRowV3>> {
         let offset = row_offset_v3(header, slot).map_err(|e| anyhow!(e))?;
-        let parsed = if let Some(raw) = file.slice(offset, SLOT_INDEX_V3_ROW_LEN)? {
-            parse_row_v3(raw).map_err(|e| anyhow!(e))?
+        let row_len = header.row_len();
+        let parsed = if let Some(raw) = file.slice(offset, row_len)? {
+            parse_row_v3_for_header(header, raw).map_err(|e| anyhow!(e))?
         } else {
-            let mut raw = [0u8; SLOT_INDEX_V3_ROW_LEN];
-            file.file.read_exact_at(&mut raw, offset)?;
-            parse_row_v3(&raw).map_err(|e| anyhow!(e))?
+            let mut raw = [0u8; SLOT_INDEX_V4_ROW_LEN];
+            file.file.read_exact_at(&mut raw[..row_len], offset)?;
+            parse_row_v3_for_header(header, &raw[..row_len]).map_err(|e| anyhow!(e))?
         };
         let Some(row) = parsed else {
             return Ok(None);
@@ -901,16 +905,16 @@ impl HotIndex {
                 Ok((first_block_id.unwrap_or(0), emitted))
             }
             HotIndexKind::DenseV3 { header, .. } => {
+                let row_len = header.row_len();
                 let slot_ord = slot - header.first_slot;
                 let page_slot_start =
                     (slot_ord / HOT_INDEX_STRIDE as u64) * HOT_INDEX_STRIDE as u64;
                 let page_slot_count = (HOT_INDEX_STRIDE as u64)
                     .min(u64::from(header.slot_count) - page_slot_start)
                     as usize;
-                let byte_len = page_slot_count * SLOT_INDEX_V3_ROW_LEN;
-                let offset =
-                    SLOT_INDEX_HEADER_LEN as u64 + page_slot_start * SLOT_INDEX_V3_ROW_LEN as u64;
-                let mut stack_buf = [0u8; HOT_INDEX_STRIDE * SLOT_INDEX_V3_ROW_LEN];
+                let byte_len = page_slot_count * row_len;
+                let offset = SLOT_INDEX_HEADER_LEN as u64 + page_slot_start * row_len as u64;
+                let mut stack_buf = [0u8; HOT_INDEX_STRIDE * SLOT_INDEX_V4_ROW_LEN];
                 let window: &[u8] = if let Some(slice) = file.slice(offset, byte_len)? {
                     slice
                 } else {
@@ -924,8 +928,9 @@ impl HotIndex {
                 let base_slot = header.first_slot + page_slot_start;
                 for i in 0..page_slot_count {
                     let cur_slot = base_slot + i as u64;
-                    let raw = &window[i * SLOT_INDEX_V3_ROW_LEN..(i + 1) * SLOT_INDEX_V3_ROW_LEN];
-                    let Some(row) = parse_row_v3(raw).map_err(|e| anyhow!(e))? else {
+                    let raw = &window[i * row_len..(i + 1) * row_len];
+                    let Some(row) = parse_row_v3_for_header(header, raw).map_err(|e| anyhow!(e))?
+                    else {
                         continue;
                     };
                     validate_row_v3(header, cur_slot, &row).map_err(|e| anyhow!(e))?;
@@ -1337,6 +1342,75 @@ impl Frame0Sidecar {
         ensure!(
             f0.slot == slot,
             "frame0 slot {} != requested slot {slot}",
+            f0.slot
+        );
+        Ok(Some((f0, uncomp_len)))
+    }
+
+    fn read_frame0_v6(
+        &self,
+        ordinal: usize,
+        slot: u64,
+    ) -> Result<Option<(ArchiveV3Frame0V6, usize)>> {
+        ensure!(
+            ordinal < self.row_count as usize,
+            "frame0 ordinal out of bounds"
+        );
+        let Frame0SidecarLayout::V3 = &self.layout else {
+            return Err(anyhow!("BZV3 v6 frame0 requires BZF003 sidecar layout"));
+        };
+        let pos = frame0_v3_offset_entry_pos(ordinal).map_err(|e| anyhow!(e))?;
+        let (off, next_off) = if let Some(raw) = self.data.slice(pos, 16)? {
+            (
+                u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+                u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            )
+        } else {
+            let mut raw = [0u8; 16];
+            self.data.file.read_exact_at(&mut raw, pos)?;
+            (
+                u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+                u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            )
+        };
+        if next_off == off {
+            return Ok(None);
+        }
+        let data_start = frame0_v3_data_offset(self.row_count).map_err(|e| anyhow!(e))?;
+        ensure!(
+            off >= data_start && next_off > off && next_off <= self.data.stamp.bytes,
+            "BZF003 frame0 v6 offset range [{off}..{next_off}) out of bounds"
+        );
+        let comp_len = usize::try_from(next_off - off)?;
+        let (f0, uncomp_len) = if let Some(comp) = self.data.slice(off, comp_len)? {
+            decompress_zstd_framed_into_tls(
+                comp,
+                MAX_SLOT_REFS_FRAME_BYTES,
+                |decompressed, ulen| {
+                    let h = decode_v6_frame0(decompressed, Some(slot))
+                        .map_err(|e| anyhow!("decode frame0 v6 slot {slot}: {e}"))?;
+                    Ok((h, ulen))
+                },
+            )
+            .context("decompress BZF003 frame0 v6 frame")?
+        } else {
+            let mut comp = vec![0u8; comp_len];
+            self.data.file.read_exact_at(&mut comp, off)?;
+            let expected = zstd::bulk::Decompressor::upper_bound(&comp)
+                .context("BZF003 frame0 v6 zstd frame missing content size header")?;
+            ensure!(
+                expected <= MAX_SLOT_REFS_FRAME_BYTES,
+                "BZF003 frame0 v6 frame exceeds max uncompressed bound"
+            );
+            let decompressed = decompress_zstd_bounded(&comp, expected)
+                .context("decompress BZF003 frame0 v6 frame")?;
+            let h = decode_v6_frame0(&decompressed, Some(slot))
+                .map_err(|e| anyhow!("decode frame0 v6 slot {slot}: {e}"))?;
+            (h, decompressed.len())
+        };
+        ensure!(
+            f0.slot == slot,
+            "frame0 v6 slot {} != requested slot {slot}",
             f0.slot
         );
         Ok(Some((f0, uncomp_len)))
@@ -2531,6 +2605,89 @@ impl Catalog {
         else {
             return Ok(None);
         };
+        if let Some(header) = epoch.index.dense_v3_header()
+            && header.frame0_v6()
+        {
+            let Some(v3_row) =
+                HotIndex::read_dense_v3_row_raw(epoch.index_pinned()?, header, slot)?
+            else {
+                return Ok(None);
+            };
+            let parent_slot = prev_row.map_or_else(|| header.prev_last_slot(), |p| p.slot);
+            let ctx = v3_row
+                .to_v6_block_context(header, slot, parent_slot)
+                .map_err(|e| anyhow!(e))?;
+            let ordinal = usize::try_from(v3_row.block_id)?;
+            let Some((f0, uncomp_len)) = sidecar.read_frame0_v6(ordinal, slot)? else {
+                return Ok(None);
+            };
+            ensure!(
+                f0.has_vote_lane() == v3_row.has_vote_lane_v4()
+                    && f0.main_sig_total() == v3_row.signature_count,
+                "BZSLOF3! v4 row disagrees with BZV3 v6 Frame 0 at slot {slot}"
+            );
+            let hashes_file = epoch
+                .files
+                .get(HASHES)
+                .context("block hash table missing")?;
+            let block_count = u64::from(epoch.index.row_count);
+            let read_hash_id = |id: u32| -> Result<[u8; 32]> {
+                let byte_off = if let Some(hdr) = epoch.merged_blockhashes {
+                    let id_i32 = i32::try_from(id).context("blockhash ID exceeds i32")?;
+                    hdr.byte_offset_for_id(id_i32, block_count)
+                        .map_err(|e| anyhow!(e))?
+                } else {
+                    u64::from(id)
+                        .checked_mul(32)
+                        .context("block hash offset overflows")?
+                };
+                if let Some(slice) = hashes_file.slice(byte_off, 32)? {
+                    Ok(slice.try_into().expect("checked 32B hash"))
+                } else {
+                    let (mut calls, mut bytes) = (0, 0);
+                    Ok(hashes_file
+                        .read(byte_off, 32, &mut calls, &mut bytes)?
+                        .try_into()
+                        .expect("checked 32B hash"))
+                }
+            };
+            let blockhash = read_hash_id(ctx.blockhash_id)?;
+            let previous_blockhash = if slot == 0 {
+                [0u8; 32]
+            } else {
+                read_hash_id(ctx.previous_blockhash_id)?
+            };
+            let frames_len = v3_row.frames_len_for(header).map_err(|e| anyhow!(e))?;
+            let inline_signatures_offset = v3_row
+                .byte_offset(header)
+                .checked_add(u64::from(frames_len))
+                .context("v6 inline signatures offset overflow")?;
+            let vote_sig_count = f0.vote_sig_total();
+            return Ok(Some(Frame0Read {
+                payload: Frame0Payload::V6 {
+                    frame0: f0,
+                    ctx,
+                    f1a_len: v3_row.f1a_len,
+                    f2_len: v3_row.f2_len,
+                    f1b_len: v3_row.f1b_len,
+                    f3_len: v3_row.f3_len,
+                    c_len: v3_row.c_len,
+                    vote_sig_count,
+                    incomplete_metadata: v3_row.has_incomplete_metadata_for(header),
+                },
+                compressed_len: row.compressed_len,
+                uncompressed_len: 0,
+                frame0_compressed_len: v3_row.f0_len,
+                frame0_uncompressed_len: uncomp_len,
+                blockhash,
+                previous_blockhash,
+                first_signature_ordinal: 0,
+                signature_count: v3_row.signature_count.saturating_add(vote_sig_count),
+                inline_signatures_offset: Some(inline_signatures_offset),
+                blocks_short_name: epoch.blocks_name == BLOCKS_V3,
+                shard_id: v3_row.shard_id(header),
+            }));
+        }
         let v3_ctx = epoch.v3_frame0_context_for_slot(slot, prev_row)?;
         let shard_id = v3_ctx.and_then(|(_, _, sid, _)| sid);
         let ordinal = usize::try_from(row.block_id)?;
@@ -2617,7 +2774,7 @@ impl Catalog {
         };
 
         Ok(Some(Frame0Read {
-            frame0: f0,
+            payload: Frame0Payload::Legacy(f0),
             compressed_len: row.compressed_len,
             uncompressed_len: row.uncompressed_len,
             frame0_compressed_len,
@@ -2691,8 +2848,18 @@ impl Catalog {
             .map(Some)
     }
 
-    /// Resolve a V3 slot directly into the packed `BZV3RES1` format from `mmap`ped `frame0.zstd`.
+    /// Resolve a V3 slot directly into packed `BZV3RES1` (v3/v4/v5) or `BZV3RES2` (v4/v6)
+    /// from `mmap`ped `frame0.zstd`.
     pub fn resolve_v3_slot_direct(&self, slot: u64) -> Result<Option<ResolvedV3>> {
+        self.resolve_v3_slot_direct_with_options(slot, true, true)
+    }
+
+    pub fn resolve_v3_slot_direct_with_options(
+        &self,
+        slot: u64,
+        include_votes: bool,
+        include_rewards: bool,
+    ) -> Result<Option<ResolvedV3>> {
         let Some(epoch) = self.get_epoch(slot / SLOTS)? else {
             return Ok(None);
         };
@@ -2705,6 +2872,236 @@ impl Catalog {
         else {
             return Ok(None);
         };
+        if let Some(header) = epoch.index.dense_v3_header()
+            && header.frame0_v6()
+        {
+            let Some(v3_row) =
+                HotIndex::read_dense_v3_row_raw(epoch.index_pinned()?, header, slot)?
+            else {
+                return Ok(None);
+            };
+            let parent_slot = prev_row.map_or_else(|| header.prev_last_slot(), |p| p.slot);
+            let ctx = v3_row
+                .to_v6_block_context(header, slot, parent_slot)
+                .map_err(|e| anyhow!(e))?;
+            let ordinal = usize::try_from(v3_row.block_id)?;
+            let Some((f0, _)) = sidecar.read_frame0_v6(ordinal, slot)? else {
+                return Ok(None);
+            };
+            ensure!(
+                f0.has_vote_lane() == v3_row.has_vote_lane_v4()
+                    && f0.main_sig_total() == v3_row.signature_count,
+                "BZSLOF3! v4 row disagrees with BZV3 v6 Frame 0 at slot {slot}"
+            );
+            let eff_include_votes = include_votes && f0.has_vote_lane();
+            let eff_include_rewards = include_rewards;
+            let total_pubkey_ids = f0.main_pubkey_ids.len()
+                + if eff_include_votes {
+                    f0.vote_only_pubkey_ids.len()
+                } else {
+                    0
+                }
+                + if eff_include_rewards {
+                    f0.reward_only_pubkey_ids.len()
+                } else {
+                    0
+                };
+            if total_pubkey_ids > MAX_FAMILY_IDS
+                || f0.total_tx_count() as usize > MAX_TRANSACTIONS
+                || total_pubkey_ids
+                    .saturating_mul(32)
+                    .saturating_add(1024 * 1024)
+                    > MAX_RESOLUTION_BYTES
+            {
+                return Ok(None);
+            }
+            row.tx_count = f0.total_tx_count();
+            let shard_id = v3_row.shard_id(header);
+            let pending =
+                epoch.pending_for_shard(&self.source_prefix, &self.generation, row, shard_id)?;
+            pending
+                .validate_with_options(&self.source_prefix, &self.generation, slot, true)
+                .map_err(|e| anyhow!(e))?;
+
+            epoch.check_files_throttled()?;
+            let mut pread_calls = 0u64;
+            let mut pread_bytes = 0u64;
+
+            // Gather flat pubkeys in exact BZV3 v6 local-ID order: [7a][7b?][7c?].
+            let keys_file = epoch
+                .files
+                .get(KEYS)
+                .context("pubkey registry table missing")?;
+            let mut pubkeys: Vec<[u8; 32]> = Vec::with_capacity(total_pubkey_ids);
+            let id_slices: [&[u32]; 3] = [
+                &f0.main_pubkey_ids,
+                if eff_include_votes {
+                    &f0.vote_only_pubkey_ids
+                } else {
+                    &[]
+                },
+                if eff_include_rewards {
+                    &f0.reward_only_pubkey_ids
+                } else {
+                    &[]
+                },
+            ];
+            if let Some(keys_slice) = keys_file.as_slice() {
+                for ids in id_slices {
+                    for &id in ids {
+                        let off = usize::try_from(id)?
+                            .checked_sub(1)
+                            .and_then(|n| n.checked_mul(32))
+                            .context("v6 pubkey ID zero or overflow")?;
+                        let rec = keys_slice
+                            .get(off..off + 32)
+                            .ok_or_else(|| anyhow!("v6 pubkey ID {id} exceeds registry.bin"))?;
+                        pubkeys.push(rec.try_into().unwrap());
+                        pread_bytes += 32;
+                    }
+                }
+            } else {
+                for ids in id_slices {
+                    for &id in ids {
+                        let off = u64::from(id)
+                            .checked_sub(1)
+                            .and_then(|n| n.checked_mul(32))
+                            .context("v6 pubkey ID zero or overflow")?;
+                        let rec = keys_file.read(off, 32, &mut pread_calls, &mut pread_bytes)?;
+                        pubkeys.push(rec.try_into().expect("checked 32B pubkey"));
+                    }
+                }
+            }
+
+            // Gather blockhash, previous_blockhash, and flat blockhashes in exact Frame-0 order.
+            let hashes_file = epoch
+                .files
+                .get(HASHES)
+                .context("block hash table missing")?;
+            let block_count = u64::from(epoch.index.row_count);
+            let mut read_bh = |id: i32| -> Result<[u8; 32]> {
+                let byte_off = if let Some(hdr) = epoch.merged_blockhashes {
+                    hdr.byte_offset_for_id(id, block_count)
+                        .map_err(|e| anyhow!(e))?
+                } else {
+                    u64::try_from(id)
+                        .context("negative blockhash ID without merged BZBHR001")?
+                        .checked_mul(32)
+                        .context("blockhash offset overflow")?
+                };
+                if let Some(slice) = hashes_file.slice(byte_off, 32)? {
+                    pread_bytes += 32;
+                    Ok(slice.try_into().expect("checked 32B blockhash"))
+                } else {
+                    let rec = hashes_file.read(byte_off, 32, &mut pread_calls, &mut pread_bytes)?;
+                    Ok(rec.try_into().expect("checked 32B blockhash"))
+                }
+            };
+            let blockhash = read_bh(i32::try_from(ctx.blockhash_id)?)?;
+            let previous_blockhash = if slot == 0 {
+                [0u8; 32]
+            } else {
+                read_bh(i32::try_from(ctx.previous_blockhash_id)?)?
+            };
+            if ordinal == 0
+                && let Some((_, expected)) = epoch.first_parent
+            {
+                ensure!(
+                    previous_blockhash == expected,
+                    "v6 first parent hash differs from pinned predecessor tail"
+                );
+            }
+            let mut blockhashes = Vec::with_capacity(f0.block_blockhash_ids.len());
+            for &id in &f0.block_blockhash_ids {
+                blockhashes.push(read_bh(id)?);
+            }
+
+            // Gather flat vote hashes ONLY when `eff_include_votes` is true (0 reads on `votes=false`!).
+            let mut vote_hashes = Vec::new();
+            if eff_include_votes && !f0.block_vote_refs.is_empty() {
+                let votes_file = epoch
+                    .files
+                    .get(VOTES)
+                    .context("vote_hash_registry.bin missing for v6 vote lane")?;
+                let vh = epoch
+                    .vote_hash_v2
+                    .context("v6 requires BZVHR002 vote_hash_registry.bin")?;
+                let row_len = usize::from(vh.row_len);
+                vote_hashes.reserve(f0.count_vote_hashes());
+                for vref in &f0.block_vote_refs {
+                    let off = vh
+                        .byte_offset_for_block(vref.block_id)
+                        .map_err(|e| anyhow!(e))?;
+                    let (bank, bid) = if let Some(raw) = votes_file.slice(off, row_len)? {
+                        pread_bytes += row_len as u64;
+                        decode_vote_hash_row_v2(raw, vh.row_len).map_err(|e| anyhow!(e))?
+                    } else {
+                        let raw =
+                            votes_file.read(off, row_len, &mut pread_calls, &mut pread_bytes)?;
+                        decode_vote_hash_row_v2(&raw, vh.row_len).map_err(|e| anyhow!(e))?
+                    };
+                    if (vref.presence_mask & 1) != 0 {
+                        vote_hashes.push(
+                            bank.context("v6 BZVHR002 missing bank_hash referenced by Frame 0")?,
+                        );
+                    }
+                    if (vref.presence_mask & 2) != 0 {
+                        vote_hashes.push(
+                            bid.context("v6 BZVHR002 missing block_id_hash referenced by Frame 0")?,
+                        );
+                    }
+                }
+            }
+
+            let locator = LocatorV1 {
+                version: 1,
+                source_prefix: self.source_prefix.clone(),
+                generation: self.generation.clone(),
+                epoch: epoch.epoch,
+                hot: pending.hot,
+                parent_slot,
+                blockhash,
+                previous_blockhash,
+                message_schema: epoch.message_schema,
+                metadata_schema: epoch.metadata_schema,
+                blocks: pending.blocks,
+                signatures: pending.signatures,
+            };
+            let refs_sha256 = compute_v6_refs_sha256_from_frame0(
+                &f0,
+                &ctx,
+                eff_include_votes,
+                eff_include_rewards,
+            );
+            let v3_res_v2 = V3SlotResolutionV2 {
+                locator,
+                f0_len: v3_row.f0_len,
+                f1a_len: v3_row.f1a_len,
+                f2_len: v3_row.f2_len,
+                f1b_len: v3_row.f1b_len,
+                f3_len: v3_row.f3_len,
+                c_len: v3_row.c_len,
+                rewards_kind: v3_row.rewards_kind,
+                row_flags: v3_row.row_flags,
+                main_sig_units: v3_row.signature_count,
+                vote_sig_count: f0.vote_sig_total(),
+                shard_id,
+                blocks_short_name: epoch.blocks_name == BLOCKS_V3,
+                include_votes: eff_include_votes,
+                include_rewards: eff_include_rewards,
+                block_time: ctx.block_time,
+                block_height: ctx.block_height,
+                refs_sha256,
+                pubkeys,
+                blockhashes,
+                vote_hashes,
+            };
+            return Ok(Some(ResolvedV3 {
+                resolution: AnyV3SlotResolution::V2(v3_res_v2),
+                pread_calls,
+                pread_bytes,
+            }));
+        }
         let inline_signatures = epoch.index.is_inline_signatures();
         let v3_ctx = epoch.v3_frame0_context_for_slot(slot, prev_row)?;
         let shard_id = v3_ctx.and_then(|(_, _, sid, _)| sid);
@@ -2793,7 +3190,7 @@ impl Catalog {
             vote_hashes: tables.vote_hashes,
         };
         Ok(Some(ResolvedV3 {
-            resolution: v3_res,
+            resolution: AnyV3SlotResolution::V1(v3_res),
             pread_calls,
             pread_bytes,
         }))
@@ -2985,6 +3382,7 @@ impl Catalog {
             .context("blocks object identity missing")?;
         if let Some(header) = epoch.index.dense_v3_header() {
             const V3_PAGE_SLOTS: u64 = 512;
+            let row_len = header.row_len();
             let file = epoch.index_pinned()?;
             let Some(ordinal) = slot
                 .checked_sub(header.first_slot)
@@ -3001,21 +3399,20 @@ impl Catalog {
                     cur -= 1;
                     let off =
                         row_offset_v3(header, header.first_slot + cur).map_err(|e| anyhow!(e))?;
-                    let mut raw = [0u8; SLOT_INDEX_V3_ROW_LEN];
-                    if let Some(slice) = file.slice(off, SLOT_INDEX_V3_ROW_LEN)? {
-                        raw.copy_from_slice(slice);
+                    let mut raw = [0u8; SLOT_INDEX_V4_ROW_LEN];
+                    if let Some(slice) = file.slice(off, row_len)? {
+                        raw[..row_len].copy_from_slice(slice);
                     } else {
-                        file.file.read_exact_at(&mut raw, off)?;
+                        file.file.read_exact_at(&mut raw[..row_len], off)?;
                     }
-                    if raw[12..16] != [0u8; 4] {
+                    if row_is_produced_for_header(header, &raw[..row_len]) {
                         prev_produced_slot = header.first_slot + cur;
                         break;
                     }
                 }
             }
-            let page_byte_len = (page_slots as usize) * SLOT_INDEX_V3_ROW_LEN;
-            let page_file_off =
-                SLOT_INDEX_HEADER_LEN as u64 + page_start * SLOT_INDEX_V3_ROW_LEN as u64;
+            let page_byte_len = (page_slots as usize) * row_len;
+            let page_file_off = SLOT_INDEX_HEADER_LEN as u64 + page_start * row_len as u64;
             let mut out = Vec::with_capacity(32 + SLOT_INDEX_HEADER_LEN + page_byte_len);
             let flags =
                 1u8 | (1u8 << 1) | (1u8 << 2) | (u8::from(epoch.blocks_name == BLOCKS_V3) << 3);
@@ -3509,9 +3906,10 @@ fn load_dense_v3_index_with_header(
     );
 
     if header.sharded_blocks() {
-        // `O5`: Sequential read of the 13.8 MiB sharded `slot_offsets.bin` instead of 432k
+        // `O5`: Sequential read of sharded `slot_offsets.bin` instead of 432k
         // random-access row lookups under `MADV_RANDOM`.
-        let rows_len = usize::try_from(u64::from(header.slot_count) * SLOT_INDEX_V3_ROW_LEN as u64)
+        let row_len = header.row_len();
+        let rows_len = usize::try_from(u64::from(header.slot_count) * row_len as u64)
             .context("BZSLOF3! rows byte length overflows")?;
         let mut owned_rows: Vec<u8> = Vec::new();
         let rows_bytes: &[u8] = if let Some(map) = file.mmap.as_ref() {
@@ -3532,9 +3930,10 @@ fn load_dense_v3_index_with_header(
         let mut cur_shard = 0u16;
         let mut cur_offset = 0u64;
         let mut total_bytes = 0u64;
-        for (idx, chunk) in rows_bytes.chunks_exact(SLOT_INDEX_V3_ROW_LEN).enumerate() {
+        for (idx, chunk) in rows_bytes.chunks_exact(row_len).enumerate() {
             let slot = first_slot + idx as u64;
-            let Some(v3_row) = parse_row_v3(chunk).map_err(|e| anyhow!(e))? else {
+            let Some(v3_row) = parse_row_v3_for_header(&header, chunk).map_err(|e| anyhow!(e))?
+            else {
                 continue;
             };
             validate_row_v3(&header, slot, &v3_row).map_err(|e| anyhow!(e))?;
@@ -3542,7 +3941,7 @@ fn load_dense_v3_index_with_header(
                 .shard_id(&header)
                 .context("sharded BZSLOF3! row missing shard_id")?;
             let off = v3_row.byte_offset(&header);
-            let comp_len = u64::from(v3_row.compressed_len().map_err(|e| anyhow!(e))?);
+            let comp_len = u64::from(v3_row.compressed_len_for(&header).map_err(|e| anyhow!(e))?);
             ensure!(
                 v3_row.block_id == expected_block_id,
                 "BZSLOF3! sharded block_id discontinuity at slot {slot}"
@@ -4446,6 +4845,7 @@ fn load_epoch_from_mirror_dir(
 mod tests {
     use super::*;
     use blockzilla_archive_v2::write_archive_v2_hot_block_index;
+    use blockzilla_get_block::slot_index::SLOT_INDEX_V3_ROW_LEN;
     use blockzilla_get_block::slot_references::SlotReferences;
     use serde_json::{Value, json};
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -5371,15 +5771,15 @@ mod tests {
 
             let v3_0 = cat.resolve_v3_slot_direct(SLOTS).unwrap().unwrap();
             assert_eq!(v3_0.pread_calls, 0);
-            assert_eq!(v3_0.resolution.locator.parent_slot, SLOTS - 1);
-            assert_eq!(v3_0.resolution.locator.blockhash, [10u8; 32]);
-            assert_eq!(v3_0.resolution.locator.previous_blockhash, [9u8; 32]);
+            assert_eq!(v3_0.resolution.locator().parent_slot, SLOTS - 1);
+            assert_eq!(v3_0.resolution.locator().blockhash, [10u8; 32]);
+            assert_eq!(v3_0.resolution.locator().previous_blockhash, [9u8; 32]);
 
             let v3_1 = cat.resolve_v3_slot_direct(SLOTS + 2).unwrap().unwrap();
             assert_eq!(v3_1.pread_calls, 0);
-            assert_eq!(v3_1.resolution.locator.parent_slot, SLOTS);
-            assert_eq!(v3_1.resolution.locator.blockhash, [11u8; 32]);
-            assert_eq!(v3_1.resolution.locator.previous_blockhash, [10u8; 32]);
+            assert_eq!(v3_1.resolution.locator().parent_slot, SLOTS);
+            assert_eq!(v3_1.resolution.locator().blockhash, [11u8; 32]);
+            assert_eq!(v3_1.resolution.locator().previous_blockhash, [10u8; 32]);
 
             // BZIP index page encodes the 2 non-zero 48B rows into 2 standard 52B wire rows.
             let bzip = cat.read_index_page(SLOTS).unwrap().unwrap();
@@ -5550,6 +5950,7 @@ mod tests {
             let c1 = f0_zst[1].len() as u32 + 30 + 12 + 18 + 1 * 64;
             let blocks_bytes = u64::from(c0) + u64::from(c1);
             let hdr_v3 = SlotIndexHeaderV3 {
+                version: blockzilla_get_block::slot_index::SLOT_INDEX_V3_VERSION,
                 flags: SLOT_INDEX_FLAG_CANONICAL_V3
                     | SLOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD
                     | SLOT_INDEX_FLAG_INLINE_SIGNATURES
@@ -5574,6 +5975,8 @@ mod tests {
                 registry_sha256_prefix: [0u8; 8],
                 blockhash_registry_sha256_prefix: [0u8; 8],
                 vote_hash_registry_sha256_prefix: [0u8; 8],
+                block_version: 0,
+                stored_frames_mask: blockzilla_archive_v2::ARCHIVE_V3_STORED_FRAMES_FULL,
             };
             let mut dense = vec![0u8; hdr_v3.file_len().unwrap() as usize];
             dense[..SLOT_INDEX_HEADER_LEN].copy_from_slice(&encode_header_v3(&hdr_v3).unwrap());
@@ -5588,6 +5991,9 @@ mod tests {
                 signature_count: 3,
                 rewards_kind: SLOT_INDEX_V3_REWARDS_NONEMPTY,
                 row_flags: SLOT_INDEX_V3_ROW_FLAG_ALPENGLOW_MARKERS,
+                f1a_len: 0,
+                f1b_len: 0,
+                c_len: 0,
             };
             let r1 = SlotIndexRowV3 {
                 block_id: 1,
@@ -5600,6 +6006,9 @@ mod tests {
                 signature_count: 1,
                 rewards_kind: SLOT_INDEX_V3_REWARDS_NONE,
                 row_flags: 0,
+                f1a_len: 0,
+                f1b_len: 0,
+                c_len: 0,
             };
             let p0 = row_offset_v3(&hdr_v3, SLOTS).unwrap() as usize;
             let p1 = row_offset_v3(&hdr_v3, SLOTS + 2).unwrap() as usize;
@@ -5620,25 +6029,28 @@ mod tests {
             let f0_read = cat.read_frame0_direct(SLOTS + 2).unwrap().unwrap();
             let mut expected_f0_1 = f0_1.clone();
             expected_f0_1.format_version = blockzilla_archive_v2::ARCHIVE_V3_FRAME0_VERSION_V4;
-            assert_eq!(f0_read.frame0, expected_f0_1);
-            assert_eq!(f0_read.frame0.block_time, Some(1_699_999_998));
+            let Frame0Payload::Legacy(f0_inner) = f0_read.payload else {
+                panic!("expected legacy frame0");
+            };
+            assert_eq!(f0_inner, expected_f0_1);
+            assert_eq!(f0_inner.block_time, Some(1_699_999_998));
             assert_eq!(f0_read.frame0_compressed_len, f0_zst[1].len() as u32);
 
             let v3_0 = cat.resolve_v3_slot_direct(SLOTS).unwrap().unwrap();
             assert_eq!(v3_0.pread_calls, 0);
-            assert!(v3_0.resolution.inline_signatures);
-            assert!(v3_0.resolution.blocks_short_name);
-            assert_eq!(v3_0.resolution.blocks_file_name(), BLOCKS_V3);
-            assert_eq!(v3_0.resolution.locator.hot.tx_count, 2);
-            assert_eq!(v3_0.resolution.locator.signatures.length, 0);
-            assert_eq!(v3_0.resolution.block_time, Some(1_700_000_000));
-            assert_eq!(v3_0.resolution.block_height, Some(100));
-            assert_eq!(
-                v3_0.resolution.reward_count,
-                ARCHIVE_V3_REWARD_COUNT_DEFERRED
-            );
+            let AnyV3SlotResolution::V1(res0) = v3_0.resolution else {
+                panic!("expected V1");
+            };
+            assert!(res0.inline_signatures);
+            assert!(res0.blocks_short_name);
+            assert_eq!(res0.blocks_file_name(), BLOCKS_V3);
+            assert_eq!(res0.locator.hot.tx_count, 2);
+            assert_eq!(res0.locator.signatures.length, 0);
+            assert_eq!(res0.block_time, Some(1_700_000_000));
+            assert_eq!(res0.block_height, Some(100));
+            assert_eq!(res0.reward_count, ARCHIVE_V3_REWARD_COUNT_DEFERRED);
             // Roundtrip BZV3RES1 wire encode/decode & Frame 0 v4 commitment verify!
-            let wire0 = v3_0.resolution.encode().unwrap();
+            let wire0 = res0.encode().unwrap();
             let dec0 = V3SlotResolutionV1::decode_checked(
                 &wire0,
                 "compact-v3",
@@ -5650,15 +6062,18 @@ mod tests {
                 .unwrap();
 
             let v3_1 = cat.resolve_v3_slot_direct(SLOTS + 2).unwrap().unwrap();
-            assert_eq!(v3_1.resolution.locator.parent_slot, SLOTS);
-            assert_eq!(v3_1.resolution.block_time, Some(1_699_999_998));
+            let AnyV3SlotResolution::V1(res1) = v3_1.resolution else {
+                panic!("expected V1");
+            };
+            assert_eq!(res1.locator.parent_slot, SLOTS);
+            assert_eq!(res1.block_time, Some(1_699_999_998));
             if vote_row_len == 0 {
-                assert!(v3_1.resolution.vote_hashes.is_empty());
+                assert!(res1.vote_hashes.is_empty());
             } else {
-                assert_eq!(v3_1.resolution.vote_hashes.len(), 1);
-                assert_eq!(v3_1.resolution.vote_hashes[0].bank_hash, Some([0xaa; 32]));
+                assert_eq!(res1.vote_hashes.len(), 1);
+                assert_eq!(res1.vote_hashes[0].bank_hash, Some([0xaa; 32]));
                 assert_eq!(
-                    v3_1.resolution.vote_hashes[0].block_id_hash,
+                    res1.vote_hashes[0].block_id_hash,
                     if vote_row_len == 64 {
                         Some([0xbb; 32])
                     } else {
@@ -5704,16 +6119,22 @@ mod tests {
                 Some(u64::from(f0_zst[1].len() as u32 + 30 + 12 + 18))
             );
             let sh_v3_0 = sh_cat.resolve_v3_slot_direct(SLOTS).unwrap().unwrap();
-            assert_eq!(sh_v3_0.resolution.shard_id, Some(0));
-            assert_eq!(sh_v3_0.resolution.blocks_file_name(), "blocks-000.zstd");
-            assert_eq!(sh_v3_0.resolution.locator.hot.compressed_offset, 0);
-            assert_eq!(sh_v3_0.resolution.locator.blocks.length, u64::from(c0));
+            let AnyV3SlotResolution::V1(sh_res0) = sh_v3_0.resolution else {
+                panic!("expected V1");
+            };
+            assert_eq!(sh_res0.shard_id, Some(0));
+            assert_eq!(sh_res0.blocks_file_name(), "blocks-000.zstd");
+            assert_eq!(sh_res0.locator.hot.compressed_offset, 0);
+            assert_eq!(sh_res0.locator.blocks.length, u64::from(c0));
             let sh_v3_1 = sh_cat.resolve_v3_slot_direct(SLOTS + 2).unwrap().unwrap();
-            assert_eq!(sh_v3_1.resolution.shard_id, Some(1));
-            assert_eq!(sh_v3_1.resolution.blocks_file_name(), "blocks-001.zstd");
-            assert_eq!(sh_v3_1.resolution.locator.hot.compressed_offset, 0);
-            assert_eq!(sh_v3_1.resolution.locator.blocks.length, u64::from(c1));
-            let sh_wire1 = sh_v3_1.resolution.encode().unwrap();
+            let AnyV3SlotResolution::V1(sh_res1) = sh_v3_1.resolution else {
+                panic!("expected V1");
+            };
+            assert_eq!(sh_res1.shard_id, Some(1));
+            assert_eq!(sh_res1.blocks_file_name(), "blocks-001.zstd");
+            assert_eq!(sh_res1.locator.hot.compressed_offset, 0);
+            assert_eq!(sh_res1.locator.blocks.length, u64::from(c1));
+            let sh_wire1 = sh_res1.encode().unwrap();
             let sh_dec1 = V3SlotResolutionV1::decode_checked(
                 &sh_wire1,
                 "compact-v3",
@@ -5727,5 +6148,186 @@ mod tests {
                 .verify_against_frame0(&f0_1, &f0_1.signature_counts)
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn definitive_v3_bzslof3_v4_bzv3_v6_bzv3res2_end_to_end() {
+        use blockzilla_archive_v2::{
+            ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO, ARCHIVE_V3_STORED_FRAMES_FULL,
+            CompactVoteRef, F0_V6_FLAG_HAS_VOTE_LANE, encode_frame0_v3_header,
+            encode_merged_blockhash_registry_v3, encode_v6_frame0,
+            encode_vote_hash_registry_header_v2, encode_vote_hash_row_v2,
+        };
+        use blockzilla_get_block::slot_index::{
+            SLOT_INDEX_V3_REWARDS_NONEMPTY, SLOT_INDEX_V4_FLAG_FIRST_SEEN_REGISTRY,
+            SLOT_INDEX_V4_ROW_FLAG_HAS_VOTE_LANE, SLOT_INDEX_V4_ROW_LEN, SLOT_INDEX_V4_VERSION,
+            encode_header_v3, encode_row_v4, row_offset_v3,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("epoch-1");
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut reg = Vec::new();
+        for i in 1u8..=6 {
+            reg.extend_from_slice(&[i; 32]);
+        }
+        fs::write(dir.join(KEYS), &reg).unwrap();
+
+        let bzbhr_hdr = ArchiveV3BlockhashRegistryHeader {
+            epoch: 1,
+            tail_count: 2,
+            flags: ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO,
+            prev_last_slot: SLOTS - 1,
+        };
+        let bzbhr = encode_merged_blockhash_registry_v3(
+            &bzbhr_hdr,
+            &[[8u8; 32], [9u8; 32]],
+            &[[10u8; 32]],
+            SLOTS,
+        )
+        .unwrap();
+        fs::write(dir.join(HASHES), &bzbhr).unwrap();
+
+        let vh_hdr = ArchiveV3VoteHashRegistryHeader {
+            epoch: 1,
+            block_count: 1,
+            row_len: 64,
+            build_id: [0u8; 16],
+        };
+        let mut bzvhr = encode_vote_hash_registry_header_v2(&vh_hdr)
+            .unwrap()
+            .to_vec();
+        encode_vote_hash_row_v2(Some([0xaa; 32]), Some([0xbb; 32]), 64, &mut bzvhr).unwrap();
+        fs::write(dir.join(VOTES), &bzvhr).unwrap();
+
+        let f0 = ArchiveV3Frame0V6 {
+            slot: SLOTS,
+            f0_flags: F0_V6_FLAG_HAS_VOTE_LANE,
+            main_tx_count: 1,
+            vote_tx_count: 1,
+            max_main_id: 2,
+            main_pubkey_ids: vec![1, 2],
+            main_program_lids: vec![1],
+            block_mints: vec![],
+            max_vote_id: 4,
+            vote_only_pubkey_ids: vec![3, 4],
+            block_blockhash_ids: vec![0, 1],
+            block_vote_refs: vec![CompactVoteRef {
+                block_id: 0,
+                presence_mask: 3,
+            }],
+            main_sig_counts: vec![2],
+            vote_sig_counts: vec![1],
+            vote_bitmap: vec![0b10],
+            reward_only_pubkey_ids: vec![5, 6],
+        };
+        let f0_raw = encode_v6_frame0(&f0).unwrap();
+        let f0_zst = zstd::bulk::compress(&f0_raw, 3).unwrap();
+        let mut bzf3 = Vec::new();
+        bzf3.extend_from_slice(&encode_frame0_v3_header(1, 1, f0_zst.len() as u64));
+        let o0 = frame0_v3_data_offset(1).unwrap();
+        let o1 = o0 + f0_zst.len() as u64;
+        bzf3.extend_from_slice(&o0.to_le_bytes());
+        bzf3.extend_from_slice(&o1.to_le_bytes());
+        bzf3.extend_from_slice(&f0_zst);
+        fs::write(dir.join(FRAME0_SIDECAR_DATA), &bzf3).unwrap();
+
+        let span = f0_zst.len() as u32 + 20 + 15 + 30 + 25 + 2 * 64 + 100;
+        let hdr = SlotIndexHeaderV3 {
+            version: SLOT_INDEX_V4_VERSION,
+            flags: SLOT_INDEX_V4_FLAG_FIRST_SEEN_REGISTRY,
+            epoch: 1,
+            slot_count: SLOTS as u32,
+            first_slot: SLOTS,
+            block_count: 1,
+            registry_pubkey_count: 6,
+            blocks_bytes: u64::from(span),
+            prev_last_slot_delta: 1,
+            first_block_height_block_id: 0,
+            first_block_height: 100,
+            base_block_time: 1_700_000_000,
+            blockhash_tail_count: 2,
+            vote_hash_row_len: 64,
+            zstd_level: 3,
+            shard_count: 1,
+            build_id: [0u8; 16],
+            registry_sha256_prefix: [0u8; 8],
+            blockhash_registry_sha256_prefix: [0u8; 8],
+            vote_hash_registry_sha256_prefix: [0u8; 8],
+            block_version: 6,
+            stored_frames_mask: ARCHIVE_V3_STORED_FRAMES_FULL,
+        };
+        let mut dense = vec![0u8; hdr.file_len().unwrap() as usize];
+        dense[..SLOT_INDEX_HEADER_LEN].copy_from_slice(&encode_header_v3(&hdr).unwrap());
+        let r0 = SlotIndexRowV3 {
+            block_id: 0,
+            compressed_offset: SlotIndexRowV3::pack_sharded_offset(0, 0).unwrap(),
+            block_time_delta: 5,
+            f0_len: f0_zst.len() as u32,
+            f1_len: 50,
+            f2_len: 15,
+            f3_len: 25,
+            signature_count: 2,
+            rewards_kind: SLOT_INDEX_V3_REWARDS_NONEMPTY,
+            row_flags: SLOT_INDEX_V4_ROW_FLAG_HAS_VOTE_LANE,
+            f1a_len: 20,
+            f1b_len: 30,
+            c_len: 100,
+        };
+        let p0 = row_offset_v3(&hdr, SLOTS).unwrap() as usize;
+        dense[p0..p0 + SLOT_INDEX_V4_ROW_LEN].copy_from_slice(&encode_row_v4(&r0).unwrap());
+        fs::write(dir.join(SLOT_INDEX_V2), &dense).unwrap();
+
+        let cat = Catalog::load_from_mirror_dir(
+            temp.path(),
+            "compact-v3".to_owned(),
+            "v6-test".to_owned(),
+        )
+        .unwrap();
+        let f0r = cat.read_frame0_direct(SLOTS).unwrap().unwrap();
+        let Frame0Payload::V6 {
+            frame0,
+            vote_sig_count,
+            ..
+        } = f0r.payload
+        else {
+            panic!("expected V6 Frame0Payload");
+        };
+        assert_eq!(frame0, f0);
+        assert_eq!(vote_sig_count, 1);
+
+        // Full BZV3RES2 resolution: includes [7a][7b][7c] and vote hashes.
+        let full = cat.resolve_v3_slot_direct(SLOTS).unwrap().unwrap();
+        let AnyV3SlotResolution::V2(res_full) = full.resolution else {
+            panic!("expected BZV3RES2");
+        };
+        assert_eq!(res_full.pubkeys.len(), 6);
+        assert_eq!(res_full.vote_hashes.len(), 2);
+        res_full.verify_against_frame0_v6(&f0).unwrap();
+        let wire_full = res_full.encode().unwrap();
+        let dec_full =
+            V3SlotResolutionV2::decode_checked(&wire_full, "compact-v3", "v6-test", SLOTS).unwrap();
+        assert_eq!(dec_full, res_full);
+
+        // `votes=false, rewards=false` resolution: skips 7b, 7c, and vote_hash_registry.bin!
+        let nv = cat
+            .resolve_v3_slot_direct_with_options(SLOTS, false, false)
+            .unwrap()
+            .unwrap();
+        let AnyV3SlotResolution::V2(res_nv) = nv.resolution else {
+            panic!("expected BZV3RES2");
+        };
+        assert_eq!(res_nv.pubkeys, vec![[1u8; 32], [2u8; 32]]);
+        assert!(res_nv.vote_hashes.is_empty());
+        res_nv.verify_against_frame0_v6(&f0).unwrap();
+
+        // BZIP v2 page uses 40 B rows (`512 * 40 = 20,480 B`)!
+        let bzip = cat.read_index_page(SLOTS).unwrap().unwrap();
+        assert_eq!(bzip[4], 2);
+        assert_eq!(
+            bzip.len(),
+            32 + SLOT_INDEX_HEADER_LEN + 512 * SLOT_INDEX_V4_ROW_LEN
+        );
     }
 }

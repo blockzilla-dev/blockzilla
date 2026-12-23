@@ -767,12 +767,64 @@ export class BlockDecoder {
   }
 
   /**
-   * Open a `BlockzillaGetBlockBundleV1` binary payload (Compact V2 OR 4-Frame Canonical V3)
+   * Two-stage `BZV3 v6` account transaction finder (`Stage 1: F0` -> `Stage 2: F1a` SoA + optional `C` vote lane).
+   * Never decompresses `F1b`, `F2`, or `F3`!
+   * @param {ArrayBuffer | ArrayBufferView} bundleInput
+   * @param {{ account: string, includeVotes?: boolean, excludeFailed?: boolean }} options
+   * @returns {{ matched: boolean, txIndices: number[] }}
+   */
+  findV6MatchingTxs(bundleInput, options) {
+    const bundle = parseBlockBundle(bundleInput);
+    if (!bundle.blockAccess) {
+      throw new Error('findV6MatchingTxs requires resolveInfo sidecar');
+    }
+    let accessBytes = bundle.blockAccess;
+    let flags = 1;
+    if (bundle.blockAccessEncoding === 'zstd-wincode') {
+      if (this._nodeZstd) {
+        accessBytes = this._nodeZstd(accessBytes);
+      } else {
+        flags |= 2;
+      }
+    }
+    const optsBytes = textEncoder.encode(
+      JSON.stringify({
+        account: options.account,
+        includeVotes: options.includeVotes !== false,
+        excludeFailed: options.excludeFailed === true,
+      }),
+    );
+    const hotAlloc = this._writeBytes(bundle.hotBlock);
+    const accessAlloc = this._writeBytes(accessBytes);
+    const optsAlloc = this._writeBytes(optsBytes);
+    try {
+      const bytes = this._takePackedBytes(
+        this._exports.bz_v6_find_matching_txs(
+          hotAlloc.ptr,
+          hotAlloc.len,
+          flags,
+          accessAlloc.ptr,
+          accessAlloc.len,
+          optsAlloc.ptr,
+          optsAlloc.len,
+        ),
+        'bz_v6_find_matching_txs',
+      );
+      return JSON.parse(textDecoder.decode(bytes));
+    } finally {
+      if (hotAlloc.len > 0) this._exports.bz_free(hotAlloc.ptr, hotAlloc.len);
+      if (accessAlloc.len > 0) this._exports.bz_free(accessAlloc.ptr, accessAlloc.len);
+      if (optsAlloc.len > 0) this._exports.bz_free(optsAlloc.ptr, optsAlloc.len);
+    }
+  }
+
+  /**
+   * Open a `BlockzillaGetBlockBundleV1` binary payload (Compact V2, 4-Frame V3, or Lean V3 v6)
    * into a reusable {@link BlockHandle}.
    * Remember to call `handle.close()` (or use `using handle = decoder.openBlock(bytes)`).
    *
    * @param {ArrayBuffer | ArrayBufferView} bundleInput
-   * @param {{ mode?: 'full' | 'state' | 'ledger' }} [options]
+   * @param {{ mode?: 'full' | 'state' | 'ledger', excludeVotes?: boolean, rewards?: boolean }} [options]
    * @returns {BlockHandle}
    */
   openBlock(bundleInput, options = {}) {
@@ -782,7 +834,10 @@ export class BlockDecoder {
       throw new Error('Block bundle does not contain block_access sidecar required for decoding');
     }
     const mode = options.mode ?? 'full';
-    const modeFlag = mode === 'ledger' ? 4 : mode === 'state' ? 8 : 0;
+    const modeFlag =
+      (mode === 'ledger' ? 4 : mode === 'state' ? 8 : 0) |
+      (options.excludeVotes === true ? 16 : 0) |
+      (options.rewards === false ? 32 : 0);
     const tParse = performance.now();
 
     let hotBytes = bundle.hotBlock;

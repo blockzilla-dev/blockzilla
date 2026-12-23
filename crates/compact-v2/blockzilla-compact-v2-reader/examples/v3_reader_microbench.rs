@@ -31,9 +31,12 @@ use std::{
 };
 
 use blockzilla_archive_v2::{
-    ARCHIVE_V3_SLOT_OFFSETS_FILE, FRAME0_SIDECAR_DATA, V3Frame0BlockFilter, V3TxAccountScanMode,
-    V3TxAccountScanScratch, archive_v3_blocks_file_name, count_v3_block_with_scratch,
-    decode_v3_frame0_with_context,
+    ARCHIVE_V3_SLOT_OFFSETS_FILE, FRAME0_SIDECAR_DATA, V3Frame0BlockFilter, V3KeySource,
+    V3TxAccountScanMode, V3TxAccountScanScratch, V6DecodeScratch, V6DirectCursor,
+    V6DirectCursorMode, V6F1aScanScratch, archive_v3_blocks_file_name, count_v3_block_with_scratch,
+    decode_v3_frame0_with_context, decode_v6_frame0, find_v6_f1a_matching_txs,
+    split_v6_frame_c_compressed,
+    v2::wire_decode::{MessageScratch, MetaScratch},
 };
 use blockzilla_compact_v2_reader::{
     ArchiveIdentity, ArchiveReader, HashVerification, MmapPubkeyRegistry, OpenOptions, V3FrameMode,
@@ -273,37 +276,109 @@ fn main() {
     let sample_n = block_sample.min(total_rows);
     let mid_start = (total_rows / 2).min(total_rows.saturating_sub(sample_n));
     let sample_range = mid_start..(mid_start + sample_n);
+    let is_v6 = reader
+        .slot_offsets_v3()
+        .is_some_and(|s| s.header.frame0_v6());
+
+    if let Some(si) = reader.slot_offsets_v3()
+        && si.header.is_v4()
+    {
+        let (
+            mut sum_f0,
+            mut sum_f1a,
+            mut sum_f2,
+            mut sum_f1b,
+            mut sum_f3,
+            mut sum_msigs,
+            mut sum_c,
+            mut vote_blocks,
+            mut cons_blocks,
+        ) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        for e in &si.entries {
+            sum_f0 += u64::from(e.row.f0_len);
+            sum_f1a += u64::from(e.row.f1a_len);
+            sum_f2 += u64::from(e.row.f2_len);
+            sum_f1b += u64::from(e.row.f1b_len);
+            sum_f3 += u64::from(e.row.f3_len);
+            sum_msigs += e.row.main_sigs_bytes_for(&si.header);
+            sum_c += u64::from(e.row.c_len);
+            if e.row.has_vote_lane_v4() {
+                vote_blocks += 1;
+            }
+            if e.row.has_consensus_meta_v4() {
+                cons_blocks += 1;
+            }
+        }
+        let total_b = sum_f0 + sum_f1a + sum_f2 + sum_f1b + sum_f3 + sum_msigs + sum_c;
+        let f_total = total_b.max(1) as f64;
+        let main_end = sum_f0 + sum_f1a + sum_f2 + sum_f1b + sum_f3 + sum_msigs;
+        let state_pfx = sum_f0 + sum_f1a + sum_f2;
+        let acct_pfx = sum_f0 + sum_f1a;
+        println!(
+            "# V6_SIZES epoch={epoch} blocks={} shards={} vote_blocks={vote_blocks} cons_blocks={cons_blocks} total_B={total_b} ({:.4} GiB)",
+            si.entries.len(),
+            si.header.shard_count,
+            total_b as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+        println!(
+            "# V6_FRAMES F0={sum_f0} ({:.2}%) F1a={sum_f1a} ({:.2}%) F2={sum_f2} ({:.2}%) F1b={sum_f1b} ({:.2}%) F3={sum_f3} ({:.2}%) main_sigs={sum_msigs} ({:.2}%) C={sum_c} ({:.2}%)",
+            sum_f0 as f64 * 100.0 / f_total,
+            sum_f1a as f64 * 100.0 / f_total,
+            sum_f2 as f64 * 100.0 / f_total,
+            sum_f1b as f64 * 100.0 / f_total,
+            sum_f3 as f64 * 100.0 / f_total,
+            sum_msigs as f64 * 100.0 / f_total,
+            sum_c as f64 * 100.0 / f_total,
+        );
+        println!(
+            "# V6_PREFIXES F0+F1a={acct_pfx} ({:.2}%) F0+F1a+F2={state_pfx} ({:.2}%) votes=false={main_end} ({:.2}%)",
+            acct_pfx as f64 * 100.0 / f_total,
+            state_pfx as f64 * 100.0 / f_total,
+            main_end as f64 * 100.0 / f_total,
+        );
+    }
 
     // Pick deterministic real target pubkeys/programs from mid_start block's Frame 0!
-    let sample_f0 = reader
-        .read_v3_frame0(mid_start)
-        .expect("read sample frame0")
-        .expect("v3 frame0");
+    let (sample_pks, sample_progs): (Vec<u32>, Vec<u32>) = if is_v6 {
+        let f0 = reader
+            .read_v3_frame0_v6(mid_start)
+            .expect("read sample v6 frame0")
+            .expect("v6 frame0");
+        let progs: Vec<u32> = f0
+            .main_program_lids
+            .iter()
+            .filter_map(|&lid| {
+                f0.main_pubkey_ids
+                    .get(lid.saturating_sub(1) as usize)
+                    .copied()
+            })
+            .collect();
+        (f0.main_pubkey_ids, progs)
+    } else {
+        let f0 = reader
+            .read_v3_frame0(mid_start)
+            .expect("read sample frame0")
+            .expect("v3 frame0");
+        (f0.block_pubkey_ids, f0.block_program_ids)
+    };
     let reg_entries = reader.registry_entries();
     let reg_path = dir.join("registry.bin");
     let reg_mmap = MmapPubkeyRegistry::open(&reg_path, reg_entries).expect("mmap registry.bin");
 
     // Pick:
     // - rare_id: high ID near end of epoch (appears in very few blocks)
-    // - medium_id: ID from middle of sample_f0 (typically 100..5000 blocks)
-    // - active_prog_id: a real program ID from sample_f0 (appears in many blocks)
+    // - medium_id: ID from middle of sample Frame 0 (typically 100..5000 blocks)
+    // - active_prog_id: a real program ID from sample Frame 0 (appears in many blocks)
     let rare_id = (reg_entries.saturating_sub(17)).max(1);
-    let medium_id = *sample_f0
-        .block_pubkey_ids
-        .get(sample_f0.block_pubkey_ids.len() * 3 / 4)
-        .unwrap_or(&1);
-    let active_prog_id = *sample_f0
-        .block_program_ids
-        .get(sample_f0.block_program_ids.len() / 2)
-        .unwrap_or(&1);
+    let medium_id = *sample_pks.get(sample_pks.len() * 3 / 4).unwrap_or(&1);
+    let active_prog_id = *sample_progs.get(sample_progs.len() / 2).unwrap_or(&1);
     let multi_16_ids: Vec<u32> = (0..16)
         .map(|i| reg_entries.saturating_sub(100 + i * 731).max(1))
         .collect();
     let multi_8_keys: Vec<[u8; 32]> = (0..8)
         .filter_map(|i| {
-            let idx = (sample_f0.block_pubkey_ids.len() * (i + 1) / 9)
-                .min(sample_f0.block_pubkey_ids.len().saturating_sub(1));
-            let id = *sample_f0.block_pubkey_ids.get(idx)?;
+            let idx = (sample_pks.len() * (i + 1) / 9).min(sample_pks.len().saturating_sub(1));
+            let id = *sample_pks.get(idx)?;
             reg_mmap.resolve_id(id).copied()
         })
         .collect();
@@ -372,12 +447,19 @@ fn main() {
         );
     }
     {
-        // Inline Frame 0 read_v3_frame0 over sample_n * 4 blocks (no sidecar).
+        // Inline Frame 0 read over sample_n * 4 blocks (no sidecar).
         let inline_n = (sample_n * 4).min(total_rows - mid_start);
         let s = BenchSnap::start();
         let mut hits = 0u64;
         for row in mid_start..(mid_start + inline_n) {
-            if let Some(f0) = reader.read_v3_frame0(row).unwrap()
+            if is_v6 {
+                if let Some(f0) = reader.read_v3_frame0_v6(row).unwrap()
+                    && (f0.main_pubkey_ids.binary_search(&rare_id).is_ok()
+                        || f0.vote_only_pubkey_ids.binary_search(&rare_id).is_ok())
+                {
+                    hits += 1;
+                }
+            } else if let Some(f0) = reader.read_v3_frame0(row).unwrap()
                 && f0_rare.matches(&f0)
             {
                 hits += 1;
@@ -650,7 +732,7 @@ fn main() {
             &format!("blocks={decode_n}"),
         );
     }
-    // 3e. Multi-thread visit_v3_block_tx_accounts (AccountsOnly, F0+F1+F2)
+    // 3e. Multi-thread visit_v3/v6_block_tx_accounts (AccountsOnly / F1a SoA)
     {
         let s = BenchSnap::start();
         let next = AtomicU64::new(0);
@@ -668,17 +750,30 @@ fn main() {
                         if i >= dec_rows.len() {
                             break;
                         }
-                        let _ = reader
-                            .visit_v3_block_tx_accounts(
-                                dec_rows[i],
-                                V3TxAccountScanMode::AccountsOnly,
-                                true,
-                                |_f0, _tx| {
-                                    local_txs += 1;
-                                    Ok(())
-                                },
-                            )
-                            .unwrap();
+                        if is_v6 {
+                            let _ = reader
+                                .visit_v6_block_tx_accounts(
+                                    dec_rows[i],
+                                    |_f0, _tx| {
+                                        local_txs += 1;
+                                        Ok(())
+                                    },
+                                    |_| (),
+                                )
+                                .unwrap();
+                        } else {
+                            let _ = reader
+                                .visit_v3_block_tx_accounts(
+                                    dec_rows[i],
+                                    V3TxAccountScanMode::AccountsOnly,
+                                    true,
+                                    |_f0, _tx| {
+                                        local_txs += 1;
+                                        Ok(())
+                                    },
+                                )
+                                .unwrap();
+                        }
                     }
                     txs.fetch_add(local_txs, Ordering::Relaxed);
                 });
@@ -686,14 +781,316 @@ fn main() {
         });
         s.report(
             &format!("3e. visit_tx_accounts_{workers}t"),
-            txs.load(Ordering::Relaxed),
+            txs.load(Ordering::Relaxed).max(1),
             "tx",
             &format!("blocks={decode_n}"),
         );
     }
-    // 3f. Pure in-memory `count_v3_block_with_scratch` (zero-IO pure V3 decode ceiling!)
-    {
-        // Pre-decompress 256 blocks into memory so this measures pure V3 codec CPU + BMI2!
+    // 3v. BZV3 v6 Exclusive Fast Paths (`votes=false`, `mode=consensus`, Two-Stage `F0->F1a` Account Filter)
+    if is_v6 {
+        // 3v1. Multi-thread read_block_without_votes (drops 100% of Frame C + vote sigs!)
+        {
+            let s = BenchSnap::start();
+            let next = AtomicU64::new(0);
+            let txs = AtomicU64::new(0);
+            thread::scope(|sc| {
+                for _ in 0..workers {
+                    let reader = &reader;
+                    let dec_rows = &dec_rows;
+                    let next = &next;
+                    let txs = &txs;
+                    sc.spawn(move || {
+                        let mut local_txs = 0u64;
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                            if i >= dec_rows.len() {
+                                break;
+                            }
+                            let b = reader.read_block_without_votes(dec_rows[i]).unwrap();
+                            local_txs += u64::from(b.block.tx_count);
+                        }
+                        txs.fetch_add(local_txs, Ordering::Relaxed);
+                    });
+                }
+            });
+            s.report(
+                &format!("3v1. read_block_novotes_{workers}t"),
+                txs.load(Ordering::Relaxed).max(1),
+                "tx",
+                &format!("blocks={decode_n}"),
+            );
+        }
+        // 3v2. Multi-thread read_block_consensus_only (Frame C only, 0 F0/registry decode!)
+        {
+            let s = BenchSnap::start();
+            let next = AtomicU64::new(0);
+            let with_meta = AtomicU64::new(0);
+            thread::scope(|sc| {
+                for _ in 0..workers {
+                    let reader = &reader;
+                    let dec_rows = &dec_rows;
+                    let next = &next;
+                    let with_meta = &with_meta;
+                    sc.spawn(move || {
+                        let mut local = 0u64;
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                            if i >= dec_rows.len() {
+                                break;
+                            }
+                            if reader
+                                .read_block_consensus_only(dec_rows[i])
+                                .unwrap()
+                                .is_some()
+                            {
+                                local += 1;
+                            }
+                        }
+                        with_meta.fetch_add(local, Ordering::Relaxed);
+                    });
+                }
+            });
+            s.report(
+                &format!("3v2. read_consensus_only_{workers}t"),
+                decode_n as u64,
+                "blk",
+                &format!("with_c={}", with_meta.load(Ordering::Relaxed)),
+            );
+        }
+        // 3v3..3v5. Two-Stage `find_v6_block_matching_txs` (`F0 -> F1a SoA` across `sample_n` blocks)
+        let filter_rows: Vec<usize> = sample_range.clone().collect();
+        for (label, inc_votes, ex_fail) in [
+            ("3v3. v6_find_1key_nv", false, false),
+            ("3v4. v6_find_1key_votes", true, false),
+            ("3v5. v6_find_1key_nofail", false, true),
+        ] {
+            let s = BenchSnap::start();
+            let next = AtomicU64::new(0);
+            let hits = AtomicU64::new(0);
+            thread::scope(|sc| {
+                for _ in 0..workers {
+                    let reader = &reader;
+                    let filter_rows = &filter_rows;
+                    let next = &next;
+                    let hits = &hits;
+                    sc.spawn(move || {
+                        let mut local_hits = 0u64;
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                            if i >= filter_rows.len() {
+                                break;
+                            }
+                            let m = reader
+                                .find_v6_block_matching_txs(
+                                    filter_rows[i],
+                                    &[medium_id],
+                                    inc_votes,
+                                    ex_fail,
+                                )
+                                .unwrap();
+                            local_hits += m.len() as u64;
+                        }
+                        hits.fetch_add(local_hits, Ordering::Relaxed);
+                    });
+                }
+            });
+            s.report(
+                &format!("{label}_{workers}t"),
+                filter_rows.len() as u64,
+                "blk",
+                &format!("tx_hits={}", hits.load(Ordering::Relaxed)),
+            );
+        }
+    }
+
+    // 3f. Pure in-memory decode ceiling (zero-IO pure V3/V6 codec CPU + BMI2!)
+    if is_v6 {
+        let pure_n = decode_n.min(256);
+        let slot_index = reader.slot_offsets_v3().expect("definitive v3");
+        struct PreV6Block {
+            f0: Vec<u8>,
+            f0_dec: blockzilla_archive_v2::ArchiveV3Frame0V6,
+            f1a: Vec<u8>,
+            f2: Vec<u8>,
+            f1b: Vec<u8>,
+            f3: Vec<u8>,
+            fc: Vec<u8>,
+            rewards_kind: u8,
+            tx_keys: Vec<[u8; 32]>,
+            target_lid: u32,
+        }
+        let mut pre_blocks: Vec<PreV6Block> = Vec::with_capacity(pure_n);
+        let mut dec = zstd::bulk::Decompressor::new().unwrap();
+        let dec_opt = |dec: &mut zstd::bulk::Decompressor<'_>, s: &[u8]| -> Vec<u8> {
+            if s.is_empty() {
+                Vec::new()
+            } else {
+                dec.decompress(s, 64 * 1024 * 1024).unwrap()
+            }
+        };
+        for &r in &dec_rows[..pure_n] {
+            let entry = &slot_index.entries[r];
+            let obj = archive_v3_blocks_file_name(entry.row.shard_id(&slot_index.header));
+            let span_len = entry.row.compressed_len_for(&slot_index.header).unwrap() as usize;
+            let raw = reader
+                .source()
+                .read_range(&obj, entry.row.byte_offset(&slot_index.header), span_len)
+                .unwrap();
+            let mut off = 0usize;
+            let f0 = dec_opt(&mut dec, &raw[off..off + entry.row.f0_len as usize]);
+            off += entry.row.f0_len as usize;
+            let f1a = dec_opt(&mut dec, &raw[off..off + entry.row.f1a_len as usize]);
+            off += entry.row.f1a_len as usize;
+            let f2 = dec_opt(&mut dec, &raw[off..off + entry.row.f2_len as usize]);
+            off += entry.row.f2_len as usize;
+            let f1b = dec_opt(&mut dec, &raw[off..off + entry.row.f1b_len as usize]);
+            off += entry.row.f1b_len as usize;
+            let f3 = dec_opt(&mut dec, &raw[off..off + entry.row.f3_len as usize]);
+            off += entry.row.f3_len as usize;
+            off += entry.row.main_sigs_bytes_for(&slot_index.header) as usize;
+            let f0_dec = decode_v6_frame0(&f0, Some(entry.slot)).unwrap();
+            let fc = if entry.row.c_len > 0 {
+                let (c_zstd, _) = split_v6_frame_c_compressed(
+                    &raw[off..off + entry.row.c_len as usize],
+                    f0_dec.vote_sig_total(),
+                )
+                .unwrap();
+                dec_opt(&mut dec, c_zstd)
+            } else {
+                Vec::new()
+            };
+            let mut tx_keys = Vec::with_capacity(f0_dec.tx_pubkey_count());
+            for &id in f0_dec
+                .main_pubkey_ids
+                .iter()
+                .chain(f0_dec.vote_only_pubkey_ids.iter())
+            {
+                tx_keys.push(*reg_mmap.resolve_id(id).unwrap());
+            }
+            let target_lid = f0_dec
+                .main_pubkey_ids
+                .binary_search(&medium_id)
+                .map(|i| (i + 1) as u32)
+                .unwrap_or(1);
+            pre_blocks.push(PreV6Block {
+                f0,
+                f0_dec,
+                f1a,
+                f2,
+                f1b,
+                f3,
+                fc,
+                rewards_kind: entry.row.rewards_kind,
+                tx_keys,
+                target_lid,
+            });
+        }
+        // 3f1. Pure Stage-2 F1a SoA account filter CPU ceiling
+        {
+            let s = BenchSnap::start();
+            let mut scan_s = V6F1aScanScratch::default();
+            let mut hits_buf = Vec::new();
+            let mut total_txs = 0u64;
+            let mut total_hits = 0u64;
+            for _ in 0..4 {
+                for b in &pre_blocks {
+                    let f0 = decode_v6_frame0(&b.f0, None).unwrap();
+                    total_txs += u64::from(f0.main_tx_count);
+                    find_v6_f1a_matching_txs(
+                        &f0,
+                        &b.f1a,
+                        &[b.target_lid],
+                        false,
+                        &mut scan_s,
+                        &mut hits_buf,
+                    )
+                    .unwrap();
+                    total_hits += hits_buf.len() as u64;
+                }
+            }
+            s.report(
+                "3f1. pure_v6_f1a_soa_filter_1t",
+                total_txs.max(1),
+                "tx",
+                &format!("blocks={} hits={total_hits}", pure_n * 4),
+            );
+        }
+        // 3f2. Pure V6DirectCursor StateOnly (F0+F1a+F2, skips F1b/F3/C & O(1) reward skip!)
+        {
+            let s = BenchSnap::start();
+            let mut v6_s = V6DecodeScratch::default();
+            let mut msg_s = MessageScratch::default();
+            let mut meta_s = MetaScratch::default();
+            let mut total_txs = 0u64;
+            let mut total_fees = 0u64;
+            for _ in 0..4 {
+                for b in &pre_blocks {
+                    let (mut cur, _rstream) = V6DirectCursor::open(
+                        &b.f0_dec,
+                        b.rewards_kind,
+                        V6DirectCursorMode::StateOnly,
+                        &b.f1a,
+                        Some(&b.f2),
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut v6_s,
+                    )
+                    .unwrap();
+                    while let Some(_tm) = cur.next_tx_into(&mut msg_s, &mut meta_s).unwrap() {
+                        total_txs += 1;
+                        total_fees = total_fees.wrapping_add(meta_s.fee);
+                    }
+                }
+            }
+            std::hint::black_box(total_fees);
+            s.report(
+                "3f2. pure_v6_cursor_state_1t",
+                total_txs.max(1),
+                "tx",
+                &format!("blocks={}", pure_n * 4),
+            );
+        }
+        // 3f3. Pure V6DirectCursor Full (F0..F3 + C)
+        {
+            let s = BenchSnap::start();
+            let mut v6_s = V6DecodeScratch::default();
+            let mut msg_s = MessageScratch::default();
+            let mut meta_s = MetaScratch::default();
+            let mut total_txs = 0u64;
+            let mut total_ix = 0u64;
+            for _ in 0..4 {
+                for b in &pre_blocks {
+                    let (mut cur, _rstream) = V6DirectCursor::open(
+                        &b.f0_dec,
+                        b.rewards_kind,
+                        V6DirectCursorMode::Full,
+                        &b.f1a,
+                        Some(&b.f2),
+                        Some(&b.f1b),
+                        Some(&b.f3),
+                        (!b.fc.is_empty()).then_some(b.fc.as_slice()),
+                        Some(V3KeySource::Frame0Resolved(&b.tx_keys)),
+                        &mut v6_s,
+                    )
+                    .unwrap();
+                    while let Some(_tm) = cur.next_tx_into(&mut msg_s, &mut meta_s).unwrap() {
+                        total_txs += 1;
+                        total_ix += msg_s.instructions.len() as u64;
+                    }
+                }
+            }
+            std::hint::black_box(total_ix);
+            s.report(
+                "3f3. pure_v6_cursor_full_1t",
+                total_txs.max(1),
+                "tx",
+                &format!("blocks={} ix={total_ix}", pure_n * 4),
+            );
+        }
+    } else {
+        // Pre-decompress 256 v4/v5 blocks into memory
         let pure_n = decode_n.min(256);
         let slot_index = reader.slot_offsets_v3().expect("definitive v3");
         let mut pre_blocks: Vec<(
@@ -805,6 +1202,62 @@ fn main() {
             "sig",
             "",
         );
+    }
+    if is_v6 {
+        let main_rows: Vec<usize> = dec_rows
+            .iter()
+            .copied()
+            .filter(|&r| {
+                reader
+                    .slot_offsets_v3()
+                    .is_some_and(|si| si.entries[r].row.signature_count > 0)
+            })
+            .collect();
+        if !main_rows.is_empty() {
+            let sig_ops = 10_000usize;
+            let s = BenchSnap::start();
+            let mut xor = 0u8;
+            for i in 0..sig_ops {
+                let r = main_rows[i % main_rows.len()];
+                let sig = reader.read_v6_main_signature_by_row(r, 0).unwrap();
+                xor ^= sig[0];
+            }
+            std::hint::black_box(xor);
+            s.report("3g2. surgical_v6_main_sig_1t", sig_ops as u64, "sig", "");
+
+            let sig_ops_mt = 40_000usize;
+            let s = BenchSnap::start();
+            let next = AtomicU64::new(0);
+            let xor_acc = AtomicU64::new(0);
+            thread::scope(|sc| {
+                for _ in 0..workers {
+                    let reader = &reader;
+                    let main_rows = &main_rows;
+                    let next = &next;
+                    let xor_acc = &xor_acc;
+                    sc.spawn(move || {
+                        let mut x = 0u64;
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                            if i >= sig_ops_mt {
+                                break;
+                            }
+                            let r = main_rows[i % main_rows.len()];
+                            let sig = reader.read_v6_main_signature_by_row(r, 0).unwrap();
+                            x ^= u64::from(sig[0]);
+                        }
+                        xor_acc.fetch_xor(x, Ordering::Relaxed);
+                    });
+                }
+            });
+            std::hint::black_box(xor_acc.load(Ordering::Relaxed));
+            s.report(
+                &format!("3h2. surgical_v6_main_sig_{workers}t"),
+                sig_ops_mt as u64,
+                "sig",
+                "",
+            );
+        }
     }
 
     // =========================================================================

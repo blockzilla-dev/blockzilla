@@ -76,15 +76,22 @@ pub const ARCHIVE_V3_FRAME0_VERSION_V4: u8 = 4;
 /// - Pairs with Frame 1 v5 (no restart rows, `O3`), Frame 2 v5 (fee/CU/cost prediction + SOL & token
 ///   zero-sum elision, `O1`), and Frame 3 v5 (32 B tx-key patching + call-order & CU log prediction, `O1`).
 pub const ARCHIVE_V3_FRAME0_VERSION_V5: u8 = 5;
+/// Definitive Lean V3 Frame 0 version `6` (paired with `BZSLOF3! v4` 40 B rows + Dedicated Consensus Frame `C`):
+/// - Unified across all eras (TowerBFT `0..=1063`, hybrid `1064`, Alpenglow `1065+` via `f0_flags` bit 0 `HAS_VOTE_LANE`),
+/// - Stage-1 account/program/mint filter prefix FIRST (`max_main_id`, `7a`, `main_program_lids`, `block_mints`),
+/// - Optional `7b` vote-only pubkeys (`max_vote_id`), `block_blockhash_ids`, optional `vote_refs`,
+///   RLE `main_sig_counts`, optional RLE `vote_sig_counts`, optional `vote_bitmap`, and `7c` reward-only pubkeys LAST,
+/// - Pairs with `[F0][F1a SoA][F2 flipped state->rewards][F1b pure exec][F3][main_raw_sigs][C_zstd + raw_vote_sigs]`.
+pub const ARCHIVE_V3_FRAME0_VERSION_V6: u8 = 6;
 /// Sentinel value for `ArchiveV3Frame0Header::reward_count` when decoded from `BZSLOF3!`
 /// `rewards_kind == 2` (`Some(non-empty rows in Frame 2)`), where exact reward count is carried by Frame 2.
 pub const ARCHIVE_V3_REWARD_COUNT_DEFERRED: u32 = u32::MAX;
 
 /// Max transactions bounded per block when decoding RLE `signature_counts` in Frame 0 v3/v4.
-const MAX_FRAME0_TX_COUNT: usize = 262_144;
+pub(crate) const MAX_FRAME0_TX_COUNT: usize = 262_144;
 /// Hard Solana protocol bound on total account keys per transaction (static + loaded <= 256,
 /// since instruction account indexes are `u8`) (`B4`).
-const MAX_SOLANA_TX_KEYS: usize = 256;
+pub(crate) const MAX_SOLANA_TX_KEYS: usize = 256;
 
 /// Resolver mirror Frame 0 sidecar index filename (`BZF001\0\0`).
 pub const FRAME0_SIDECAR_INDEX: &str = "frame0.index";
@@ -332,13 +339,14 @@ pub fn frame0_index_row_offset(ordinal: usize) -> Result<u64, String> {
         .ok_or_else(|| "frame0.index offset overflows".to_string())
 }
 
-const MAX_RECORD_BYTES: usize = crate::ARCHIVE_V2_DECODE_PREALLOCATION_LIMIT_BYTES;
-const MAX_BLOCK_REWARDS_BYTES: usize = 128 * 1024 * 1024;
-type ReadCfg = BoundedHistoricalSourceWincodeLeb128Config<MAX_RECORD_BYTES>;
-type BlockRewardsReadCfg = BoundedHistoricalSourceWincodeLeb128Config<MAX_BLOCK_REWARDS_BYTES>;
-type StrictCfg = BoundedWincodeLeb128Config<MAX_RECORD_BYTES>;
-type PkKey = (u32, [u8; 32]);
-type MintKey = (PkKey, Option<PkKey>, u8);
+pub(crate) const MAX_RECORD_BYTES: usize = crate::ARCHIVE_V2_DECODE_PREALLOCATION_LIMIT_BYTES;
+pub(crate) const MAX_BLOCK_REWARDS_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) type ReadCfg = BoundedHistoricalSourceWincodeLeb128Config<MAX_RECORD_BYTES>;
+pub(crate) type BlockRewardsReadCfg =
+    BoundedHistoricalSourceWincodeLeb128Config<MAX_BLOCK_REWARDS_BYTES>;
+pub(crate) type StrictCfg = BoundedWincodeLeb128Config<MAX_RECORD_BYTES>;
+pub(crate) type PkKey = (u32, [u8; 32]);
+pub(crate) type MintKey = (PkKey, Option<PkKey>, u8);
 
 /// Presence mask bits at byte 0 of every `CompactMetaStateV3` record.
 pub const META_STATE_BIT_ERR: u8 = 1 << 0;
@@ -350,13 +358,13 @@ pub const META_STATE_BIT_RETURN_DATA: u8 = 1 << 5;
 pub const META_STATE_BIT_COMPUTE_UNITS: u8 = 1 << 6;
 pub const META_STATE_BIT_COST_UNITS: u8 = 1 << 7;
 
-const TOKEN_OP_RAW_FALLBACK_SENTINEL: u32 = u32::MAX;
+pub(crate) const TOKEN_OP_RAW_FALLBACK_SENTINEL: u32 = u32::MAX;
 pub(crate) const DEFAULT_LAMPORTS_PER_SIGNATURE: u64 = 5_000;
 
 // ---- Fast Non-Cryptographic Integer Hasher (zero external dependencies) ----
 
 #[derive(Default)]
-struct FastIntHasher(u64);
+pub(crate) struct FastIntHasher(u64);
 
 impl Hasher for FastIntHasher {
     #[inline(always)]
@@ -405,22 +413,22 @@ impl Hasher for FastIntHasher {
     }
 }
 
-type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastIntHasher>>;
-type FastSet<K> = HashSet<K, BuildHasherDefault<FastIntHasher>>;
+pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastIntHasher>>;
+pub(crate) type FastSet<K> = HashSet<K, BuildHasherDefault<FastIntHasher>>;
 
 /// Generation-stamped `O(1)` direct-indexed table for hot pubkey IDs (`0..4_096`, 32 KiB,
 /// fits completely inside L1D cache with zero L2 eviction of Zstd's compression context),
 /// backed by `FastMap` for tail IDs (`>= 4_096`). Reset per block is `O(1)` (`cur_gen += 1`).
 const FAST_ID_LOOKUP_LIMIT: usize = 4_096;
 
-struct DenseIdLookup {
+pub(crate) struct DenseIdLookup {
     entries: Box<[(u32, u32)]>,
     cur_gen: u32,
     overflow: FastMap<u32, u32>,
 }
 
 impl DenseIdLookup {
-    fn with_overflow_capacity(cap: usize) -> Self {
+    pub(crate) fn with_overflow_capacity(cap: usize) -> Self {
         Self {
             entries: vec![(0u32, 0u32); FAST_ID_LOOKUP_LIMIT].into_boxed_slice(),
             cur_gen: 1,
@@ -429,7 +437,7 @@ impl DenseIdLookup {
     }
 
     #[inline(always)]
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.cur_gen = self.cur_gen.wrapping_add(1);
         if self.cur_gen == 0 {
             self.entries.fill((0, 0));
@@ -441,7 +449,7 @@ impl DenseIdLookup {
     }
 
     #[inline(always)]
-    fn get(&self, id: u32) -> Option<u32> {
+    pub(crate) fn get(&self, id: u32) -> Option<u32> {
         let idx = id as usize;
         if idx < FAST_ID_LOOKUP_LIMIT {
             // SAFETY: `self.entries.len() == FAST_ID_LOOKUP_LIMIT` and `idx < FAST_ID_LOOKUP_LIMIT`.
@@ -453,7 +461,7 @@ impl DenseIdLookup {
     }
 
     #[inline(always)]
-    fn insert(&mut self, id: u32, val: u32) {
+    pub(crate) fn insert(&mut self, id: u32, val: u32) {
         let idx = id as usize;
         if idx < FAST_ID_LOOKUP_LIMIT {
             // SAFETY: `self.entries.len() == FAST_ID_LOOKUP_LIMIT` and `idx < FAST_ID_LOOKUP_LIMIT`.
@@ -466,7 +474,7 @@ impl DenseIdLookup {
     }
 
     #[inline(always)]
-    fn insert_if_vacant(&mut self, id: u32, val: u32) -> bool {
+    pub(crate) fn insert_if_vacant(&mut self, id: u32, val: u32) -> bool {
         let idx = id as usize;
         if idx < FAST_ID_LOOKUP_LIMIT {
             // SAFETY: `self.entries.len() == FAST_ID_LOOKUP_LIMIT` and `idx < FAST_ID_LOOKUP_LIMIT`.
@@ -586,7 +594,7 @@ impl<V> PkMap<V> {
 /// `1..=K` (`K ≈ 1,500–4,000` per block). Using a generation-stamped flat array eliminates all
 /// hashing, probing, collisions, and per-block `clear()` sweeps on both encode and decode while
 /// keeping a cold `PkMap` fallback if an out-of-range/raw key ever arrives.
-struct DenseLocalMap<V> {
+pub(crate) struct DenseLocalMap<V> {
     gens: Vec<u32>,
     vals: Vec<V>,
     cur_gen: u32,
@@ -595,7 +603,7 @@ struct DenseLocalMap<V> {
 }
 
 impl<V: Copy> DenseLocalMap<V> {
-    fn with_capacity(cap: usize, empty_val: V) -> Self {
+    pub(crate) fn with_capacity(cap: usize, empty_val: V) -> Self {
         Self {
             gens: vec![0u32; cap],
             vals: vec![empty_val; cap],
@@ -606,7 +614,7 @@ impl<V: Copy> DenseLocalMap<V> {
     }
 
     #[inline]
-    fn reset(&mut self, max_local_id: usize, empty_val: V) {
+    pub(crate) fn reset(&mut self, max_local_id: usize, empty_val: V) {
         self.cur_gen = self.cur_gen.wrapping_add(1);
         if self.cur_gen == 0 {
             self.gens.fill(0);
@@ -624,12 +632,12 @@ impl<V: Copy> DenseLocalMap<V> {
     }
 
     #[inline(always)]
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.count == 0 && self.fallback.is_empty()
     }
 
     #[inline(always)]
-    fn get(&self, pk: CompactPubkey) -> Option<&V> {
+    pub(crate) fn get(&self, pk: CompactPubkey) -> Option<&V> {
         if let CompactPubkey::Id(id) = pk {
             let idx = id as usize;
             if idx < self.gens.len() {
@@ -648,7 +656,7 @@ impl<V: Copy> DenseLocalMap<V> {
     }
 
     #[inline(always)]
-    fn insert(&mut self, pk: CompactPubkey, val: V) -> Option<V> {
+    pub(crate) fn insert(&mut self, pk: CompactPubkey, val: V) -> Option<V> {
         if let CompactPubkey::Id(id) = pk {
             let idx = id as usize;
             if idx < self.gens.len() {
@@ -668,7 +676,7 @@ impl<V: Copy> DenseLocalMap<V> {
     }
 
     #[inline(always)]
-    fn remove(&mut self, pk: CompactPubkey) {
+    pub(crate) fn remove(&mut self, pk: CompactPubkey) {
         if let CompactPubkey::Id(id) = pk {
             let idx = id as usize;
             if idx < self.gens.len() {
@@ -685,7 +693,7 @@ impl<V: Copy> DenseLocalMap<V> {
     }
 
     #[inline(always)]
-    fn get_or_try_insert_with<E>(
+    pub(crate) fn get_or_try_insert_with<E>(
         &mut self,
         pk: CompactPubkey,
         f: impl FnOnce() -> Result<V, E>,
@@ -708,13 +716,13 @@ impl<V: Copy> DenseLocalMap<V> {
 }
 
 /// Split-key ALT slot cache: `(CompactPubkey::Id(id), idx)` packs into one `u64`.
-struct AltCache {
+pub(crate) struct AltCache {
     ids: FastMap<u64, CompactPubkey>,
     raws: HashMap<([u8; 32], u8), CompactPubkey>,
 }
 
 impl AltCache {
-    fn with_capacity(cap: usize) -> Self {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
             ids: FastMap::with_capacity_and_hasher(cap, Default::default()),
             raws: HashMap::new(),
@@ -722,7 +730,7 @@ impl AltCache {
     }
 
     #[inline]
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.ids.clear();
         if !self.raws.is_empty() {
             self.raws.clear();
@@ -735,7 +743,7 @@ impl AltCache {
     }
 
     #[inline(always)]
-    fn get(&self, alt_pk: CompactPubkey, idx: u8) -> Option<CompactPubkey> {
+    pub(crate) fn get(&self, alt_pk: CompactPubkey, idx: u8) -> Option<CompactPubkey> {
         match alt_pk {
             CompactPubkey::Id(id) => self.ids.get(&Self::pack_id(id, idx)).copied(),
             CompactPubkey::Raw(raw) => {
@@ -749,7 +757,7 @@ impl AltCache {
     }
 
     #[inline(always)]
-    fn insert(&mut self, alt_pk: CompactPubkey, idx: u8, resolved: CompactPubkey) {
+    pub(crate) fn insert(&mut self, alt_pk: CompactPubkey, idx: u8, resolved: CompactPubkey) {
         match alt_pk {
             CompactPubkey::Id(id) => {
                 self.ids.insert(Self::pack_id(id, idx), resolved);
@@ -761,7 +769,7 @@ impl AltCache {
     }
 
     #[inline(always)]
-    fn get_or_try_insert_with<E>(
+    pub(crate) fn get_or_try_insert_with<E>(
         &mut self,
         alt_pk: CompactPubkey,
         idx: u8,
@@ -1986,7 +1994,7 @@ pub fn v3_frame0_matches_filter_raw_for_slot_with_scratch(
 }
 
 #[inline(always)]
-fn skip_frame0_rle_signature_counts(r: &mut &[u8], tx_count: u32) -> Result<(), String> {
+pub(crate) fn skip_frame0_rle_signature_counts(r: &mut &[u8], tx_count: u32) -> Result<(), String> {
     let tx_expected = tx_count as usize;
     if tx_expected > MAX_FRAME0_TX_COUNT {
         return Err(format!(
@@ -3199,7 +3207,7 @@ fn decode_frame0_rle_signature_counts(r: &mut &[u8], tx_count: u32) -> Result<Ve
     Ok(sigs)
 }
 
-fn decode_frame0_rle_signature_counts_into(
+pub(crate) fn decode_frame0_rle_signature_counts_into(
     r: &mut &[u8],
     tx_count: u32,
     sigs: &mut Vec<u8>,
@@ -3957,26 +3965,29 @@ pub fn hot_block_has_incomplete_metadata(block: &ArchiveV2HotBlockBlob) -> Resul
         }
         let mut r = dslice;
         let mut _nm = false;
-        match read_u8(&mut r).map_err(|e| {
+        let has_err = match read_u8(&mut r).map_err(|e| {
             format!(
                 "decode tx {} metadata for incomplete check: {e}",
                 tx.tx_index
             )
         })? {
-            0 => {}
-            1 => skip_compact_tx_error(&mut r, &mut _nm).map_err(|e| {
-                format!(
-                    "decode tx {} metadata err for incomplete check: {e}",
-                    tx.tx_index
-                )
-            })?,
+            0 => false,
+            1 => {
+                skip_compact_tx_error(&mut r, &mut _nm).map_err(|e| {
+                    format!(
+                        "decode tx {} metadata err for incomplete check: {e}",
+                        tx.tx_index
+                    )
+                })?;
+                true
+            }
             t => {
                 return Err(format!(
                     "decode tx {} metadata for incomplete check: invalid err Option tag {t}",
                     tx.tx_index
                 ));
             }
-        }
+        };
         skip_varint(&mut r).map_err(|e| {
             format!(
                 "decode tx {} metadata fee for incomplete check: {e}",
@@ -4013,7 +4024,19 @@ pub fn hot_block_has_incomplete_metadata(block: &ArchiveV2HotBlockBlob) -> Resul
                 tx.tx_index
             )
         })? {
-            0 => return Ok(true),
+            0 => {
+                // Solana fees-only pre-execution failures (`err: Some(_)`, `inner_instructions: None`,
+                // `logs: None`) never ran BPF/CPI and therefore have complete Frame-0 metadata.
+                let logs_tag = read_u8(&mut r).map_err(|e| {
+                    format!(
+                        "decode tx {} metadata logs tag for incomplete check: {e}",
+                        tx.tx_index
+                    )
+                })?;
+                if !(has_err && logs_tag == 0) {
+                    return Ok(true);
+                }
+            }
             1 => {}
             t => {
                 return Err(format!(
@@ -7359,11 +7382,17 @@ fn encode_v3_frames_pass_b_inner<'a>(
         }
 
         // ---- Frame 3 (Slot 3: Execution Trace — v2..v4 memcpy/rewrite or v5 O1 predicted + key-patched!) ----
-        if parsed.inner_raw.first() == Some(&0) {
+        let is_fees_only_failed = parsed.err_raw.is_some()
+            && parsed.inner_raw.first() == Some(&0)
+            && parsed.logs_raw.first() == Some(&0);
+        if parsed.inner_raw.first() == Some(&0) && !is_fees_only_failed {
             // `Option<Vec<CompactInnerInstructions>>::None` => missing CPI recording!
             has_incomplete_metadata = true;
         }
-        if options.mark_absent_logs_incomplete && parsed.logs_raw.first() == Some(&0) {
+        if options.mark_absent_logs_incomplete
+            && parsed.logs_raw.first() == Some(&0)
+            && !is_fees_only_failed
+        {
             // `G4` point 6: on full-gap epochs (150..=152, 154, 155, 157, 289), an absent log
             // list on a transaction with metadata also sets row bit 27 (`INCOMPLETE_METADATA`).
             has_incomplete_metadata = true;
@@ -9386,7 +9415,7 @@ pub fn extract_v3_frame1_lite_pubkey_ids(
 }
 
 #[inline]
-fn decode_tok_override_state_local(r: &mut &[u8]) -> Result<TokenAcctState, String> {
+pub(crate) fn decode_tok_override_state_local(r: &mut &[u8]) -> Result<TokenAcctState, String> {
     let mint = read_opt_cpk(r)?;
     let owner = read_opt_cpk(r)?;
     let program_id = read_opt_cpk(r)?;
@@ -12913,7 +12942,7 @@ fn decode_message_from_local(
 // ---- `BZV3 v5` (`1b-2F` + `F3`) Split Frame 1 (`F1a` accounts+fee+LUT+outer_progs / `F1b` body) Helpers ----
 
 #[inline]
-fn write_v5_f1b_v1_rem_config(cfg: &CompactTransactionConfig, out: &mut Vec<u8>) {
+pub(crate) fn write_v5_f1b_v1_rem_config(cfg: &CompactTransactionConfig, out: &mut Vec<u8>) {
     let mask = (cfg.loaded_accounts_data_size_limit.is_some() as u8)
         | ((cfg.heap_size.is_some() as u8) << 1);
     out.push(mask);
@@ -12926,7 +12955,7 @@ fn write_v5_f1b_v1_rem_config(cfg: &CompactTransactionConfig, out: &mut Vec<u8>)
 }
 
 #[inline]
-fn read_v5_f1b_v1_rem_config(
+pub(crate) fn read_v5_f1b_v1_rem_config(
     ir: &mut &[u8],
     fee_meta: crate::v3_v5::V5F1aFeeMeta,
 ) -> Result<CompactTransactionConfig, String> {
@@ -12955,7 +12984,7 @@ fn read_v5_f1b_v1_rem_config(
 }
 
 #[inline]
-fn write_v2_v1_config_canonical(cfg: &CompactTransactionConfig, out: &mut Vec<u8>) {
+pub(crate) fn write_v2_v1_config_canonical(cfg: &CompactTransactionConfig, out: &mut Vec<u8>) {
     match cfg.priority_fee {
         None => out.push(0),
         Some(v) => {
@@ -14637,7 +14666,7 @@ fn scan_meta_for_encode<'a>(
 }
 
 #[inline]
-fn rewrite_rewards_pubkeys_advancing(
+pub(crate) fn rewrite_rewards_pubkeys_advancing(
     r: &mut &[u8],
     out: &mut Vec<u8>,
     mut map_pk: impl FnMut(CompactPubkey) -> Result<CompactPubkey, String>,
@@ -14683,7 +14712,7 @@ fn rewrite_rewards_pubkeys_advancing(
 }
 
 #[inline]
-fn rewrite_return_data_pubkey_advancing(
+pub(crate) fn rewrite_return_data_pubkey_advancing(
     r: &mut &[u8],
     out: &mut Vec<u8>,
     mut map_pk: impl FnMut(CompactPubkey) -> Result<CompactPubkey, String>,
@@ -14988,7 +15017,7 @@ fn try_skip_fast_known_program_log(r: &mut &[u8], nm: &mut bool) -> bool {
 /// Zero-alloc streaming rewriter for `Option<CompactLogStream>`: rewrites every `CompactPubkey`
 /// inside `LogEvent`s via `map_pk`, copying `StringTable` and `DataTable` in one single memcpy!
 #[inline]
-fn rewrite_logs_pubkeys_advancing(
+pub(crate) fn rewrite_logs_pubkeys_advancing(
     r: &mut &[u8],
     out: &mut Vec<u8>,
     exact_slice_tail_minimal: bool,
@@ -15206,7 +15235,7 @@ fn rewrite_logs_pubkeys_advancing(
 }
 
 #[inline]
-fn skip_compact_tx_error(r: &mut &[u8], nm: &mut bool) -> Result<(), String> {
+pub(crate) fn skip_compact_tx_error(r: &mut &[u8], nm: &mut bool) -> Result<(), String> {
     let tag = read_u8(r)?;
     match tag {
         8 => {
@@ -15235,7 +15264,7 @@ fn skip_compact_tx_error(r: &mut &[u8], nm: &mut bool) -> Result<(), String> {
 }
 
 #[inline]
-fn skip_inner_instructions(
+pub(crate) fn skip_inner_instructions(
     r: &mut &[u8],
     nm: &mut bool,
     mut prog_idxs_out: Option<&mut Vec<u32>>,
@@ -15447,7 +15476,160 @@ fn skip_logs_fast<const USE_AVX2: bool>(r: &mut &[u8]) -> Result<(), String> {
 }
 
 #[inline]
-fn skip_logs(
+pub(crate) fn skip_logs_with_callback(
+    r: &mut &[u8],
+    nm: &mut bool,
+    rare_buf: &mut CompactLogStream,
+    mut on_pk: impl FnMut(CompactPubkey) -> Result<(), String>,
+) -> Result<(), String> {
+    match read_u8(r)? {
+        0 => Ok(()),
+        1 => {
+            let ev_count = read_seq_len_track::<LogEvent>(r, nm)?;
+            rare_buf.events.clear();
+            for _ in 0..ev_count {
+                let before = *r;
+                let tag = read_u32_track(r, nm)?;
+                match tag {
+                    1 | 2 | 9 | 10 | 11 | 12 | 13 | 38 | 39 | 43 => {}
+                    6 | 28 | 29 | 31 | 32 | 33 | 36 | 37 | 44 | 45 => {
+                        let _ = read_u32_track(r, nm)?;
+                    }
+                    17 => {
+                        let _ = read_u32_track(r, nm)?;
+                        let _ = read_u32_track(r, nm)?;
+                    }
+                    3 | 4 | 15 | 18 | 19 | 24 | 25 | 26 | 27 | 40 | 41 | 42 => {
+                        on_pk(read_cpk_track(r, nm)?)?;
+                    }
+                    14 => {
+                        let pk = read_cpk_track(r, nm)?;
+                        let _depth = read_u8(r)?;
+                        on_pk(pk)?;
+                    }
+                    16 => {
+                        let pk = read_cpk_track(r, nm)?;
+                        let _used = read_u32_track(r, nm)?;
+                        let _limit = read_u32_track(r, nm)?;
+                        on_pk(pk)?;
+                    }
+                    20 | 21 | 22 | 23 | 30 => {
+                        let pk = read_cpk_track(r, nm)?;
+                        let _v = read_u32_track(r, nm)?;
+                        on_pk(pk)?;
+                    }
+                    34 | 35 => {
+                        if let Some(pk) = read_opt_cpk_track(r, nm)? {
+                            on_pk(pk)?;
+                        }
+                    }
+                    5 | 8 => {
+                        if let Some(res) = try_skip_fast_program_log(r, nm) {
+                            res?;
+                            continue;
+                        }
+                        *r = before;
+                        let ev = match <LogEvent as SchemaRead<StrictCfg>>::get(&mut *r) {
+                            Ok(e) => e,
+                            Err(_) => {
+                                *r = before;
+                                *nm = true;
+                                <LogEvent as SchemaRead<ReadCfg>>::get(&mut *r)
+                                    .map_err(|e| format!("decode LogEvent: {e}"))?
+                            }
+                        };
+                        rare_buf.events.push(ev);
+                    }
+                    7 => {
+                        let pk = read_cpk_track(r, nm)?;
+                        if let Some(res) = try_skip_fast_program_log(r, nm) {
+                            res?;
+                            on_pk(pk)?;
+                            continue;
+                        }
+                        *r = before;
+                        let ev = match <LogEvent as SchemaRead<StrictCfg>>::get(&mut *r) {
+                            Ok(e) => e,
+                            Err(_) => {
+                                *r = before;
+                                *nm = true;
+                                <LogEvent as SchemaRead<ReadCfg>>::get(&mut *r)
+                                    .map_err(|e| format!("decode LogEvent: {e}"))?
+                            }
+                        };
+                        rare_buf.events.push(ev);
+                    }
+                    0 => {
+                        *r = before;
+                        let ev = match <LogEvent as SchemaRead<StrictCfg>>::get(&mut *r) {
+                            Ok(e) => e,
+                            Err(_) => {
+                                *r = before;
+                                *nm = true;
+                                <LogEvent as SchemaRead<ReadCfg>>::get(&mut *r)
+                                    .map_err(|e| format!("decode LogEvent: {e}"))?
+                            }
+                        };
+                        rare_buf.events.push(ev);
+                    }
+                    other => return Err(format!("invalid LogEvent discriminant {other}")),
+                }
+            }
+            if !rare_buf.events.is_empty() {
+                rare_buf.try_for_each_pubkey::<String>(|pk| on_pk(pk))?;
+            }
+            let str_lens = read_seq_len_track::<u32>(r, nm)?;
+            skip_n_varints_track(r, str_lens, nm)?;
+            let _str_bytes = read_byte_slice_track(r, nm)?;
+            let arr_len = read_seq_len_track::<u32>(r, nm)?;
+            skip_n_varints_track(r, arr_len, nm)?;
+            let chunk_len = read_seq_len_track::<u32>(r, nm)?;
+            skip_n_varints_track(r, chunk_len, nm)?;
+            let _data_bytes = read_byte_slice_track(r, nm)?;
+            Ok(())
+        }
+        t => Err(format!("invalid logs Option tag {t}")),
+    }
+}
+
+#[inline]
+pub(crate) fn skip_rewards_with_callback(
+    r: &mut &[u8],
+    nm: &mut bool,
+    mut on_pk: impl FnMut(CompactPubkey) -> Result<(), String>,
+) -> Result<usize, String> {
+    let count = read_seq_len_track::<CompactReward>(r, nm)?;
+    for _ in 0..count {
+        on_pk(read_cpk_track(r, nm)?)?;
+        let _lamports = read_u64_track(r, nm)?;
+        let _post_balance = read_u64_track(r, nm)?;
+        let _reward_type = read_u32_track(r, nm)?;
+        match read_u8(r)? {
+            0 => {}
+            1 => {
+                let _ = read_u8(r)?;
+            }
+            2 => {
+                let v = read_u32_track(r, nm)?;
+                if v > u32::from(u16::MAX) {
+                    return Err(format!("reward commission_bps overflow {v}"));
+                }
+            }
+            3 => {
+                let _ = read_u8(r)?;
+                let v = read_u32_track(r, nm)?;
+                if v > u32::from(u16::MAX) {
+                    return Err(format!("reward commission_bps overflow {v}"));
+                }
+            }
+            t => return Err(format!("invalid reward commission Option tag {t}")),
+        }
+    }
+    Ok(count)
+}
+
+#[inline]
+pub(crate) fn skip_logs(
     r: &mut &[u8],
     nm: &mut bool,
     remap: V3PubkeyRemap<'_>,
@@ -15621,7 +15803,7 @@ fn skip_logs(
 }
 
 #[inline]
-fn skip_rewards(
+pub(crate) fn skip_rewards(
     r: &mut &[u8],
     nm: &mut bool,
     remap: V3PubkeyRemap<'_>,
@@ -16162,7 +16344,7 @@ fn scan_meta_pubkeys_ordered(
 }
 
 #[inline]
-fn read_message_header(r: &mut &[u8]) -> Result<CompactMessageHeader, String> {
+pub(crate) fn read_message_header(r: &mut &[u8]) -> Result<CompactMessageHeader, String> {
     let h = read_slice(r, 3)?;
     Ok(CompactMessageHeader {
         num_required_signatures: h[0],
@@ -16172,7 +16354,10 @@ fn read_message_header(r: &mut &[u8]) -> Result<CompactMessageHeader, String> {
 }
 
 #[inline]
-fn read_vote_hash_ref(r: &mut &[u8], nm: &mut bool) -> Result<ArchiveV2VoteHashRef, String> {
+pub(crate) fn read_vote_hash_ref(
+    r: &mut &[u8],
+    nm: &mut bool,
+) -> Result<ArchiveV2VoteHashRef, String> {
     match read_u32_track(r, nm)? {
         0 => Ok(ArchiveV2VoteHashRef::Zero),
         1 => Ok(ArchiveV2VoteHashRef::Block(read_u32_track(r, nm)?)),
@@ -16182,7 +16367,10 @@ fn read_vote_hash_ref(r: &mut &[u8], nm: &mut bool) -> Result<ArchiveV2VoteHashR
 }
 
 #[inline]
-fn skip_vote_state_update(r: &mut &[u8], nm: &mut bool) -> Result<ArchiveV2VoteHashRef, String> {
+pub(crate) fn skip_vote_state_update(
+    r: &mut &[u8],
+    nm: &mut bool,
+) -> Result<ArchiveV2VoteHashRef, String> {
     match read_u8(r)? {
         0 => {}
         1 => {
@@ -16239,7 +16427,7 @@ fn scan_compute_budget_for_predict(
 }
 
 #[inline]
-fn skip_system_instruction(r: &mut &[u8], nm: &mut bool) -> Result<(), String> {
+pub(crate) fn skip_system_instruction(r: &mut &[u8], nm: &mut bool) -> Result<(), String> {
     match read_u32_track(r, nm)? {
         0 | 13 => {
             let _ = read_u64_track(r, nm)?;
@@ -16286,7 +16474,10 @@ fn skip_system_instruction(r: &mut &[u8], nm: &mut bool) -> Result<(), String> {
 }
 
 #[inline(always)]
-fn read_token_balance_track(r: &mut &[u8], nm: &mut bool) -> Result<CompactTokenBalance, String> {
+pub(crate) fn read_token_balance_track(
+    r: &mut &[u8],
+    nm: &mut bool,
+) -> Result<CompactTokenBalance, String> {
     let account_index = read_u32_track(r, nm)?;
     let mint = read_opt_cpk_track(r, nm)?;
     let owner = read_opt_cpk_track(r, nm)?;
@@ -16304,7 +16495,7 @@ fn read_token_balance_track(r: &mut &[u8], nm: &mut bool) -> Result<CompactToken
 }
 
 #[inline(always)]
-fn record_vote_ref(hash: ArchiveV2VoteHashRef, bit: u8, out: &mut FastMap<u32, u8>) {
+pub(crate) fn record_vote_ref(hash: ArchiveV2VoteHashRef, bit: u8, out: &mut FastMap<u32, u8>) {
     if let ArchiveV2VoteHashRef::Block(b) = hash {
         *out.entry(b).or_insert(0) |= bit;
     }
@@ -16313,16 +16504,16 @@ fn record_vote_ref(hash: ArchiveV2VoteHashRef, bit: u8, out: &mut FastMap<u32, u
 // ---- Internal State & Wire Helpers ----
 
 #[derive(Clone, Copy)]
-struct TokenAcctState {
-    mint: Option<CompactPubkey>,
-    owner: Option<CompactPubkey>,
-    program_id: Option<CompactPubkey>,
-    decimals: u8,
-    amount: u64,
+pub(crate) struct TokenAcctState {
+    pub(crate) mint: Option<CompactPubkey>,
+    pub(crate) owner: Option<CompactPubkey>,
+    pub(crate) program_id: Option<CompactPubkey>,
+    pub(crate) decimals: u8,
+    pub(crate) amount: u64,
 }
 
 impl TokenAcctState {
-    const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         mint: None,
         owner: None,
         program_id: None,
@@ -16331,7 +16522,7 @@ impl TokenAcctState {
     };
 
     #[inline(always)]
-    fn from_tb(tb: &CompactTokenBalance) -> Self {
+    pub(crate) fn from_tb(tb: &CompactTokenBalance) -> Self {
         Self {
             mint: tb.mint,
             owner: tb.owner,
@@ -16351,7 +16542,7 @@ fn cpk_key(pk: CompactPubkey) -> PkKey {
 }
 
 #[inline(always)]
-fn get_or_insert_mint(
+pub(crate) fn get_or_insert_mint(
     mint: CompactPubkey,
     program_id: Option<CompactPubkey>,
     decimals: u8,
@@ -16390,7 +16581,7 @@ fn get_or_insert_mint(
 }
 
 #[inline(always)]
-fn tb_same_meta(a: &CompactTokenBalance, b: &CompactTokenBalance) -> bool {
+pub(crate) fn tb_same_meta(a: &CompactTokenBalance, b: &CompactTokenBalance) -> bool {
     a.decimals == b.decimals
         && a.mint == b.mint
         && a.owner == b.owner
@@ -16398,7 +16589,7 @@ fn tb_same_meta(a: &CompactTokenBalance, b: &CompactTokenBalance) -> bool {
 }
 
 #[inline(always)]
-fn tb_matches_state(tb: &CompactTokenBalance, st: &TokenAcctState) -> bool {
+pub(crate) fn tb_matches_state(tb: &CompactTokenBalance, st: &TokenAcctState) -> bool {
     tb.decimals == st.decimals
         && tb.mint == st.mint
         && tb.owner == st.owner
@@ -16406,7 +16597,7 @@ fn tb_matches_state(tb: &CompactTokenBalance, st: &TokenAcctState) -> bool {
 }
 
 #[inline]
-fn write_tok_override(
+pub(crate) fn write_tok_override(
     out: &mut Vec<u8>,
     pre: Option<&CompactTokenBalance>,
     post: Option<&CompactTokenBalance>,
@@ -16422,7 +16613,7 @@ fn write_tok_override(
 }
 
 #[inline]
-fn write_token_balance_wire(out: &mut Vec<u8>, account_index: u32, st: &TokenAcctState) {
+pub(crate) fn write_token_balance_wire(out: &mut Vec<u8>, account_index: u32, st: &TokenAcctState) {
     write_u32(out, account_index);
     write_opt_cpk(out, st.mint);
     write_opt_cpk(out, st.owner);
@@ -16432,7 +16623,7 @@ fn write_token_balance_wire(out: &mut Vec<u8>, account_index: u32, st: &TokenAcc
 }
 
 #[inline]
-fn write_u64_vec(out: &mut Vec<u8>, vals: &[u64]) {
+pub(crate) fn write_u64_vec(out: &mut Vec<u8>, vals: &[u64]) {
     write_u32(out, vals.len() as u32);
     for &v in vals {
         write_u64(out, v);
@@ -16440,7 +16631,7 @@ fn write_u64_vec(out: &mut Vec<u8>, vals: &[u64]) {
 }
 
 #[inline]
-fn write_cpk_vec(out: &mut Vec<u8>, vals: &[CompactPubkey]) {
+pub(crate) fn write_cpk_vec(out: &mut Vec<u8>, vals: &[CompactPubkey]) {
     write_u32(out, vals.len() as u32);
     for &pk in vals {
         write_cpk(out, pk);
@@ -16448,7 +16639,7 @@ fn write_cpk_vec(out: &mut Vec<u8>, vals: &[CompactPubkey]) {
 }
 
 #[inline]
-fn write_tb_vec(out: &mut Vec<u8>, vals: &[CompactTokenBalance]) {
+pub(crate) fn write_tb_vec(out: &mut Vec<u8>, vals: &[CompactTokenBalance]) {
     write_u32(out, vals.len() as u32);
     for tb in vals {
         write_u32(out, tb.account_index);
@@ -16461,7 +16652,7 @@ fn write_tb_vec(out: &mut Vec<u8>, vals: &[CompactTokenBalance]) {
 }
 
 #[inline(always)]
-fn write_u64(out: &mut Vec<u8>, v: u64) {
+pub(crate) fn write_u64(out: &mut Vec<u8>, v: u64) {
     if v < 0x80 {
         out.push(v as u8);
         return;
@@ -16511,22 +16702,22 @@ fn write_u64_multi_scalar(out: &mut Vec<u8>, mut v: u64) {
 }
 
 #[inline(always)]
-fn write_u32(out: &mut Vec<u8>, v: u32) {
+pub(crate) fn write_u32(out: &mut Vec<u8>, v: u32) {
     write_u64(out, u64::from(v));
 }
 
 #[inline(always)]
-fn write_i32(out: &mut Vec<u8>, v: i32) {
+pub(crate) fn write_i32(out: &mut Vec<u8>, v: i32) {
     write_u32(out, ((v << 1) ^ (v >> 31)) as u32);
 }
 
 #[inline(always)]
-fn write_i64(out: &mut Vec<u8>, v: i64) {
+pub(crate) fn write_i64(out: &mut Vec<u8>, v: i64) {
     write_u64(out, ((v << 1) ^ (v >> 63)) as u64);
 }
 
 #[inline(always)]
-fn write_cpk(out: &mut Vec<u8>, pk: CompactPubkey) {
+pub(crate) fn write_cpk(out: &mut Vec<u8>, pk: CompactPubkey) {
     match pk {
         CompactPubkey::Id(id) => write_u32(out, id),
         CompactPubkey::Raw(r) => {
@@ -16537,7 +16728,7 @@ fn write_cpk(out: &mut Vec<u8>, pk: CompactPubkey) {
 }
 
 #[inline(always)]
-fn write_opt_cpk(out: &mut Vec<u8>, pk: Option<CompactPubkey>) {
+pub(crate) fn write_opt_cpk(out: &mut Vec<u8>, pk: Option<CompactPubkey>) {
     match pk {
         None => out.push(0),
         Some(k) => {
@@ -16547,7 +16738,7 @@ fn write_opt_cpk(out: &mut Vec<u8>, pk: Option<CompactPubkey>) {
     }
 }
 
-fn write_u32_gaps(out: &mut Vec<u8>, sorted: &[u32], name: &str) -> Result<(), String> {
+pub(crate) fn write_u32_gaps(out: &mut Vec<u8>, sorted: &[u32], name: &str) -> Result<(), String> {
     write_u32(out, sorted.len() as u32);
     let mut prev = 0u32;
     for (i, &id) in sorted.iter().enumerate() {
@@ -16572,7 +16763,7 @@ fn err_static(msg: &'static str) -> String {
 /// Low-latency strict minimal LEB128 u32 reader with 1/2/3-byte inline fast paths and `#[cold]`
 /// out-of-line error construction (avoids 9-cycle BMI2 `_pext_u32` loop-carried stall on 1–2 B gaps).
 #[inline(always)]
-fn read_u32_fast(r: &mut &[u8]) -> Result<u32, String> {
+pub(crate) fn read_u32_fast(r: &mut &[u8]) -> Result<u32, String> {
     let s = *r;
     if s.is_empty() {
         return Err(err_static("unexpected EOF reading u32"));
@@ -16619,7 +16810,11 @@ fn read_u32_gap(r: &mut &[u8]) -> Result<u32, String> {
     read_u32_fast(r)
 }
 
-fn read_u32_gaps_into(r: &mut &[u8], name: &str, out: &mut Vec<u32>) -> Result<(), String> {
+pub(crate) fn read_u32_gaps_into(
+    r: &mut &[u8],
+    name: &str,
+    out: &mut Vec<u32>,
+) -> Result<(), String> {
     let count = read_u32_fast(r)? as usize;
     out.clear();
     let reserve = count.min(8192);
@@ -16644,14 +16839,14 @@ fn read_u32_gaps_into(r: &mut &[u8], name: &str, out: &mut Vec<u32>) -> Result<(
 }
 
 #[inline(always)]
-fn read_u8(r: &mut &[u8]) -> Result<u8, String> {
+pub(crate) fn read_u8(r: &mut &[u8]) -> Result<u8, String> {
     let (&b, tail) = r.split_first().ok_or("unexpected EOF reading u8")?;
     *r = tail;
     Ok(b)
 }
 
 #[inline(always)]
-fn read_slice<'a>(r: &mut &'a [u8], len: usize) -> Result<&'a [u8], String> {
+pub(crate) fn read_slice<'a>(r: &mut &'a [u8], len: usize) -> Result<&'a [u8], String> {
     let (head, tail) = r
         .split_at_checked(len)
         .ok_or("unexpected EOF reading byte slice")?;
@@ -16660,7 +16855,7 @@ fn read_slice<'a>(r: &mut &'a [u8], len: usize) -> Result<&'a [u8], String> {
 }
 
 #[inline(always)]
-fn read_fixed32(r: &mut &[u8]) -> Result<[u8; 32], String> {
+pub(crate) fn read_fixed32(r: &mut &[u8]) -> Result<[u8; 32], String> {
     let s = read_slice(r, 32)?;
     Ok(s.try_into().expect("checked 32 bytes"))
 }
@@ -16685,7 +16880,7 @@ fn skip_varint(r: &mut &[u8]) -> Result<(), String> {
 }
 
 #[inline(always)]
-fn skip_n_varints(r: &mut &[u8], count: usize) -> Result<(), String> {
+pub(crate) fn skip_n_varints(r: &mut &[u8], count: usize) -> Result<(), String> {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {
         return skip_n_varints_mode::<true>(r, count);
@@ -16842,7 +17037,7 @@ fn skip_n_varints_track(r: &mut &[u8], count: usize, nm: &mut bool) -> Result<()
 }
 
 #[inline(always)]
-fn read_u64(r: &mut &[u8]) -> Result<u64, String> {
+pub(crate) fn read_u64(r: &mut &[u8]) -> Result<u64, String> {
     let s = *r;
     if s.is_empty() {
         return Err("unexpected EOF reading u64".to_string());
@@ -16913,7 +17108,7 @@ fn read_u64_multi_strict(r: &mut &[u8], b0: u8) -> Result<u64, String> {
 /// Checks 1-byte (`< 0x80`) BEFORE entering multi-byte BMI2 `_pext_u64` to preserve 1-cycle
 /// critical-path latency on ~90% of varints.
 #[inline(always)]
-fn read_u64_track(r: &mut &[u8], nm: &mut bool) -> Result<u64, String> {
+pub(crate) fn read_u64_track(r: &mut &[u8], nm: &mut bool) -> Result<u64, String> {
     let s = *r;
     if s.is_empty() {
         return Err("unexpected EOF reading u64".to_string());
@@ -16981,7 +17176,7 @@ fn read_u64_multi_track(r: &mut &[u8], b0: u8, nm: &mut bool) -> Result<u64, Str
 }
 
 #[inline(always)]
-fn read_u32(r: &mut &[u8]) -> Result<u32, String> {
+pub(crate) fn read_u32(r: &mut &[u8]) -> Result<u32, String> {
     let s = *r;
     if s.is_empty() {
         return Err("unexpected EOF reading u32".to_string());
@@ -17034,7 +17229,7 @@ fn read_u32(r: &mut &[u8]) -> Result<u32, String> {
 }
 
 #[inline(always)]
-fn read_u32_track(r: &mut &[u8], nm: &mut bool) -> Result<u32, String> {
+pub(crate) fn read_u32_track(r: &mut &[u8], nm: &mut bool) -> Result<u32, String> {
     let s = *r;
     if s.is_empty() {
         return Err("unexpected EOF reading u32".to_string());
@@ -17087,19 +17282,19 @@ fn read_u32_track(r: &mut &[u8], nm: &mut bool) -> Result<u32, String> {
 }
 
 #[inline(always)]
-fn read_i32_track(r: &mut &[u8], nm: &mut bool) -> Result<i32, String> {
+pub(crate) fn read_i32_track(r: &mut &[u8], nm: &mut bool) -> Result<i32, String> {
     let v = read_u32_track(r, nm)?;
     Ok(((v >> 1) as i32) ^ (-((v & 1) as i32)))
 }
 
 #[inline(always)]
-fn read_i64(r: &mut &[u8]) -> Result<i64, String> {
+pub(crate) fn read_i64(r: &mut &[u8]) -> Result<i64, String> {
     let v = read_u64(r)?;
     Ok(((v >> 1) as i64) ^ (-((v & 1) as i64)))
 }
 
 #[inline(always)]
-fn read_seq_len_track<T>(r: &mut &[u8], nm: &mut bool) -> Result<usize, String> {
+pub(crate) fn read_seq_len_track<T>(r: &mut &[u8], nm: &mut bool) -> Result<usize, String> {
     let len_u64 = read_u64_track(r, nm)?;
     let len = usize::try_from(len_u64).map_err(|_| "sequence length overflow".to_string())?;
     let elem_size = core::mem::size_of::<T>();
@@ -17155,13 +17350,16 @@ fn skip_utf8_slice_track(r: &mut &[u8], nm: &mut bool) -> Result<(), String> {
 }
 
 #[inline(always)]
-fn read_byte_slice_track<'a>(r: &mut &'a [u8], nm: &mut bool) -> Result<&'a [u8], String> {
+pub(crate) fn read_byte_slice_track<'a>(
+    r: &mut &'a [u8],
+    nm: &mut bool,
+) -> Result<&'a [u8], String> {
     let len = read_seq_len_track::<u8>(r, nm)?;
     read_slice(r, len)
 }
 
 #[inline(always)]
-fn read_cpk(r: &mut &[u8]) -> Result<CompactPubkey, String> {
+pub(crate) fn read_cpk(r: &mut &[u8]) -> Result<CompactPubkey, String> {
     let id = read_u32(r)?;
     if id != 0 {
         Ok(CompactPubkey::Id(id))
@@ -17171,7 +17369,7 @@ fn read_cpk(r: &mut &[u8]) -> Result<CompactPubkey, String> {
 }
 
 #[inline(always)]
-fn read_cpk_track(r: &mut &[u8], nm: &mut bool) -> Result<CompactPubkey, String> {
+pub(crate) fn read_cpk_track(r: &mut &[u8], nm: &mut bool) -> Result<CompactPubkey, String> {
     let id = read_u32_track(r, nm)?;
     if id != 0 {
         Ok(CompactPubkey::Id(id))
@@ -17181,7 +17379,7 @@ fn read_cpk_track(r: &mut &[u8], nm: &mut bool) -> Result<CompactPubkey, String>
 }
 
 #[inline(always)]
-fn read_opt_cpk(r: &mut &[u8]) -> Result<Option<CompactPubkey>, String> {
+pub(crate) fn read_opt_cpk(r: &mut &[u8]) -> Result<Option<CompactPubkey>, String> {
     match read_u8(r)? {
         0 => Ok(None),
         1 => Ok(Some(read_cpk(r)?)),
@@ -17190,7 +17388,10 @@ fn read_opt_cpk(r: &mut &[u8]) -> Result<Option<CompactPubkey>, String> {
 }
 
 #[inline(always)]
-fn read_opt_cpk_track(r: &mut &[u8], nm: &mut bool) -> Result<Option<CompactPubkey>, String> {
+pub(crate) fn read_opt_cpk_track(
+    r: &mut &[u8],
+    nm: &mut bool,
+) -> Result<Option<CompactPubkey>, String> {
     match read_u8(r)? {
         0 => Ok(None),
         1 => Ok(Some(read_cpk_track(r, nm)?)),

@@ -105,11 +105,12 @@ fn main() -> Result<()> {
         let batch = &index.rows[batch_start..batch_end];
         let chunk_size = batch.len().div_ceil(threads);
 
-        let chunk_results: Vec<Result<Vec<(Vec<u8>, u32, usize, bool)>>> = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(threads);
-            for chunk in batch.chunks(chunk_size) {
-                let blocks_file = Arc::clone(&blocks_file);
-                handles.push(s.spawn(move || -> Result<Vec<(Vec<u8>, u32, usize, bool)>> {
+        let chunk_results: Vec<Result<Vec<(Vec<u8>, u32, usize, bool)>>> = std::thread::scope(
+            |s| {
+                let mut handles = Vec::with_capacity(threads);
+                for chunk in batch.chunks(chunk_size) {
+                    let blocks_file = Arc::clone(&blocks_file);
+                    handles.push(s.spawn(move || -> Result<Vec<(Vec<u8>, u32, usize, bool)>> {
                     let mut decompressor = zstd::bulk::Decompressor::new()?;
                     let mut compressor = zstd::bulk::Compressor::new(zstd_level)?;
                     compressor.include_contentsize(true)?;
@@ -212,12 +213,13 @@ fn main() -> Result<()> {
                     }
                     Ok(out)
                 }));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("worker panicked"))
-                .collect()
-        });
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("worker panicked"))
+                    .collect()
+            },
+        );
 
         for chunk_res in chunk_results {
             for (compressed, uncomp_len, pk_count, was_zero_copy) in chunk_res? {

@@ -278,6 +278,11 @@ pub const ARCHIVE_V3_PROVENANCE_DIGEST_DOMAIN: &[u8] = b"blockzilla/archive-v3-p
 /// Frame 1a fee/CU split (`F3`/`P4` + V1 `S3`), typed `ix_compact` (`F2`), canonical `(block,tx,ix)`
 /// `vote_hash_registry.bin` (`G1`), and `None`-normalized gap/full-gap empty lists (`G3`/`G4`).
 pub const ARCHIVE_V3_ENCODER_RULES_V5_DEFINITIVE: &str = "v5-f1a-fee-g1-g3-g4";
+/// Canonical `encoder_rules` identifier for Definitive V3 (`BZSLOF3! v4` + `BZV3 v6`) archives:
+/// `40 B` dense slot index with explicit `f1a_len`/`f1b_len`/`c_len`/`main_sig_units`,
+/// `[F0][F1a][F2][F1b][F3][main_raw_sigs][C]` span order, SoA Frame 1a, O(1)-reward-skip Frame 2,
+/// dedicated Consensus Frame `C` (TowerBFT vote lane + Alpenglow markers), and PQ runway.
+pub const ARCHIVE_V3_ENCODER_RULES_V6_DEFINITIVE: &str = "v6-f1a-soa-f2-order-frame-c";
 const ARCHIVE_V3_ENCODER_RULES_DIGEST_DOMAIN: &[u8] = b"blockzilla-archive-v3-encoder-rules-v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -138,10 +138,7 @@ async fn main() -> Result<()> {
         args.cache_mib == 0,
         "result caching is disabled; --cache-mib must be 0"
     );
-    ensure!(
-        args.io_threads <= 128,
-        "--io-threads must be at most 128"
-    );
+    ensure!(args.io_threads <= 128, "--io-threads must be at most 128");
     let token = std::fs::read_to_string(&args.token_file).context("read private token file")?;
     let verify = match args.startup_verify {
         StartupVerifyArg::Sha256 => StartupVerify::Sha256,

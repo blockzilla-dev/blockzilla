@@ -40,7 +40,8 @@ use blockzilla_archive_v2::{
     ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY, ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V4,
     ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V5, ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES,
     ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS, ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN,
-    ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE, ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN, ArchiveV2HotBlockBlob,
+    ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE, ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN,
+    ARCHIVE_V3_SLOT_OFFSETS_VERSION, ARCHIVE_V3_STORED_FRAMES_FULL, ArchiveV2HotBlockBlob,
     ArchiveV2HotBlockHeader, ArchiveV2HotInstruction, ArchiveV2HotInstructionData,
     ArchiveV2HotLegacyMessage, ArchiveV2HotMessagePayload, ArchiveV2HotTxRow,
     ArchiveV2HotV0Message, ArchiveV3BlockhashRegistryHeader, ArchiveV3SlotOffsetsHeader,
@@ -376,8 +377,11 @@ fn build_sharded_definitive_v3_fixture(include_frame0_sidecar: bool) -> BuiltFix
             block_time_delta: (block.header.block_time.unwrap() - base_time) as i32,
             f0_len: f0_z.len() as u32,
             f1_len: f1_z.len() as u32,
+            f1a_len: 0,
+            f1b_len: 0,
             f2_len: f2_z.len() as u32,
             f3_len: f3_z.len() as u32,
+            c_len: 0,
             signature_count: sigs.len() as u32,
             rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE,
             row_flags: 0,
@@ -403,6 +407,7 @@ fn build_sharded_definitive_v3_fixture(include_frame0_sidecar: bool) -> BuiltFix
     // 3. slot_offsets.bin (BZSLOF3!)
     let blocks_bytes = (shard_bufs[0].len() + shard_bufs[1].len()) as u64;
     let so_hdr = ArchiveV3SlotOffsetsHeader {
+        version: ARCHIVE_V3_SLOT_OFFSETS_VERSION,
         flags: ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3
             | ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD
             | ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES
@@ -428,6 +433,8 @@ fn build_sharded_definitive_v3_fixture(include_frame0_sidecar: bool) -> BuiltFix
         registry_sha256_prefix: [0u8; 8],
         blockhash_registry_sha256_prefix: [0u8; 8],
         vote_hash_registry_sha256_prefix: [0u8; 8],
+        block_version: 0,
+        stored_frames_mask: ARCHIVE_V3_STORED_FRAMES_FULL,
     };
     let mut so_file = vec![0u8; so_hdr.file_len().unwrap() as usize];
     so_file[..ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN]
@@ -1666,8 +1673,11 @@ fn v5_1b_2f_streaming_tx_account_scanner_reads_only_f0_and_f1a_and_decodes_full_
                 block_time_delta: (block.header.block_time.unwrap() - base_time) as i32,
                 f0_len: f0_z.len() as u32,
                 f1_len: f1_total_z,
+                f1a_len: 0,
+                f1b_len: 0,
                 f2_len: f2_z.len() as u32,
                 f3_len: f3_z.len() as u32,
+                c_len: 0,
                 signature_count: sigs.len() as u32,
                 rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE,
                 row_flags: 0,
@@ -1678,6 +1688,7 @@ fn v5_1b_2f_streaming_tx_account_scanner_reads_only_f0_and_f1a_and_decodes_full_
     fs::write(root.join(archive_v3_blocks_shard_file_name(0)), &shard0).unwrap();
 
     let so_hdr = ArchiveV3SlotOffsetsHeader {
+        version: ARCHIVE_V3_SLOT_OFFSETS_VERSION,
         flags: ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3
             | ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD
             | ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES
@@ -1703,6 +1714,8 @@ fn v5_1b_2f_streaming_tx_account_scanner_reads_only_f0_and_f1a_and_decodes_full_
         registry_sha256_prefix: [0u8; 8],
         blockhash_registry_sha256_prefix: [0u8; 8],
         vote_hash_registry_sha256_prefix: [0u8; 8],
+        block_version: 0,
+        stored_frames_mask: ARCHIVE_V3_STORED_FRAMES_FULL,
     };
     let mut so_file = vec![0u8; so_hdr.file_len().unwrap() as usize];
     so_file[..ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN]

@@ -358,6 +358,9 @@ struct ProjectedIntegrityBlock {
     blockhash_id: u32,
     previous_blockhash_id: u32,
     signature_prefixes: Vec<u32>,
+    /// Populated for `BZSLOF3! v4` (`BZV3 v6`) Vote-Lane blocks whose signatures are split across
+    /// `[main_sigs]` and trailing Frame `C` `[vote_sigs]` and already interleaved by the decode worker.
+    interleaved_signatures: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Default)]
@@ -1862,13 +1865,28 @@ fn project_integrity_block(
         )));
     }
     let header = block.header();
+    let interleaved_signatures = if reader_is_v6_vote_lane(&block) {
+        block.inline_signatures().map(|s| s.to_vec())
+    } else {
+        None
+    };
     Ok(ProjectedIntegrityBlock {
         row,
         parent_slot: header.parent_slot,
         blockhash_id: header.blockhash_id,
         previous_blockhash_id: header.previous_blockhash_id,
         signature_prefixes: worker.signature_prefixes.clone(),
+        interleaved_signatures,
     })
+}
+
+#[inline]
+fn reader_is_v6_vote_lane(block: &BorrowedDecodedBlock<'_>) -> bool {
+    block.inline_signatures().is_some()
+        && usize::try_from(block.index_row.signature_count)
+            .ok()
+            .and_then(|c| c.checked_mul(SIGNATURE_BYTES))
+            == block.inline_signatures().map(<[u8]>::len)
 }
 
 fn decode_poh_payload_exact(
@@ -1996,13 +2014,24 @@ fn consume_integrity_block(
             "block {sequence} declares {signature_len} signature bytes, above admitted bound {admitted_maximum}"
         )));
     }
-    read_exact_at_reusing(
-        signature_file,
-        signature_file_name,
-        signature_start,
-        signature_len,
-        &mut state.signature_bytes,
-    )?;
+    if let Some(interleaved) = &block.interleaved_signatures {
+        if interleaved.len() != signature_len {
+            return Err(ArchiveIntegrityError::Invalid(format!(
+                "block {sequence} interleaved signatures len {} != expected {signature_len}",
+                interleaved.len()
+            )));
+        }
+        state.signature_bytes.clear();
+        state.signature_bytes.extend_from_slice(interleaved);
+    } else {
+        read_exact_at_reusing(
+            signature_file,
+            signature_file_name,
+            signature_start,
+            signature_len,
+            &mut state.signature_bytes,
+        )?;
+    }
 
     state.entry_jobs.clear();
     state

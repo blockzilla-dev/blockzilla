@@ -26,19 +26,22 @@ use crossbeam_queue::ArrayQueue;
 use crossbeam_utils::CachePadded;
 
 use blockzilla_archive_v2::{
-    ARCHIVE_V3_FRAME0_VERSION_V5, ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD,
-    ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS, ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader,
-    ArchiveV2HotBlockIndex, ArchiveV2HotBlockIndexRow, ArchiveV3Frame0Header,
+    ARCHIVE_V3_FRAME0_VERSION_V5, ARCHIVE_V3_FRAME0_VERSION_V6,
+    ARCHIVE_V3_HOT_INDEX_FLAG_COMPACT_HOT_PAYLOAD, ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS,
+    ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader, ArchiveV2HotBlockIndex,
+    ArchiveV2HotBlockIndexRow, ArchiveV3Frame0Header, ArchiveV3Frame0V6,
     BorrowedArchiveV2HotBlockBlobWithoutRewards, V3BlockSummaryCounts, V3DecodeScratch,
-    V3Frame0BlockFilter, V3KeySource, V3TxAccountScanScratch, archive_v3_blocks_file_name,
-    archive_v3_blocks_shard_file_name, count_v3_block_rows_only, count_v3_block_with_scratch,
-    decode_v3_concat_uncompressed_with_keys_and_scratch,
+    V3Frame0BlockFilter, V3KeySource, V3TxAccountScanScratch, V6BlockContext, V6DecodeScratch,
+    archive_v3_blocks_file_name, archive_v3_blocks_shard_file_name, count_v3_block_rows_only,
+    count_v3_block_with_scratch, decode_v3_concat_uncompressed_with_keys_and_scratch,
     decode_v3_concat_uncompressed_with_scratch, decode_v3_frame0_into,
     decode_v3_frame0_into_with_context, decode_v3_frame0_prefix_with_context,
     decode_v3_frames_to_hot_block_with_keys_and_scratch,
-    decode_v3_frames_to_hot_block_with_scratch,
-    deserialize_archive_v2_hot_block_blob_borrowed_current_without_rewards, is_v3_frame0_v5,
-    parse_slot_offsets_v3_file, slot_offsets_v3_shard_lengths,
+    decode_v3_frames_to_hot_block_with_scratch, decode_v6_frame0_into,
+    decode_v6_frames_selective_into,
+    deserialize_archive_v2_hot_block_blob_borrowed_current_without_rewards, empty_hot_block_blob,
+    is_v3_frame0_v5, parse_slot_offsets_v3_file, slot_offsets_v3_shard_lengths,
+    split_v6_frame_c_compressed, v6_frame0_matches_filter_raw,
 };
 use blockzilla_model::BlockCounts;
 
@@ -59,6 +62,81 @@ const MAX_FIREHOSE_BLOCK_BYTES: usize = 256 * 1024 * 1024;
 /// Resolve Frame 0 transaction pubkeys for BZV3 v5 Frame 3 decoding over HTTP,
 /// caching the hot 2 MiB `registry.bin` prefix (`65,536` keys) across all workers
 /// and coalescing cold ID runs. Failed reads are never cached (`B10`).
+fn resolve_firehose_v6_frame0_tx_pubkeys(
+    http: &HttpRangeSource,
+    registry_entries: u32,
+    prefix_cache: &Mutex<Option<Arc<[u8]>>>,
+    frame0: &ArchiveV3Frame0V6,
+) -> Result<Vec<[u8; 32]>, SourceError> {
+    const HOT_PREFIX_KEYS: usize = 65_536;
+    let prefix: Arc<[u8]> = {
+        let cached = prefix_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(p) = cached {
+            p
+        } else {
+            let entries = (registry_entries as usize).min(HOT_PREFIX_KEYS);
+            let loaded: Arc<[u8]> = if entries == 0 {
+                Arc::from([])
+            } else {
+                Arc::from(http.read_range(REGISTRY_FILE, 0, entries * 32)?)
+            };
+            let mut guard = prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_ref() {
+                Arc::clone(existing)
+            } else {
+                *guard = Some(Arc::clone(&loaded));
+                loaded
+            }
+        }
+    };
+    let prefix_entries = prefix.len() / 32;
+    let mut out = Vec::with_capacity(frame0.tx_pubkey_count());
+    for ids in [
+        &frame0.main_pubkey_ids[..],
+        &frame0.vote_only_pubkey_ids[..],
+    ] {
+        let mut i = 0usize;
+        while i < ids.len() {
+            let id = ids[i];
+            if id == 0 || id > registry_entries {
+                return Err(SourceError::Protocol(format!(
+                    "slot {} BZV3 v6 Frame 0 pubkey id {id} out of range 1..={registry_entries}",
+                    frame0.slot
+                )));
+            }
+            let idx = (id - 1) as usize;
+            if idx < prefix_entries {
+                let mut pk = [0u8; 32];
+                pk.copy_from_slice(&prefix[idx * 32..(idx + 1) * 32]);
+                out.push(pk);
+                i += 1;
+            } else {
+                let run_start = i;
+                let mut run_end = i + 1;
+                while run_end < ids.len()
+                    && ids[run_end] == ids[run_end - 1].saturating_add(1)
+                    && (run_end - run_start) < 256
+                {
+                    run_end += 1;
+                }
+                let run_len = run_end - run_start;
+                let off = u64::from(id - 1) * 32;
+                let bytes = http.read_range(REGISTRY_FILE, off, run_len * 32)?;
+                for chunk in bytes.chunks_exact(32) {
+                    let mut pk = [0u8; 32];
+                    pk.copy_from_slice(chunk);
+                    out.push(pk);
+                }
+                i = run_end;
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn resolve_firehose_v3_frame0_pubkeys(
     http: &HttpRangeSource,
     registry_entries: u32,
@@ -1678,7 +1756,7 @@ where
                 if !v3_header.canonical_v3()
                     || !v3_header.compact_hot_payload()
                     || !v3_header.inline_signatures()
-                    || !(v3_header.frame0_v4() || v3_header.frame0_v5())
+                    || !(v3_header.frame0_v4() || v3_header.frame0_v5() || v3_header.frame0_v6())
                 {
                     return Err(SourceError::Protocol(format!(
                         "slot_offsets.bin missing required Definitive V3 flags: {:#x}",
@@ -1755,7 +1833,7 @@ where
                 for entry in &v3_entries {
                     let compressed_len = entry
                         .row
-                        .compressed_len()
+                        .compressed_len_for(&v3_header)
                         .map_err(|e| SourceError::Protocol(format!("V3 row len: {e}")))?;
                     rows.push(ArchiveV2HotBlockIndexRow {
                         block_id: entry.row.block_id,
@@ -1892,7 +1970,11 @@ where
     let any_selected_incomplete_metadata = slot_offsets_v3.as_ref().is_some_and(|so| {
         so.entries
             .get(start_row..start_row + selected_rows.len())
-            .is_some_and(|slice| slice.iter().any(|e| e.row.has_incomplete_metadata()))
+            .is_some_and(|slice| {
+                slice
+                    .iter()
+                    .any(|e| e.row.has_incomplete_metadata_for(&so.header))
+            })
     });
     if compact_hot_payload
         && !any_selected_incomplete_metadata
@@ -2153,10 +2235,14 @@ where
                         };
                         let mut v3_f0_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
                         let mut v3_f1_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
+                        let mut v3_f1b_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
                         let mut v3_f2_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
                         let mut v3_f3_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
+                        let mut v3_fc_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
                         let mut v3_f0 = ArchiveV3Frame0Header::default();
+                        let mut v6_f0 = ArchiveV3Frame0V6::default();
                         let mut v3_scratch = V3DecodeScratch::default();
+                        let mut v6_scratch = V6DecodeScratch::default();
                         let mut v3_count_scratch = V3TxAccountScanScratch::default();
                         let mut worker_state = init_worker_ref(w, setup_ref);
                         while let Some((sub_id, compressed_buf)) =
@@ -2190,6 +2276,242 @@ where
                                             ))
                                         },
                                     )?;
+                                    if so.header.is_v4() {
+                                        let o1a = entry.row.f0_len as usize;
+                                        let o2 = o1a + entry.row.f1a_len as usize;
+                                        let o1b = o2 + entry.row.f2_len as usize;
+                                        let o3 = o1b + entry.row.f1b_len as usize;
+                                        let frames_end = o3 + entry.row.f3_len as usize;
+                                        let main_end = entry
+                                            .row
+                                            .main_end_for(&so.header)
+                                            .map_err(|e| SourceError::Protocol(format!("slot {} v6 main_end: {e}", row.slot)))?
+                                            as usize;
+                                        let expected_total = main_end + entry.row.c_len as usize;
+                                        if expected_total != frame.len() {
+                                            return Err(SourceError::Protocol(format!(
+                                                "slot {} BZV3 v6 span {expected_total} != compressed_len {}",
+                                                row.slot,
+                                                frame.len()
+                                            )));
+                                        }
+                                        let f0_raw_len = decompress_zstd_frame_into(
+                                            &mut decompressor,
+                                            &frame[..o1a],
+                                            &mut v3_f0_buf,
+                                            16 * 1024 * 1024,
+                                            row.slot,
+                                            "V6 frame0",
+                                        )?;
+                                        decode_v6_frame0_into(
+                                            &v3_f0_buf[..f0_raw_len],
+                                            Some(entry.slot),
+                                            &mut v6_f0,
+                                        )
+                                        .map_err(|e| {
+                                            SourceError::Protocol(format!(
+                                                "slot {} V6 frame0 decode: {e}",
+                                                row.slot
+                                            ))
+                                        })?;
+                                        let ctx = V6BlockContext::from_slot_offsets(
+                                            &so.header,
+                                            &entry.row,
+                                            entry.slot,
+                                            entry.parent_slot,
+                                        )
+                                        .map_err(|e| {
+                                            SourceError::Protocol(format!(
+                                                "slot {} V6 ctx: {e}",
+                                                row.slot
+                                            ))
+                                        })?;
+                                        v3_f0.format_version = ARCHIVE_V3_FRAME0_VERSION_V6;
+                                        v3_f0.slot = ctx.slot;
+                                        v3_f0.parent_slot = ctx.parent_slot;
+                                        v3_f0.blockhash_id = ctx.blockhash_id;
+                                        v3_f0.previous_blockhash_id = ctx.previous_blockhash_id;
+                                        v3_f0.block_time = ctx.block_time;
+                                        v3_f0.block_height = ctx.block_height;
+                                        v3_f0.tx_count = v6_f0.total_tx_count();
+                                        let filter_miss = if let Some(filter) = frame0_filter_ref
+                                            && !entry.row.has_incomplete_metadata_for(&so.header)
+                                        {
+                                            let nf = filter.clone().normalized();
+                                            !v6_frame0_matches_filter_raw(
+                                                &v3_f0_buf[..f0_raw_len],
+                                                Some(entry.slot),
+                                                &nf.any_pubkey_ids,
+                                                &nf.any_program_ids,
+                                                &nf.any_mint_ids,
+                                                None,
+                                                true,
+                                                true,
+                                                None,
+                                                None,
+                                            )
+                                            .map_err(|e| {
+                                                SourceError::Protocol(format!(
+                                                    "slot {} V6 frame0 filter: {e}",
+                                                    row.slot
+                                                ))
+                                            })?
+                                            .matched
+                                        } else {
+                                            false
+                                        };
+                                        if filter_miss {
+                                            skipped_blocks_by_frame0
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            let header = header_from_v3_frame0(&v3_f0);
+                                            (
+                                                FirehoseBlockPayload::V3Skipped {
+                                                    frame0: &v3_f0,
+                                                    header,
+                                                },
+                                                f0_raw_len as u64,
+                                            )
+                                        } else {
+                                            let include_state = matches!(
+                                                decode_level,
+                                                FirehoseDecodeLevel::Full
+                                                    | FirehoseDecodeLevel::State
+                                            );
+                                            let include_trace =
+                                                matches!(decode_level, FirehoseDecodeLevel::Full);
+                                            let f1a_raw_len = if o1a < o2 {
+                                                decompress_zstd_frame_into(
+                                                    &mut decompressor,
+                                                    &frame[o1a..o2],
+                                                    &mut v3_f1_buf,
+                                                    32 * 1024 * 1024,
+                                                    row.slot,
+                                                    "V6 frame1a",
+                                                )?
+                                            } else {
+                                                0
+                                            };
+                                            let f1b_raw_len = if o1b < o3 {
+                                                decompress_zstd_frame_into(
+                                                    &mut decompressor,
+                                                    &frame[o1b..o3],
+                                                    &mut v3_f1b_buf,
+                                                    32 * 1024 * 1024,
+                                                    row.slot,
+                                                    "V6 frame1b",
+                                                )?
+                                            } else {
+                                                0
+                                            };
+                                            let (f2_slice, f2_raw_len) = if include_state {
+                                                let n = if o2 < o1b {
+                                                    decompress_zstd_frame_into(
+                                                        &mut decompressor,
+                                                        &frame[o2..o1b],
+                                                        &mut v3_f2_buf,
+                                                        64 * 1024 * 1024,
+                                                        row.slot,
+                                                        "V6 frame2",
+                                                    )?
+                                                } else {
+                                                    0
+                                                };
+                                                (Some(&v3_f2_buf[..n]), n)
+                                            } else {
+                                                (None, 0)
+                                            };
+                                            let (f3_slice, f3_raw_len) = if include_trace {
+                                                let n = if o3 < frames_end {
+                                                    decompress_zstd_frame_into(
+                                                        &mut decompressor,
+                                                        &frame[o3..frames_end],
+                                                        &mut v3_f3_buf,
+                                                        64 * 1024 * 1024,
+                                                        row.slot,
+                                                        "V6 frame3",
+                                                    )?
+                                                } else {
+                                                    0
+                                                };
+                                                (Some(&v3_f3_buf[..n]), n)
+                                            } else {
+                                                (None, 0)
+                                            };
+                                            let (fc_slice, fc_raw_len) = if entry.row.c_len > 0 {
+                                                let (c_zstd, _vsigs) = split_v6_frame_c_compressed(
+                                                    &frame[main_end..expected_total],
+                                                    v6_f0.vote_sig_total(),
+                                                )
+                                                .map_err(|e| {
+                                                    SourceError::Protocol(format!(
+                                                        "slot {} V6 frame C split: {e}",
+                                                        row.slot
+                                                    ))
+                                                })?;
+                                                let n = decompress_zstd_frame_into(
+                                                    &mut decompressor,
+                                                    c_zstd,
+                                                    &mut v3_fc_buf,
+                                                    32 * 1024 * 1024,
+                                                    row.slot,
+                                                    "V6 frameC",
+                                                )?;
+                                                (Some(&v3_fc_buf[..n]), n)
+                                            } else {
+                                                (None, 0)
+                                            };
+                                            let dec_bytes = (f0_raw_len
+                                                + f1a_raw_len
+                                                + f1b_raw_len
+                                                + f2_raw_len
+                                                + f3_raw_len
+                                                + fc_raw_len)
+                                                as u64
+                                                + u64::from(v6_f0.total_sig_count()) * 64;
+                                            let need_keys =
+                                                include_trace || v6_f0.has_vote_lane();
+                                            let resolved = if need_keys {
+                                                Some(resolve_firehose_v6_frame0_tx_pubkeys(
+                                                    http_ref,
+                                                    registry_entries,
+                                                    reg_prefix_ref,
+                                                    &v6_f0,
+                                                )?)
+                                            } else {
+                                                None
+                                            };
+                                            let mut block = empty_hot_block_blob();
+                                            decode_v6_frames_selective_into(
+                                                &v6_f0,
+                                                ctx,
+                                                &v3_f1_buf[..f1a_raw_len],
+                                                f2_slice,
+                                                &v3_f1b_buf[..f1b_raw_len],
+                                                f3_slice,
+                                                fc_slice,
+                                                true,
+                                                true,
+                                                resolved
+                                                    .as_deref()
+                                                    .map(V3KeySource::Frame0Resolved),
+                                                &mut v6_scratch,
+                                                &mut block,
+                                            )
+                                            .map_err(|e| {
+                                                SourceError::Protocol(format!(
+                                                    "slot {} BZV3 v6 decode: {e}",
+                                                    row.slot
+                                                ))
+                                            })?;
+                                            (
+                                                FirehoseBlockPayload::V3Compact {
+                                                    frame0: &v3_f0,
+                                                    block,
+                                                },
+                                                dec_bytes,
+                                            )
+                                        }
+                                    } else {
                                     let o1 = entry.row.f0_len as usize;
                                     let o2 = o1 + entry.row.f1_len as usize;
                                     let o3 = o2 + entry.row.f2_len as usize;
@@ -2369,6 +2691,7 @@ where
                                                 dec_bytes,
                                             )
                                         }
+                                    }
                                     }
                                 } else if compact_hot_payload {
                                     let f0_zlen = zstd::zstd_safe::find_frame_compressed_size(frame)

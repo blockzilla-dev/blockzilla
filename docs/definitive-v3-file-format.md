@@ -1,8 +1,8 @@
-# Blockzilla Definitive V3 (`BZV3 v5`) Binary Format & Wire Specification
+# Blockzilla Definitive V3 (`BZSLOF3! v4` + `BZV3 v6`) Binary Format & Wire Specification
 
-> **Document Role:** Single authoritative, byte-for-byte specification for the **Definitive V3 on-disk archive format** (Part I, Sections 1–5) and **ephemeral serving wire formats** (Part II, Section 6).
-> **Format Version:** Definitive V3 (`BZSLOF3!` + `BZV3 v5` split-Frame-1 `[F0][F1a][F1b][F2][F3]` + `BZF003` + `BZBHR001` + `BZVHR002` + `BZKIDX1!` v3 + `generation.json` `schema_version = 3`).
-> **Version-5 Uniqueness Rule (`B1`/`F1`/`D3`/`W6`):** Format version `5` denotes **strictly** the 5-Zstd-frame split-Frame-1 layout with Frame 1a fee/CU metadata (`[F0 v5][F1a][F1b][F2 v5][F3 v5]`, `generation.json.encoder_rules = "v5-f1a-fee-g1-g3-g4"`). Commit `d21386d43` (PR #124) had an older version-5 layout with a single unsplit Frame 1, and an intermediate `2026-12-22 16:46` working tree had 3-byte headers in Frame 1a; neither was published. Delete or reconvert any trial epoch produced by an earlier build, and deploy readers built from the final split layout. Every reader reading Frame 1 (native readers, firehose, Worker, and WASM client) refuses a version-5 block whose first Zstd frame inside `f1_len` consumes the entire `f1_len`, and full decoders also refuse pre-`F3` split blocks via strict `F1a`↔`F1b` fee/CU validation. (Frame-0-only scanners cannot inspect Frame 1; `generation.json.encoder_rules` identifies the definitive encoder ruleset.)
+> **Document Role:** Single authoritative, byte-for-byte specification for the **Definitive Lean V3 on-disk archive format** (Part I, Sections 1–5) and **ephemeral serving wire formats** (Part II, Section 6).
+> **Format Version:** Definitive Lean V3 (`BZSLOF3! v4` `40 B` rows + `BZV3 v6` 1-RTT prefix span `[F0 v6][F1a SoA][F2 flipped][F1b][F3][main_raw_sigs][C]` + Dedicated Consensus Frame `C` `[C_zstd][raw_vote_sigs]` + `BZF003` + `BZBHR001` + `BZVHR002` + `BZKIDX1!` v3 + `generation.json` `schema_version = 3`, `encoder_rules = "v6-f1a-soa-f2-order-frame-c"`).
+> **Version History & Read Compatibility:** All readers retain full backward read compatibility for `BZSLOF3! v3` (`32 B` row) + `BZV3 v4`/`v5` (`encoder_rules = "v5-f1a-fee-g1-g3-g4"`) and serving formats `BZV3FRM1`/`BZV3RSV1`/`BZV3RES1`. All new conversions emit `BZSLOF3! v4` + `BZV3 v6`, and serving endpoints emit `BZV3FRM2`/`BZV3RSV2`/`BZV3RES2` for `v4`/`v6` epochs.
 > **Reference Implementation:** [`blockzilla-archive-v2`](../crates/compact-v2/blockzilla-archive-v2/src/), [`blockzilla-compact`](../crates/compact-v2/blockzilla-compact/src/), [`blockzilla-registry`](../crates/compact-v2/blockzilla-registry/src/registry.rs).
 
 ---
@@ -14,9 +14,9 @@
   - [2. Epoch Directory Layout (R2 vs `bz-2` vs NAS)](#2-epoch-directory-layout-r2-vs-bz-2-vs-nas)
   - [3. Zero-Storage Derived Fields (Recomputation Formulas)](#3-zero-storage-derived-fields-recomputation-formulas)
   - [4. Index, Registry & Archival Sidecar Files](#4-index-registry--archival-sidecar-files)
-  - [5. Block Store (`blocks-NNN.zstd` / `blocks.zstd`) & `BZV3 v5` Frames](#5-block-store-blocks-nnnzstd--blockszstd--bzv3-v5-frames)
+  - [5. Block Store (`blocks-NNN.zstd` / `blocks.zstd`) & `BZV3 v6` Frames](#5-block-store-blocks-nnnzstd--blockszstd--bzv3-v6-frames)
 - [Part II — Ephemeral Serving Wire Formats (Never Stored on Disk)](#part-ii--ephemeral-serving-wire-formats-never-stored-on-disk)
-  - [6. Serving Wire Formats (`BZV3FRM1`, `BZV3RSV1`, `BZV3TX01`, `BZV3RES1`)](#6-serving-wire-formats-bzv3frm1-bzv3rsv1-bzv3tx01-bzv3res1)
+  - [6. Serving Wire Formats (`BZV3FRM2`, `BZV3RSV2`, `BZV3RES2`, `BZV3TX01`, & Legacy `v1`)](#6-serving-wire-formats-bzv3frm2-bzv3rsv2-bzv3res2-bzv3tx01--legacy-v1)
 - [Part III — Integrity, Historical Repairs & Empirical Estimates](#part-iii--integrity-historical-repairs--empirical-estimates)
   - [7. Integrity Model, Validation Invariants & Historical Repairs](#7-integrity-model-validation-invariants--historical-repairs)
   - [8. Projected Storage & Sample Benchmark Summary](#8-projected-storage--sample-benchmark-summary)
@@ -49,12 +49,12 @@ Inside compressed block frames (`F0`–`F3`), Wincode-framed sidecars (`poh.winc
 
 ### 1.2 Core Composite Primitives
 - **`CompactPubkey`:** Encoded WITHOUT a separate tag byte using `0` as the raw sentinel:
-  - `id: varint u32` where `id >= 1` $\Rightarrow$ `CompactPubkey::Id(id)` (1-based index into Frame 0's local pubkey table inside Frames 1–3, or into `registry.bin` at the epoch level).
-  - `id == 0` followed immediately by `[u8; 32]` $\Rightarrow$ `CompactPubkey::Raw(bytes)`. **Forbidden in all frames (`F0`, `F1a`, `F1b`, `F2`, `F3`) of `BZV3 v5`**; every v5 pubkey lives in `registry.bin` and is referenced by local ID.
+  - `id: varint u32` where `id >= 1` $\Rightarrow$ `CompactPubkey::Id(id)` (1-based index into Frame 0's local pubkey table inside Frames `1a`/`1b`/`2`/`3`/`C`, or into `registry.bin` at the epoch level).
+  - `id == 0` followed immediately by `[u8; 32]` $\Rightarrow$ `CompactPubkey::Raw(bytes)`. **Forbidden in all frames (`F0`, `F1a`, `F2`, `F1b`, `F3`, `C`) of `BZV3 v5`/`v6`**; every pubkey lives in `registry.bin` and is referenced by local ID.
 - **`OwnedCompactRecentBlockhash`:**
   - `0x00` followed by `id: zigzag i32` $\Rightarrow$ `Id(id)` (signed index into `blockhash_registry.bin`).
   - `0x01` followed by `[u8; 32]` $\Rightarrow$ `Nonce(bytes)` (raw durable-nonce or out-of-window blockhash).
-- **Zstd Frames:** Standard RFC 8878 dictionary-free Zstd frames. Canonical V3 permits **only** Zstd levels `-1` (fast-decode mirror), `3` (fast archival), and **`6`** (canonical archival default); all main readers, the Worker, and the verifier reject any other level. Every Zstd frame (`F0`, `F1a`, `F1b`, `F2`, `F3`) MUST set `Frame_Content_Size` in its Zstd header. Per-frame Zstd content checksums are **not** written by default (integrity is sealed via PoH verification + full-epoch SHA-256 in `generation.json` + `I4` cross-file digests + Frame 0 `slot`), though native libzstd and `ruzstd` in Worker/WASM verify any frame checksum that happens to be present.
+- **Zstd Frames:** Standard RFC 8878 dictionary-free Zstd frames. Canonical V3 permits **only** Zstd levels `-1` (fast-decode mirror), `3` (fast archival), and **`6`** (canonical archival default); all main readers, the Worker, and the verifier reject any other level. Every non-empty Zstd frame (`F0`, `F1a`, `F2`, `F1b`, `F3`, `C_zstd`) MUST set `Frame_Content_Size` in its Zstd header; in `BZV3 v6`, empty frames are **canonically elided to `0` bytes** (`len == 0` in `BZSLOF3! v4` row). Per-frame Zstd content checksums are **not** written by default (integrity is sealed via PoH verification + full-epoch SHA-256 in `generation.json` + `I4` cross-file digests + Frame 0 `slot`), though native libzstd and `ruzstd` in Worker/WASM verify any frame checksum that happens to be present.
 
 ---
 
@@ -64,8 +64,8 @@ Definitive V3 separates cold block serving (**R2**: 6–7 logical objects + R2-s
 
 | File | Magic / Encoding | Typical Size (`ep100`–`ep1100`) | R2 | `bz-2` | NAS | Purpose |
 | :--- | :--- | ---: | :-: | :-: | :-: | :--- |
-| **`blocks-000.zstd ..`** *(or `blocks.zstd`)* | `[F0 v5][F1a][F1b][F2 v5][F3 v5][raw_sigs]` | `7.5–107 GiB` (`≤ 4 GiB` shards) | ✅ | ❌ | ✅ | Produced blocks only (0 skipped slots) + trailing uncompressed 64 B Ed25519 signatures. Shards stay strictly `≤ 4,294,967,295 B` (`< 5 GiB` R2 single-PUT limit). |
-| **`slot_offsets.bin`** | `BZSLOF3!` (`128 B` + `slots × 32 B`) | `13.18 MiB` | ✅ | ✅ | ✅ | O(1) dense slot index + epoch header + cross-file `build_id` & registry SHA-256 prefixes. |
+| **`blocks-000.zstd ..`** *(or `blocks.zstd`)* | `[F0 v6][F1a][F2][F1b][F3][main_sigs][C]` | `7.5–107 GiB` (`≤ 4 GiB` shards) | ✅ | ❌ | ✅ | Produced blocks only (0 skipped slots) + inline 64 B Ed25519 signatures + trailing Consensus Frame `C` (`[C_zstd][raw_vote_sigs]`). Shards stay strictly `≤ 4,294,967,295 B` (`< 5 GiB` R2 single-PUT limit). |
+| **`slot_offsets.bin`** | `BZSLOF3! v4` (`128 B` + `slots × 40 B`) | `16.48 MiB` | ✅ | ✅ | ✅ | O(1) dense slot index + epoch header (`block_version = 6`, `stored_frames_mask`) + per-frame lengths + cross-file `build_id` & registry SHA-256 prefixes. |
 | **`registry.bin`** | Raw `N × 32 B` pubkeys | `150 MiB – 1.14 GiB` | ✅ | ✅ | ✅ | Epoch pubkey dictionary (`id` → byte offset `(id - 1) << 5`). |
 | **`blockhash_registry.bin`** | `BZBHR001` (`32 B` + `(tail + blocks) × 32 B`) | `≤ 13,833,632 B` (`13.19 MiB`)¹ | ✅ | ✅ | ✅ | Contiguous predecessor tail + epoch blockhashes (1-GET `[-151..=0]` lookback). |
 | **`vote_hash_registry.bin`** | `BZVHR002` (`64 B` + `blocks × {32, 64} B`) | `0 B` / `12.9 MiB` / `26.3 MiB` | Cond.² | Cond.² | Cond.² | Cacheline-aligned vote hashes. **Omitted completely** when `vote_hash_row_len == 0`. |
@@ -93,22 +93,24 @@ Definitive V3 **does not store** `parent_slot`, `block_height`, `blockhash`, `pr
 
 | Derived Field | Recomputation Formula | Complexity / Invariant |
 | :--- | :--- | :--- |
-| **`slot`** | `header.first_slot + row_idx` | O(1). Cross-checked against Frame 0 v5's embedded `slot` (`f0.slot == row_slot`). |
-| **`is_skipped`** | `row.f0_len == 0` (all 32 row bytes MUST be `0x00`) | O(1). |
-| **`parent_slot`** | Scan backward `row_idx - 1, row_idx - 2, ...` in `slot_offsets.bin` to the first non-zero row (`f0_len != 0`). If `row.block_id == 0`: `0` when `epoch == 0`, else `header.first_slot - header.prev_last_slot_delta`. | O(skip run); odd `row_idx` shares a 64 B cacheline with `row_idx - 1`. |
+| **`slot`** | `header.first_slot + row_idx` | O(1). Cross-checked against Frame 0's embedded `slot` (`f0.slot == row_slot`). |
+| **`is_skipped`** | **`v4`:** `(row.f0_len_and_flags & (1 << 31)) == 0` (all `40` row bytes MUST be `0x00`, so `f0_len == 0` is valid on partial consensus-only shards!). **`v3`:** `row.f0_len == 0` (all `32` bytes `0x00`). | O(1). |
+| **`parent_slot`** | Scan backward `row_idx - 1, row_idx - 2, ...` in `slot_offsets.bin` to the first produced row (`SLOT_PRODUCED == 1`). If `row.block_id == 0`: `0` when `epoch == 0`, else `header.first_slot - header.prev_last_slot_delta`. | O(skip run). |
 | **`block_height`** | `None` if `first_block_height_block_id == u32::MAX` or `block_id < first_block_height_block_id`; else `Some(first_block_height + (block_id - first_block_height_block_id))`. | O(1). |
 | **`block_time`** | `None` if `row.block_time_delta == i32::MIN`; else `Some(header.base_block_time + i64::from(row.block_time_delta))`. | O(1). Signed `i32` covers `±68 years` (handles clock skew & halts). |
-| **`blockhash_id`** | `row.block_id + u32::from((header.flags & FLAG_BOUNDARY_ID_ZERO) != 0)` (`block_id + 1` in Canonical V3). | O(1). |
-| **`previous_blockhash_id`** | `blockhash_id.saturating_sub(1)` (`block_id` in Canonical V3; `0` on slot `0`). | O(1). |
-| **`[prev_bh, cur_bh]`** | Read the two 32-byte hashes from `blockhash_registry.bin` at byte offset `(1 + tail_count + block_id - 1) * 32` (for `BOUNDARY_ID_ZERO`, `tail_count >= 1`). Note: for `slot == 0`, Solana RPC `previousBlockhash` is `32` zero bytes (`11111111111111111111111111111111`) in Worker/resolver responses, whereas `BZBHR001` ID `0` stores `genesis_hash` for transaction `recent_blockhash` resolution. | O(1), 1 single 64 B read. |
-| **`shard_id` & `byte_offset`** | When `FLAG_SHARDED_BLOCKS` is set: `byte_offset = compressed_offset & 0xFFFF_FFFF`, `shard_id = (compressed_offset >> 32) as u16` → file `blocks-{shard_id:03}.zstd`. Otherwise `blocks.zstd` at `compressed_offset`. | O(1). |
-| **`frames_len`** | `f0_len + f1_len + f2_len + f3_len` | O(1). Exact contiguous 5-Zstd-frame stream `[byte_offset .. byte_offset + frames_len)` (`[F0][F1a][F1b][F2][F3]`). |
-| **`compressed_len`** | `frames_len + 64 * signature_count` | O(1). Exact block span `[byte_offset .. byte_offset + compressed_len)`. |
-| **`raw_sigs` span** | `[byte_offset + frames_len .. byte_offset + compressed_len)` inside `blocks*.zstd`. | O(1). |
-| **Single-tx sig slice** | `byte_offset + frames_len + 64 * sum(f0.signature_counts[0..tx_index])`, length `64 * f0.signature_counts[tx_index]`. | O(RLE runs) immediately after `magic`, `version`, varint `slot`, `tx_count`, and varint `f1a_zlen` in Frame 0 v5. |
-| **`uncompressed_len`** | Sum of RFC 8878 `Frame_Content_Size` across all 5 Zstd frames (`F0`, `F1a`, `F1b`, `F2`, `F3`). | O(1); bounded by `96 MiB` in Worker/`slot_index` and `256 MiB` in native archive reader/firehose. |
-| **`rewards_kind`** | 2 bits in row (`bits 24..=25`): `0` = `None`, `1` = `Some([])` (0 rewards), `2` = `Some(non-empty)` (exact count inside Frame 2). | O(1). |
-| **`block_program_ids`** | Frame 0 v5 stores 1-based local IDs `lid`: `epoch_id = block_pubkey_ids[lid - 1]`. | O(1). |
+| **`blockhash_id`** | `row.block_id + 1` on `BZSLOF3! v4` (unconditional `BOUNDARY_ID_ZERO`; on `v3`, `row.block_id + u32::from(BOUNDARY_ID_ZERO)`). | O(1). |
+| **`previous_blockhash_id`** | `blockhash_id.saturating_sub(1)` (`block_id`; `0` on slot `0`). | O(1). |
+| **`[prev_bh, cur_bh]`** | Read the two 32-byte hashes from `blockhash_registry.bin` at byte offset `(1 + tail_count + block_id - 1) * 32` (`tail_count >= 1`). Note: for `slot == 0`, Solana RPC `previousBlockhash` is `32` zero bytes (`11111111111111111111111111111111`) in Worker/resolver responses, whereas `BZBHR001` ID `0` stores `genesis_hash` for transaction `recent_blockhash` resolution. | O(1), 1 single 64 B read. |
+| **`shard_id` & `byte_offset`** | When `header.shard_count > 0` (`v4`) or `FLAG_SHARDED_BLOCKS` (`v3`): `byte_offset = compressed_offset & 0xFFFF_FFFF`, `shard_id = (compressed_offset >> 32) as u16` → file `blocks-{shard_id:03}.zstd`. Otherwise `blocks.zstd` at `compressed_offset`. | O(1). |
+| **`frames_len`** | **`v4`:** `f0_len + f1a_len + f2_len + f1b_len + f3_len`. **`v3`:** `f0_len + f1_len + f2_len + f3_len`. | O(1). Exact Main-Lane Zstd frames prefix. |
+| **`main_sigs_bytes`** | **`v4`:** `row.main_sig_units` if `FLAG_VARIABLE_SIG_BYTES` (future PQ), else `row.main_sig_units * 64`. | O(1). |
+| **`main_end` (`votes=false` prefix)** | **`v4`:** `frames_len + main_sigs_bytes`. | O(1). 1-GET prefix `[byte_offset .. byte_offset + main_end)` drops 100% of Consensus Frame `C`! |
+| **`compressed_len` (`span_len`)** | **`v4`:** `main_end + row.c_len`. **`v3`:** `frames_len + 64 * row.signature_count`. | O(1). Exact block span `[byte_offset .. byte_offset + compressed_len)`. |
+| **`c_zstd_len` & `raw_vote_sigs`** | **`v4`:** `vote_sig_bytes = f0.vote_sig_total() * 64`; `c_zstd_len = row.c_len - vote_sig_bytes`; `C_zstd = span[main_end .. main_end + c_zstd_len]`, `raw_vote_sigs = span[main_end + c_zstd_len .. span_len]`. | O(1) — zero extra row field needed! |
+| **Single-tx sig slice** | **`v4`/`v6`:** Using `f0.vote_bitmap` (`vote_rank_before(tx_index)` via word `POPCNT`): if `is_vote_tx(tx_index)`, read inside `raw_vote_sigs` at `64 * sum(f0.vote_sig_counts[0..vote_idx])`; else read inside `main_raw_sigs` at `64 * sum(f0.main_sig_counts[0..main_idx])`. | O(1) range read on either lane. |
+| **`uncompressed_len`** | Sum of RFC 8878 `Frame_Content_Size` across all non-empty Zstd frames (`F0`, `F1a`, `F2`, `F1b`, `F3`, `C_zstd`). | O(1); bounded by `96 MiB` in Worker/`slot_index` and `256 MiB` in native archive reader/firehose. |
+| **`rewards_kind`** | 2 bits in row (`bits 24..=25` of `f0_len_and_flags` in `v4`): `0` = `None`, `1` = `Some([])` (0 rewards), `2` = `Some(non-empty)` (exact count at tail of Frame 2). | O(1). |
+| **`main_program_ids`** | Frame 0 v6 stores 1-based local IDs `lid` into `7a`: `epoch_id = main_pubkey_ids[lid - 1]`. | O(1). |
 | **`registry_bytes`** | `header.registry_pubkey_count * 32` | O(1). |
 | **`blockhash_registry_bytes`** | `32 + (header.blockhash_tail_count + header.block_count) * 32` | O(1). |
 | **`vote_hash_registry_bytes`** | `0` if `vote_hash_row_len == 0`; else `64 + header.block_count * header.vote_hash_row_len` (`row_len ∈ {32, 64}` in Definitive V3; legacy V2 `65 B` format is headerless and forbidden in Definitive V3). | O(1). |
@@ -118,19 +120,19 @@ Definitive V3 **does not store** `parent_slot`, `block_height`, `blockhash`, `pr
 
 ## 4. Index, Registry & Archival Sidecar Files
 
-### 4.1 `slot_offsets.bin` — `BZSLOF3!`
+### 4.1 `slot_offsets.bin` — `BZSLOF3! v4` (40 B Row, Authoritative) & `v3` (32 B Read Compat)
 
-Total file size = `128 + slot_count * 32` bytes (`13,824,128 B` = `13.18 MiB` for `432,000` slots).
+For **`BZSLOF3! v4`** (authoritative Definitive Lean V3), total file size = `128 + slot_count * 40` bytes (`17,280,128 B` = `16.48 MiB` for `432,000` slots; `+3.30 MiB/epoch` vs `v3`). Every row carries all 6 frame lengths (`f0_len`, `f1a_len`, `f2_len`, `f1b_len`, `f3_len`, `c_len`) plus `main_sig_units` so every 1-RTT prefix range read (`F0`, `F0+F1a`, `F0+F1a+F2`, `votes=false`, `C`-only, full block) is O(1) directly from the index without decoding Frame 0 first.
 
 #### Fixed Header (`128 B` = 2 CPU cachelines)
 
 | Offset | Size | Alignment | Type | Field | Semantics / Validation |
 | ---: | ---: | :---: | :--- | :--- | :--- |
 | `0` | `8` | 8 | `[u8; 8]` | `magic` | `b"BZSLOF3!"` |
-| `8` | `2` | 2 | `u16` | `version` | `3` |
+| `8` | `2` | 2 | `u16` | `version` | **`4`** (authoritative `BZV3 v6+`; `3` retained for `BZV3 v4/v5` read compat) |
 | `10` | `2` | 2 | `u16` | `header_len` | `128` |
-| `12` | `2` | 2 | `u16` | `row_len` | `32` |
-| `14` | `2` | 2 | `u16` | `flags` | See bitfield below |
+| `12` | `2` | 2 | `u16` | `row_len` | **`40`** when `version == 4` (`32` when `version == 3`) |
+| `14` | `2` | 2 | `u16` | `flags` | See `v4` / `v3` bitfields below |
 | `16` | `4` | 4 | `u32` | `epoch` | Epoch number |
 | `20` | `4` | 4 | `u32` | `slot_count` | `1..=4,194,303` (`2^22 - 1`, Alpenglow-safe) |
 | `24` | `8` | 8 | `u64` | `first_slot` | Explicit first slot of epoch (`first_slot + slot_count` must not overflow `u64`) |
@@ -140,46 +142,49 @@ Total file size = `128 + slot_count * 32` bytes (`13,824,128 B` = `13.18 MiB` fo
 | `48` | `4` | 4 | `u32` | `prev_last_slot_delta` | `0` for `epoch == 0`; **strictly `> 0`** (and `<= first_slot`) for `epoch > 0` |
 | `52` | `4` | 4 | `u32` | `first_block_height_block_id` | `u32::MAX` if all `None`; else `< block_count` |
 | `56` | `8` | 8 | `u64` | `first_block_height` | `0` if `first_block_height_block_id == u32::MAX` |
-| *—* | *—* | *—* | *—* | *Cacheline 1 (`byte 64`)* | *Time anchor, mirrored aux geometry, and `I4` cross-file binding* |
+| *—* | *—* | *—* | *—* | *Cacheline 1 (`byte 64`)* | *Time anchor, mirrored aux geometry, `I4` cross-file binding, & `v4` dispatch* |
 | `64` | `8` | 8 | `i64` | `base_block_time` | Anchor Unix seconds for `row.block_time_delta` (`0` if all `None`) |
-| `72` | `2` | 2 | `u16` | `blockhash_tail_count` | `0..=300` (`>= 1` when `BOUNDARY_ID_ZERO` is set; mirrors `BZBHR001`) |
-| `74` | `1` | 1 | `u8` | `vote_hash_row_len` | `0` (omitted), `32` (`bank_hash`), or `64` (`[bank_hash, block_id_hash]`) in Definitive V3 (`65` rejected by all readers, `D4`) |
+| `72` | `2` | 2 | `u16` | `blockhash_tail_count` | `0..=300` (`>= 1` on `v4`; mirrors `BZBHR001`) |
+| `74` | `1` | 1 | `u8` | `vote_hash_row_len` | `0` (omitted), `32` (`bank_hash`), or `64` (`[bank_hash, block_id_hash]`) (`65` rejected, `D4`) |
 | `75` | `1` | 1 | `i8` | `zstd_level` | Strictly one of `-1`, `3`, or `6` (canonical archival default `6`) |
-| `76` | `2` | 2 | `u16` | `shard_count` | `0` (monolithic `blocks.zstd`, `SHARDED_BLOCKS == 0`) or `1..=1024` (`SHARDED_BLOCKS == 1`) |
-| `78` | `16` | 2 | `[u8; 16]` | `build_id` | `I4` conversion ID mirrored in `BZF003` & `BZVHR002` (content-addressed hash over epoch outputs; all-zero `[0; 16]` means "unset" for pre-`I4` fixtures only) |
-| `94` | `8` | 2 | `[u8; 8]` | `registry_sha256_prefix` | `I4` first 8 bytes of `SHA-256(registry.bin)` (`[0; 8]` means "unset" only on pre-`I4` fixtures) |
-| `102` | `8` | 2 | `[u8; 8]` | `blockhash_registry_sha256_prefix` | `I4` first 8 bytes of `SHA-256(blockhash_registry.bin)` (`[0; 8]` means "unset" only on pre-`I4` fixtures) |
+| `76` | `2` | 2 | `u16` | `shard_count` | `0` (monolithic `blocks.zstd`) or `1..=1024` (sharded `blocks-000.zstd ..`) |
+| `78` | `16` | 2 | `[u8; 16]` | `build_id` | `I4` conversion ID mirrored in `BZF003` & `BZVHR002` (`[0; 16]` only on pre-`I4` fixtures) |
+| `94` | `8` | 2 | `[u8; 8]` | `registry_sha256_prefix` | `I4` first 8 bytes of `SHA-256(registry.bin)` |
+| `102` | `8` | 2 | `[u8; 8]` | `blockhash_registry_sha256_prefix` | `I4` first 8 bytes of `SHA-256(blockhash_registry.bin)` |
 | `110` | `8` | 2 | `[u8; 8]` | `vote_hash_registry_sha256_prefix` | `I4` first 8 bytes of `SHA-256(vote_hash_registry.bin)` (MUST be `[0; 8]` when `vote_hash_row_len == 0`) |
-| `118` | `10` | 2 | `[u8; 10]` | `reserved` | Strictly zero (`[0u8; 10]`; all readers fail closed on non-zero bytes) |
+| `118` | `1` | 1 | `u8` | `block_version` | **`v4` only:** **`6`** (`BZV3 v6`; future `7` for PQ/TxV2). MUST be `0` on `version == 3`. |
+| `119` | `1` | 1 | `u8` | `stored_frames_mask` | **`v4` only:** Bitmask of physical span sections stored in `blocks*.zstd`: `bit 0 = F0`, `1 = F1a`, `2 = F2`, `3 = F1b`, `4 = F3`, `5 = MAIN_SIGS`, `6 = FRAME_C`, `bit 7 = 0` (`0x7F` for full canonical archives; supports future partial/consensus-only stores cleanly without ambiguity!). MUST be `0` on `version == 3`. |
+| `120` | `8` | 2 | `[u8; 8]` | `reserved` | Strictly zero (`[0u8; 8]`; all readers fail closed on non-zero bytes) |
 
-**Header `flags: u16`:**
-- `bit 0` (`0x0001`): `CANONICAL_V3` *(required by all readers including Worker `slot_index.rs`)*
-- `bit 1` (`0x0002`): `COMPACT_HOT_PAYLOAD` *(required by all readers including Worker `slot_index.rs`)*
-- `bit 2` (`0x0004`): `INLINE_SIGNATURES` *(required by all readers including Worker `slot_index.rs`)*
-- `bit 3` (`0x0008`): `FRAME0_V4` *(mutually exclusive with bit 8; all readers require `bit 3 ^ bit 8`)*
-- `bit 4` (`0x0010`): `BOUNDARY_ID_ZERO` *(always set by the Canonical V3 converter; readers also accept `0` for legacy compatibility)*
-- `bit 5` (`0x0020`): `FIRST_SEEN_REGISTRY` *(set iff `registry_order == "first-seen"`)*
-- `bit 6` (`0x0040`): `HAS_REPLAY_BACKFILLED_METADATA` *(required whenever any tx carries replay bits `11..=14` or `generation.json` carries `replay_metadata_provenance`)*
-- `bit 7` (`0x0080`): `SHARDED_BLOCKS` *(required iff `shard_count > 0`)*
-- `bit 8` (`0x0100`): `FRAME0_V5` *(mutually exclusive with bit 3; selects `BZV3 v5` across Frames 0–3)*
-- `bits 9..=11` (`0x0E00`): reserved zero (fail-closed)
-- `bits 12..=15` (`0xF000`): **advisory flags** (readers MUST ignore unrecognized bits here; bytes `118..=127` remain zero)
+**Header `flags: u16` for `BZSLOF3! v4` (`version == 4`):**
+Canonical V3, compact payload, and `BOUNDARY_ID_ZERO` are unconditional on `v4`, and sharding is derived directly from `shard_count > 0`, leaving clean non-redundant flags:
+- `bit 0` (`0x0001`): `V4_FLAG_FIRST_SEEN_REGISTRY` *(set iff `registry_order == "first-seen"`)*
+- `bit 1` (`0x0002`): `V4_FLAG_HAS_REPLAY_BACKFILLED_METADATA` *(required whenever any tx carries replay bits `11..=14` or `generation.json` carries `replay_metadata_provenance`)*
+- `bit 2` (`0x0004`): `V4_FLAG_VARIABLE_SIG_BYTES` *(future SIMD-0759 Post-Quantum mode; MUST be `0` when `block_version == 6`. When set on a future `block_version >= 7`, `row.main_sig_units` carries exact `main_sigs_bytes` instead of `sig_count` × `64 B`.)*
+- `bits 3..=11` (`0x0FF8`): reserved zero (fail-closed)
+- `bits 12..=15` (`0xF000`): **advisory flags** (readers MUST ignore unrecognized bits here)
 
-#### Fixed Dense Row (`32 B`, at `128 + (slot - first_slot) * 32`)
+*(Legacy `BZSLOF3! v3` `flags: u16` retain `bit 0 = CANONICAL_V3`, `bit 1 = COMPACT_HOT_PAYLOAD`, `bit 2 = INLINE_SIGNATURES`, `bit 3 = FRAME0_V4`, `bit 4 = BOUNDARY_ID_ZERO`, `bit 5 = FIRST_SEEN_REGISTRY`, `bit 6 = HAS_REPLAY_BACKFILLED_METADATA`, `bit 7 = SHARDED_BLOCKS`, `bit 8 = FRAME0_V5`, `bits 9..=11 = 0`, `bits 12..=15 = advisory`.)*
 
-2 rows per 64 B CPU cacheline, 128 rows per 4 KiB OS page, 2,048 rows per 64 KiB edge cache page.
+#### Fixed Dense Row for `BZSLOF3! v4` (`40 B`, at `128 + (slot - first_slot) * 40`)
+
+Worker index pages (`BZIP` v2) carry 512 rows = `20,480 B` (`20 KiB`) per page (vs `16 KiB` for `v3`).
 
 | Offset | Size | Alignment | Type | Field | Bit Layout / Rules |
 | ---: | ---: | :---: | :--- | :--- | :--- |
-| `0` | `8` | 8 | `u64` | `offset_and_id` | `bits 0..=41` = `compressed_offset` (if `SHARDED_BLOCKS`: `bits 0..=31` = intra-shard `u32` offset, `bits 32..=41` = `shard_id` `0..=1023`; else byte offset in `blocks.zstd`); `bits 42..=63` = `block_id` (`0..=4,194,302`, strictly contiguous `0, 1, ..., block_count - 1` across produced rows) |
+| `0` | `8` | 8 | `u64` | `offset_and_id` | `bits 0..=41` = `compressed_offset` (if `shard_count > 0`: `bits 0..=31` = intra-shard `u32` offset, `bits 32..=41` = `shard_id` `0..=1023`; else byte offset in `blocks.zstd`); `bits 42..=63` = `block_id` (`0..=4,194,302`, strictly contiguous `0, 1, ..., block_count - 1` across produced rows) |
 | `8` | `4` | 4 | `i32` | `block_time_delta` | `i32::MIN` = `None`; else `Some(base_block_time + delta)` |
-| `12` | `4` | 4 | `u32` | `f0_len` | Zstd Frame 0 byte length (`0` = skipped-slot canary; all 32 bytes MUST be `0x00`) |
-| `16` | `4` | 4 | `u32` | `f1_len` | Combined byte length of `F1a` + `F1b` back-to-back Zstd frames in `BZV3 v5` (MUST be `> 0` in v5) |
-| `20` | `4` | 4 | `u32` | `f2_len` | Zstd Frame 2 byte length |
-| `24` | `4` | 4 | `u32` | `f3_len` | Zstd Frame 3 byte length |
-| `28` | `4` | 4 | `u32` | `sig_count_and_flags` | `bits 0..=23` = `signature_count` (wire max `16,777,215`, reader cap `524,288` = `32 MiB`); `bits 24..=25` = `rewards_kind` (`0=None`, `1=Some([])`, `2=Some(rows)`, `3` rejected); `bit 26` = `ALPENGLOW_MARKERS`; `bit 27` = `INCOMPLETE_METADATA` (`I6`/`D2`/`G3`/`G4`); `bits 28..=31` = zero (rejected if non-zero) |
+| `12` | `4` | 4 | `u32` | `f0_len_and_flags` | `bits 0..=23` = `f0_len` (`u24`, max `16 MiB - 1`; `0` allowed iff `F0` omitted by `stored_frames_mask`); `bits 24..=25` = `rewards_kind` (`0=None`, `1=Some([])`, `2=Some(rows)`, `3` rejected); `bit 26` = `HAS_VOTE_LANE`; `bit 27` = `HAS_CONSENSUS_META` (`consensus_block_id` or `block_markers`); `bit 28` = `INCOMPLETE_METADATA` (`I6`/`G3`/`G4`); `bits 29..=30` = zero (fail-closed); **`bit 31` = `SLOT_PRODUCED`** (`1` on every produced row; `0` = skipped slot, where all `40` bytes MUST be `0x00`) |
+| `16` | `4` | 4 | `u32` | `f1a_len` | Zstd Frame 1a byte length (`0` iff elided: `main_tx_count == 0` or `F1a` omitted by mask) |
+| `20` | `4` | 4 | `u32` | `f2_len` | Zstd Frame 2 byte length (`0` iff elided: no Main-Lane metadata AND no emitted rewards tail) |
+| `24` | `4` | 4 | `u32` | `f1b_len` | Zstd Frame 1b byte length (`0` iff elided: `main_tx_count == 0`) |
+| `28` | `4` | 4 | `u32` | `f3_len` | Zstd Frame 3 byte length (`0` iff elided: no Main-Lane metadata) |
+| `32` | `4` | 4 | `u32` | `c_len` | Total Consensus Frame `C` byte length (`C_zstd + raw_vote_sigs`; `0` iff `!HAS_VOTE_LANE && !HAS_CONSENSUS_META` or `FRAME_C` omitted by mask) |
+| `36` | `4` | 4 | `u32` | `main_sig_units` | Main-Lane raw signature count (`× 64 B` when `VARIABLE_SIG_BYTES == 0`; exact byte length when `VARIABLE_SIG_BYTES == 1`; cap `32 MiB`) |
 
-**Row Validation Invariants:** Every produced row MUST satisfy: `block_id < header.block_count`, `signature_count * 64 <= 32 MiB`, `f0_len > 0`, `f1_len > 0` (v5), `f0_len + f1_len + f2_len + f3_len + 64 * signature_count` is between `1` and **`100,663,296` bytes (`96 MiB`, `W15`)**, and `[byte_offset .. byte_offset + compressed_len)` lies inside `4,294,967,295 B` (when `SHARDED_BLOCKS`, with `shard_id < header.shard_count`) or `header.blocks_bytes` (when monolithic). Across the whole file, produced rows MUST have contiguous `block_id = 0, 1, ..., header.block_count - 1`, and shard/monolithic byte spans MUST tile `header.blocks_bytes` exactly without gaps or overlaps.
+**Row Validation Invariants (`v4`):** Every produced row (`bit 31 == 1`) MUST satisfy: `block_id < header.block_count`, `main_sigs_bytes <= 32 MiB`, `f0_len > 0` whenever `(stored_frames_mask & STORED_FRAME_0) != 0`, `c_len == 0` iff neither `HAS_VOTE_LANE` nor `HAS_CONSENSUS_META` is set (when `STORED_FRAME_C` is set), `span_len = f0_len + f1a_len + f2_len + f1b_len + f3_len + main_sigs_bytes + c_len` is between `1` and **`100,663,296` bytes (`96 MiB`, `W15`)**, and `[byte_offset .. byte_offset + span_len)` lies inside `4,294,967,295 B` (when `shard_count > 0`, with `shard_id < header.shard_count`) or `header.blocks_bytes` (when monolithic). Across the whole file, produced rows MUST have contiguous `block_id = 0, 1, ..., header.block_count - 1`, and byte spans MUST tile `header.blocks_bytes` exactly without gaps or overlaps.
+
+*(Legacy `BZSLOF3! v3` `32 B` row: `[0..8] offset_and_id`, `[8..12] block_time_delta`, `[12..16] f0_len`, `[16..20] f1_len`, `[20..24] f2_len`, `[24..28] f3_len`, `[28..32] sig_count(u24) | rewards_kind(u2) | ALPENGLOW_MARKERS(b26) | INCOMPLETE_METADATA(b27) | zero(b28..=31)`.)*
 
 ---
 
@@ -335,14 +340,14 @@ Total file size = `64 + (row_count + 1) * 8 + data_bytes`.
       "sha256": "<64-hex-lowercase-sha256>"
     },
     "converter_version": "0.3.0+<git_rev>",
-    "encoder_rules": "v5-f1a-fee-g1-g3-g4",
+    "encoder_rules": "v6-f1a-soa-f2-order-frame-c",
     "verify_stride": 1,
     "files": [
       { "name": "blocks-000.zstd", "size": 4294901234, "sha256": "<64-hex-lowercase>" }
     ]
   }
   ```
-  *(Note: each entry in `files` uses `"size"`, NOT `"bytes"`; default `generation_id` is `"canonical-v3-epoch-<epoch>"`; `converter_version` appends `"-dirty"` when built from a modified git tree; `source_v2_digest`, `seed`, `converter_version`, `encoder_rules`, and `verify_stride` are optional and omitted when `null` — `upgrade` writes all applicable fields including `encoder_rules = "v5-f1a-fee-g1-g3-g4"`, while `seal` writes `converter_version` + `encoder_rules` and omits `source_v2_digest`/`seed`/`verify_stride`. `replay_metadata_provenance` also rejects unknown fields.)*
+  *(Note: each entry in `files` uses `"size"`, NOT `"bytes"`; default `generation_id` is `"canonical-v3-epoch-<epoch>"`; `converter_version` appends `"-dirty"` when built from a modified git tree; `source_v2_digest`, `seed`, `converter_version`, `encoder_rules`, and `verify_stride` are optional and omitted when `null` — `upgrade` writes all applicable fields including `encoder_rules = "v6-f1a-soa-f2-order-frame-c"`, while `seal` writes `converter_version` + `encoder_rules` and omits `source_v2_digest`/`seed`/`verify_stride`. `replay_metadata_provenance` also rejects unknown fields.)*
 
 #### Exact `generation_digest` Algorithm (`compute_archive_v3_generation_digest`)
 All fixed integers below are little-endian; `hash_str(s)` writes `(s.len() as u32).to_le_bytes()` followed by `s.as_bytes()`; `decode_sha256(hex)` decodes 64 lowercase hex chars to 32 raw bytes. Compute `SHA-256` over:
@@ -368,128 +373,113 @@ All fixed integers below are little-endian; `hash_str(s)` writes `(s.len() as u3
 
 ---
 
-## 5. Block Store (`blocks-NNN.zstd` / `blocks.zstd`) & `BZV3 v5` Frames
+## 5. Block Store (`blocks-NNN.zstd` / `blocks.zstd`) & `BZV3 v6` Frames
 
-### 5.1 Physical Block Span & Sharding
+### 5.1 Physical Block Span, 1-RTT Prefix Ordering & Canonical Empty-Frame Elision
 
-Produced blocks are concatenated with **zero padding and zero per-block wrappers**. When `FLAG_SHARDED_BLOCKS` is set, shards (`blocks-000.zstd`, `blocks-001.zstd`, …) roll over strictly on block boundaries whenever `cur_offset > 0 && cur_offset + block_span > shard_max_bytes` (converter option `--shard-max-bytes`, default `4,294,967,295` = `2^32 - 1`).
+Produced blocks are concatenated with **zero padding and zero per-block wrappers**. When `shard_count > 0`, shards (`blocks-000.zstd`, `blocks-001.zstd`, …) roll over strictly on block boundaries whenever `cur_offset > 0 && cur_offset + block_span > shard_max_bytes` (default `4,294,967,295` = `2^32 - 1`).
 
-Each block span `[byte_offset .. byte_offset + compressed_len)` consists of **5 back-to-back RFC 8878 Zstd frames** (every frame MUST set `Frame_Content_Size`) followed by raw Ed25519 signatures:
+Each `BZV3 v6` block span `[byte_offset .. byte_offset + span_len)` orders frames strictly by 1-RTT serving/indexing prefix so **every common query is a single contiguous byte-range read** with zero wasted bytes:
 
 ```text
-├── Frame 0 v5  (f0_len B, Zstd w/ content_size)                 ← Directory, slot check, f1a_zlen, RLE sigs, local IDs, filters
-├── Frame 1a v5 (f1a_zlen B, Zstd w/ content_size)               ← Per-tx flags, fee/CU metadata (F3), static keys, V0 LUTs + ALT cache, outer program indices
-├── Frame 1b v5 (f1_len - f1a_zlen B, Zstd w/ content_size)      ← Per-tx V1 remaining config, recent_blockhash, ix accounts/data, Alpenglow markers
-├── Frame 2 v5  (f2_len B, Zstd w/ content_size)                 ← State (block_rewards, SOL/token deltas, fee/CU/cost; no LUTs)
-├── Frame 3 v5  (f3_len B, Zstd w/ content_size)                 ← Execution Trace (key-patched CPI + predicted logs)
-└── raw_sigs    (signature_count × 64 B, raw)                    ← Uncompressed Ed25519 signatures in exact tx/signer order
+├── Frame 0 v6     (f0_len B, Zstd w/ content_size)        ← Directory, Stage-1 filters FIRST, 7c LAST
+├── Frame 1a v6    (f1a_len B, Zstd or 0 B if M == 0)      ← Main Lane SoA: [tx_flags][accounts_arena][exec_meta_arena]
+├── Frame 2 v6     (f2_len B, Zstd or 0 B if empty)        ← Main Lane State + Rewards (Flipped: [state_len][state][rewards])
+├── Frame 1b v6    (f1b_len B, Zstd or 0 B if M == 0)      ← Main Lane Pure Execution (V1 rem config, rbh, ix accounts/data)
+├── Frame 3 v6     (f3_len B, Zstd or 0 B if no trace)     ← Main Lane Execution Trace (key-patched CPI + predicted logs)
+├── main_raw_sigs  (main_sigs_bytes B, raw)                ← Uncompressed Main-Lane Ed25519 signatures (64 B × main_sig_units)
+└── Frame C        (c_len B, [C_zstd][raw_vote_sigs] or 0) ← Dedicated Consensus Frame: Alpenglow meta FIRST + TowerBFT Vote Lane
 ```
 
-**Selective decompression levels (`f1_len = f1a_zlen + f1b_zlen`; shares measured on full mainnet `epoch-1100`, §8.2):**
-- **Block filter / signature-count / tx-count:** Frame 0 only (`2.84%` of frames / `2.14%` of `blocks-*.zstd`)
-- **Per-tx accounts + V0 LUTs + outer programs + fee/CU inputs (`wallet` / `account` / `program` indexers):** Frame 0 + **Frame 1a only** (`13.84%` of frames / `10.46%` of `blocks-*.zstd`; skips `F1b` instructions, `F2`, `F3`, and `raw_sigs`)
-- **Complete State & Balances (`F3` / `P4`):** Frame 0 + Frame 1a + Frame 2 (`30.20%` of frames / `22.82%` of `blocks-*.zstd`, down from `64.39%` of frames before `F3`) — yields **complete `block_rewards`, `fee`, SOL balances (`sol_zero_sum`), `token_balances`, `compute_units_consumed`, `cost_units`, `err`, and `return_data`** directly via `V3DirectCursor::open_v5_f1a_f2_state_only` **without decompressing Frame 1b or Frame 3**!
-- **Events / Logs / CPI scan:** Frame 0 + Frame 1a + Frame 3 (`49.45%` of frames / `37.36%` of `blocks-*.zstd`)
-- **Ledger-only (full signed txs, no metadata):** Frame 0 + Frame 1a + Frame 1b (+ `raw_sigs`)
-- **Full `getBlock`:** All 5 Zstd frames + `raw_sigs` in **1 single range read**
+**Canonical empty-frame elision:** Whenever any frame has 0 logical bytes (e.g., `F1a`/`F1b` when `main_tx_count == 0`, `F2` when Main Lane has no metadata and no emitted rewards tail, `F3` when Main Lane has no metadata, or `C` when `!HAS_VOTE_LANE && !HAS_CONSENSUS_META`), the encoder writes **`0` bytes** (NO empty Zstd header) and records `len == 0` in the `BZSLOF3! v4` row. Readers fail closed if an elided condition carries non-zero bytes.
+
+**Single-Range-GET Selective Prefix Tiers (O(1) directly from `BZSLOF3! v4` `40 B` row):**
+1. **Block filter / directory:** `[0 .. f0_len)` (`F0` only)
+2. **Two-stage account / LUT / wallet tx filter:** `[0 .. f0_len + f1a_len)` (`F0 + F1a`; skips `exec_meta_arena` in `0 ns`, never reads `F2`/`F1b`/`F3`/`C`)
+3. **Complete State, SOL/Token Balances, Fees & Rewards (`mode=state`):** `[0 .. f0_len + f1a_len + f2_len)` (`F0 + F1a + F2`; 1 single range GET, **skips `F1b`, `F3`, `main_raw_sigs`, and `C`**! And `F2`'s leading `state_len` skips up to 1.32M epoch-boundary rewards in `0 ns`!)
+4. **Full Block Without Consensus Votes (`?votes=false` / `?excludeVotes=true`):** `[0 .. main_end)` (`F0 + F1a + F2 + F1b + F3 + main_raw_sigs`; 1 single range GET, drops 100% of Consensus Frame `C` = `44%–82%` byte reduction on TowerBFT epochs, zero `vote_hash_registry.bin` reads!)
+5. **Consensus-Only (`?mode=consensus`):** `[main_end .. span_len)` (`C` only; decodes Alpenglow `consensus_block_id` & `block_markers` with **zero Frame 0 and zero `registry.bin` dependency**)
+6. **Full `getBlock`:** `[0 .. span_len)` in **1 single range read**
 
 ---
 
-### 5.2 Frame 0 v5 — Directory, Local Pubkey Table & Exact Filters
+### 5.2 Frame 0 v6 — Stage-1 Filter Prefix, 3-Tier Local Pubkey Space & Reward-Only Tail
 
-**Block-local pubkey ID space (1-based):**
-- `1 ..= K_tx` (where `K_tx = block_pubkey_ids.len()`) maps to epoch `registry.bin` ID `block_pubkey_ids[lid - 1]`. Every transaction field across `F1a`, `F1b`, `F2`, `F3`, and `F0.block_mints` MUST reference only `1..=K_tx` (reward-only IDs and `Raw` keys are rejected).
-- `K_tx + 1 ..= K_tx + K_rew` (where `K_rew = reward_only_pubkey_ids.len()`) maps to epoch `registry.bin` ID `reward_only_pubkey_ids[lid - 1 - K_tx]`. Only `Frame 2.block_rewards` may reference `1..=K_tx + K_rew`.
-- `BZV3 v5` does **not** serialize `block_pubkey_raws`, `block_program_raws`, or `reward_only_pubkey_raws` on the wire (0 bytes — not even a `0` length prefix).
-
-**Compression-level note (`T6`):** Because `frame1a_compressed_len` is stored inside Frame 0 v5, Frame 0's uncompressed payload depends on the Zstd compression level used for `Frame 1a`.
+**Unified 1-based block-local pubkey ID space (`[7a][7b][7c]` — zero permutation / zero merge on `BZV3RSV2` & `BZV3RES2`):**
+- **`1 ..= K_main`** (`7a`, `main_pubkey_ids`): sorted ascending epoch `registry.bin` IDs touched by Main Lane (`F1a`/`F1b`/`F2`/`F3` and `block_mints`). Every Main-Lane key reference MUST lie in `1..=K_main`.
+- **`K_main + 1 ..= K_main + K_vote`** (`7b`, `vote_only_pubkey_ids`, present iff `HAS_VOTE_LANE`): sorted ascending epoch IDs touched **only** by the Vote Lane in Frame `C`, strictly disjoint from `7a`. Vote-Lane references may index `1..=K_main + K_vote`.
+- **`K_main + K_vote + 1 ..= K_total`** (`7c`, `reward_only_pubkey_ids`): sorted ascending epoch IDs touched **only** by `F2.block_rewards`, strictly disjoint from `7a ∪ 7b`. Placed **LAST** in Frame 0 so all account/program/mint filters and `rewards=false` callers stop parsing before `7c`!
+- Raw inline pubkeys (`CompactPubkey::Raw`) are **forbidden** across all `BZV3 v6` frames.
 
 | # | Field | Wire Encoding | Validation / Purpose |
 | :-: | :--- | :--- | :--- |
 | 1 | `magic` | `[u8; 4] = b"BZV3"` | Fixed |
-| 2 | `version` | `u8 = 5` | Fixed (`4` retained for legacy read compat only) |
-| 3 | `slot` | `varint u64` | **MUST equal** `slot` derived from `BZSLOF3!` (prevents cross-block swaps at 0% decode cost) |
-| 4 | `tx_count` | `u32` LE (4 B) | Fixed 4-byte LE (`<= 262,144`, `MAX_FRAME0_TX_COUNT`) |
-| 5 | `frame1a_compressed_len` | `varint u32` (`~2 B`) | Exact compressed byte length of `Frame 1a` inside `row.f1_len`. MUST satisfy `0 < frame1a_compressed_len < row.f1_len` AND equal the actual RFC 8878 compressed size of the first Zstd frame inside `f1_len` (`B2`/`B5`/`B6`). |
-| 6 | `signature_counts` | `run_count: varint u32`, then `run_count × (run_len: varint u32 (>=1), sig_count: u8)` | RLE per-tx signature counts placed first so single-tx signature slicing stops early. `sum(run_len) == tx_count`; `sum(run_len * sig_count) == row.signature_count`. |
-| 7a | `block_pubkey_ids` | `count: varint u32`, then `count` strictly positive `gap: varint u32` (`id[0]=gap[0]`, `id[i]=id[i-1]+gap[i]`) | Sorted ascending 1-based `registry.bin` IDs (`<= registry_pubkey_count`) for all **transaction accounts, programs, mints, loaded ALTs, token owners, tx rewards, logs, and return data** (excludes reward-only keys). Note: includes log & return-data keys as well as tx accounts. |
-| 7b | `reward_only_pubkey_ids` | `count: varint u32`, then `count` strictly positive `gap: varint u32` | Sorted ascending 1-based `registry.bin` IDs referenced **only by `block_rewards`**; strictly disjoint from `7a`. Lets `rewards=false` skip resolving 1M+ reward keys on epoch-boundary blocks. `K_tx + K_rew <= 2,097,152`. |
-| 8 | `block_program_lids` | `count: varint u32`, then `count` strictly positive `lid_gap: varint u32` | Sorted 1-based **local IDs into `7a`** (`1..=K_tx`) for every invoked outer & CPI program. Exact program filter (unless row bit `27` `INCOMPLETE_METADATA` is set, in which case scanners MUST decode the block). |
-| 9 | `block_blockhash_ids` | `count: varint u32`, then `count` `delta: zigzag i64` (`id[0]=delta[0]`, `id[i]=id[i-1]+delta[i]`) | Strictly ascending signed epoch blockhash IDs (`i32` range) referenced by txs in this block. |
-| 10 | `block_vote_refs` | `count: varint u32`, then `count` `packed: varint u32 = (gap << 2) \| presence_mask` | `block_id[0]=gap[0]`, `block_id[i]=block_id[i-1]+gap[i]` (strictly ascending for `i > 0`: `gap[i] >= 1`); `presence_mask ∈ {1: bank, 2: block_id, 3: both}` (`0` rejected). |
-| 11 | `block_mints` | `count: varint u32`, then `count × (mint_lid: varint u32, token_program_lid: varint u32, decimals: u8)` | 100%-complete mint table (including `Override` & `RawFallback` token balances), indexed by **0-based `mint_idx`** in Frame 2. `mint_lid ∈ 1..=K_tx`; `token_program_lid == 0` means `None`, else `1..=K_tx`. |
-
-No trailing bytes are permitted after field `11`.
+| 2 | `version` | `u8 = 6` | Fixed (`4`/`5` retained for `BZSLOF3! v3` read compat) |
+| 3 | `f0_flags` | `u8` | `bit 0 = HAS_VOTE_LANE` (`0x01`); `bits 1..=7 MUST be 0` (fail-closed) |
+| 4 | `slot` | `varint u64` | **MUST equal** `slot` derived from `BZSLOF3! v4` |
+| 5 | `main_tx_count` | `varint u32` | Main-Lane tx count `M` (`M + V <= 262,144`) |
+| 6 | `vote_tx_count` | *(iff `HAS_VOTE_LANE`)* `varint u32` | Vote-Lane tx count `V >= 1` (`0` rejected when `HAS_VOTE_LANE == 1`) |
+| — | *Stage-1 Filter Prefix* | *(placed FIRST so filters stop early!)* | *Zero-alloc prefix scan terminates as soon as `target_id > max_main_id`!* |
+| 7a.0 | `max_main_id` | `varint u32` | `0` if `7a` empty, else `main_pubkey_ids.last()` (O(1) upper-bound early-out!) |
+| 7a | `main_pubkey_ids` | `count: varint u32` + `count` gaps (`>= 1`) | Strictly ascending epoch IDs (`1..=K_main`) |
+| 8 | `main_program_lids` | `count: varint u32` + `count` gaps (`>= 1`) | Strictly ascending local IDs in `1..=K_main` invoked by Main Lane (top-level + CPI) |
+| 9 | `block_mints` | `count: varint u32` + `count × (mint_lid: varint u32, prog_lid: varint u32, decimals: u8)` | 100%-complete mint table (`mint_lid ∈ 1..=K_main`; `prog_lid == 0` = `None`, else `1..=K_main`) |
+| — | *Optional Vote-Lane Tables* | *(present iff `HAS_VOTE_LANE == 1`)* | *0 bytes on Alpenglow epochs `1065+`!* |
+| 7b.0 | `max_vote_id` | *(iff `HAS_VOTE_LANE`)* `varint u32` | `0` if `7b` empty, else `vote_only_pubkey_ids.last()` |
+| 7b | `vote_only_pubkey_ids` | *(iff `HAS_VOTE_LANE`)* `count: varint u32` + `count` gaps | Strictly ascending epoch IDs disjoint from `7a` (`K_main + 1 ..= K_main + K_vote`) |
+| — | *Hashes, Signatures & Lane Map* | | |
+| 10 | `block_blockhash_ids` | `count: varint u32` + `count` `zigzag i64` deltas | Strictly ascending signed epoch blockhash IDs (`i32` range) across both lanes |
+| 11 | `block_vote_refs` | *(iff `HAS_VOTE_LANE`)* `count: varint u32` + `count × packed: varint u32 = (gap << 2) \| mask` | Strictly ascending Vote-Lane `BZVHR002` refs (`mask ∈ {1, 2, 3}`; 0 bytes when `!HAS_VOTE_LANE`) |
+| 12a | `main_sig_counts` | *(iff `M > 0`)* RLE: `runs: varint u32`, `runs × (run_len: varint u32, sig_count: u8)` | `sum(run_len) == M`; `sum(run_len * sig_count) == row.main_sig_units` (when `!VARIABLE_SIG_BYTES`) |
+| 12b | `vote_sig_counts` | *(iff `HAS_VOTE_LANE`)* RLE: `runs: varint u32`, `runs × (run_len: varint u32, sig_count: u8)` | `sum(run_len) == V`; every `sig_count ∈ {1, 2}` |
+| 12c | `vote_bitmap` | *(iff `HAS_VOTE_LANE`)* `ceil((M + V) / 8)` raw bytes | LSB-first bit `ti & 7` of byte `ti >> 3` is `1` iff block tx `ti` is in Frame `C` Vote Lane. Exact popcount MUST equal `V`; unused high bits in final byte MUST be `0`. |
+| — | *Reward-Only Tail* | *(placed LAST so tx filters skip it!)* | |
+| 7c | `reward_only_pubkey_ids` | `count: varint u32` + `count` gaps (`>= 1`) | Strictly ascending epoch IDs disjoint from `7a ∪ 7b` (`K_main + K_vote + 1 ..= K_total`). No trailing bytes permitted. |
 
 ---
 
-### 5.3 Frame 1 v5 — Split Ledger (`1b-2F`: `[F1a][F1b]`, `F3` Fee/CU Hoisting, `O3` Restarts Removed)
+### 5.3 Frame 1a v6 (Main Lane SoA) & Frame 1b v6 (Main Lane Pure Execution)
 
-Frame 1 v5 removes the 32-tx `row_restarts` array from legacy v2–v4, moves V0 LUT `loaded_addresses` out of Frame 2, hoists per-tx ComputeBudget / V1 fee & CU metadata into Frame 1a (`F3`/`P4` + `S3`), and splits Frame 1 into **two back-to-back RFC 8878 Zstd frames** inside `row.f1_len` (`f1_len = f1a_zlen + f1b_zlen`, both with `Frame_Content_Size`). The exact split boundary sits immediately after `accounts_section` (`F1a` has no trailing bytes after `accounts_section`; `F1b` starts at `instr_section` and has no trailing bytes after `block_markers`).
+#### Sub-frame `F1a` — Main Lane Structure-of-Arrays (`f1a_len` B; elided to `0 B` when `M == 0`)
 
-#### Sub-frame `F1a` — Per-Tx Flags, Fee/CU Meta, Accounts, V0 LUTs & Outer Programs (`frame1a_compressed_len` B)
+`F1a` separates per-tx flags, account keys/LUTs, and execution metadata into **three contiguous arenas** so Stage-2 account filters (`find_v6_f1a_matching_txs`) scan `accounts_arena` with `exclude_failed` via `tx_flags` and **skip `exec_meta_arena` in `0 ns`**:
 
-| # | Field | Wire Encoding | Notes / Validation |
+| # | Field | Wire Encoding | Purpose / Validation |
 | :-: | :--- | :--- | :--- |
-| 1 | `tx_flags` | `tx_count: varint u32`, then `tx_count × (flags: varint u32)` | `tx_count` MUST equal Frame 0 `tx_count`. Exact bitfield (`T4`): `0 = HAS_METADATA`, `1 = MESSAGE_V0`, `2 = TX_RAW_FALLBACK` *(forbidden in v5)*, `3 = METADATA_RAW_FALLBACK` *(forbidden in v5)*, `4 = HAS_RETURN_DATA`, `5 = HAS_LOGS`, `6 = HAS_INNER_IX`, `7 = HAS_TOKEN_BALANCES`, `8 = HAS_LOADED_ADDRESSES`, `9 = HAS_ERROR`, `10 = HAS_COMPACT_VOTE_IX`, `11 = METADATA_REPLAY_BACKFILLED`, `12 = INNER_IX_REPLAY_BACKFILLED`, `13 = LOGS_REPLAY_BACKFILLED`, `14 = TOKEN_BALANCES_REPLAY_BACKFILLED`, `15..=31 = 0` *(fail-closed)*. Any bit in `11..=14` requires `bit 0` (`HAS_METADATA`) AND `BZSLOF3!` header bit `6` (`HAS_REPLAY_BACKFILLED_METADATA`). |
-| 2 | `accounts_section` | `byte_len: varint u32`, followed by `byte_len` bytes containing `tx_count` packed per-tx account entries | Every `CompactPubkey` MUST be `Id(lid)` with `1 <= lid <= K_tx` (`Raw` and reward-only IDs rejected). Must consume `byte_len` exactly with no trailing bytes in `F1a`. |
+| 1 | `main_tx_flags` | `[u16 LE; M]` (`2 * M` fixed bytes) | O(1) indexable per-Main-tx flags (`0=HAS_METADATA`, `1=MESSAGE_V0`, `2=TX_RAW_FALLBACK` *(forbidden)*, `3=METADATA_RAW_FALLBACK` *(forbidden)*, `4=HAS_RETURN_DATA`, `5=HAS_LOGS`, `6=HAS_INNER_IX`, `7=HAS_TOKEN_BALANCES`, `8=HAS_LOADED_ADDRESSES`, `9=HAS_ERROR`, `10=HAS_COMPACT_VOTE_IX`, `11..=14=REPLAY_BACKFILLED`, `15=0` fail-closed). Replay bits `11..=14` require `bit 0` AND `BZSLOF3! v4` header bit `1`. |
+| 2 | `accounts_arena` | `byte_len: varint u32`, followed by `byte_len` bytes | `M` packed per-tx account entries (exact byte layout below). |
+| 3 | `exec_meta_arena` | Remainder of `F1a` (`M` packed entries, no trailing bytes) | Per-tx header bytes `[1..3]`, `F3` fee/CU metadata, and `outer_program_indices` (never read by account filters!). |
 
-**Exact byte layout of each per-transaction entry inside `F1a.accounts_section` (`T1`, `T3`, `T7`, `T11`, `A1`/`F3`, `W13`):**
-1. **`tag: u8`** = `msg_kind | (loaded_mode << 2) | (has_limit << 4) | (has_price << 5) | (cu_class << 6)`:
-   - `msg_kind = tag & 0x03` ∈ `{0: Legacy, 1: V0, 2: V1}`. **`msg_kind == 3` (`Raw`) is invalid in version 5** (because `tx_flags` bits `2` and `3` are forbidden in v5) and MUST be rejected by all version-5 readers (`W13`).
-   - `loaded_mode = (tag >> 2) & 0x03` ∈ `{0: None, 1: AltCachePredicted, 2: RawFallback}` (`3` rejected).
-   - **Rule:** If `(tx_flags & HAS_METADATA) == 0`, `loaded_mode` MUST be `0`.
-   - **Rule:** `loaded_mode == 1` is permitted ONLY when `msg_kind == 1` (`V0`).
-   - `has_limit = (tag & (1 << 4)) != 0`:
-     - `Legacy`/`V0`: `true` iff the transaction contains at least one `ComputeBudget::SetComputeUnitLimit(u32)` (`tag 3, cb_tag 2`) instruction; `F1a` holds the **first** such instruction's `u32` value.
-     - `V1`: `true` iff `CompactTransactionConfig.compute_unit_limit` is `Some(u32)`.
-   - `has_price = (tag & (1 << 5)) != 0`:
-     - `Legacy`/`V0`: `true` iff the transaction contains at least one `ComputeBudget::SetComputeUnitPrice(u64)` (`tag 3, cb_tag 3`) instruction; `F1a` holds the **first** such instruction's `u64` value (micro-lamports/CU).
-     - `V1`: `true` iff `CompactTransactionConfig.priority_fee` is `Some(u64)` (lamports).
-   - `cu_class = (tag >> 6) & 0x03`:
-     - `0`: no CU prediction; `cb_ix_count` is implicit (`u32::from(has_limit) + u32::from(has_price)` for `Legacy`/`V0`; `0` for `V1`).
-     - `1`: pure Vote (`cb_ix_count == 0`, `ix_count == 1`, `vote_ix_count == 1`; `predicted_cu = 2_100`). For `Legacy`/`V0`, `has_limit` and `has_price` MUST both be `false`.
-     - `2`: single System instruction (`non_cb_ix_count == 1`, `system_ix_count == 1`, `ix_count == cb_ix_count + 1`; explicit `cb_ix_count` follows).
-     - `3`: no CU prediction, explicit `cb_ix_count` follows. **Canonical rule:** MUST be rejected if `cb_ix_count == implicit_cb_ix_count(msg_kind, has_limit, has_price)`.
-2. **`header`:** **2 fixed bytes** (`num_readonly_signed_accounts: u8`, `num_readonly_unsigned_accounts: u8`). `num_required_signatures` is omitted from `F1a` (`S7`) and reconstructed directly from Frame 0 v5 RLE `signature_counts[tx_index]`.
-3. **Optional fee/CU fields (`F3`, in exact order):**
-   - If `has_limit`: `limit: varint u32`
-   - If `has_price`: `price: varint u64`
-   - If `cu_class ∈ {2, 3}`: `cb_ix_count: varint u32`
-4. **`static_account_keys`:** `static_len: varint u32` (`<= 256`), followed by `static_len` local pubkeys (`lid: varint u32`, `1 <= lid <= K_tx`). **Rule (`N13`):** `f0.signature_counts[tx_index] <= static_len` (fail-closed).
-5. **`outer_program_indices`:** `ix_count: varint u32`, followed by `ix_count` literal `u8` bytes (`program_id_index` for each top-level instruction, moved out of `F1b` with zero duplication). **F1a-local validation:** `cb_ix_count <= ix_count`, `cu_class == 1` requires `cb_ix_count == 0 && ix_count == 1`, `cu_class == 2` requires `cb_ix_count + 1 == ix_count`.
-6. **If `msg_kind == 1` (`V0`), `address_table_lookups`:** `lut_count: varint u32` (`<= 256`), followed by `lut_count` entries of:
-   - `account_key`: local pubkey (`lid: varint u32`, `1 <= lid <= K_tx`)
-   - `writable_indexes`: `w_len: varint u32`, followed by `w_len` literal `u8` bytes
-   - `readonly_indexes`: `r_len: varint u32`, followed by `r_len` literal `u8` bytes
-   *(Total lookup indexes across all entries are also capped so `static_len + sum(w_len + r_len) <= 256`.)*
-7. **Resolved `loaded_addresses` (`alt_cache` rules, `T3`):**
-   - `loaded_mode == 0`: `loaded_writable = []`, `loaded_readonly = []` (`0` bytes).
-   - `loaded_mode == 1` (`AltCachePredicted`): walk all lookups in two passes — **first all `writable_indexes` of lookup `0..lut_count`, then all `readonly_indexes` of lookup `0..lut_count`**. For each `(alt_table_lid, table_idx: u8)` pair, check block-scoped `alt_cache[(alt_table_lid, table_idx)]`: on hit, emit `0` bytes and reuse cached `lid`; on miss, read `lid: varint u32` (`1 <= lid <= K_tx`) and insert into `alt_cache`.
-   - `loaded_mode == 2` (`RawFallback`): `w_len: varint u32` + `w_len` local pubkeys (`1..=K_tx`), then `r_len: varint u32` + `r_len` local pubkeys (`1..=K_tx`). **Does NOT read or mutate `alt_cache`.**
-   - **Per-tx key cap (`B4`):** `static_len + loaded_writable.len() + loaded_readonly.len() <= 256` (`MAX_SOLANA_TX_KEYS`).
-   - Concatenate `all_keys = [static_account_keys, loaded_writable, loaded_readonly]`.
+**Exact byte layout of each entry in `F1a.accounts_arena`:**
+1. **`acct_tag: u8`** = `msg_kind | (loaded_mode << 2) | (inline_static << 4)`:
+   - `msg_kind = acct_tag & 0x03` ∈ `{0: Legacy, 1: V0, 2: V1}` (**`3` reserved for future Transaction V2**, rejected in `v6`).
+   - `loaded_mode = (acct_tag >> 2) & 0x03` ∈ `{0: None, 1: AltCachePredicted, 2: RawFallback, 3: RawTxFallback}` (`3` requires `TX_RAW_FALLBACK`, forbidden in Canonical V3; `1` requires `msg_kind == 1` (`V0`) and `HAS_METADATA`; `loaded_mode != 0` requires `HAS_METADATA`).
+   - `inline_static = acct_tag >> 4`: if `0..=14`, exact `static_len`; if **`15`**, followed immediately by `static_len: varint u32` (`<= 256`; saves 1 byte on `~90%` of transactions!).
+2. **`static_account_keys`:** `static_len` local pubkeys (`lid: varint u32`, `1 <= lid <= K_main`). Must satisfy `main_sig_counts[mi] <= static_len`.
+3. **If `msg_kind == 1` (`V0`), single-pass per-LUT `address_table_lookups` + inline `AltCache` misses:** `lut_count: varint u32` (`<= 256`), then `lut_count` entries of:
+   - `table_lid: varint u32` (`1 <= table_lid <= K_main`)
+   - `w_len: varint u32` + `w_len` literal `u8` `writable_indexes`; if `loaded_mode == 1`, immediately followed by one `resolved_lid: varint u32` (`1..=K_main`) for each `(table_lid, w_idx)` **cache miss** (inserting into `main_alt_cache` immediately, **zero rewind / zero temp buffer**!)
+   - `r_len: varint u32` + `r_len` literal `u8` `readonly_indexes`; if `loaded_mode == 1`, immediately followed by one `resolved_lid: varint u32` for each `(table_lid, r_idx)` **cache miss**.
+4. **If `loaded_mode == 2` (`RawFallback`):** `loaded_w: Vec<local_id>` then `loaded_r: Vec<local_id>` (does NOT read or mutate `main_alt_cache`). Total `static_len + loaded_w.len() + loaded_r.len() <= 256`.
 
-#### Sub-frame `F1b` — Instruction Bodies & Consensus Tail (`f1_len - frame1a_compressed_len` B, `T2`, `A1`)
+**Exact byte layout of each entry in `F1a.exec_meta_arena`:**
+1. **`exec_tag: u8`** = `inline_ix | (has_limit << 4) | (has_price << 5) | (cu_class << 6)`:
+   - `inline_ix = exec_tag & 0x0F`: if `0..=14`, exact `ix_count`; if `15`, `ix_count: varint u32` follows after optional fee/CU fields.
+   - `has_limit` (`bit 4`), `has_price` (`bit 5`), and `cu_class` (`bits 6..=7`: `0=none`, `1=vote`, `2=single-System`, `3=explicit cb_ix_count`) follow the exact `F3`/`A1` rules: for `Legacy`/`V0`, `has_limit`/`has_price` hoist the **first** `SetComputeUnitLimit`/`SetComputeUnitPrice`; for `V1`, they hoist `CompactTransactionConfig.{compute_unit_limit, priority_fee}`.
+2. **`header_tail`:** 2 fixed bytes (`num_readonly_signed_accounts: u8`, `num_readonly_unsigned_accounts: u8`). `num_required_signatures` is reconstructed from `f0.main_sig_counts[mi]`.
+3. **Optional fee/CU fields (`F3`):** `limit: varint u32` (if `has_limit`), `price: varint u64` (if `has_price`), `cb_ix_count: varint u32` (if `cu_class ∈ {2, 3}`).
+4. **`outer_program_indices`:** optional `ix_count: varint u32` (iff `inline_ix == 15`), followed by `ix_count` literal `u8` bytes (`program_id_index` for each top-level instruction).
 
-| # | Field | Wire Encoding | Notes |
-| :-: | :--- | :--- | :--- |
-| 1 | `instr_section` | `byte_len: varint u32`, followed by `byte_len` bytes containing `tx_count` per-tx instruction bodies | Must consume `byte_len` exactly. `program_id_index` is NOT in `F1b`; it comes from `F1a.outer_program_indices`. |
-| 2 | `consensus_block_id` | `Option<[u8; 32]>` (`0x00` or `0x01 + 32 B`; any other tag rejected) | Alpenglow consensus block ID when present. |
-| 3 | `block_markers` | `count: varint u32`, then `count × (len: varint u32, raw_bytes)` | Alpenglow block markers; empty (`count == 0`) iff `BZSLOF3!` row bit `26` (`ALPENGLOW_MARKERS`) is `0`. No trailing bytes permitted. |
+#### Sub-frame `F1b` — Main Lane Pure Execution Bodies (`f1b_len` B; elided to `0 B` when `M == 0`)
 
-**Exact byte layout of each per-transaction body inside `F1b.instr_section` (`msg_kind ∈ {0, 1, 2}`):**
+`F1b` contains **strictly** the `M` concatenated per-transaction instruction bodies (zero outer length prefix, **zero consensus tail** — `consensus_block_id` and `block_markers` live in Dedicated Consensus Frame `C`!):
+
 1. **If `msg_kind == 2` (`V1`), remaining `config` fields (`A1`):**
    - `v1_rem_mask: u8`: `bit 0 = has loaded_accounts_data_size_limit`, `bit 1 = has heap_size`, `bits 2..=7 MUST be 0` (fail-closed).
-   - If `bit 0`: `loaded_accounts_data_size_limit: varint u32`.
-   - If `bit 1`: `heap_size: varint u32`.
-   *(Full `CompactTransactionConfig` combines `priority_fee = f1a.price`, `compute_unit_limit = f1a.limit`, plus these two optional fields.)*
-2. **`recent_blockhash: OwnedCompactRecentBlockhash`:** `0x00 + zigzag i32` (`Id`) OR `0x01 + [u8; 32]` (`Nonce`; any other tag rejected).
-3. **`ix_count` instruction bodies** *(using `ix_count` from `F1a.outer_program_indices`)*, each:
-   - `accounts`: `len: varint u32`, followed by `len` literal `u8` account indices
-   - `data`: `ArchiveV2HotInstructionData` (`tag: varint u32` in `0..=8`; unknown tags rejected):
-     - **`F3` value-omission rule (Legacy/V0 only, `msg_kind ∈ {0, 1}`):** On the **first** `ComputeBudget::SetComputeUnitLimit` (`tag 3, cb_tag 2`) in the transaction, the `u32` payload is **omitted** from `F1b` (0 bytes after `cb_tag 2`) and restored from `F1a.limit`; on the **first** `ComputeBudget::SetComputeUnitPrice` (`tag 3, cb_tag 3`), the `u64` payload is **omitted** from `F1b` and restored from `F1a.price`. Any **2nd or subsequent** `SetComputeUnitLimit` / `SetComputeUnitPrice` in the same transaction keeps its literal varint payload inline in `F1b` for 100% lossless round-trip. For **`V1` (`msg_kind == 2`)**, all `ComputeBudget` instructions keep their varint payloads inline in `F1b`.
-   - **Full-decoder `F1a`↔`F1b` cross-check (`A1` point 10, fail-closed):** After reading all `ix_count` instructions in `F1b`, the decoder MUST verify: (a) for `Legacy`/`V0`, `seen_first_limit == f1a.has_limit` and `seen_first_price == f1a.has_price`; (b) `actual_cb_ix_count == f1a.cb_ix_count` (counting tag `3` instructions only); and (c) `classify_cu_class(...) == f1a.cu_class`. Any discrepancy MUST be rejected.
+   - Optional `loaded_accounts_data_size_limit: varint u32` (bit 0) and `heap_size: varint u32` (bit 1).
+2. **`recent_blockhash: OwnedCompactRecentBlockhash`:** `0x00 + zigzag i32` (`Id`) OR `0x01 + [u8; 32]` (`Nonce`).
+3. **`ix_count` instruction bodies** *(using `ix_count` from `F1a.exec_meta_arena`)*, each `(accounts: Vec<u8>, data: ArchiveV2HotInstructionData)` using the exact `F3` first-limit/first-price omission rule (for Legacy/V0, the first `SetComputeUnitLimit` and first `SetComputeUnitPrice` omit their varint payloads in `F1b`, restored from `F1a.exec_meta_arena`; subsequent occurrences and all V1 instructions keep payloads inline) and strict `F1a`↔`F1b` cross-validation.
+   - **G1 Main-Lane Vote Hash Rule (Fail-Closed):** Any compact vote instruction (tags `5..=8`) residing in Main Lane (e.g., mixed vote + ComputeBudget, multi-vote, or V0 vote) **MUST** store its hashes inline as `ArchiveV2VoteHashRef::Zero` or `Raw([u8; 32])` and **MUST NEVER** emit `ArchiveV2VoteHashRef::Block(bid)`. Readers reject `Block(bid)` in `F1b`, guaranteeing `votes=false` never touches `vote_hash_registry.bin`!
 
 | Tag | Variant | Wire Payload (strict minimal LEB128) |
 | :-: | :--- | :--- |
@@ -532,14 +522,16 @@ Let `sig_count = f0.signature_counts[tx_index]`, `ix_count = f1a.outer_program_i
 
 ---
 
-### 5.4 Frame 2 v5 — State & Balances (`O1` + `I3` + `I8`)
+### 5.4 Frame 2 v6 — Main Lane State & Balances (Flipped for O(1) `0 ns` Reward Skip)
 
-Exact top-level Frame 2 layout (no trailing bytes permitted after `state_arena`):
+**Flipped top-level Frame 2 layout (`f2_len` B; elided to `0 B` iff `main_state_arena` is empty AND no rewards tail is emitted):**
 
-1. **`block_rewards: Option<ArchiveV2HotRewards>`:**
-   - `0x00` if `None` (`rewards_kind == 0`).
-   - `0x01`, followed by `num_partitions: Option<varint u64>` (`0x00` or `0x01 + varint u64`), followed by `reward_count: varint u64` (`<= 2,097,152`; `0` iff `rewards_kind == 1`, `>= 1` iff `rewards_kind == 2`), and `reward_count` `CompactReward` records:
-     - `pubkey: CompactPubkey` (local ID in `1..=K_tx + K_rew`; `Raw` forbidden)
+1. **`state_arena` FIRST:** `state_len: varint u32`, followed by `state_len` bytes containing one `CompactMetaStateV3` record for every **Main-Lane** transaction with `tx_flags & HAS_METADATA != 0` (in ascending Main-Lane order, maintaining Main-Lane-only `sol_state` and `tok_state`; ALT loaded addresses live in `F1a`).
+   - Because `state_arena` precedes `block_rewards`, readers with `rewards=false` (`discard_rewards=true`) finish after `state_len` bytes and **skip up to 1.32M epoch-boundary rewards in `0 ns`** without touching a single reward byte!
+2. **`block_rewards` TAIL:** Present iff `row.rewards_kind == 2` (`Some(non-empty)`) OR (`row.rewards_kind == 1` AND `num_partitions.is_some()`). When omitted (`rewards_kind == 0` or `rewards_kind == 1` with `num_partitions == None`), `0` bytes follow `state_arena` (no trailing bytes permitted). When present, encoded as Wincode LEB128 `ArchiveV2HotRewards`:
+   - `num_partitions: Option<varint u64>` (`0x00` or `0x01 + varint u64`)
+   - `reward_count: varint u64` (`<= 2,097,152`; `0` iff `rewards_kind == 1`, `>= 1` iff `rewards_kind == 2`), followed by `reward_count` `CompactReward` records:
+     - `pubkey: CompactPubkey` (local ID in `1..=K_total` across `[7a][7b][7c]`; `Raw` forbidden)
      - `lamports: zigzag i64`
      - `post_balance: varint u64`
      - `reward_type: zigzag i32` (`0 = Unspecified / null`, `1 = "Fee"`, `2 = "Rent"`, `3 = "Staking"`, `4 = "Voting"`)
@@ -548,9 +540,7 @@ Exact top-level Frame 2 layout (no trailing bytes permitted after `state_arena`)
        - `0x01, c: u8`: `commission = Some(c), commission_bps = None` *(historically mainnet `0..=1002`)*
        - `0x02, bps: varint u16`: `commission = None, commission_bps = Some(bps)` *(historically mainnet `1003+`)*
        - `0x03, c: u8, bps: varint u16`: `commission = Some(c), commission_bps = Some(bps)`
-       *(All four tags are valid on any epoch; the epoch notes describe historical mainnet data.)*
-   - *Streaming note (`I8`):* Readers can stream `CompactReward` records directly out of `frame2_bytes` without allocating a `Vec<CompactReward>` (critical for 1.3M-reward epoch-boundary blocks like epoch 650).
-2. **`state_arena`:** `byte_len: varint u32`, followed by `byte_len` bytes containing one `CompactMetaStateV3` record for every transaction with `tx_flags & HAS_METADATA != 0` (in ascending `tx_index` order, maintaining block-scoped `sol_state` and `tok_state` across transactions; ALT loaded addresses live in `F1a`).
+   - *Streaming note (`I8`):* Readers stream `CompactReward` records directly out of `frame2_bytes[state_end..]` without allocating a `Vec<CompactReward>`.
 
 #### Per-Transaction `CompactMetaStateV3` Record (Exact Field Order)
 
@@ -620,7 +610,7 @@ Replaces any 32-byte slice matching one of the **same transaction's** account ke
   - **Reconstruction:** Walk patches copying `gap` bytes from `residual` then 32 bytes from resolved `all_keys[acct_idx]`, then copy any trailing `residual` bytes. Output length is always `total_len`. Inline `Raw` pubkeys are forbidden (`X7`).
 
 #### 5.5.2 `inner_instructions` (`Option<Vec<CompactInnerInstructions>>`)
-- `0x00` = `None`. The writer sets row bit `27` (`INCOMPLETE_METADATA`) for every transaction with this value (there is no fees-only exception, `W5`).
+- `0x00` = `None`. The writer sets the `INCOMPLETE_METADATA` row bit (bit `28` in `BZSLOF3! v4`, bit `27` in `v3`) for every transaction with `inner_instructions == None` **except** Solana fees-only pre-execution failures (`err: Some(_) && inner_instructions == None && logs == None`, which never executed BPF/CPI and therefore have complete Frame-0 account/program/mint metadata).
 - `0x01`, followed by `group_count: varint u32`, and for each group (in ascending top-level `index` order):
   - `index: varint u32` (top-level instruction index)
   - `ix_count: varint u32`, and for each CPI instruction:
@@ -723,79 +713,127 @@ All `StrId` and `DataId` indices MUST be validated against `strings.len()` and `
 
 ---
 
-### 5.6 End-to-End Block Reconstruction Algorithm (Third-Party Reader Checklist)
+### 5.6 Dedicated Consensus Frame `C` (`[C_zstd][raw_vote_sigs]`)
 
-To decode block `slot` from an epoch directory:
-1. Read `slot_offsets.bin[0..128]` (`BZSLOF3!`) and validate magic, version `3`, required flags (`CANONICAL_V3`, `COMPACT_HOT_PAYLOAD`, `INLINE_SIGNATURES`, `FRAME0_V4 ^ FRAME0_V5`), `vote_hash_row_len ∈ {0, 32, 64}`, `zstd_level ∈ {-1, 3, 6}`, and zero reserved bytes `[118..128)`.
-2. Read the 32-byte row at `128 + (slot - first_slot) * 32`. If all zero, the slot was skipped.
-3. Derive `parent_slot`, `block_height`, `block_time`, `blockhash_id`, `previous_blockhash_id`, `shard_id`, `byte_offset`, `frames_len`, and `compressed_len` (`1..=96 MiB`) using Section 3.
-4. Read `[byte_offset .. byte_offset + compressed_len)` from `blocks-{shard_id:03}.zstd` (or `blocks.zstd`), split at `frames_len` into `frames_zstd` and `raw_sigs` (`signature_count * 64 B`).
-5. Decompress Frame 0 (`frames_zstd[0..f0_len]`), decode `BZV3 v5`, verify `f0.slot == slot`, `0 < f0.frame1a_compressed_len < f1_len`, `sum(f0.signature_counts) == row.signature_count`, and confirm no trailing bytes.
-6. Verify the RFC 8878 compressed size of the first Zstd frame inside `frames_zstd[f0_len .. f0_len + f1_len]` equals `f0.frame1a_compressed_len`, and the second Zstd frame consumes the exact remainder `f1_len - f0.frame1a_compressed_len` (`B1`/`B2`).
-7. Resolve 32-byte pubkeys from `registry.bin` at `(id - 1) * 32` for `f0.block_pubkey_ids` (and `f0.reward_only_pubkey_ids` if rewards are requested); resolve `[prev_bh, cur_bh]` + `f0.block_blockhash_ids` from `blockhash_registry.bin`; resolve `f0.block_vote_refs` from `vote_hash_registry.bin` (if `vote_hash_row_len != 0`).
-8. Decompress Frame 1a (`[f0_len .. f0_len + f1a_zlen]`) for `tx_flags`, fee/CU metadata (`F3`), static keys, V0 LUTs + ALT cache, and `outer_program_indices`, computing `V5TxFrame1Predict::from_v5_f1a` per tx. *(Per-tx account scanners stop after Frame 1a; complete SOL/fee/CU/token/reward scanners skip Frame 1b and jump straight to step 9!)*
-9. Decompress Frame 1b (`[f0_len + f1a_zlen .. f0_len + f1_len]`) for instruction bodies & Alpenglow markers, restoring first omitted `SetComputeUnitLimit` / `SetComputeUnitPrice` (Legacy/V0) and V1 `config` fields from Frame 1a, and verifying exact `F1a`↔`F1b` agreement (`A1` point 10).
-10. Decompress Frame 2 (`block_rewards` + `state_arena`), verifying `mask & LOADED_ADDRS == 0` and reconstructing `fee`, SOL balances (checked v5 zero-sum), token balances (unconditional prediction + checked v5 zero-sum), `compute_units_consumed`, and `cost_units`.
-11. Decompress Frame 3 (`inner_instructions` + `logs`), expanding `v5_patched_bytes` using resolved transaction `all_keys` and replaying `V5LogState` to decode tags `64..=72`, rejecting raw/reward-only key IDs (`X7`), validating all `StringTable`/`DataTable` references (`X1`), and confirming no trailing bytes.
-12. Slice `raw_sigs` into per-tx signature vectors using `f0.signature_counts` and resolve all 1-based local pubkey IDs via Frame 0's resolved key array.
+Frame `C` occupies the trailing `row.c_len` bytes of the block span (`[main_end .. span_len)`), elided completely (`c_len == 0`) whenever `!HAS_VOTE_LANE && !HAS_CONSENSUS_META`:
+
+```text
+Frame C (row.c_len B):
+  ├── C_zstd        (c_len - 64 * vote_sig_total B, RFC 8878 Zstd w/ content_size)
+  └── raw_vote_sigs (64 * vote_sig_total B, uncompressed raw Ed25519 signatures)
+```
+
+#### Exact Uncompressed `C_zstd` Layout (Alpenglow Meta FIRST, TowerBFT Vote Lane SECOND)
+1. **`c_flags: u8`** (MUST be non-zero; fail-closed on unknown bits):
+   - `bit 0` (`0x01`): `C_FLAG_HAS_CONSENSUS_BLOCK_ID`
+   - `bit 1` (`0x02`): `C_FLAG_HAS_BLOCK_MARKERS`
+   - `bit 2` (`0x04`): `C_FLAG_HAS_VOTE_LANE` *(MUST match `BZSLOF3! v4` row bit `26` and `F0` bit `0`)*
+   - `bit 3` (`0x08`): `C_FLAG_HAS_TLV_EXT` *(reserved for future TLV consensus extensions; fail-closed in `v6`)*
+   - `bit 4` (`0x10`): `C_FLAG_HAS_RAW_PQ_TAIL` *(reserved for future uncompressed PQ consensus cert tail; fail-closed in `v6`)*
+   - `bits 5..=7`: zero (fail-closed)
+2. **Alpenglow Consensus Metadata (0 Frame-0 / 0 `registry.bin` dependency!):**
+   - If `bit 0`: `consensus_block_id: [u8; 32]` (32 literal bytes)
+   - If `bit 1`: `marker_count: varint u32` (`1..=1,024`), then `marker_count × (len: varint u32, raw_bytes)`
+   *(A consensus-only reader stops immediately after step 2 without decoding Frame 0, `registry.bin`, or the Vote Lane!)*
+3. **TowerBFT Vote Lane (iff `bit 2` is set, `V = f0.vote_tx_count >= 1`):**
+   - `vote_tx_flags`: `[u16 LE; V]` (`2 * V` fixed bytes)
+   - `vote_msgs_arena`: `len: varint u32` + `len` bytes (`V` simplified Legacy 1-ix vote messages, each: `[h1, h2]: 2 B`, `key_count: varint u32`, `key_count` local pubkeys in `1..=K_main + K_vote`, `recent_blockhash: OwnedCompactRecentBlockhash`, `program_id_index: u8`, `accounts: Vec<u8>`, `data: ArchiveV2HotInstructionData`).
+   - `vote_state_arena`: `len: varint u32` + `len` bytes (`CompactMetaStateV3` for each Vote-Lane tx with `HAS_METADATA`, using its own strictly isolated `vote_sol_state`, `tx_pred` with `predicted_cu = 2_100` and `predicted_fee = sig_count * 5_000`, and zero Main-Lane coupling!).
+   - `vote_trace_arena`: remainder of `C_zstd` (`inner_instructions` + `logs` using V5 trace codec for each Vote-Lane tx with `HAS_METADATA`; no trailing bytes permitted).
+
+#### Exact Consensus-Vote Predicate & `G1` Vote Hash Rule
+A transaction is placed in Frame `C`'s **Vote Lane** if and only if **all** of the following hold:
+1. Legacy message (`msg_kind == 0`, not raw fallback) with `signature_count ∈ {1, 2}` and exactly `1` top-level instruction targeting `VOTE_PROGRAM_ID`.
+2. The single instruction is a typed consensus vote (`tags 5..=8`: `VoteCompactUpdateVoteState*` / `VoteTowerSync*`), or raw/unknown vote bytes whose 4-byte LE discriminant is one of the **8 consensus vote discriminants** `{2: Vote, 6: VoteSwitch, 8: UpdateVoteState, 9: UpdateVoteStateSwitch, 12: CompactUpdateVoteState, 13: CompactUpdateVoteStateSwitch, 14: TowerSync, 15: TowerSyncSwitch}`. Administrative Vote program instructions (`VoteWithdraw`, `Authorize`, `InitializeAccount`, `UpdateCommission`, etc.) stay in **Main Lane**.
+3. `is_consensus_vote_metadata_eligible`: if `HAS_METADATA`, the transaction has **no** loaded addresses, **no** token balances, **no** return data, **no** per-tx rewards, and **no** non-empty `inner_instructions`.
+
+**`G1` Canonical `vote_hash_registry.bin` Construction:** Only **Vote-Lane** consensus votes populate `vote_hash_registry.bin` (in strict `(block_id, tx_index, ix_index)` order) and emit `ArchiveV2VoteHashRef::Block(bid)`. Main-Lane compact vote instructions keep hashes `Zero`/`Raw`. Consequently, `?votes=false` / `MainOnlyNoVotes` readers **never** read `vote_hash_registry.bin` or `7b`.
+
+---
+
+### 5.7 Future Protocol Runway (Alpenglow, Post-Quantum SIMD-0759, Full PDA State Diffs)
+
+`BZSLOF3! v4` + `BZV3 v6` is designed so major Solana protocol upgrades slot in cleanly without invalidating historical epochs:
+- **Alpenglow Consensus Cutoff (`epoch 1065+`):** On Alpenglow epochs, `HAS_VOTE_LANE == 0` so `7b`, `block_vote_refs`, `vote_sig_counts`, `vote_bitmap`, `vote_hash_registry.bin`, and Vote-Lane arenas take **0 bytes**; Frame `C` carries only `consensus_block_id` and `block_markers` (`?mode=consensus` decodes them in 1 range GET with zero Frame 0 / registry dependency).
+- **Transaction V2 & Post-Quantum Signatures (SIMD-0759):** `BZSLOF3! v4` header `block_version` (byte `118`) bumps cleanly to `7`; `V4_FLAG_VARIABLE_SIG_BYTES` (flag bit `2`) switches `row.main_sig_units` from `sig_count × 64 B` to exact byte length; `F1a` `msg_kind == 3` is reserved for Transaction V2; and `C_FLAG_HAS_RAW_PQ_TAIL` (bit `4`) reserves an uncompressed post-quantum certificate tail after `C_zstd`.
+- **Future Full PDA Account-State & Lamport Diffs:** Because `stored_frames_mask` (byte `119`) and `block_version` (byte `118`) self-describe stored frames per epoch, full replayed account-data state diffs (`5–25 MB raw/block`) can be appended as a dedicated optional frame or companion delta stream in a future version without bloating `getBlock` hot frames (`F0..F3`).
+
+---
+
+### 5.8 End-to-End Block Reconstruction Algorithm (Third-Party Reader Checklist — `BZV3 v6`)
+
+To decode block `slot` from a Definitive Lean V3 (`BZSLOF3! v4` + `BZV3 v6`) epoch directory:
+1. Read `slot_offsets.bin[0..128]` (`BZSLOF3!`) and validate `version == 4`, `row_len == 40`, `block_version == 6`, `stored_frames_mask`, `vote_hash_row_len ∈ {0, 32, 64}`, `zstd_level ∈ {-1, 3, 6}`, and zero reserved bytes `[120..128)`.
+2. Read the 40-byte row at `128 + (slot - first_slot) * 40`. If `(f0_len_and_flags & (1 << 31)) == 0`, confirm all 40 bytes are `0x00` and return skipped slot.
+3. Derive `parent_slot`, `block_height`, `block_time`, `blockhash_id`, `previous_blockhash_id`, `shard_id`, `byte_offset`, `frames_len`, `main_sigs_bytes`, `main_end`, and `span_len` (`1..=96 MiB`) using Section 3.
+4. Issue **1 single range read** for the desired tier (`[0..f0_len+f1a_len+f2_len)` for `mode=state`, `[0..main_end)` for `votes=false`, `[main_end..span_len)` for `mode=consensus`, or `[0..span_len)` for full `getBlock`).
+5. Decompress Frame 0 (`span[0..f0_len]`), decode `BZV3 v6`, verify `f0.slot == slot`, `f0.has_vote_lane() == row.has_vote_lane()`, `f0.main_sig_total() == row.main_sig_units`, and no trailing bytes.
+6. Resolve 32-byte pubkeys from `registry.bin` in direct local-ID order `[7a][7b?][7c?]` (skipping `7b` when `!include_votes`, skipping `7c` when `!include_rewards`); resolve `[prev_bh, cur_bh]` + `f0.block_blockhash_ids` from `blockhash_registry.bin`; resolve `f0.block_vote_refs` from `vote_hash_registry.bin` only when `include_votes && !f0.block_vote_refs.is_empty()`.
+7. Decompress `F1a` (if `f1a_len > 0`): parse `main_tx_flags`, `accounts_arena` (updating `main_alt_cache` inline per LUT), and `exec_meta_arena` (computing `V5TxFrame1Predict` per Main tx). *(Stage-2 account filters stop after `accounts_arena`!)*
+8. Decompress `F2` (if `f2_len > 0`): decode `state_arena` (Main-Lane `CompactMetaStateV3` records with `sol_zero_sum` and `tok_state`), then decode or skip (`0 ns`) the trailing `block_rewards`. *(State-only readers stop here!)*
+9. Decompress `F1b` (if `f1b_len > 0`) and `F3` (if `f3_len > 0`): reconstruct Main-Lane messages (verifying strict `F1a`↔`F1b` fee/CU parity and forbidding `ArchiveV2VoteHashRef::Block`) and execution traces (`v5_patched_bytes` + `V5LogState`).
+10. If `c_len > 0` and `(include_votes || row.has_consensus_meta())`: split `C` at `c_zstd_len = c_len - 64 * f0.vote_sig_total()` into `(C_zstd, raw_vote_sigs)`, decompress `C_zstd`, extract `consensus_block_id` + `block_markers`, and (if `include_votes && has_vote_lane`) decode Vote-Lane messages, isolated `vote_state_arena`, and `vote_trace_arena`.
+11. Interleave Main-Lane and Vote-Lane transactions and signatures into exact block `tx_index` order using `f0.vote_bitmap` (or emit Main Lane directly when `!include_votes || !has_vote_lane`).
 
 ---
 
 # Part II — Ephemeral Serving Wire Formats (Never Stored on Disk)
 
-## 6. Serving Wire Formats (`BZV3FRM1`, `BZV3RSV1`, `BZV3TX01`, `BZV3RES1`)
+## 6. Serving Wire Formats (`BZV3FRM2`, `BZV3RSV2`, `BZV3RES2`, `BZV3TX01`, & Legacy `v1`)
 
-> **Important:** None of the formats in Section 6 are stored on disk in archive epochs. `BZV3FRM1`, `BZV3RSV1`, and `BZV3TX01` are constructed on-the-fly in memory by the Cloudflare Worker for `.bin` HTTP clients; `BZV3RES1` is the internal packed response returned by the `bz-2` resolution service to the Worker.
+> **Important:** None of the formats in Section 6 are stored on disk in archive epochs. `BZV3FRM2`, `BZV3RSV2`, and `BZV3TX01` (and legacy `BZV3FRM1`/`BZV3RSV1` for `v3`/`v5` epochs) are constructed on-the-fly in memory by the Cloudflare Worker for `.bin` HTTP clients; `BZV3RES2` (and `BZV3RES1` for `v3`/`v5`) is the internal packed response returned by the `bz-2` resolution service to the Worker. All wire formats are self-describing by their 8-byte magic, so the outer `BlockzillaGetBlockBundleV1` envelope requires zero encoding-enum churn!
 
 ### 6.1 `BlockzillaGetBlockBundleV1` Envelope (`GET /block/:slot.bin`)
-Serialized using **Wincode strict minimal LEB128** (`6-2`):
+Serialized using **Wincode strict minimal LEB128** (`6-2`). Supports query modes `?votes=false` / `?excludeVotes=true`, `?mode=state`, `?mode=consensus`, `?rewards=false`, and `?resolve=skip`:
 
 | # | Field | Wire Encoding | Notes |
 | :-: | :--- | :--- | :--- |
 | 1 | `version` | `varint u16` | `1` |
 | 2 | `slot` | `varint u64` | Block slot |
-| 3 | `hot_block_encoding` | `u8` | `0=Wincode`, `1=ZstdWincode`, **`2=V3StoredFrames` (`BZV3FRM1`)**, `3=V3ResolveInfo` |
-| 4 | `hot_block` | `Vec<u8>` (`len: varint u32` + bytes) | Encoded block payload (`BZV3FRM1` for V3) |
-| 5 | `block_access_encoding` | `u8` | **`3=V3ResolveInfo` (`BZV3RSV1`)** for V3 (or `0` when `?resolve=skip`) |
-| 6 | `block_access` | `Option<Vec<u8>>` (`0x00` or `0x01 + len: varint u32 + bytes`) | `BZV3RSV1` resolve payload (`0x00` when `?resolve=skip`; client then resolves keys from its own `registry.bin`) |
+| 3 | `hot_block_encoding` | `u8` | `0=Wincode`, `1=ZstdWincode`, **`2=V3StoredFrames` (`BZV3FRM2` for `v6`, `BZV3FRM1` for `v4/v5`)**, `3=V3ResolveInfo` |
+| 4 | `hot_block` | `Vec<u8>` (`len: varint u32` + bytes) | Encoded block payload (`BZV3FRM2` / `BZV3FRM1`) |
+| 5 | `block_access_encoding` | `u8` | **`3=V3ResolveInfo` (`BZV3RSV2` for `v6`, `BZV3RSV1` for `v4/v5`)** (or `0` when `?resolve=skip`) |
+| 6 | `block_access` | `Option<Vec<u8>>` (`0x00` or `0x01 + len: varint u32 + bytes`) | `BZV3RSV2` / `BZV3RSV1` resolve payload (`0x00` when `?resolve=skip`) |
 
-### 6.2 `BZV3FRM1` — Stored-Frames Block Payload (`72 B` Fixed LE Header + Verbatim `[F0..F3]`)
+### 6.2 `BZV3FRM2` — `BZV3 v6` Stored-Frames Payload (`64 B` Cacheline Header + Verbatim Frames)
 
-Prepended in RAM by the Worker so the client receives verbatim compressed `[F0][F1a][F1b][F2][F3]` frames (2.3–2.5× smaller on wire than uncompressed Wincode; Worker decodes only Frame 0):
-
-| Offset | Size | Type | Field | Notes |
-| ---: | ---: | :--- | :--- | :--- |
-| `0` | `8` | `[u8; 8]` | `magic` | `b"BZV3FRM1"` |
-| `8` | `8` | `u64` | `slot` | Derived from `BZSLOF3!` |
-| `16` | `8` | `u64` | `parent_slot` | Derived from `BZSLOF3!` (sent on wire because client lacks `slot_offsets.bin`) |
-| `24` | `4` | `u32` | `blockhash_id` | Derived from `BZSLOF3!` |
-| `28` | `4` | `u32` | `previous_blockhash_id` | Derived from `BZSLOF3!` |
-| `32` | `8` | `i64` | `block_time` | `i64::MIN` = `None` |
-| `40` | `8` | `u64` | `block_height` | `u64::MAX` = `None` |
-| `48` | `4` | `u32` | `reward_count` | **Not a count (`W16`).** Strictly `0` (row `rewards_kind ∈ {0, 1}`) OR **`0xFFFF_FFFF` (`u32::MAX` = `ARCHIVE_V3_REWARD_COUNT_DEFERRED`)** when `rewards_kind == 2` and the exact count lives in Frame 2 (`6-3`/`X12`). Clients MUST treat `u32::MAX` as "deferred to Frame 2", never as `4,294,967,295` rewards! |
-| `52` | `16` | `[u32; 4]` | `frame_zlens` | `[f0_zlen, f1_zlen, f2_zlen, f3_zlen]` (`f1_zlen = f1a_zlen + f1b_zlen` in `BZV3 v5`) |
-| `68` | `4` | `u32` | `flags` | `bit 0 = HAS_REWARDS_ENVELOPE`; **`bit 1 = INCOMPLETE_METADATA`** (`X13`, mirrors `BZSLOF3!` row bit 27 so WASM filters never skip incomplete blocks); `bits 2..=31 = 0` |
-| `72` | `sum(frame_zlens)` | `[u8]` | `frames` | Verbatim compressed `[F0][F1a][F1b][F2][F3]` bytes. No trailing bytes permitted. |
-
-### 6.3 `BZV3RSV1` — Flat ID-Free Block Resolve Info (`92 B` Fixed LE Header + Contiguous Arrays)
-
-Replaces `(id, [u8; 32])` mapping pairs with pure flat `[u8; 32]` arrays aligned with Frame 0's sorted ID lists:
+Prepended in RAM by the Worker for `BZV3 v6` blocks (1 single 64 B cacheline; supports full and partial 1-GET serving modes; raw signatures live in `BZV3RSV2`):
 
 | Offset | Size | Type | Field | Notes |
 | ---: | ---: | :--- | :--- | :--- |
-| `0` | `8` | `[u8; 8]` | `magic` | `b"BZV3RSV1"` |
-| `8` | `4` | `u32` | `flags` | `bit 0 = HAS_REWARD_PUBKEYS`; `bit 1 = HAS_SIGNATURE_COUNTS` (legacy v2 F0 only); `bits 2..=31 = 0` |
+| `0` | `8` | `[u8; 8]` | `magic` | `b"BZV3FRM2"` |
+| `8` | `8` | `u64` | `slot` | Derived from `BZSLOF3! v4` |
+| `16` | `8` | `u64` | `parent_slot` | Derived from `BZSLOF3! v4` |
+| `24` | `8` | `i64` | `block_time` | `i64::MIN` = `None` |
+| `32` | `8` | `u64` | `block_height` | `u64::MAX` = `None` |
+| `40` | `4` | `u32` | `f0_len_and_flags` | `bits 0..=23` = `f0_len` (`u24`); `bits 24..=25` = `rewards_kind` (`0..=2`); `bits 26..=31` = 6 delivery flags: `0=HAS_VOTE_LANE`, `1=HAS_CONSENSUS_META`, `2=INCOMPLETE_METADATA`, `3=PARTIAL_NO_VOTES`, `4=PARTIAL_STATE_ONLY`, `5=PARTIAL_CONSENSUS_ONLY` |
+| `44` | `4` | `u32` | `f1a_len` | Compressed `F1a` byte length (`0` if elided or omitted by partial mode) |
+| `48` | `4` | `u32` | `f2_len` | Compressed `F2` byte length (`0` if elided or omitted) |
+| `52` | `4` | `u32` | `f1b_len` | Compressed `F1b` byte length (`0` if elided or omitted) |
+| `56` | `4` | `u32` | `f3_len` | Compressed `F3` byte length (`0` if elided or omitted) |
+| `60` | `4` | `u32` | `c_zstd_len` | Compressed `C_zstd` byte length (`0` if elided or omitted by `PARTIAL_NO_VOTES`/`PARTIAL_STATE_ONLY`) |
+| `64` | `sum` | `[u8]` | `frames` | Verbatim compressed `[F0][F1a][F2][F1b][F3][C_zstd]`. No trailing bytes permitted. |
+
+*(Legacy `BZV3FRM1` for `BZSLOF3! v3` / `BZV3 v4/v5` epochs retains its `72 B` header: `magic = b"BZV3FRM1"`, `slot`, `parent_slot`, `blockhash_id`, `previous_blockhash_id`, `block_time`, `block_height`, `reward_count` (`0` or `u32::MAX` deferred marker), `frame_zlens: [u32; 4]`, `flags: u32` (`bit 0 = HAS_REWARDS_ENVELOPE`, `bit 1 = INCOMPLETE_METADATA`), followed by `[F0..F3]`.)*
+
+### 6.3 `BZV3RSV2` — `BZV3 v6` Zero-Copy Local-ID Resolve Info (`96 B` Fixed LE Header + Contiguous Arrays)
+
+Carries flat `[u8; 32]` pubkeys in **exact `BZV3 v6` local-ID order `[7a][7b?][7c?]`** so local ID `lid >= 1` indexes `pubkeys[lid - 1]` in **O(1) with zero ID translation or merge**, plus separate `main_signatures` and `vote_signatures` slices:
+
+| Offset | Size | Type | Field | Notes |
+| ---: | ---: | :--- | :--- | :--- |
+| `0` | `8` | `[u8; 8]` | `magic` | `b"BZV3RSV2"` |
+| `8` | `4` | `u32` | `flags` | `bit 0 = HAS_VOTE_PUBKEYS` (`7b` present); `bit 1 = HAS_REWARD_PUBKEYS` (`7c` present); `bits 2..=31 = 0` |
 | `12` | `32` | `[u8; 32]` | `blockhash` | Resolved blockhash |
 | `44` | `32` | `[u8; 32]` | `previous_blockhash` | Resolved previous blockhash |
-| `76` | `4` | `u32` | `pubkey_count` | Count of `[u8; 32]` entries in `pubkeys` (`<= 4,194,304`) |
-| `80` | `4` | `u32` | `blockhash_count` | Count of `[u8; 32]` entries in `blockhashes` (`== f0.block_blockhash_ids.len()`, `<= 4,194,304`) |
-| `84` | `4` | `u32` | `vote_hash_count` | Count of `[u8; 32]` entries in `vote_hashes` (`<= 4,194,304`) |
-| `88` | `4` | `u32` | `sig_bytes_len` | Byte length of raw `signatures` (`total_sigs * 64`, multiple of `64`, `<= 33,554,432`) |
-| `92` | var | arrays | payload | Flat `pubkeys`, `blockhashes`, `vote_hashes`, `signatures`, optional `(tx_count: u32 LE, signature_counts: [u8; tx_count])`. No trailing bytes permitted. |
+| `76` | `4` | `u32` | `pubkey_count` | Count of `[u8; 32]` entries in `[7a][7b?][7c?]` (`<= 4,194,304`) |
+| `80` | `4` | `u32` | `blockhash_count` | Count of `[u8; 32]` entries in `f0.block_blockhash_ids` order |
+| `84` | `4` | `u32` | `vote_hash_count` | Count of `[u8; 32]` entries in `f0.block_vote_refs` order (`0` when `PARTIAL_NO_VOTES`) |
+| `88` | `4` | `u32` | `main_sig_bytes` | Byte length of `main_signatures` (multiple of `64`, `<= 32 MiB`) |
+| `92` | `4` | `u32` | `vote_sig_bytes` | Byte length of `vote_signatures` (multiple of `64`, `0` when `PARTIAL_NO_VOTES`, sum `<= 32 MiB`) |
+| `96` | var | arrays | payload | Flat `pubkeys`, `blockhashes`, `vote_hashes`, `main_signatures`, `vote_signatures`. No trailing bytes permitted. |
 
-**Exact Key & Vote-Hash Alignment Rules (`6-5`):**
-- **`pubkeys` order:** When `HAS_REWARD_PUBKEYS == 0`, `pubkeys` aligns 1:1 with `f0.block_pubkey_ids` (tx local IDs `1..=K_tx`). When **`HAS_REWARD_PUBKEYS == 1`**, `pubkeys` aligns 1:1 with **`f0.all_pubkey_ids_sorted()`** (the ascending epoch-ID merge of `f0.block_pubkey_ids` and `f0.reward_only_pubkey_ids` — NOT `[block_pubkey_ids, reward_only_pubkey_ids]` concatenation!). Readers map local ID `lid` to `pubkeys` by finding `epoch_id` in `all_pubkey_ids_sorted()` (using a two-pointer merge over `block_pubkey_ids` and `reward_only_pubkey_ids` in `O(K_tx + K_rew)`).
-- **`vote_hashes` count & order:** Walk `f0.block_vote_refs` in order; for each entry, append `bank_hash` if `(presence_mask & 1) != 0`, then `block_id_hash` if `(presence_mask & 2) != 0`. Total count MUST equal `vote_hash_count`.
+*(Legacy `BZV3RSV1` for `v4/v5` retains its `92 B` header with `pubkeys` aligned to `f0.all_pubkey_ids_sorted()` when `HAS_REWARD_PUBKEYS == 1`, plus a single `signatures` region.)*
 
 ### 6.4 `BZV3TX01` — Single-Transaction Bundle (`40 B` Fixed LE Header + Flat Tx Resolve Info)
 
@@ -841,18 +879,21 @@ Produced on-the-fly by the Worker on `GET /v1/block/:slot/:txIndex.bin` (`6-6`, 
 5. JSON-RPC accepts only `transactionDetails: "full"` and commitments `"finalized"` / `"confirmed"` (other values return `-32602`; error `-32015` is not emitted).
 6. A stored `blockTime` of `0` renders as `null`.
 
-### 6.6 `BZV3RES1` — Internal Resolver Packed Response (`GET /v1/block/{slot}`, `6-7`/`R10`)
-Returned by the `bz-2` resolution service when requested with `Accept: application/vnd.blockzilla.v3-slot-resolution` (max `80 MiB`; all fixed integers little-endian; no trailing bytes permitted):
-1. `magic`: `b"BZV3RES1"` (8 B)
-2. `locator_len: u32` (`1..=4,096`) + Wincode LEB128 `LocatorV1`: `{ version: varint u16, source_prefix: String, generation: String, epoch: varint u64, row: (block_id: varint u32, slot: varint u64, compressed_offset: varint u64, compressed_len: varint u32, uncompressed_len: varint u32, tx_count: varint u32, first_tx_ordinal: varint u64, first_signature_ordinal: varint u64, signature_count: varint u32), parent_slot: varint u64, blockhash: [u8; 32], previous_blockhash: [u8; 32], message_schema: u8, metadata_schema: u8, blocks_file: (length: varint u64, etag: String), sigs_file: (length: varint u64, etag: String) }`
-3. `frame0_compressed_len: u32`, `slot_stored_lens: [u32; 3]` (`[f1_len, f2_len, f3_len]`)
-4. `flags: u8`: `bit 0 = HAS_REWARDS_ENVELOPE`, `bit 1 = HAS_BLOCK_TIME`, `bit 2 = HAS_BLOCK_HEIGHT`, `bit 3 = INLINE_SIGNATURES`, `bit 4 = BLOCKS_SHORT_NAME`, `bit 5 = SHARDED_BLOCKS`, `bit 6 = INCOMPLETE_METADATA` (`X13`), `bit 7 = 0`
-5. Conditional fixed fields: `shard_id: u16` (if bit 5), `block_time: i64` (if bit 1), `block_height: u64` (if bit 2)
-6. `reward_count: u32` (`0` or `u32::MAX` deferred marker), `refs_sha256: [u8; 32]` (`SHA-256` commitment over `b"BZV3REF1"` + slot/parent/hashes + `all_pubkey_ids_sorted()` + blockhashes + vote refs + signature counts)
-7. RLE `signature_counts`: `run_count: u32`, then `run_count × (run_len: u32, sig_count: u8)`
-8. `pubkeys`: `pubkey_count: u32`, then `pubkey_count × [u8; 32]` in exact **`f0.all_pubkey_ids_sorted()`** order (`6-5`/`R10`)
-9. `blockhashes`: `bh_count: u32`, then `bh_count × (id: i32, hash: [u8; 32])` in strictly ascending `id` order
-10. `vote_hashes`: `vh_count: u32`, then `vh_count × (block_id: u32, mask: u8, optional bank_hash: [u8; 32], optional block_id_hash: [u8; 32])` in strictly ascending `block_id` order
+### 6.6 `BZV3RES2` — `BZV3 v6` Internal Resolver Packed Response (`GET /v1/block/{slot}?votes=...&rewards=...`)
+Returned by the `bz-2` resolution service for `BZSLOF3! v4` + `BZV3 v6` epochs when requested with `Accept: application/vnd.blockzilla.v3-slot-resolution` (max `80 MiB`; all fixed integers little-endian; no trailing bytes permitted; `BZV3RES1` is returned for legacy `v3`/`v4`/`v5` epochs):
+1. `magic`: `b"BZV3RES2"` (8 B)
+2. `locator_len: u32` (`1..=4,096`) + Wincode LEB128 `LocatorV1`
+3. Per-frame lengths & sig counts (`32 B`): `f0_len`, `f1a_len`, `f2_len`, `f1b_len`, `f3_len`, `c_len`, `main_sig_units`, `vote_sig_count` (each `u32 LE`)
+4. `rewards_kind: u8` (`0..=2`), `row_flags: u8` (`bit 0 = HAS_VOTE_LANE`, `bit 1 = HAS_CONSENSUS_META`, `bit 2 = INCOMPLETE_METADATA`, `bits 3..=7 = 0`)
+5. `flags: u8`: `bit 0 = HAS_BLOCK_TIME`, `bit 1 = HAS_BLOCK_HEIGHT`, `bit 2 = SHARDED_BLOCKS`, `bit 3 = INCLUDE_VOTES`, `bit 4 = INCLUDE_REWARDS`, `bit 5 = BLOCKS_SHORT_NAME`, `bits 6..=7 = 0`
+6. Conditional fixed fields: `shard_id: u16` (bit 2), `block_time: i64` (bit 0), `block_height: u64` (bit 1)
+7. `refs_sha256: [u8; 32]` (`BZV3REF2` SHA-256 commitment binding `slot`, `parent_slot`, `blockhash_id`, `previous_blockhash_id`, `rewards_kind`, flags `(has_vote_lane, has_consensus_meta, include_votes, include_rewards)`, tx counts, `[7a][7b?][7c?]`, `block_blockhash_ids`, optional `block_vote_refs`, `main_sig_counts`, `vote_sig_counts`, and `vote_bitmap`)
+8. Flat `[u8; 32]` arrays (each prefixed by `count: u32 LE`):
+   - `pubkeys`: exact `[7a][7b?][7c?]` local-ID order (skips `7b` when `!include_votes`, skips `7c` when `!include_rewards` — `O(1)` `pubkeys[lid - 1]` with zero translation!)
+   - `blockhashes`: exact `f0.block_blockhash_ids` order
+   - `vote_hashes`: exact `f0.block_vote_refs` order (**empty** and zero `vote_hash_registry.bin` I/O when `!include_votes`!)
+
+*(Legacy `BZV3RES1` for `v3`/`v4`/`v5` epochs: `b"BZV3RES1"`, `locator`, `f0_len`, `[f1, f2, f3]`, `flags`, optional `shard_id`/`block_time`/`block_height`, `reward_count`, `BZV3REF1` `refs_sha256`, RLE `signature_counts`, `pubkeys` in `all_pubkey_ids_sorted()`, `(id, hash)` blockhashes, and `(block_id, mask, hashes)` vote hashes.)*
 
 ---
 
@@ -861,7 +902,7 @@ Returned by the `bz-2` resolution service when requested with `Accept: applicati
 ## 7. Integrity Model, Validation Invariants & Historical Repairs
 
 ### 7.1 Integrity Guarantees & Validation Scope (`7-1`)
-- **What `generation.json` proves:** Exact byte length and SHA-256 of every listed epoch file, conversion parameters (`zstd_level`, `registry_order`, and the `tower_sync_canonical: true` canonical reader/data contract), encoder ruleset (`encoder_rules = "v5-f1a-fee-g1-g3-g4"`, `N4`), and optional provenance (`source_v2_digest`, `seed`, `converter_version`, `verify_stride`, `replay_metadata_provenance`), all bound into `generation_digest`. Every file and parent directory is `fsync`ed before atomic rename.
+- **What `generation.json` proves:** Exact byte length and SHA-256 of every listed epoch file, conversion parameters (`zstd_level`, `registry_order`, and the `tower_sync_canonical: true` canonical reader/data contract), encoder ruleset (`encoder_rules = "v6-f1a-soa-f2-order-frame-c"` for `BZSLOF3! v4`/`BZV3 v6`, or `"v5-f1a-fee-g1-g3-g4"` for `v3`/`v5`, `N4`), and optional provenance (`source_v2_digest`, `seed`, `converter_version`, `verify_stride`, `replay_metadata_provenance`), all bound into `generation_digest`. Every file and parent directory is `fsync`ed before atomic rename.
 - **What `generation.json` does NOT prove on its own:** PoH chain validity and Ed25519 signature verification (including cryptographic proof that no unpatched historical `VoteTowerSync` survived in the V2 source) are enforced by `verify --verify-poh-hashes` / `--verify-ed25519` (or `--ed25519-sample`) and the `bztx02-full` scan / external replay — a sealed manifest alone guarantees tamper-evidence of the sealed bytes, not that those optional checks ran unless audited via receipts/logs.
 - **Cross-File Binding (`I4`):** Every conversion derives a content-addressed 16-byte `build_id` (always hashing emitted block shards, even with `--defer-manifest`, `X15`), mirrored in `slot_offsets.bin`, `frame0.zstd`, and `vote_hash_registry.bin`, plus 8-byte SHA-256 prefixes of `registry.bin`, `blockhash_registry.bin`, and `vote_hash_registry.bin` inside `slot_offsets.bin`.
 - **In-Block Integrity (`I1`, `B2`, `N10`):** Frame 0 v5 embeds `slot` (`f0.slot == row.slot`), `frame1a_compressed_len` (verified against actual Zstd `F1a` length on every block across both readers, `blocks()` iterators, and `verify`), RLE `signature_counts`, and exact `pubkey`/`program`/`mint`/`blockhash`/`vote_ref` sets verified by `verify_v3_frame0_filters_against_block`. `ruzstd` in Worker & WASM enforces `get_checksum_from_data() == get_calculated_checksum()` whenever a frame carries a Zstd checksum.
@@ -873,11 +914,11 @@ Returned by the `bz-2` resolution service when requested with `Accept: applicati
   - **7 full-gap mainnet epochs (`150, 151, 152, 154, 155, 157, 289`, `G4`):** Every empty log list (`Some([])`) becomes `None` and tx flag bit `5` (`HAS_LOGS`) is cleared. On epoch `157`, every empty `inner_instructions` list (`Some([])`) also becomes `None` and bit `6` (`HAS_INNER_IX`) is cleared.
   - **3 partial-gap mainnet epochs (`148, 156, 158`, `G3`):** On any block with `tx_count > 0` and zero recorded log lines across all metadata transactions, every empty log list becomes `None` (clearing bit `5`). Empty `inner_instructions` lists become `None` (clearing bit `6`) **only when the block ALSO has zero recorded inner instructions** (decoupled rule: blocks with real CPI data and no logs preserve empty CPI lists on other txs).
   - `verify` enforces that gap blocks on these epochs do not retain empty `Some([])` lists.
-- **When `BZSLOF3!` row bit `27` (`INCOMPLETE_METADATA`) is set (`W5`, `G3`, `G4`):**
+- **When `BZSLOF3!` `INCOMPLETE_METADATA` row bit (`bit 28` in `v4`, `bit 27` in `v3`) is set (`I6`, `G3`, `G4`):**
   1. Any transaction in the block has `HAS_METADATA == 0` (e.g., mainnet epochs `0..=9`).
-  2. Any transaction with metadata has `inner_instructions == None` (no fees-only exception: every `None` CPI list sets bit 27, including epochs `10..=89`, `150..=152`, `154`, `155`, `157`, `289`, and 0-log/0-CPI gap blocks of `148, 156, 158` after `G3`/`G4` normalization).
-  3. On the 7 full-gap mainnet epochs (`150, 151, 152, 154, 155, 157, 289`) only, the encoder enables `mark_absent_logs_incomplete` so any metadata transaction whose `logs` are `None` also sets bit `27` (on all other epochs, `logs == None` alone does NOT set bit 27).
-  *(Blocks with bit 27 set are never skipped by Frame-0 filters in `blockzilla-compact-v2-reader`, `blockzilla-read-sdk` — both with and without `frame0.zstd` and even when `filter.impossible` is set (`N8`) — or the WASM browser client via `BZV3FRM1` bit 1.)*
+  2. Any transaction with metadata has `inner_instructions == None` **and is NOT a Solana fees-only pre-execution failure** (`!(err.is_some() && inner_instructions.is_none() && logs.is_none())`; fees-only failed transactions never executed the SVM/CPI and carry complete Frame-0 metadata, avoiding ~8,400 false-positive incomplete blocks per modern epoch).
+  3. On the 7 full-gap mainnet epochs (`150, 151, 152, 154, 155, 157, 289`) only, the encoder enables `mark_absent_logs_incomplete` so any non-fees-only metadata transaction whose `logs` are `None` also sets `INCOMPLETE_METADATA` (on all other epochs, `logs == None` alone does NOT set it).
+  *(Blocks with `INCOMPLETE_METADATA` set are never skipped by Frame-0 filters in `blockzilla-compact-v2-reader`, `blockzilla-read-sdk` — both with and without `frame0.zstd` and even when `filter.impossible` is set (`N8`) — or the WASM browser client via `BZV3FRM2` bit 2 / `BZV3FRM1` bit 1.)*
 
 ### 7.3 Historical Data Repairs & `BZCARR01` Overlay Layout (`I3`)
 - **Commission basis points (mainnet `1003..=1030`):** Extracted from Old Faithful CAR reward blocks (`~300–380` blocks/epoch) via `blockzilla-canonical-v3 extract-car-repairs --mode rewards-bps` into a sparse `BZCARR01` file and applied via `--car-repair-overlay`.
@@ -938,6 +979,29 @@ Returned by the `bz-2` resolution service when requested with `Accept: applicati
   | **Tier 2: `F0 + F1a` (tx/account/LUT/program scan)** | **`4,112,824,762`** | **`3.8304`** | **`13.84%`** | **`10.46%`** |
   | **Tier 3: `F0 + F1a + F2` (fee/SOL/token/CU scan, no `F1b`)** | **`8,973,173,390`** | **`8.3569`** | **`30.20%`** | **`22.82%`** |
   | **Tier 4: `F0 + F1a + F3` (events/logs/CPI scan)** | **`14,691,551,894`** | **`13.6826`** | **`49.45%`** | **`37.36%`** |
+
+- **Full-epoch `BZSLOF3! v4` + `BZV3 v6` (`v6-f1a-soa-f2-order-frame-c`) Rust encoder, reader & live resolver benchmarks (measured `2026-12-23` on `bz-2`, AMD EPYC 9555P 64C/128T, Zstd L6, 4 GiB sharded, `verify_stride=1`, `--emit-frame0`):**
+  - Three representative mainnet epochs converted end-to-end, audited (`0` drifts), verified (`compact-v2-reader` + `read-sdk` + `ed25519-sample 32`), microbenchmarked (`v3_reader_microbench --mmap`, `24t`), and served live via `blockzilla-resolution-service` (`BZV3RES2` + `BZIP v2`):
+
+  | Mainnet Epoch (Type) | Blocks / Txs | V2 Dir (GiB) | V3 `blocks-*.zstd` (GiB) | `F0` | `F1a` (SoA) | `F2` (Flipped) | `F1b` | `F3` | `main_sigs` | `C` (Votes / Alpenglow) | 1-GET `F0+F1a` | 1-GET `F0+F1a+F2` | 1-GET `votes=false` | `upgrade` (`24t`, `stride=1`) |
+  | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | **`epoch-1100`** (Alpenglow) | `431,888` / `140.35M` | `53.44` | **`36.77`** (`+0.39%` vs v5) | `2.14%` | `8.67%` | `12.31%` | `25.14%` | `26.80%` | `24.35%` | `0.59%` | **`10.80%`** | **`23.11%`** | `99.41%` | **`1m 43s`** idle (`2m 10s` loaded) |
+  | **`epoch-800`** (TowerBFT peak) | `430,282` / `681.75M` | `130.88` | **`88.85`** (23 shards) | `1.63%` | `6.45%` | `8.35%` | `10.21%` | `17.71%` | `14.39%` | **`41.27%`** | **`8.07%`** | **`16.42%`** | **`58.73%`** | **`4m 18s`** (`load ~45`) |
+  | **`epoch-650`** (TowerBFT + 1.32M-rew) | `419,531` / `663.23M` | `104.00` | **`78.98`** (20 shards) | `1.19%` | `3.43%` | `4.70%` | `12.27%` | `18.19%` | `11.43%` | **`48.79%`** | **`4.62%`** | **`9.31%`** | **`51.21%`** | **`2m 58s`** (pre-fix, loaded) |
+
+  - **Reader hot-path throughput (`v3_reader_microbench --mmap`, `24t`, `epoch-1100` / `epoch-800` / `epoch-650`):**
+    - Two-stage F0+F1a account filter (`3v3. v6_find_1key_nv_24t`): **`400k` / `291k` / `899k blk/s`** (`1.1–3.4 ms` per 1,000 blocks).
+    - SoA `F1a` tx account visitor (`3e. visit_tx_accounts_24t`): **`45.3M–101.0M` / `79.9M` / `121.2M tx/s`**.
+    - Single-core pure in-memory SoA bitset scan (`3f1. pure_v6_f1a_soa_filter_1t`): **`9.80M` / `6.17M` / `11.10M tx/s`**.
+    - Single-core zero-alloc `V6DirectCursor` `StateOnly` (`3f2`): **`2.01M` / `1.54M` / `2.95M tx/s`** (`38–124` allocs across 1,024 blocks); `Full` (`3f3`): **`708k` / `1.75M` / `2.22M tx/s`** (`1.7×–2.2×` faster than materialized `read_block_full_1t`).
+    - Consensus-only Frame `C` scan (`3v2. read_consensus_only_24t`): **`986k` / `326k` / `329k blk/s`** (`1.0–3.1 ms`).
+    - O(1) Main-Lane 64 B signature lookup (`3g2. surgical_v6_main_sig_1t`): **`34.6M sig/s`** (`0` allocs); `5a. source_local_64b_24t` (`--mmap`): **`544M–861M op/s`**.
+    - Full-epoch `verify --ed25519-sample 32 --threads 32`: **`56.7s`** (`epoch-1100`), **`1m 50s`** (`epoch-800`), **`1m 05s`** (`epoch-650`).
+  - **Live `blockzilla-resolution-service` (`BZV3RES2` + `BZIP v2`) on `bz-2` loopback:**
+    - `epoch-800` warm 200-slot HTTP bench: full `p50 = 0.36 ms` (`avg 154,908 B`) → **`?votes=false&rewards=false` `p50 = 0.25 ms`, `p95 = 0.31 ms` (`avg 81,668 B`, `-47.3%` bytes)**.
+    - `epoch-1100` warm 200-slot HTTP bench: **`p50 = 0.30 ms`, `p95 = 0.54 ms`** (`avg 54,865 B`).
+    - `epoch-650` 1.32M-reward monster block (`slot 280800004`): full `/v1/block/280800004` = `68.26 ms` / `42,205,481 B` → **`?rewards=false` = `1.82 ms` / `233 B` (`181,139×` smaller, `37.5×` faster)** via `7c`-last pubkey omission.
+    - `/v1/index-page/{slot}` (`BZIP v2`, `512 × 40 B` rows = `20,640 B`): **`0.16–0.17 ms`**.
 
 ---
 

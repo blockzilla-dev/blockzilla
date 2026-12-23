@@ -498,6 +498,7 @@ fn decode_checked_bundle(
         decoded_len,
         block,
         v3_frames: None,
+        v6_frames: None,
         access: Some(FetchedAccess::Full(access)),
         message_schema: if identity.message_schema == 0 {
             MessageSchema::Current

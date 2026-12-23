@@ -638,6 +638,9 @@ fn main() -> Result<()> {
                     signature_count: item.v2_row.hot.signature_count,
                     rewards_kind: item.rewards_kind,
                     row_flags: item.row_flags,
+                    f1a_len: 0,
+                    f1b_len: 0,
+                    c_len: 0,
                 });
                 cur_shard_offset += span;
                 blocks_out_offset += span;
@@ -700,6 +703,7 @@ fn main() -> Result<()> {
         0u16
     };
     let header_v3 = SlotIndexHeaderV3 {
+        version: blockzilla_get_block::slot_index::SLOT_INDEX_V3_VERSION,
         flags,
         epoch: args.epoch,
         slot_count,
@@ -719,6 +723,8 @@ fn main() -> Result<()> {
         registry_sha256_prefix: [0u8; 8],
         blockhash_registry_sha256_prefix: [0u8; 8],
         vote_hash_registry_sha256_prefix: [0u8; 8],
+        block_version: 0,
+        stored_frames_mask: blockzilla_archive_v2::ARCHIVE_V3_STORED_FRAMES_FULL,
     };
     header_v3.validate().map_err(|e| anyhow!(e))?;
 

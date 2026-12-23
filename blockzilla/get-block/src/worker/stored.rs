@@ -626,16 +626,29 @@ impl LocatedRow {
             .map_or(true, |(h, _, _)| h.has_replay_backfilled_metadata())
     }
 
-    /// True when the `BZSLOF3!` row sets `INCOMPLETE_METADATA` (row bit 27, `I6`/`X13`).
+    /// True when this slot uses `BZSLOF3! v4` (`40 B` row) + `BZV3 v6`.
+    #[inline]
+    fn is_v6_definitive(&self) -> bool {
+        self.dense_v3
+            .as_ref()
+            .is_some_and(|(h, _, _)| h.frame0_v6())
+    }
+
+    /// True when the `BZSLOF3!` row sets `INCOMPLETE_METADATA` (`I6`/`X13`).
     #[inline]
     fn has_incomplete_metadata(&self) -> bool {
         self.dense_v3
             .as_ref()
-            .is_some_and(|(_, r, _)| r.has_incomplete_metadata())
+            .is_some_and(|(h, r, _)| r.has_incomplete_metadata_for(h))
     }
 
     #[inline]
     fn frames_only_len(&self) -> std::result::Result<usize, String> {
+        if let Some((h, r, _)) = &self.dense_v3
+            && h.is_v4()
+        {
+            return Ok(r.frames_len_for(h)? as usize);
+        }
         let total = self.hot.compressed_len as usize;
         if self.inline_signatures {
             let sig_bytes = (self.hot.signature_count as usize)
@@ -654,7 +667,19 @@ impl LocatedRow {
     fn frame0_context(&self) -> std::result::Result<Option<ArchiveV3Frame0Context>, String> {
         self.dense_v3
             .as_ref()
+            .filter(|(h, _, _)| !h.is_v4())
             .map(|(h, r, parent_slot)| r.to_frame0_context(h, self.hot.slot, *parent_slot))
+            .transpose()
+    }
+
+    #[inline]
+    fn v6_block_context(
+        &self,
+    ) -> std::result::Result<Option<blockzilla_archive_v2::V6BlockContext>, String> {
+        self.dense_v3
+            .as_ref()
+            .filter(|(h, _, _)| h.is_v4())
+            .map(|(h, r, parent_slot)| r.to_v6_block_context(h, self.hot.slot, *parent_slot))
             .transpose()
     }
 }
@@ -986,7 +1011,7 @@ pub(super) async fn fetch_block(
     slot: u64,
     access_mode: AccessFetchMode,
 ) -> std::result::Result<Option<FetchedHotBlock>, String> {
-    fetch_block_with_direct_v3(source, slot, access_mode, false, false, None).await
+    fetch_block_with_direct_v3(source, slot, access_mode, false, false, true, None).await
 }
 
 /// Surgical single-tx / small-batch R2/S3 fetcher: works on BOTH Canonical Compact V3
@@ -1003,25 +1028,28 @@ pub(super) async fn fetch_block_for_tx_indices(
         AccessFetchMode::FullNoRewards,
         false,
         false,
+        true,
         Some(tx_indices),
     )
     .await
 }
 
-pub(super) async fn fetch_block_direct_v3(
+pub(super) async fn fetch_block_direct_v3_with_votes(
     source: &WorkerSource,
     slot: u64,
     access_mode: AccessFetchMode,
+    include_votes: bool,
 ) -> std::result::Result<Option<FetchedHotBlock>, String> {
-    fetch_block_with_direct_v3(source, slot, access_mode, true, false, None).await
+    fetch_block_with_direct_v3(source, slot, access_mode, true, false, include_votes, None).await
 }
 
-pub(super) async fn fetch_block_lite_direct_v3(
+pub(super) async fn fetch_block_lite_direct_v3_with_votes(
     source: &WorkerSource,
     slot: u64,
     access_mode: AccessFetchMode,
+    include_votes: bool,
 ) -> std::result::Result<Option<FetchedHotBlock>, String> {
-    fetch_block_with_direct_v3(source, slot, access_mode, true, true, None).await
+    fetch_block_with_direct_v3(source, slot, access_mode, true, true, include_votes, None).await
 }
 
 async fn fetch_block_with_direct_v3(
@@ -1030,6 +1058,7 @@ async fn fetch_block_with_direct_v3(
     access_mode: AccessFetchMode,
     allow_direct_v3: bool,
     lite_only: bool,
+    include_votes: bool,
     only_tx_indices: Option<&[u32]>,
 ) -> std::result::Result<Option<FetchedHotBlock>, String> {
     let started = now_ms();
@@ -1037,6 +1066,22 @@ async fn fetch_block_with_direct_v3(
     let Some(location) = find_index_row(source, epoch, slot).await? else {
         return Ok(None);
     };
+    if location.is_v6_definitive() {
+        return fetch_v6_block_direct(
+            source,
+            epoch,
+            slot,
+            location,
+            access_mode,
+            allow_direct_v3,
+            lite_only,
+            include_votes,
+            only_tx_indices,
+            started,
+        )
+        .await
+        .map(Some);
+    }
     let row = location.hot;
     let blocks_file_owned = location.blocks_file_name();
     let blocks_file: &str = &blocks_file_owned;
@@ -1079,8 +1124,15 @@ async fn fetch_block_with_direct_v3(
     let inline_lite_single_get = inline_lite_exact_end.is_some_and(|end| {
         row.signature_count == 0 || frames_only_len.saturating_sub(end) <= 128 * 1024
     });
-    let opt_sig_count =
-        only_tx_indices.and_then(|indices| optimistic_surgical_sig_count(&row, indices));
+    let opt_sig_count = if location
+        .dense_v3
+        .as_ref()
+        .is_some_and(|(h, r, _)| h.is_v4() && r.has_vote_lane_v4())
+    {
+        None
+    } else {
+        only_tx_indices.and_then(|indices| optimistic_surgical_sig_count(&row, indices))
+    };
     // On `BZSLOF3!` (`inline_signatures`), `tx_index <= 8` optimistic signatures live immediately
     // after `frames_only_len` in the same `blocks-NNN.zstd` object. Extend `read_block_fut` by
     // `<= 1,408 B` to fetch frames + optimistic signatures in ONE single R2 GET instead of two
@@ -1319,6 +1371,7 @@ async fn fetch_block_with_direct_v3(
                         decoded_len: first_raw.len(),
                         block: stub_block,
                         v3_frames: None,
+                        v6_frames: None,
                         access,
                         message_schema: schemas.0,
                         metadata_schema: schemas.1,
@@ -1415,6 +1468,7 @@ async fn fetch_block_with_direct_v3(
                         decoded_len,
                         block: stub_block,
                         v3_frames: None,
+                        v6_frames: None,
                         access,
                         message_schema: schemas.0,
                         metadata_schema: schemas.1,
@@ -1520,6 +1574,7 @@ async fn fetch_block_with_direct_v3(
                             frame2_raw: f2_raw,
                             frame3_raw: None,
                         }),
+                        v6_frames: None,
                         access,
                         message_schema: schemas.0,
                         metadata_schema: schemas.1,
@@ -1601,6 +1656,7 @@ async fn fetch_block_with_direct_v3(
                             frame2_raw: f2_raw,
                             frame3_raw: f3_raw,
                         }),
+                        v6_frames: None,
                         access,
                         message_schema: schemas.0,
                         metadata_schema: schemas.1,
@@ -1745,6 +1801,7 @@ async fn fetch_block_with_direct_v3(
                         decoded_len,
                         block,
                         v3_frames: None,
+                        v6_frames: None,
                         access,
                         message_schema: schemas.0,
                         metadata_schema: schemas.1,
@@ -1834,6 +1891,7 @@ async fn fetch_block_with_direct_v3(
                     decoded_len,
                     block,
                     v3_frames: None,
+                    v6_frames: None,
                     access,
                     message_schema: schemas.0,
                     metadata_schema: schemas.1,
@@ -1942,6 +2000,7 @@ async fn fetch_block_with_direct_v3(
                 decoded_len,
                 block,
                 v3_frames: None,
+                v6_frames: None,
                 access,
                 message_schema: schemas.0,
                 metadata_schema: schemas.1,
@@ -1956,7 +2015,7 @@ async fn fetch_block_with_direct_v3(
         match fetched.access.as_mut() {
             Some(FetchedAccess::Full(full)) => {
                 full.signatures = bytes::Bytes::from(final_signatures);
-                if fetched.v3_frames.is_none() {
+                if fetched.v3_frames.is_none() && fetched.v6_frames.is_none() {
                     validate_access_blob(full, &fetched.row)?;
                 }
             }
@@ -2191,6 +2250,170 @@ pub(super) async fn fetch_v3_frame0_info(
         MAX_UNCOMPRESSED_BLOCK_BYTES,
     )
     .map_err(|error| format!("decode stored zstd slot {slot}: {error}"))?;
+    if blockzilla_archive_v2::is_v3_frame0_v6(&first_raw) {
+        let f0 = blockzilla_archive_v2::decode_v6_frame0(&first_raw, Some(slot))
+            .map_err(|error| format!("decode V6 Frame 0 slot {slot}: {error}"))?;
+        let (_, v3_row, _) = location
+            .dense_v3
+            .as_ref()
+            .ok_or_else(|| "V6 Frame 0 requires BZSLOF3! v4 row".to_string())?;
+        let ctx = location
+            .v6_block_context()?
+            .ok_or_else(|| "V6 Frame 0 missing V6BlockContext".to_string())?;
+        let f0_ms = (now_ms() - f0_started).max(0.0);
+        source.record_elapsed(
+            "v3_frame0_decode",
+            f0_started,
+            first_raw.len() as u64,
+            "frame0_v6_only",
+            None,
+        );
+        if let (Some(raw), Some(res)) = (decoded_pk_raw, pk_mphf) {
+            match res {
+                foundation_first::PubkeyIdLookup::Found(id) => {
+                    put_cached_reverse_pubkey_id(&reverse_cache_key, raw, Some(id));
+                }
+                foundation_first::PubkeyIdLookup::Absent => {
+                    put_cached_reverse_pubkey_id(&reverse_cache_key, raw, None);
+                }
+                foundation_first::PubkeyIdLookup::Unavailable => {}
+            }
+        }
+        if let (Some(raw), Some(res)) = (decoded_pg_raw, pg_mphf) {
+            match res {
+                foundation_first::PubkeyIdLookup::Found(id) => {
+                    put_cached_reverse_pubkey_id(&reverse_cache_key, raw, Some(id));
+                }
+                foundation_first::PubkeyIdLookup::Absent => {
+                    put_cached_reverse_pubkey_id(&reverse_cache_key, raw, None);
+                }
+                foundation_first::PubkeyIdLookup::Unavailable => {}
+            }
+        }
+        let mut out = json!({
+            "jsonrpc": "2.0",
+            "result": {
+                "slot": f0.slot,
+                "parentSlot": ctx.parent_slot,
+                "blockTime": rpc_block_time(ctx.block_time),
+                "blockHeight": ctx.block_height,
+                "txCount": f0.total_tx_count(),
+                "mainTxCount": f0.main_tx_count,
+                "voteTxCount": f0.vote_tx_count,
+                "hasVoteLane": f0.has_vote_lane(),
+                "hasConsensusMeta": ctx.has_consensus_meta,
+                "incompleteMetadata": location.has_incomplete_metadata(),
+                "rewardCount": if ctx.rewards_kind == slot_index::SLOT_INDEX_V3_REWARDS_NONEMPTY {
+                    Value::Null
+                } else {
+                    json!(0)
+                },
+                "uniquePubkeyIds": f0.all_pubkey_count(),
+                "uniquePubkeyRaws": 0,
+                "uniquePrograms": f0.main_program_lids.len(),
+                "uniqueMints": f0.block_mints.len(),
+                "uniqueBlockhashes": f0.block_blockhash_ids.len(),
+                "compressedBytes": row.compressed_len,
+                "fetchedBytes": compressed.len(),
+                "uncompressedBytes": 0,
+                "frame0UncompressedBytes": first_raw.len(),
+                "frameCompressedBytes": [f0_zlen, v3_row.f1a_len, v3_row.f2_len, v3_row.f1b_len, v3_row.f3_len, v3_row.c_len],
+                "blockVersion": 6,
+                "frame0DecodeMs": (f0_ms * 1000.0).round() / 1000.0,
+            },
+            "id": 1
+        });
+        let contains_id_v6 = |id: u32| -> bool {
+            f0.main_pubkey_ids.binary_search(&id).is_ok()
+                || f0.vote_only_pubkey_ids.binary_search(&id).is_ok()
+                || f0.reward_only_pubkey_ids.binary_search(&id).is_ok()
+        };
+        let contains_prog_v6 = |id: u32| -> bool {
+            f0.main_pubkey_ids
+                .binary_search(&id)
+                .ok()
+                .is_some_and(|idx| {
+                    f0.main_program_lids
+                        .binary_search(&((idx as u32) + 1))
+                        .is_ok()
+                })
+        };
+        if let Some(pk) = query_pubkey {
+            if let Ok(id) = pk.parse::<u32>() {
+                let hit = contains_id_v6(id);
+                out["result"]["containsPubkey"] = json!(hit);
+                out["result"]["containsPubkeyId"] = json!(hit);
+                out["result"]["filterCoverage"] = json!("exact_id");
+            } else if let Some(raw) = decoded_pk_raw {
+                let prefix_id = pre_pk_prefix.or_else(|| {
+                    registry_prefix
+                        .as_deref()
+                        .and_then(|bytes| scan_registry_prefix_for_pubkey(bytes, &raw))
+                });
+                if let Some(id) = prefix_id {
+                    let hit = contains_id_v6(id);
+                    out["result"]["containsPubkey"] = json!(hit);
+                    out["result"]["containsPubkeyId"] = json!(hit);
+                    out["result"]["matchedPubkeyId"] = json!(id);
+                    out["result"]["containsPubkeyRaw"] = json!(false);
+                    out["result"]["filterCoverage"] = json!("exact_top_65536");
+                } else if let Some(foundation_first::PubkeyIdLookup::Found(id)) = pk_mphf {
+                    let hit = contains_id_v6(id);
+                    out["result"]["containsPubkey"] = json!(hit);
+                    out["result"]["containsPubkeyId"] = json!(hit);
+                    out["result"]["matchedPubkeyId"] = json!(id);
+                    out["result"]["containsPubkeyRaw"] = json!(false);
+                    out["result"]["filterCoverage"] = json!("exact_mphf");
+                } else if matches!(pk_mphf, Some(foundation_first::PubkeyIdLookup::Absent)) {
+                    out["result"]["containsPubkey"] = json!(false);
+                    out["result"]["containsPubkeyId"] = json!(false);
+                    out["result"]["filterCoverage"] = json!("exact_mphf_absent");
+                } else {
+                    out["result"]["containsPubkey"] = Value::Null;
+                    out["result"]["filterCoverage"] = json!("unavailable_beyond_top_65536");
+                }
+            }
+        }
+        if let Some(pg) = query_program {
+            if let Ok(id) = pg.parse::<u32>() {
+                let hit = contains_prog_v6(id);
+                out["result"]["containsProgram"] = json!(hit);
+                out["result"]["containsProgramId"] = json!(hit);
+                out["result"]["programFilterCoverage"] = json!("exact_id");
+            } else if let Some(raw) = decoded_pg_raw {
+                let is_vote_prog =
+                    f0.has_vote_lane() && raw == blockzilla_primitives::VOTE_PROGRAM_ID;
+                let prefix_id = pre_pg_prefix.or_else(|| {
+                    registry_prefix
+                        .as_deref()
+                        .and_then(|bytes| scan_registry_prefix_for_pubkey(bytes, &raw))
+                });
+                if let Some(id) = prefix_id {
+                    let hit = is_vote_prog || contains_prog_v6(id);
+                    out["result"]["containsProgram"] = json!(hit);
+                    out["result"]["containsProgramId"] = json!(hit);
+                    out["result"]["matchedProgramId"] = json!(id);
+                    out["result"]["programFilterCoverage"] = json!("exact_top_65536");
+                } else if let Some(foundation_first::PubkeyIdLookup::Found(id)) = pg_mphf {
+                    let hit = is_vote_prog || contains_prog_v6(id);
+                    out["result"]["containsProgram"] = json!(hit);
+                    out["result"]["containsProgramId"] = json!(hit);
+                    out["result"]["matchedProgramId"] = json!(id);
+                    out["result"]["programFilterCoverage"] = json!("exact_mphf");
+                } else if is_vote_prog {
+                    out["result"]["containsProgram"] = json!(true);
+                    out["result"]["programFilterCoverage"] = json!("exact_vote_lane");
+                } else if matches!(pg_mphf, Some(foundation_first::PubkeyIdLookup::Absent)) {
+                    out["result"]["containsProgram"] = json!(false);
+                    out["result"]["programFilterCoverage"] = json!("exact_mphf_absent");
+                } else {
+                    out["result"]["containsProgram"] = Value::Null;
+                    out["result"]["programFilterCoverage"] = json!("unavailable_beyond_top_65536");
+                }
+            }
+        }
+        return Ok(Some(out));
+    }
     if !is_v3_frame0(&first_raw) {
         return Err(format!(
             "slot {slot} is not a 4-frame Canonical Compact V3 block"
@@ -2454,15 +2677,30 @@ pub(super) async fn read_inline_signatures_range(
     source.get_range(&path, byte_offset, sig_len).await
 }
 
-pub(super) async fn fetch_bundle(
+pub(super) async fn fetch_bundle_with_mode(
     source: &WorkerSource,
     slot: u64,
     access_mode: BlockBinAccessMode,
+    bin_mode: BlockBinMode,
+    include_rewards: bool,
 ) -> std::result::Result<Option<Vec<u8>>, String> {
     let epoch = epoch_for_slot(slot);
     let Some(location) = find_index_row(source, epoch, slot).await? else {
         return Ok(None);
     };
+    if location.is_v6_definitive() {
+        return fetch_v6_bundle(
+            source,
+            epoch,
+            slot,
+            location,
+            access_mode,
+            bin_mode,
+            include_rewards,
+        )
+        .await
+        .map(Some);
+    }
     let row = location.hot;
     let blocks_file_owned = location.blocks_file_name();
     let blocks_file: &str = &blocks_file_owned;
@@ -3099,11 +3337,12 @@ fn find_prev_produced_slot_in_v3_page(
     if block_id == 0 {
         return Some(header.prev_last_slot());
     }
+    let row_len = header.row_len();
     let mut pos = within;
-    while pos >= slot_index::SLOT_INDEX_V3_ROW_LEN {
-        pos -= slot_index::SLOT_INDEX_V3_ROW_LEN;
-        if page_bytes[pos + 12..pos + 16] != [0u8; 4] {
-            let idx = (pos / slot_index::SLOT_INDEX_V3_ROW_LEN) as u64;
+    while pos >= row_len {
+        pos -= row_len;
+        if slot_index::row_is_produced_for_header(header, &page_bytes[pos..pos + row_len]) {
+            let idx = (pos / row_len) as u64;
             return Some(header.first_slot + page_start + idx);
         }
     }
@@ -3190,15 +3429,16 @@ fn find_index_row_ram_only(
                 }
             }
             AnySlotIndexHeader::V3(h) => {
+                let row_len = h.row_len();
                 let page_rows = 512u64;
                 let page_start = (ordinal / page_rows) * page_rows;
                 if let Some((page_bytes, prev_slot)) = get_cached_dense_page(&epoch_key, page_start)
                 {
-                    let within =
-                        (ordinal - page_start) as usize * slot_index::SLOT_INDEX_V3_ROW_LEN;
-                    if within + slot_index::SLOT_INDEX_V3_ROW_LEN <= page_bytes.len() {
-                        match slot_index::parse_row_v3(
-                            &page_bytes[within..within + slot_index::SLOT_INDEX_V3_ROW_LEN],
+                    let within = (ordinal - page_start) as usize * row_len;
+                    if within + row_len <= page_bytes.len() {
+                        match slot_index::parse_row_v3_for_header(
+                            h,
+                            &page_bytes[within..within + row_len],
                         ) {
                             Ok(Some(v3_row)) => {
                                 let max_blocks = if h.sharded_blocks() {
@@ -3390,11 +3630,12 @@ async fn find_index_row(
                     return Ok(None);
                 };
                 if ordinal >= page_start {
-                    let within =
-                        (ordinal - page_start) as usize * slot_index::SLOT_INDEX_V3_ROW_LEN;
-                    if within + slot_index::SLOT_INDEX_V3_ROW_LEN <= rc.len() {
-                        let Some(v3_row) = slot_index::parse_row_v3(
-                            &rc[within..within + slot_index::SLOT_INDEX_V3_ROW_LEN],
+                    let row_len = header.row_len();
+                    let within = (ordinal - page_start) as usize * row_len;
+                    if within + row_len <= rc.len() {
+                        let Some(v3_row) = slot_index::parse_row_v3_for_header(
+                            &header,
+                            &rc[within..within + row_len],
                         )?
                         else {
                             return Ok(None);
@@ -3906,30 +4147,28 @@ async fn find_dense_row(
             })))
         }
         AnySlotIndexHeader::V3(header) => {
+            let row_len = header.row_len();
             let page_rows = 512u64;
             let page_start = ordinal / page_rows * page_rows;
             let count = page_rows.min(u64::from(header.slot_count) - page_start);
-            let (page_bytes, page_prev_slot) =
-                if let Some((cached, prev)) = get_cached_dense_page(&epoch_key, page_start) {
-                    source.storage_metrics.memory_hit();
-                    (cached, prev)
-                } else {
-                    let offset = slot_index::SLOT_INDEX_HEADER_LEN as u64
-                        + page_start * slot_index::SLOT_INDEX_V3_ROW_LEN as u64;
-                    let bytes = source
-                        .get_cached_range(
-                            &path,
-                            offset,
-                            count as usize * slot_index::SLOT_INDEX_V3_ROW_LEN,
-                        )
-                        .await?;
-                    let rc: Rc<[u8]> = Rc::from(bytes.into_boxed_slice());
-                    put_cached_dense_page(epoch_key.clone(), page_start, Rc::clone(&rc), None);
-                    (rc, None)
-                };
-            let within = (ordinal - page_start) as usize * slot_index::SLOT_INDEX_V3_ROW_LEN;
-            let Some(v3_row) = slot_index::parse_row_v3(
-                &page_bytes[within..within + slot_index::SLOT_INDEX_V3_ROW_LEN],
+            let (page_bytes, page_prev_slot) = if let Some((cached, prev)) =
+                get_cached_dense_page(&epoch_key, page_start)
+            {
+                source.storage_metrics.memory_hit();
+                (cached, prev)
+            } else {
+                let offset = slot_index::SLOT_INDEX_HEADER_LEN as u64 + page_start * row_len as u64;
+                let bytes = source
+                    .get_cached_range(&path, offset, count as usize * row_len)
+                    .await?;
+                let rc: Rc<[u8]> = Rc::from(bytes.into_boxed_slice());
+                put_cached_dense_page(epoch_key.clone(), page_start, Rc::clone(&rc), None);
+                (rc, None)
+            };
+            let within = (ordinal - page_start) as usize * row_len;
+            let Some(v3_row) = slot_index::parse_row_v3_for_header(
+                &header,
+                &page_bytes[within..within + row_len],
             )?
             else {
                 return Ok(Some(None));
@@ -3964,24 +4203,23 @@ async fn find_dense_row(
                         source.storage_metrics.memory_hit();
                         cached
                     } else {
-                        let off = slot_index::SLOT_INDEX_HEADER_LEN as u64
-                            + prev_start * slot_index::SLOT_INDEX_V3_ROW_LEN as u64;
+                        let off =
+                            slot_index::SLOT_INDEX_HEADER_LEN as u64 + prev_start * row_len as u64;
                         let bytes = source
-                            .get_cached_range(
-                                &path,
-                                off,
-                                prev_count as usize * slot_index::SLOT_INDEX_V3_ROW_LEN,
-                            )
+                            .get_cached_range(&path, off, prev_count as usize * row_len)
                             .await?;
                         let rc: Rc<[u8]> = Rc::from(bytes.into_boxed_slice());
                         put_cached_dense_page(epoch_key.clone(), prev_start, Rc::clone(&rc), None);
                         rc
                     };
                     let mut p = prev_bytes.len();
-                    while p >= slot_index::SLOT_INDEX_V3_ROW_LEN {
-                        p -= slot_index::SLOT_INDEX_V3_ROW_LEN;
-                        if prev_bytes[p + 12..p + 16] != [0u8; 4] {
-                            let idx = (p / slot_index::SLOT_INDEX_V3_ROW_LEN) as u64;
+                    while p >= row_len {
+                        p -= row_len;
+                        if slot_index::row_is_produced_for_header(
+                            &header,
+                            &prev_bytes[p..p + row_len],
+                        ) {
+                            let idx = (p / row_len) as u64;
                             found_prev = header.first_slot + prev_start + idx;
                             break 'walk;
                         }
@@ -4772,6 +5010,1023 @@ async fn build_access_from_v3_frame0_with_pubkeys(
         vote_hashes,
     };
     Ok(Some(FetchedAccess::Full(access)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_access_from_v6_frame0(
+    source: &WorkerSource,
+    epoch: u64,
+    location: &LocatedRow,
+    f0: &blockzilla_archive_v2::ArchiveV3Frame0V6,
+    ctx: &blockzilla_archive_v2::V6BlockContext,
+    mode: AccessFetchMode,
+    include_votes: bool,
+    signatures: Vec<u8>,
+    signature_counts: Vec<u8>,
+) -> std::result::Result<Option<FetchedAccess>, String> {
+    if mode == AccessFetchMode::None {
+        return Ok(None);
+    }
+    let row = &location.hot;
+    let (header, _, parent_slot) = location
+        .dense_v3
+        .as_ref()
+        .ok_or_else(|| "V6 access requires BZSLOF3! v4 row".to_string())?;
+    if ctx.parent_slot != *parent_slot {
+        return Err("decoded v6 block parent differs from BZSLOF3! v4 index".to_string());
+    }
+    validate_hash_ordinal(
+        ctx.blockhash_id,
+        row.block_id,
+        u64::from(header.block_count),
+        header.blockhash_registry_bytes(),
+        true,
+    )?;
+
+    let eff_votes = include_votes && f0.has_vote_lane();
+    let eff_rewards = mode.include_rewards();
+    let mut pubkey_ids: Vec<u32> = Vec::new();
+    if mode.is_full() {
+        let cap = f0.main_pubkey_ids.len()
+            + if eff_votes {
+                f0.vote_only_pubkey_ids.len()
+            } else {
+                0
+            }
+            + if eff_rewards {
+                f0.reward_only_pubkey_ids.len()
+            } else {
+                0
+            };
+        pubkey_ids.reserve(cap);
+        pubkey_ids.extend_from_slice(&f0.main_pubkey_ids);
+        if eff_votes {
+            pubkey_ids.extend_from_slice(&f0.vote_only_pubkey_ids);
+        }
+        if eff_rewards {
+            pubkey_ids.extend_from_slice(&f0.reward_only_pubkey_ids);
+        }
+        pubkey_ids.sort_unstable();
+        pubkey_ids.dedup();
+    }
+
+    let blockhash_id =
+        i32::try_from(ctx.blockhash_id).map_err(|_| "v6 blockhash ID exceeds i32".to_string())?;
+    let previous_id = i32::try_from(ctx.previous_blockhash_id)
+        .map_err(|_| "v6 previous blockhash ID exceeds i32".to_string())?;
+    let mut blockhash_ids = Vec::with_capacity(
+        2 + if mode.is_full() {
+            f0.block_blockhash_ids.len()
+        } else {
+            0
+        },
+    );
+    blockhash_ids.push(blockhash_id);
+    if previous_id != blockhash_id {
+        blockhash_ids.push(previous_id);
+    }
+    let mut vote_ids = Vec::new();
+    if mode.is_full() {
+        blockhash_ids.extend_from_slice(&f0.block_blockhash_ids);
+        if eff_votes {
+            vote_ids.extend(f0.block_vote_refs.iter().map(|v| v.block_id));
+        }
+    }
+    blockhash_ids.sort_unstable();
+    blockhash_ids.dedup();
+    vote_ids.sort_unstable();
+    vote_ids.dedup();
+    if [pubkey_ids.len(), blockhash_ids.len(), vote_ids.len()]
+        .into_iter()
+        .any(|len| len > MAX_REFERENCES)
+    {
+        return Err("v6 block has too many distinct registry references".to_string());
+    }
+    let genesis = ctx.slot == 0;
+    if epoch == 0 && blockhash_ids.iter().any(|id| *id < 0) {
+        return Err("genesis epoch cannot reference a previous-epoch blockhash tail".to_string());
+    }
+    let needs_tail = blockhash_ids.iter().any(|id| *id < 0);
+    let positive_hash_count = blockhash_ids.iter().filter(|id| **id >= 0).count();
+    let reserved_tail_bytes = if needs_tail {
+        ARCHIVE_V3_PREV_BLOCKHASH_TAIL_HEADER_LEN + 300 * 40
+    } else {
+        0
+    };
+    let mandatory_bytes = pubkey_ids
+        .len()
+        .checked_mul(32)
+        .and_then(|total| {
+            positive_hash_count
+                .checked_mul(32)
+                .and_then(|bytes| total.checked_add(bytes))
+        })
+        .and_then(|total| {
+            vote_ids
+                .len()
+                .checked_mul(65)
+                .and_then(|bytes| total.checked_add(bytes))
+        })
+        .and_then(|total| total.checked_add(reserved_tail_bytes))
+        .ok_or_else(|| "v6 block registry byte count overflow".to_string())?;
+    let budget = RegistryBudget::default();
+    budget.reserve(mandatory_bytes)?;
+    let hashes_future = resolve_blockhashes(
+        source,
+        epoch,
+        &blockhash_ids,
+        needs_tail,
+        &budget,
+        (ctx.blockhash_id, row.block_id, location.blocks),
+        location.known_blockhash_registry_bytes(),
+        true,
+    );
+    let keys_future = async {
+        let ids = pubkey_ids
+            .iter()
+            .map(|id| {
+                u64::from(*id)
+                    .checked_sub(1)
+                    .ok_or_else(|| "v6 pubkey ID zero is reserved".to_string())
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        read_records::<32>(
+            source,
+            &epoch_file(
+                &source.archive_prefix,
+                epoch,
+                ARCHIVE_V2_PUBKEY_REGISTRY_FILE,
+            ),
+            &ids,
+            &budget,
+            location.known_registry_bytes(),
+        )
+        .await
+    };
+    let votes_future = read_vote_hashes(source, epoch, location, &vote_ids, &budget);
+    let ((hashes, _tail), keys, vote_hashes) =
+        future::try_join3(hashes_future, keys_future, votes_future).await?;
+    let blockhash = *hashes
+        .get(&blockhash_id)
+        .ok_or_else(|| "v6 missing block hash".to_string())?;
+    let previous_blockhash = if genesis {
+        [0; 32]
+    } else {
+        *hashes
+            .get(&previous_id)
+            .ok_or_else(|| "v6 missing previous block hash".to_string())?
+    };
+    if !mode.is_full() {
+        return Ok(Some(FetchedAccess::Lite(FetchedAccessLite {
+            blockhash,
+            previous_blockhash,
+            signature_counts,
+            signatures,
+        })));
+    }
+    if keys.len() != pubkey_ids.len() {
+        return Err("resolved pubkey count differs from V6 Frame 0".to_string());
+    }
+    let pubkeys = pubkey_ids
+        .iter()
+        .zip(keys.iter())
+        .map(|(&id, &(k, bytes))| {
+            if k != u64::from(id) - 1 {
+                return Err("resolved pubkey order differs from V6 Frame 0".to_string());
+            }
+            Ok(ArchiveV2BlockAccessPubkey { id, pubkey: bytes })
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let blockhashes = hashes
+        .into_iter()
+        .map(|(id, blockhash)| ArchiveV2BlockAccessBlockhash { id, blockhash })
+        .collect();
+    let access = FullAccessData {
+        version: WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
+        flags: 0,
+        blockhash,
+        previous_blockhash,
+        signature_counts,
+        signatures: bytes::Bytes::from(signatures),
+        signatures_base_ordinal: 0,
+        pubkeys,
+        v3_packed_pubkeys: Vec::new(),
+        blockhashes,
+        vote_hashes,
+    };
+    Ok(Some(FetchedAccess::Full(access)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_v6_block_direct(
+    source: &WorkerSource,
+    epoch: u64,
+    slot: u64,
+    location: LocatedRow,
+    access_mode: AccessFetchMode,
+    allow_direct_v3: bool,
+    lite_only: bool,
+    include_votes: bool,
+    only_tx_indices: Option<&[u32]>,
+    started: f64,
+) -> std::result::Result<FetchedHotBlock, String> {
+    let (header, v3_row, _) = location
+        .dense_v3
+        .as_ref()
+        .ok_or_else(|| "V6 block fetch requires BZSLOF3! v4 row".to_string())?
+        .clone();
+    let ctx = location
+        .v6_block_context()?
+        .ok_or_else(|| "V6 block fetch missing V6BlockContext".to_string())?;
+    let mut row = location.hot;
+    let blocks_file_owned = location.blocks_file_name();
+    let blocks_file: &str = &blocks_file_owned;
+    let frames_only_len = v3_row.frames_len_for(&header)? as usize;
+    let main_end = v3_row.main_end_for(&header)? as usize;
+    let total_span = v3_row.compressed_len_for(&header)? as usize;
+    let f0_len = v3_row.f0_len as usize;
+    let eff_votes = include_votes && v3_row.has_vote_lane_v4();
+
+    // Header-only / None: fetch ONLY Frame 0 (0 other frames!).
+    if matches!(
+        access_mode,
+        AccessFetchMode::None | AccessFetchMode::BlockhashOnly
+    ) {
+        let (f0_comp, _) = read_compressed_prefix(source, epoch, blocks_file, &row, f0_len).await?;
+        let (f0_raw, consumed) = super::decode_one_zstd_frame_with_consumed(
+            &f0_comp,
+            MAX_UNCOMPRESSED_BLOCK_BYTES,
+            MAX_UNCOMPRESSED_BLOCK_BYTES,
+        )?;
+        if consumed != f0_len {
+            return Err("v6 Frame 0 length mismatch".to_string());
+        }
+        let f0 = blockzilla_archive_v2::decode_v6_frame0(&f0_raw, Some(slot))?;
+        let access = build_access_from_v6_frame0(
+            source,
+            epoch,
+            &location,
+            &f0,
+            &ctx,
+            access_mode,
+            false,
+            Vec::new(),
+            Vec::new(),
+        )
+        .await?;
+        row.tx_count = f0.total_tx_count();
+        row.signature_count = f0.total_sig_count();
+        let stub_block = HotBlockData::from(ArchiveV2HotBlockBlob {
+            header: blockzilla_archive_v2::ArchiveV2HotBlockHeader {
+                slot: ctx.slot,
+                parent_slot: ctx.parent_slot,
+                blockhash_id: ctx.blockhash_id,
+                previous_blockhash_id: ctx.previous_blockhash_id,
+                block_time: ctx.block_time,
+                block_height: ctx.block_height,
+                rewards: None,
+            },
+            tx_count: row.tx_count,
+            tx_rows: Vec::new(),
+            message_bytes: Vec::new(),
+            metadata_bytes: Vec::new(),
+            consensus_block_id: None,
+            block_markers: Vec::new(),
+        });
+        source.record_elapsed(
+            "stored_fetch_total",
+            started,
+            f0_raw.len() as u64,
+            "v6_f0_only",
+            None,
+        );
+        return Ok(FetchedHotBlock {
+            epoch,
+            index_row: ArchiveV2GetBlockIndexRow {
+                block_offset: row.compressed_offset,
+                block_len: row.compressed_len,
+                access_offset: 0,
+                access_len: 0,
+            },
+            row,
+            decoded_len: f0_raw.len(),
+            block: stub_block,
+            v3_frames: None,
+            v6_frames: None,
+            access,
+            message_schema: MessageSchema::Current,
+            metadata_schema: MetadataSchema::Current,
+        });
+    }
+
+    // Signatures-only: fetch Frame 0 + main_sigs + optional Frame C vote_sigs tail in parallel.
+    if access_mode == AccessFetchMode::Signatures {
+        let f0_fut = read_compressed_prefix(source, epoch, blocks_file, &row, f0_len);
+        let main_sigs_fut = read_inline_signatures_range(
+            source,
+            epoch,
+            blocks_file,
+            row.compressed_offset + frames_only_len as u64,
+            v3_row.signature_count,
+        );
+        let c_fut = async {
+            if v3_row.has_vote_lane_v4() && v3_row.c_len > 0 {
+                source
+                    .get_range(
+                        &epoch_file(&source.archive_prefix, epoch, blocks_file),
+                        row.compressed_offset + main_end as u64,
+                        v3_row.c_len as usize,
+                    )
+                    .await
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let ((f0_comp, _), main_sigs, c_raw_span) =
+            future::try_join3(f0_fut, main_sigs_fut, c_fut).await?;
+        let (f0_raw, consumed) = super::decode_one_zstd_frame_with_consumed(
+            &f0_comp,
+            MAX_UNCOMPRESSED_BLOCK_BYTES,
+            MAX_UNCOMPRESSED_BLOCK_BYTES,
+        )?;
+        if consumed != f0_len {
+            return Err("v6 Frame 0 length mismatch".to_string());
+        }
+        let f0 = blockzilla_archive_v2::decode_v6_frame0(&f0_raw, Some(slot))?;
+        let (sig_counts, sigs) = if f0.has_vote_lane() {
+            let (_, vote_sigs) = blockzilla_archive_v2::split_v6_frame_c_compressed(
+                &c_raw_span,
+                f0.vote_sig_total(),
+            )?;
+            let mut out = Vec::with_capacity(main_sigs.len() + vote_sigs.len());
+            blockzilla_archive_v2::interleave_sigs_by_vote_bitmap(
+                &main_sigs, vote_sigs, &f0, &mut out,
+            )?;
+            (f0.all_sig_counts_interleaved(), out)
+        } else {
+            (f0.main_sig_counts.clone(), main_sigs)
+        };
+        let access = build_access_from_v6_frame0(
+            source,
+            epoch,
+            &location,
+            &f0,
+            &ctx,
+            AccessFetchMode::Signatures,
+            true,
+            sigs,
+            sig_counts,
+        )
+        .await?;
+        row.tx_count = f0.total_tx_count();
+        row.signature_count = f0.total_sig_count();
+        let stub_block = HotBlockData::from(ArchiveV2HotBlockBlob {
+            header: blockzilla_archive_v2::ArchiveV2HotBlockHeader {
+                slot: ctx.slot,
+                parent_slot: ctx.parent_slot,
+                blockhash_id: ctx.blockhash_id,
+                previous_blockhash_id: ctx.previous_blockhash_id,
+                block_time: ctx.block_time,
+                block_height: ctx.block_height,
+                rewards: None,
+            },
+            tx_count: row.tx_count,
+            tx_rows: Vec::new(),
+            message_bytes: Vec::new(),
+            metadata_bytes: Vec::new(),
+            consensus_block_id: None,
+            block_markers: Vec::new(),
+        });
+        source.record_elapsed(
+            "stored_fetch_total",
+            started,
+            f0_raw.len() as u64,
+            "v6_signatures",
+            None,
+        );
+        return Ok(FetchedHotBlock {
+            epoch,
+            index_row: ArchiveV2GetBlockIndexRow {
+                block_offset: row.compressed_offset,
+                block_len: row.compressed_len,
+                access_offset: 0,
+                access_len: 0,
+            },
+            row,
+            decoded_len: f0_raw.len(),
+            block: stub_block,
+            v3_frames: None,
+            v6_frames: None,
+            access,
+            message_schema: MessageSchema::Current,
+            metadata_schema: MetadataSchema::Current,
+        });
+    }
+
+    // Single-GET fetch of `[0..main_end)` (when `!eff_votes && !need_c`) or `[0..total_span)`.
+    let need_c =
+        eff_votes || (v3_row.has_consensus_meta_v4() && !lite_only) || only_tx_indices.is_some();
+    let fetch_len = if need_c && v3_row.c_len > 0 {
+        total_span
+    } else {
+        main_end
+    };
+    let ((span, _), ()) = future::try_join(
+        read_compressed_prefix(source, epoch, blocks_file, &row, fetch_len),
+        warm_registry_sizes(source, epoch, &location, access_mode),
+    )
+    .await?;
+
+    let (f0_raw, consumed) = super::decode_one_zstd_frame_with_consumed(
+        &span[..f0_len],
+        MAX_UNCOMPRESSED_BLOCK_BYTES,
+        MAX_UNCOMPRESSED_BLOCK_BYTES,
+    )?;
+    if consumed != f0_len || !blockzilla_archive_v2::is_v3_frame0_v6(&f0_raw) {
+        return Err(format!("slot {slot} invalid BZV3 v6 Frame 0"));
+    }
+    let f0 = blockzilla_archive_v2::decode_v6_frame0(&f0_raw, Some(slot))?;
+    if f0.has_vote_lane() != v3_row.has_vote_lane_v4()
+        || f0.main_sig_total() != v3_row.signature_count
+    {
+        return Err(format!(
+            "slot {slot} BZSLOF3! v4 row disagrees with BZV3 v6 Frame 0"
+        ));
+    }
+
+    let main_sigs_slice = &span[frames_only_len..main_end];
+    let (c_zstd_slice, vote_sigs_slice) = if fetch_len > main_end && v3_row.c_len > 0 {
+        blockzilla_archive_v2::split_v6_frame_c_compressed(
+            &span[main_end..total_span],
+            f0.vote_sig_total(),
+        )?
+    } else {
+        (&[][..], &[][..])
+    };
+    let need_f2 = !lite_only
+        || (access_mode.include_rewards()
+            && v3_row.rewards_kind != slot_index::SLOT_INDEX_V3_REWARDS_NONE);
+    let need_f3 = !lite_only;
+    let decode_c = need_c && !c_zstd_slice.is_empty();
+
+    let (sig_counts, sigs) = if eff_votes && f0.has_vote_lane() {
+        let mut interleaved = Vec::with_capacity(main_sigs_slice.len() + vote_sigs_slice.len());
+        blockzilla_archive_v2::interleave_sigs_by_vote_bitmap(
+            main_sigs_slice,
+            vote_sigs_slice,
+            &f0,
+            &mut interleaved,
+        )?;
+        (f0.all_sig_counts_interleaved(), interleaved)
+    } else {
+        (f0.main_sig_counts.clone(), main_sigs_slice.to_vec())
+    };
+
+    let access_fut = build_access_from_v6_frame0(
+        source,
+        epoch,
+        &location,
+        &f0,
+        &ctx,
+        access_mode,
+        eff_votes,
+        sigs,
+        sig_counts,
+    );
+    let frames_fut = async {
+        let mut combined = Vec::new();
+        let frames_buf = if decode_c {
+            combined.reserve(frames_only_len + c_zstd_slice.len());
+            combined.extend_from_slice(&span[..frames_only_len]);
+            combined.extend_from_slice(c_zstd_slice);
+            combined.as_slice()
+        } else {
+            &span[..frames_only_len]
+        };
+        super::decode_v6_frames_raw(
+            frames_buf,
+            f0_raw.len(),
+            f0_len,
+            v3_row.f1a_len,
+            v3_row.f2_len,
+            v3_row.f1b_len,
+            v3_row.f3_len,
+            if decode_c {
+                c_zstd_slice.len() as u32
+            } else {
+                0
+            },
+            MAX_UNCOMPRESSED_BLOCK_BYTES,
+            MAX_UNCOMPRESSED_BLOCK_BYTES,
+            need_f2,
+            true,
+            need_f3,
+            decode_c,
+        )
+    };
+    let (access, (decoded_len, f1a_raw, f2_raw, f1b_raw, f3_raw, frame_c_raw)) =
+        future::try_join(access_fut, frames_fut).await?;
+
+    row.tx_count = if eff_votes {
+        f0.total_tx_count()
+    } else {
+        f0.main_tx_count
+    };
+    row.signature_count = if eff_votes {
+        f0.total_sig_count()
+    } else {
+        f0.main_sig_total()
+    };
+
+    if allow_direct_v3 && only_tx_indices.is_none() {
+        let stub_block = HotBlockData::from(ArchiveV2HotBlockBlob {
+            header: blockzilla_archive_v2::ArchiveV2HotBlockHeader {
+                slot: ctx.slot,
+                parent_slot: ctx.parent_slot,
+                blockhash_id: ctx.blockhash_id,
+                previous_blockhash_id: ctx.previous_blockhash_id,
+                block_time: ctx.block_time,
+                block_height: ctx.block_height,
+                rewards: None,
+            },
+            tx_count: row.tx_count,
+            tx_rows: Vec::new(),
+            message_bytes: Vec::new(),
+            metadata_bytes: Vec::new(),
+            consensus_block_id: None,
+            block_markers: Vec::new(),
+        });
+        source.record_elapsed(
+            "stored_fetch_total",
+            started,
+            decoded_len as u64,
+            if eff_votes {
+                "v6_direct"
+            } else {
+                "v6_direct_no_votes"
+            },
+            None,
+        );
+        return Ok(FetchedHotBlock {
+            epoch,
+            index_row: ArchiveV2GetBlockIndexRow {
+                block_offset: row.compressed_offset,
+                block_len: row.compressed_len,
+                access_offset: 0,
+                access_len: 0,
+            },
+            row,
+            decoded_len,
+            block: stub_block,
+            v3_frames: None,
+            v6_frames: Some(V6DecodedFrames {
+                frame0: f0,
+                ctx,
+                f1a_raw,
+                f2_raw,
+                f1b_raw,
+                f3_raw,
+                frame_c_raw,
+                include_votes: eff_votes,
+            }),
+            access,
+            message_schema: MessageSchema::Current,
+            metadata_schema: MetadataSchema::Current,
+        });
+    }
+
+    // Materialize `HotBlockData` for `only_tx_indices` or non-direct callers.
+    let full_ref = access
+        .as_ref()
+        .and_then(FetchedAccess::full)
+        .ok_or_else(|| "V6 materialized decode requires full access".to_string())?;
+    let lookup = |pk: CompactPubkey| -> std::result::Result<[u8; 32], String> {
+        match pk {
+            CompactPubkey::Raw(k) => Ok(k),
+            CompactPubkey::Id(id) => {
+                super::full_access_lookup_pubkey_for_frame0_v6(full_ref, &f0, eff_votes, id)
+                    .ok_or_else(|| format!("missing V6 pubkey id {id}"))
+            }
+        }
+    };
+    let mut blob = ArchiveV2HotBlockBlob {
+        header: blockzilla_archive_v2::ArchiveV2HotBlockHeader {
+            slot: 0,
+            parent_slot: 0,
+            blockhash_id: 0,
+            previous_blockhash_id: 0,
+            block_time: None,
+            block_height: None,
+            rewards: None,
+        },
+        tx_count: 0,
+        tx_rows: Vec::new(),
+        message_bytes: Vec::new(),
+        metadata_bytes: Vec::new(),
+        consensus_block_id: None,
+        block_markers: Vec::new(),
+    };
+    super::with_v6_scratch(|scratch| {
+        blockzilla_archive_v2::decode_v6_frames_selective_into(
+            &f0,
+            ctx,
+            &f1a_raw,
+            f2_raw.as_deref(),
+            &f1b_raw.unwrap_or_default(),
+            f3_raw.as_deref(),
+            frame_c_raw.as_deref(),
+            eff_votes,
+            !access_mode.include_rewards(),
+            Some(blockzilla_archive_v2::V3KeySource::Resolver(&lookup)),
+            scratch,
+            &mut blob,
+        )
+    })?;
+    let block = HotBlockData::from(blob);
+    source.record_elapsed(
+        "stored_fetch_total",
+        started,
+        decoded_len as u64,
+        "v6_materialized",
+        None,
+    );
+    Ok(FetchedHotBlock {
+        epoch,
+        index_row: ArchiveV2GetBlockIndexRow {
+            block_offset: row.compressed_offset,
+            block_len: row.compressed_len,
+            access_offset: 0,
+            access_len: 0,
+        },
+        row,
+        decoded_len,
+        block,
+        v3_frames: None,
+        v6_frames: None,
+        access,
+        message_schema: MessageSchema::Current,
+        metadata_schema: MetadataSchema::Current,
+    })
+}
+
+async fn fetch_v6_bundle(
+    source: &WorkerSource,
+    epoch: u64,
+    slot: u64,
+    location: LocatedRow,
+    access_mode: BlockBinAccessMode,
+    bin_mode: BlockBinMode,
+    include_rewards: bool,
+) -> std::result::Result<Vec<u8>, String> {
+    let (header, v3_row, _) = location
+        .dense_v3
+        .as_ref()
+        .ok_or_else(|| "V6 bundle requires BZSLOF3! v4 row".to_string())?
+        .clone();
+    let ctx = location
+        .v6_block_context()?
+        .ok_or_else(|| "V6 bundle missing V6BlockContext".to_string())?;
+    let row = location.hot;
+    let blocks_file_owned = location.blocks_file_name();
+    let blocks_file: &str = &blocks_file_owned;
+    let f0_len = v3_row.f0_len as usize;
+    let frames_only_len = v3_row.frames_len_for(&header)? as usize;
+    let main_end = v3_row.main_end_for(&header)? as usize;
+    let f0_f1a_f2 = v3_row.f0_f1a_f2_len() as usize;
+    let total_span = v3_row.compressed_len_for(&header)? as usize;
+
+    let mut base_flags = 0u8;
+    if v3_row.has_vote_lane_v4() {
+        base_flags |= blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_HAS_VOTE_LANE;
+    }
+    if v3_row.has_consensus_meta_v4() {
+        base_flags |= blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_HAS_CONSENSUS_META;
+    }
+    if v3_row.has_incomplete_metadata_for(&header) {
+        base_flags |= blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_INCOMPLETE_METADATA;
+    }
+
+    let eff_votes = matches!(bin_mode, BlockBinMode::Full | BlockBinMode::ConsensusOnly)
+        && v3_row.has_vote_lane_v4();
+    let eff_rewards = include_rewards && bin_mode != BlockBinMode::ConsensusOnly;
+
+    let fetch_len = match bin_mode {
+        BlockBinMode::Full => total_span,
+        BlockBinMode::NoVotes => main_end,
+        BlockBinMode::StateOnly => f0_f1a_f2,
+        BlockBinMode::ConsensusOnly => {
+            if v3_row.has_vote_lane_v4() && access_mode == BlockBinAccessMode::Include {
+                total_span
+            } else {
+                0
+            }
+        }
+    };
+
+    let (span_bytes, c_only_bytes) = if bin_mode == BlockBinMode::ConsensusOnly && fetch_len == 0 {
+        let c_bytes = if v3_row.c_len > 0 {
+            source
+                .get_range(
+                    &epoch_file(&source.archive_prefix, epoch, blocks_file),
+                    row.compressed_offset + main_end as u64,
+                    v3_row.c_len as usize,
+                )
+                .await?
+        } else {
+            Vec::new()
+        };
+        (Vec::new(), c_bytes)
+    } else {
+        let ((bytes, _), ()) = future::try_join(
+            read_compressed_prefix(source, epoch, blocks_file, &row, fetch_len),
+            warm_registry_sizes(
+                source,
+                epoch,
+                &location,
+                if access_mode == BlockBinAccessMode::Include {
+                    if eff_rewards {
+                        AccessFetchMode::Full
+                    } else {
+                        AccessFetchMode::FullNoRewards
+                    }
+                } else {
+                    AccessFetchMode::None
+                },
+            ),
+        )
+        .await?;
+        (bytes, Vec::new())
+    };
+
+    if bin_mode == BlockBinMode::ConsensusOnly && span_bytes.is_empty() {
+        let hdr = blockzilla_archive_v2::V3StoredFramesV2Header {
+            slot,
+            parent_slot: ctx.parent_slot,
+            block_time: ctx.block_time,
+            block_height: ctx.block_height,
+            f0_len: 0,
+            f1a_len: 0,
+            f2_len: 0,
+            f1b_len: 0,
+            f3_len: 0,
+            c_zstd_len: c_only_bytes.len() as u32,
+            rewards_kind: v3_row.rewards_kind,
+            flags: base_flags
+                | blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_PARTIAL_CONSENSUS_ONLY,
+        };
+        let hdr_bytes = blockzilla_archive_v2::encode_v3_stored_frames_v2_header(&hdr)?;
+        let mut stored_frames = Vec::with_capacity(hdr_bytes.len() + c_only_bytes.len());
+        stored_frames.extend_from_slice(&hdr_bytes);
+        stored_frames.extend_from_slice(&c_only_bytes);
+        let resolve_opt = if access_mode == BlockBinAccessMode::Include {
+            let empty_f0 = blockzilla_archive_v2::ArchiveV3Frame0V6 {
+                slot,
+                ..Default::default()
+            };
+            let Some(FetchedAccess::Lite(lite)) = build_access_from_v6_frame0(
+                source,
+                epoch,
+                &location,
+                &empty_f0,
+                &ctx,
+                AccessFetchMode::BlockhashOnly,
+                false,
+                Vec::new(),
+                Vec::new(),
+            )
+            .await?
+            else {
+                return Err("v6 consensus bundle missing blockhash access".to_string());
+            };
+            Some(
+                blockzilla_archive_v2::encode_v3_block_resolve_info_v2_from_slices(
+                    0,
+                    lite.blockhash,
+                    lite.previous_blockhash,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                )?,
+            )
+        } else {
+            None
+        };
+        return encode_bundle_with_resolve_info(
+            slot,
+            BlockzillaGetBlockBlobEncoding::V3StoredFrames,
+            &stored_frames,
+            BlockzillaGetBlockBlobEncoding::V3ResolveInfo,
+            resolve_opt.as_deref(),
+        );
+    }
+
+    let (f0_raw, consumed) = super::decode_one_zstd_frame_with_consumed(
+        &span_bytes[..f0_len],
+        MAX_UNCOMPRESSED_BLOCK_BYTES,
+        MAX_UNCOMPRESSED_BLOCK_BYTES,
+    )?;
+    if consumed != f0_len || !blockzilla_archive_v2::is_v3_frame0_v6(&f0_raw) {
+        return Err(format!("slot {slot} invalid BZV3 v6 Frame 0 in bundle"));
+    }
+    let f0 = blockzilla_archive_v2::decode_v6_frame0(&f0_raw, Some(slot))?;
+
+    let (hdr, frames_payload, main_sigs, vote_sigs) = match bin_mode {
+        BlockBinMode::Full => {
+            let main_sigs = span_bytes[frames_only_len..main_end].to_vec();
+            let (c_zstd, vote_sigs) = if v3_row.c_len > 0 {
+                let (cz, vs) = blockzilla_archive_v2::split_v6_frame_c_compressed(
+                    &span_bytes[main_end..total_span],
+                    f0.vote_sig_total(),
+                )?;
+                (cz, vs.to_vec())
+            } else {
+                (&[][..], Vec::new())
+            };
+            let mut frames_out = Vec::with_capacity(frames_only_len + c_zstd.len());
+            frames_out.extend_from_slice(&span_bytes[..frames_only_len]);
+            frames_out.extend_from_slice(c_zstd);
+            let hdr = blockzilla_archive_v2::V3StoredFramesV2Header {
+                slot,
+                parent_slot: ctx.parent_slot,
+                block_time: ctx.block_time,
+                block_height: ctx.block_height,
+                f0_len: v3_row.f0_len,
+                f1a_len: v3_row.f1a_len,
+                f2_len: v3_row.f2_len,
+                f1b_len: v3_row.f1b_len,
+                f3_len: v3_row.f3_len,
+                c_zstd_len: c_zstd.len() as u32,
+                rewards_kind: v3_row.rewards_kind,
+                flags: base_flags,
+            };
+            (hdr, frames_out, main_sigs, vote_sigs)
+        }
+        BlockBinMode::NoVotes => {
+            let main_sigs = span_bytes[frames_only_len..main_end].to_vec();
+            let frames_out = span_bytes[..frames_only_len].to_vec();
+            let hdr = blockzilla_archive_v2::V3StoredFramesV2Header {
+                slot,
+                parent_slot: ctx.parent_slot,
+                block_time: ctx.block_time,
+                block_height: ctx.block_height,
+                f0_len: v3_row.f0_len,
+                f1a_len: v3_row.f1a_len,
+                f2_len: v3_row.f2_len,
+                f1b_len: v3_row.f1b_len,
+                f3_len: v3_row.f3_len,
+                c_zstd_len: 0,
+                rewards_kind: v3_row.rewards_kind,
+                flags: base_flags
+                    | blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_PARTIAL_NO_VOTES,
+            };
+            (hdr, frames_out, main_sigs, Vec::new())
+        }
+        BlockBinMode::StateOnly => {
+            let hdr = blockzilla_archive_v2::V3StoredFramesV2Header {
+                slot,
+                parent_slot: ctx.parent_slot,
+                block_time: ctx.block_time,
+                block_height: ctx.block_height,
+                f0_len: v3_row.f0_len,
+                f1a_len: v3_row.f1a_len,
+                f2_len: v3_row.f2_len,
+                f1b_len: 0,
+                f3_len: 0,
+                c_zstd_len: 0,
+                rewards_kind: v3_row.rewards_kind,
+                flags: base_flags
+                    | blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_PARTIAL_STATE_ONLY,
+            };
+            (hdr, span_bytes, Vec::new(), Vec::new())
+        }
+        BlockBinMode::ConsensusOnly => {
+            let (c_zstd, vote_sigs) = if v3_row.c_len > 0 {
+                let (cz, vs) = blockzilla_archive_v2::split_v6_frame_c_compressed(
+                    &span_bytes[main_end..total_span],
+                    f0.vote_sig_total(),
+                )?;
+                (cz.to_vec(), vs.to_vec())
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let hdr = blockzilla_archive_v2::V3StoredFramesV2Header {
+                slot,
+                parent_slot: ctx.parent_slot,
+                block_time: ctx.block_time,
+                block_height: ctx.block_height,
+                f0_len: 0,
+                f1a_len: 0,
+                f2_len: 0,
+                f1b_len: 0,
+                f3_len: 0,
+                c_zstd_len: c_zstd.len() as u32,
+                rewards_kind: v3_row.rewards_kind,
+                flags: base_flags
+                    | blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_PARTIAL_CONSENSUS_ONLY,
+            };
+            (hdr, c_zstd, Vec::new(), vote_sigs)
+        }
+    };
+
+    let resolve_opt = if access_mode == BlockBinAccessMode::Include {
+        let am = if eff_rewards {
+            AccessFetchMode::Full
+        } else {
+            AccessFetchMode::FullNoRewards
+        };
+        let Some(FetchedAccess::Full(full_access)) = build_access_from_v6_frame0(
+            source,
+            epoch,
+            &location,
+            &f0,
+            &ctx,
+            am,
+            eff_votes,
+            Vec::new(),
+            Vec::new(),
+        )
+        .await?
+        else {
+            return Err("v6 stored binary response requires full access data".to_string());
+        };
+        let mut flat_pks = Vec::with_capacity(
+            f0.main_pubkey_ids.len()
+                + if eff_votes {
+                    f0.vote_only_pubkey_ids.len()
+                } else {
+                    0
+                }
+                + if eff_rewards {
+                    f0.reward_only_pubkey_ids.len()
+                } else {
+                    0
+                },
+        );
+        let lookup_sorted = |id: u32| -> std::result::Result<[u8; 32], String> {
+            full_access
+                .pubkeys
+                .binary_search_by_key(&id, |e| e.id)
+                .map(|i| full_access.pubkeys[i].pubkey)
+                .map_err(|_| format!("BZV3RSV2 missing pubkey id {id}"))
+        };
+        for &id in &f0.main_pubkey_ids {
+            flat_pks.push(lookup_sorted(id)?);
+        }
+        if eff_votes {
+            for &id in &f0.vote_only_pubkey_ids {
+                flat_pks.push(lookup_sorted(id)?);
+            }
+        }
+        if eff_rewards {
+            for &id in &f0.reward_only_pubkey_ids {
+                flat_pks.push(lookup_sorted(id)?);
+            }
+        }
+        let flat_bhs = blockzilla_archive_v2::flatten_blockhashes_for_frame0_v6(
+            &f0,
+            &full_access.blockhashes,
+        )?;
+        let flat_vhs = if eff_votes {
+            blockzilla_archive_v2::flatten_vote_hashes_for_frame0_v6(&f0, &full_access.vote_hashes)?
+        } else {
+            Vec::new()
+        };
+        let mut rsv_flags = 0u32;
+        if eff_votes {
+            rsv_flags |= blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS;
+        }
+        if eff_rewards {
+            rsv_flags |= blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS;
+        }
+        Some(
+            blockzilla_archive_v2::encode_v3_block_resolve_info_v2_from_slices(
+                rsv_flags,
+                full_access.blockhash,
+                full_access.previous_blockhash,
+                &flat_pks,
+                &flat_bhs,
+                &flat_vhs,
+                &main_sigs,
+                &vote_sigs,
+            )?,
+        )
+    } else {
+        None
+    };
+
+    let hdr_bytes = blockzilla_archive_v2::encode_v3_stored_frames_v2_header(&hdr)?;
+    let mut stored_frames = Vec::with_capacity(hdr_bytes.len() + frames_payload.len());
+    stored_frames.extend_from_slice(&hdr_bytes);
+    stored_frames.extend_from_slice(&frames_payload);
+    encode_bundle_with_resolve_info(
+        slot,
+        BlockzillaGetBlockBlobEncoding::V3StoredFrames,
+        &stored_frames,
+        BlockzillaGetBlockBlobEncoding::V3ResolveInfo,
+        resolve_opt.as_deref(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

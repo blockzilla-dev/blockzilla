@@ -291,17 +291,32 @@ pub(super) async fn fetch_checked_block_mode(
     .await
 }
 
-/// Zero-copy V3-native `BZV3RES1` resolution path:
-/// - On `Lite`, fetches ONLY exact `[0 .. frame0 + frame1 (+ frame2)]` bytes (never over-fetches Frame 3!).
+/// Zero-copy V3-native `BZV3RES1` / `BZV3RES2` resolution path:
+/// - On `BZV3RES2` (`BZSLOF3! v4` + `BZV3 v6`): 1-GET full span or 1-GET `[0..main_end)` for `votes=false`!
 /// - Cryptographically verifies `refs_sha256` against R2 Frame 0.
-/// - Feeds flat packed `[u8; 32]` pubkeys directly into `Resolver::new_v3_local` (zero `u32` ID array).
+/// - Feeds flat packed `[u8; 32]` pubkeys directly into `Resolver::new_v3_local` / `new_v6_for_frame0`.
 pub(super) async fn fetch_v3_checked_block_mode(
     source: &WorkerSource,
     slot: u64,
-    resolution: crate::v3_resolution::V3SlotResolutionV1,
+    resolution: crate::v3_resolution::AnyV3SlotResolution,
     mode: RouteBlockMode,
     include_rewards: bool,
+    include_votes: bool,
 ) -> std::result::Result<FetchedHotBlock, String> {
+    let resolution = match resolution {
+        crate::v3_resolution::AnyV3SlotResolution::V1(r) => r,
+        crate::v3_resolution::AnyV3SlotResolution::V2(r) => {
+            return fetch_v6_checked_block_mode(
+                source,
+                slot,
+                r,
+                mode,
+                include_rewards,
+                include_votes,
+            )
+            .await;
+        }
+    };
     let started = now_ms();
     let locator = &resolution.locator;
     locator.validate_with_options(
@@ -554,6 +569,250 @@ pub(super) async fn fetch_v3_checked_block_mode(
             frame1_raw: f1_raw,
             frame2_raw: f2_raw,
             frame3_raw: f3_raw,
+        }),
+        v6_frames: None,
+        access: Some(FetchedAccess::Full(access)),
+        message_schema: MessageSchema::Current,
+        metadata_schema: MetadataSchema::Current,
+    })
+}
+
+async fn fetch_v6_checked_block_mode(
+    source: &WorkerSource,
+    slot: u64,
+    resolution: crate::v3_resolution::V3SlotResolutionV2,
+    mode: RouteBlockMode,
+    include_rewards: bool,
+    include_votes: bool,
+) -> std::result::Result<FetchedHotBlock, String> {
+    let started = now_ms();
+    let locator = &resolution.locator;
+    locator.validate_with_options(&source.archive_prefix, &locator.generation, slot, true)?;
+    let row: ArchiveV2HotBlockIndexRow = locator.hot.into();
+    let block_path = epoch_file(
+        &source.archive_prefix,
+        locator.epoch,
+        &resolution.blocks_file_name(),
+    );
+    let eff_votes = include_votes && resolution.has_vote_lane();
+    if eff_votes && !resolution.include_votes {
+        return Err("BZV3RES2 resolution omitted vote data required for votes=true".into());
+    }
+    if include_rewards
+        && resolution.rewards_kind == crate::slot_index::SLOT_INDEX_V3_REWARDS_NONEMPTY
+        && !resolution.include_rewards
+    {
+        return Err("BZV3RES2 resolution omitted reward pubkeys required for rewards=true".into());
+    }
+    let frames_only_len = resolution.frames_only_len()?;
+    let main_end = resolution.main_end()?;
+    let total_span = resolution.total_span_len()?;
+    let fetch_len = if eff_votes || resolution.has_consensus_meta() && mode == RouteBlockMode::Full
+    {
+        total_span
+    } else {
+        main_end
+    };
+
+    let ranges_started = now_ms();
+    let span = pinned_bytes(
+        source,
+        &block_path,
+        row.compressed_offset,
+        fetch_len,
+        &locator.blocks,
+    )
+    .await?;
+
+    let f0_end = resolution.f0_len as usize;
+    let (first_raw, f0_zlen) = super::decode_one_zstd_frame_with_consumed(
+        &span[..f0_end],
+        MAX_DECODED_BLOCK_BYTES,
+        MAX_DECODED_BLOCK_BYTES,
+    )
+    .map_err(|e| format!("decode resolved V6 zstd slot {slot}: {e}"))?;
+    if f0_zlen != f0_end || !blockzilla_archive_v2::is_v3_frame0_v6(&first_raw) {
+        return Err(format!("slot {slot} R2 block is not valid BZV3 v6 Frame 0"));
+    }
+    let f0 = blockzilla_archive_v2::decode_v6_frame0(&first_raw, Some(slot))
+        .map_err(|e| format!("decode V6 Frame 0 slot {slot}: {e}"))?;
+    resolution.verify_against_frame0_v6(&f0)?;
+
+    let main_sigs_slice = &span[frames_only_len..main_end];
+    let (c_zstd_slice, vote_sigs_slice) = if fetch_len > main_end && resolution.c_len > 0 {
+        blockzilla_archive_v2::split_v6_frame_c_compressed(
+            &span[main_end..total_span],
+            f0.vote_sig_total(),
+        )?
+    } else {
+        (&[][..], &[][..])
+    };
+    let need_f2 = mode == RouteBlockMode::Full
+        || (include_rewards
+            && resolution.rewards_kind != crate::slot_index::SLOT_INDEX_V3_REWARDS_NONE);
+    let need_f3 = mode == RouteBlockMode::Full;
+    let need_c = eff_votes || (resolution.has_consensus_meta() && mode == RouteBlockMode::Full);
+
+    // Combine `[F0..F3]` + `C_zstd` slices for unified `decode_v6_frames_raw`.
+    let mut c_zstd_owned_buf = Vec::new();
+    let (decoded_len, f1a_raw, f2_raw, f1b_raw, f3_raw, frame_c_raw) = {
+        let mut frames_for_c = &span[..frames_only_len];
+        if need_c && !c_zstd_slice.is_empty() {
+            c_zstd_owned_buf.reserve(frames_only_len + c_zstd_slice.len());
+            c_zstd_owned_buf.extend_from_slice(&span[..frames_only_len]);
+            c_zstd_owned_buf.extend_from_slice(c_zstd_slice);
+            frames_for_c = &c_zstd_owned_buf;
+        }
+        super::decode_v6_frames_raw(
+            frames_for_c,
+            first_raw.len(),
+            f0_end,
+            resolution.f1a_len,
+            resolution.f2_len,
+            resolution.f1b_len,
+            resolution.f3_len,
+            if need_c { c_zstd_slice.len() as u32 } else { 0 },
+            MAX_DECODED_BLOCK_BYTES,
+            MAX_DECODED_BLOCK_BYTES,
+            need_f2,
+            true,
+            need_f3,
+            need_c,
+        )?
+    };
+
+    let (sig_counts, sigs) = if eff_votes && f0.has_vote_lane() {
+        let mut interleaved = Vec::with_capacity(main_sigs_slice.len() + vote_sigs_slice.len());
+        blockzilla_archive_v2::interleave_sigs_by_vote_bitmap(
+            main_sigs_slice,
+            vote_sigs_slice,
+            &f0,
+            &mut interleaved,
+        )?;
+        (f0.all_sig_counts_interleaved(), interleaved)
+    } else {
+        (f0.main_sig_counts.clone(), main_sigs_slice.to_vec())
+    };
+
+    let mut blockhashes = Vec::with_capacity(f0.block_blockhash_ids.len());
+    for (&id, &bh) in f0
+        .block_blockhash_ids
+        .iter()
+        .zip(resolution.blockhashes.iter())
+    {
+        blockhashes
+            .push(blockzilla_archive_v2::ArchiveV2BlockAccessBlockhash { id, blockhash: bh });
+    }
+    let mut vote_hashes = Vec::new();
+    if eff_votes && !f0.block_vote_refs.is_empty() {
+        vote_hashes.reserve(f0.block_vote_refs.len());
+        let mut vi = 0usize;
+        for vref in &f0.block_vote_refs {
+            let bank_hash = if (vref.presence_mask & 1) != 0 {
+                let h = resolution.vote_hashes[vi];
+                vi += 1;
+                Some(h)
+            } else {
+                None
+            };
+            let block_id_hash = if (vref.presence_mask & 2) != 0 {
+                let h = resolution.vote_hashes[vi];
+                vi += 1;
+                Some(h)
+            } else {
+                None
+            };
+            vote_hashes.push(blockzilla_archive_v2::ArchiveV2BlockAccessVoteHash {
+                block_id: vref.block_id,
+                bank_hash,
+                block_id_hash,
+            });
+        }
+    }
+
+    source.record_elapsed(
+        "source_ranges_parallel",
+        ranges_started,
+        span.len() as u64,
+        if eff_votes {
+            "v6_packed_one_range"
+        } else {
+            "v6_packed_no_votes_one_range"
+        },
+        None,
+    );
+
+    let ctx = resolution.block_context();
+    let access = FullAccessData {
+        version: WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
+        flags: 0,
+        blockhash: locator.blockhash,
+        previous_blockhash: locator.previous_blockhash,
+        signature_counts: sig_counts,
+        signatures: bytes::Bytes::from(sigs),
+        signatures_base_ordinal: 0,
+        pubkeys: Vec::new(),
+        v3_packed_pubkeys: resolution.pubkeys,
+        blockhashes,
+        vote_hashes,
+    };
+    let mut out_row = row;
+    out_row.tx_count = if eff_votes {
+        f0.total_tx_count()
+    } else {
+        f0.main_tx_count
+    };
+    out_row.signature_count = if eff_votes {
+        f0.total_sig_count()
+    } else {
+        f0.main_sig_total()
+    };
+    validate_access_blob(&access, &out_row)?;
+    source.record_elapsed(
+        "resolution_fetch_total",
+        started,
+        decoded_len as u64,
+        "v6_packed_zero_copy",
+        None,
+    );
+    let stub_block = HotBlockData::from(ArchiveV2HotBlockBlob {
+        header: blockzilla_archive_v2::ArchiveV2HotBlockHeader {
+            slot: ctx.slot,
+            parent_slot: ctx.parent_slot,
+            blockhash_id: ctx.blockhash_id,
+            previous_blockhash_id: ctx.previous_blockhash_id,
+            block_time: ctx.block_time,
+            block_height: ctx.block_height,
+            rewards: None,
+        },
+        tx_count: out_row.tx_count,
+        tx_rows: Vec::new(),
+        message_bytes: Vec::new(),
+        metadata_bytes: Vec::new(),
+        consensus_block_id: None,
+        block_markers: Vec::new(),
+    });
+    Ok(FetchedHotBlock {
+        epoch: locator.epoch,
+        index_row: ArchiveV2GetBlockIndexRow {
+            block_offset: row.compressed_offset,
+            block_len: row.compressed_len,
+            access_offset: 0,
+            access_len: 0,
+        },
+        row: out_row,
+        decoded_len,
+        block: stub_block,
+        v3_frames: None,
+        v6_frames: Some(V6DecodedFrames {
+            frame0: f0,
+            ctx,
+            f1a_raw,
+            f2_raw,
+            f1b_raw,
+            f3_raw,
+            frame_c_raw,
+            include_votes: eff_votes,
         }),
         access: Some(FetchedAccess::Full(access)),
         message_schema: MessageSchema::Current,
@@ -2069,6 +2328,7 @@ fn assemble_fetched_block_v3(
         decoded_len,
         block: stub_block,
         v3_frames: Some(v3_frames),
+        v6_frames: None,
         access: Some(FetchedAccess::Full(access)),
         message_schema: MessageSchema::Current,
         metadata_schema: MetadataSchema::Current,
@@ -2136,6 +2396,7 @@ fn assemble_fetched_block(
         decoded_len: hot.decoded_len,
         block: hot.block,
         v3_frames: None,
+        v6_frames: None,
         access: Some(FetchedAccess::Full(access)),
         message_schema: if locator.message_schema == 0 {
             MessageSchema::Current
@@ -2659,8 +2920,15 @@ pub(super) async fn binary_response_checked(
 pub(super) async fn binary_response_v3_checked(
     source: &WorkerSource,
     slot: u64,
-    resolution: crate::v3_resolution::V3SlotResolutionV1,
+    resolution: crate::v3_resolution::AnyV3SlotResolution,
+    bin_mode: BlockBinMode,
 ) -> std::result::Result<Response, String> {
+    let resolution = match resolution {
+        crate::v3_resolution::AnyV3SlotResolution::V1(r) => r,
+        crate::v3_resolution::AnyV3SlotResolution::V2(r) => {
+            return binary_response_v6_checked(source, slot, r, bin_mode).await;
+        }
+    };
     let started = now_ms();
     let generation = resolution.locator.generation.clone();
     let locator = &resolution.locator;
@@ -2797,6 +3065,293 @@ pub(super) async fn binary_response_v3_checked(
         started,
         bundle.len() as u64,
         "v3_stored_frames_zero_decode",
+        None,
+    );
+    let mut response = block_bundle_response_profiled(bundle, source.profile.as_ref())
+        .map_err(|e| e.to_string())?;
+    response
+        .headers_mut()
+        .set("X-Blockzilla-Resolution-Generation", &generation)
+        .map_err(|e| e.to_string())?;
+    Ok(response)
+}
+
+async fn binary_response_v6_checked(
+    source: &WorkerSource,
+    slot: u64,
+    resolution: crate::v3_resolution::V3SlotResolutionV2,
+    bin_mode: BlockBinMode,
+) -> std::result::Result<Response, String> {
+    let started = now_ms();
+    let generation = resolution.locator.generation.clone();
+    let locator = &resolution.locator;
+    let row: ArchiveV2HotBlockIndexRow = locator.hot.into();
+    let block_path = epoch_file(
+        &source.archive_prefix,
+        locator.epoch,
+        &resolution.blocks_file_name(),
+    );
+    let frames_only_len = resolution.frames_only_len()?;
+    let main_end = resolution.main_end()?;
+    let f0_f1a_f2 = resolution.f0_f1a_f2_len()?;
+    let total_span = resolution.total_span_len()?;
+
+    let mut base_flags = 0u8;
+    if resolution.has_vote_lane() {
+        base_flags |= blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_HAS_VOTE_LANE;
+    }
+    if resolution.has_consensus_meta() {
+        base_flags |= blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_HAS_CONSENSUS_META;
+    }
+    if resolution.incomplete_metadata() {
+        base_flags |= blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_INCOMPLETE_METADATA;
+    }
+
+    let (hdr, frames_payload, rsv_flags, main_sigs, vote_sigs, vote_hashes_slice) = match bin_mode {
+        BlockBinMode::ConsensusOnly => {
+            let c_bytes = if resolution.c_len > 0 {
+                pinned_bytes(
+                    source,
+                    &block_path,
+                    row.compressed_offset + main_end as u64,
+                    resolution.c_len as usize,
+                    &locator.blocks,
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
+            let (c_zstd, vote_sigs) = if !c_bytes.is_empty() {
+                let (cz, vs) = blockzilla_archive_v2::split_v6_frame_c_compressed(
+                    &c_bytes,
+                    resolution.vote_sig_count,
+                )?;
+                (cz.to_vec(), vs.to_vec())
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let hdr = blockzilla_archive_v2::V3StoredFramesV2Header {
+                slot,
+                parent_slot: locator.parent_slot,
+                block_time: resolution.block_time,
+                block_height: resolution.block_height,
+                f0_len: 0,
+                f1a_len: 0,
+                f2_len: 0,
+                f1b_len: 0,
+                f3_len: 0,
+                c_zstd_len: c_zstd.len() as u32,
+                rewards_kind: resolution.rewards_kind,
+                flags: base_flags
+                    | blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_PARTIAL_CONSENSUS_ONLY,
+            };
+            let rsv_flags = if resolution.include_votes {
+                blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS
+            } else {
+                0
+            } | if resolution.include_rewards {
+                blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS
+            } else {
+                0
+            };
+            (
+                hdr,
+                c_zstd,
+                rsv_flags,
+                Vec::new(),
+                vote_sigs,
+                resolution.vote_hashes.as_slice(),
+            )
+        }
+        BlockBinMode::StateOnly => {
+            let prefix = pinned_bytes(
+                source,
+                &block_path,
+                row.compressed_offset,
+                f0_f1a_f2,
+                &locator.blocks,
+            )
+            .await?;
+            let f0_end = resolution.f0_len as usize;
+            let (first_raw, f0_zlen) = super::decode_one_zstd_frame_with_consumed(
+                &prefix[..f0_end],
+                MAX_DECODED_BLOCK_BYTES,
+                MAX_DECODED_BLOCK_BYTES,
+            )?;
+            if f0_zlen != f0_end {
+                return Err("BZV3RES2 f0_len differs from R2 Frame 0".into());
+            }
+            let f0 = blockzilla_archive_v2::decode_v6_frame0(&first_raw, Some(slot))?;
+            resolution.verify_against_frame0_v6(&f0)?;
+            let hdr = blockzilla_archive_v2::V3StoredFramesV2Header {
+                slot,
+                parent_slot: locator.parent_slot,
+                block_time: resolution.block_time,
+                block_height: resolution.block_height,
+                f0_len: resolution.f0_len,
+                f1a_len: resolution.f1a_len,
+                f2_len: resolution.f2_len,
+                f1b_len: 0,
+                f3_len: 0,
+                c_zstd_len: 0,
+                rewards_kind: resolution.rewards_kind,
+                flags: base_flags
+                    | blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_PARTIAL_STATE_ONLY,
+            };
+            let rsv_flags = if resolution.include_votes {
+                blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS
+            } else {
+                0
+            } | if resolution.include_rewards {
+                blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS
+            } else {
+                0
+            };
+            (hdr, prefix, rsv_flags, Vec::new(), Vec::new(), &[][..])
+        }
+        BlockBinMode::NoVotes => {
+            let mut prefix = pinned_bytes(
+                source,
+                &block_path,
+                row.compressed_offset,
+                main_end,
+                &locator.blocks,
+            )
+            .await?;
+            let f0_end = resolution.f0_len as usize;
+            let (first_raw, f0_zlen) = super::decode_one_zstd_frame_with_consumed(
+                &prefix[..f0_end],
+                MAX_DECODED_BLOCK_BYTES,
+                MAX_DECODED_BLOCK_BYTES,
+            )?;
+            if f0_zlen != f0_end {
+                return Err("BZV3RES2 f0_len differs from R2 Frame 0".into());
+            }
+            let f0 = blockzilla_archive_v2::decode_v6_frame0(&first_raw, Some(slot))?;
+            resolution.verify_against_frame0_v6(&f0)?;
+            let main_sigs = prefix.split_off(frames_only_len);
+            let hdr = blockzilla_archive_v2::V3StoredFramesV2Header {
+                slot,
+                parent_slot: locator.parent_slot,
+                block_time: resolution.block_time,
+                block_height: resolution.block_height,
+                f0_len: resolution.f0_len,
+                f1a_len: resolution.f1a_len,
+                f2_len: resolution.f2_len,
+                f1b_len: resolution.f1b_len,
+                f3_len: resolution.f3_len,
+                c_zstd_len: 0,
+                rewards_kind: resolution.rewards_kind,
+                flags: base_flags
+                    | blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_PARTIAL_NO_VOTES,
+            };
+            let rsv_flags = if resolution.include_votes {
+                blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS
+            } else {
+                0
+            } | if resolution.include_rewards {
+                blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS
+            } else {
+                0
+            };
+            (hdr, prefix, rsv_flags, main_sigs, Vec::new(), &[][..])
+        }
+        BlockBinMode::Full => {
+            let span = pinned_bytes(
+                source,
+                &block_path,
+                row.compressed_offset,
+                total_span,
+                &locator.blocks,
+            )
+            .await?;
+            let f0_end = resolution.f0_len as usize;
+            let (first_raw, f0_zlen) = super::decode_one_zstd_frame_with_consumed(
+                &span[..f0_end],
+                MAX_DECODED_BLOCK_BYTES,
+                MAX_DECODED_BLOCK_BYTES,
+            )?;
+            if f0_zlen != f0_end {
+                return Err("BZV3RES2 f0_len differs from R2 Frame 0".into());
+            }
+            let f0 = blockzilla_archive_v2::decode_v6_frame0(&first_raw, Some(slot))?;
+            resolution.verify_against_frame0_v6(&f0)?;
+            let main_sigs = span[frames_only_len..main_end].to_vec();
+            let (c_zstd, vote_sigs) = if resolution.c_len > 0 {
+                let (cz, vs) = blockzilla_archive_v2::split_v6_frame_c_compressed(
+                    &span[main_end..total_span],
+                    f0.vote_sig_total(),
+                )?;
+                (cz, vs.to_vec())
+            } else {
+                (&[][..], Vec::new())
+            };
+            let mut frames_out = Vec::with_capacity(frames_only_len + c_zstd.len());
+            frames_out.extend_from_slice(&span[..frames_only_len]);
+            frames_out.extend_from_slice(c_zstd);
+            let hdr = blockzilla_archive_v2::V3StoredFramesV2Header {
+                slot,
+                parent_slot: locator.parent_slot,
+                block_time: resolution.block_time,
+                block_height: resolution.block_height,
+                f0_len: resolution.f0_len,
+                f1a_len: resolution.f1a_len,
+                f2_len: resolution.f2_len,
+                f1b_len: resolution.f1b_len,
+                f3_len: resolution.f3_len,
+                c_zstd_len: c_zstd.len() as u32,
+                rewards_kind: resolution.rewards_kind,
+                flags: base_flags,
+            };
+            let rsv_flags = if resolution.include_votes {
+                blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS
+            } else {
+                0
+            } | if resolution.include_rewards {
+                blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS
+            } else {
+                0
+            };
+            (
+                hdr,
+                frames_out,
+                rsv_flags,
+                main_sigs,
+                vote_sigs,
+                resolution.vote_hashes.as_slice(),
+            )
+        }
+    };
+
+    let resolve_bytes = blockzilla_archive_v2::encode_v3_block_resolve_info_v2_from_slices(
+        rsv_flags,
+        locator.blockhash,
+        locator.previous_blockhash,
+        &resolution.pubkeys,
+        &resolution.blockhashes,
+        vote_hashes_slice,
+        &main_sigs,
+        &vote_sigs,
+    )?;
+    let hdr_bytes = blockzilla_archive_v2::encode_v3_stored_frames_v2_header(&hdr)?;
+    let mut stored_frames = Vec::with_capacity(
+        blockzilla_archive_v2::V3_STORED_FRAMES_V2_HEADER_LEN + frames_payload.len(),
+    );
+    stored_frames.extend_from_slice(&hdr_bytes);
+    stored_frames.extend_from_slice(&frames_payload);
+
+    let bundle = stored::encode_bundle_with_resolve_info(
+        slot,
+        BlockzillaGetBlockBlobEncoding::V3StoredFrames,
+        &stored_frames,
+        BlockzillaGetBlockBlobEncoding::V3ResolveInfo,
+        Some(&resolve_bytes),
+    )?;
+    source.record_elapsed(
+        "v6_binary_stored_frames",
+        started,
+        bundle.len() as u64,
+        "v6_stored_frames_zero_decode",
         None,
     );
     let mut response = block_bundle_response_profiled(bundle, source.profile.as_ref())

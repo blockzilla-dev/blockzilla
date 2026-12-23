@@ -125,8 +125,10 @@ pub fn archive_v3_blocks_file_name(shard_id: Option<u16>) -> std::borrow::Cow<'s
 
 pub const ARCHIVE_V3_SLOT_OFFSETS_MAGIC: [u8; 8] = *b"BZSLOF3!";
 pub const ARCHIVE_V3_SLOT_OFFSETS_VERSION: u16 = 3;
+pub const ARCHIVE_V3_SLOT_OFFSETS_VERSION_V4: u16 = 4;
 pub const ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN: usize = 128;
 pub const ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN: usize = 32;
+pub const ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN_V4: usize = 40;
 
 pub const ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3: u16 = 1 << 0;
 pub const ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD: u16 = 1 << 1;
@@ -154,6 +156,53 @@ pub const ARCHIVE_V3_SLOT_OFFSETS_KNOWN_FLAGS: u16 = ARCHIVE_V3_SLOT_OFFSETS_FLA
     | ARCHIVE_V3_SLOT_OFFSETS_FLAG_HAS_REPLAY_BACKFILLED_METADATA
     | ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS
     | ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V5;
+
+/// `BZSLOF3! v4` header flags (`version == 4`, `row_len == 40`):
+/// Canonical V3, `BOUNDARY_ID_ZERO`, and `block_version` (`byte 118`) are unconditional,
+/// and sharding is derived directly from `shard_count > 0`.
+pub const ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_FIRST_SEEN_REGISTRY: u16 = 1 << 0;
+pub const ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_HAS_REPLAY_BACKFILLED_METADATA: u16 = 1 << 1;
+/// Future SIMD-0759 Post-Quantum `TypedSignatures` mode (`0` in `block_version == 6`):
+/// when set, `row.main_sig_units` stores exact `main_sigs_bytes` instead of `sig_count` (`× 64 B`).
+pub const ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_VARIABLE_SIG_BYTES: u16 = 1 << 2;
+pub const ARCHIVE_V3_SLOT_OFFSETS_V4_KNOWN_FLAGS: u16 =
+    ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_FIRST_SEEN_REGISTRY
+        | ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_HAS_REPLAY_BACKFILLED_METADATA
+        | ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_VARIABLE_SIG_BYTES;
+
+/// `BZSLOF3! v4` header `stored_frames_mask` (`byte 119`): declares which of the 7 physical
+/// span components are stored in `blocks*.zstd` (`bit 7` reserved `0`).
+pub const ARCHIVE_V3_STORED_FRAME_0: u8 = 1 << 0;
+pub const ARCHIVE_V3_STORED_FRAME_1A: u8 = 1 << 1;
+pub const ARCHIVE_V3_STORED_FRAME_2: u8 = 1 << 2;
+pub const ARCHIVE_V3_STORED_FRAME_1B: u8 = 1 << 3;
+pub const ARCHIVE_V3_STORED_FRAME_3: u8 = 1 << 4;
+pub const ARCHIVE_V3_STORED_MAIN_SIGS: u8 = 1 << 5;
+pub const ARCHIVE_V3_STORED_FRAME_C: u8 = 1 << 6;
+pub const ARCHIVE_V3_STORED_FRAMES_FULL: u8 = ARCHIVE_V3_STORED_FRAME_0
+    | ARCHIVE_V3_STORED_FRAME_1A
+    | ARCHIVE_V3_STORED_FRAME_2
+    | ARCHIVE_V3_STORED_FRAME_1B
+    | ARCHIVE_V3_STORED_FRAME_3
+    | ARCHIVE_V3_STORED_MAIN_SIGS
+    | ARCHIVE_V3_STORED_FRAME_C;
+
+/// Maximum `f0_len` in `BZSLOF3! v4` (`u24` = `16,777,215 B` = `16 MiB`).
+pub const ARCHIVE_V3_SLOT_OFFSETS_V4_MAX_F0_LEN: u32 = (1u32 << 24) - 1;
+/// `BZSLOF3! v4` row flag bits (packed in `f0_len_and_flags` bits `26..=31`):
+/// - `bit 26` (`1 << 0` in `row_flags`): `HAS_VOTE_LANE`
+/// - `bit 27` (`1 << 1` in `row_flags`): `HAS_CONSENSUS_META` (`consensus_block_id` or `block_markers`)
+/// - `bit 28` (`1 << 2` in `row_flags`): `INCOMPLETE_METADATA` (`I6`/`G3`/`G4`)
+/// - `bits 29..=30`: reserved `0`
+/// - `bit 31`: `SLOT_PRODUCED` (always `1` on produced v4 rows; `0` => all 40 B MUST be `0x00`)
+pub const ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_HAS_VOTE_LANE: u8 = 1 << 0;
+pub const ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_HAS_CONSENSUS_META: u8 = 1 << 1;
+pub const ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_INCOMPLETE_METADATA: u8 = 1 << 2;
+pub const ARCHIVE_V3_SLOT_OFFSETS_V4_KNOWN_ROW_FLAGS: u8 =
+    ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_HAS_VOTE_LANE
+        | ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_HAS_CONSENSUS_META
+        | ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_INCOMPLETE_METADATA;
+pub const ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_SLOT_PRODUCED_BIT: u32 = 1u32 << 31;
 
 /// Alpenglow-safe `BZSLOF3!` slot/block ceiling (`(1 << 22) - 1 = 4,194,303`).
 pub const ARCHIVE_V3_SLOT_OFFSETS_MAX_SLOT_COUNT: u64 = (1 << 22) - 1;
@@ -190,8 +239,12 @@ pub const ARCHIVE_V3_SLOT_OFFSETS_MAX_COMPRESSED_BLOCK_BYTES: u64 = 96 * 1024 * 
 pub const ARCHIVE_V3_SLOT_OFFSETS_MAX_SIGNATURE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Definitive Alpenglow-ready `BZSLOF3!` header (`128 B` = 2 CPU cachelines).
+/// Supports both `version = 3` (`32 B` row, `BZV3 v4/v5`) and `version = 4` (`40 B` row, `BZV3 v6+`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveV3SlotOffsetsHeader {
+    /// Wire header version: `3` (`32 B` row) or `4` (`40 B` row, `BZV3 v6+`).
+    /// Defaults to `3` when constructed via `..ArchiveV3SlotOffsetsHeader::default_v3()`.
+    pub version: u16,
     pub flags: u16,
     pub epoch: u32,
     pub slot_count: u32,
@@ -210,7 +263,7 @@ pub struct ArchiveV3SlotOffsetsHeader {
     /// Mirrored `BZBHR001` `tail_count` (`0..=300`), enabling 0-RTT Wave-2 blockhash window prefetches.
     pub blockhash_tail_count: u16,
     /// `vote_hash_registry.bin` stride: `0` = file omitted, `32` = bank-only `BZVHR002`,
-    /// `64` = dual `BZVHR002`, `65` = legacy unaligned compat.
+    /// `64` = dual `BZVHR002`.
     pub vote_hash_row_len: u8,
     /// Zstd compression level (`3`, `6`, or `-1`).
     pub zstd_level: i8,
@@ -226,37 +279,75 @@ pub struct ArchiveV3SlotOffsetsHeader {
     pub blockhash_registry_sha256_prefix: [u8; 8],
     /// `I4` first 8 bytes of `SHA-256(vote_hash_registry.bin)` (all-zero when omitted or pre-I4).
     pub vote_hash_registry_sha256_prefix: [u8; 8],
+    /// `BZSLOF3! v4` (`byte 118`): block Frame 0 version (`6` for `BZV3 v6`, future `7` for PQ;
+    /// `0` on `version == 3`, where `frame0_v4()`/`frame0_v5()` select `4` or `5`).
+    pub block_version: u8,
+    /// `BZSLOF3! v4` (`byte 119`): bitmask of physical span sections stored in `blocks*.zstd`
+    /// (`ARCHIVE_V3_STORED_FRAMES_FULL = 0x7F` on full canonical archives & `version == 3`).
+    pub stored_frames_mask: u8,
 }
 
 impl ArchiveV3SlotOffsetsHeader {
     #[inline]
+    pub const fn is_v4(&self) -> bool {
+        self.version == ARCHIVE_V3_SLOT_OFFSETS_VERSION_V4
+    }
+
+    #[inline]
+    pub const fn row_len(&self) -> usize {
+        if self.is_v4() {
+            ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN_V4
+        } else {
+            ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN
+        }
+    }
+
+    #[inline]
     pub const fn canonical_v3(&self) -> bool {
-        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3) != 0
+        self.is_v4() || (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3) != 0
     }
 
     #[inline]
     pub const fn compact_hot_payload(&self) -> bool {
-        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD) != 0
+        self.is_v4() || (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD) != 0
     }
 
     #[inline]
     pub const fn inline_signatures(&self) -> bool {
-        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES) != 0
+        if self.is_v4() {
+            (self.stored_frames_mask & ARCHIVE_V3_STORED_MAIN_SIGS) != 0
+        } else {
+            (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES) != 0
+        }
     }
 
     #[inline]
     pub const fn sharded_blocks(&self) -> bool {
-        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS) != 0
+        if self.is_v4() {
+            self.shard_count > 0
+        } else {
+            (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_SHARDED_BLOCKS) != 0
+        }
     }
 
     #[inline]
     pub const fn frame0_v4(&self) -> bool {
-        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V4) != 0
+        !self.is_v4() && (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V4) != 0
     }
 
     #[inline]
     pub const fn frame0_v5(&self) -> bool {
-        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V5) != 0
+        !self.is_v4() && (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_FRAME0_V5) != 0
+    }
+
+    #[inline]
+    pub const fn frame0_v6(&self) -> bool {
+        self.is_v4() && self.block_version == 6
+    }
+
+    #[inline]
+    pub const fn variable_sig_bytes(&self) -> bool {
+        self.is_v4() && (self.flags & ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_VARIABLE_SIG_BYTES) != 0
     }
 
     #[inline]
@@ -273,7 +364,7 @@ impl ArchiveV3SlotOffsetsHeader {
 
     #[inline]
     pub const fn hash_prefix(&self) -> u32 {
-        if (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO) != 0 {
+        if self.is_v4() || (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO) != 0 {
             1
         } else {
             0
@@ -282,12 +373,29 @@ impl ArchiveV3SlotOffsetsHeader {
 
     #[inline]
     pub const fn first_seen_registry(&self) -> bool {
-        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY) != 0
+        if self.is_v4() {
+            (self.flags & ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_FIRST_SEEN_REGISTRY) != 0
+        } else {
+            (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_FIRST_SEEN_REGISTRY) != 0
+        }
     }
 
     #[inline]
     pub const fn has_replay_backfilled_metadata(&self) -> bool {
-        (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_HAS_REPLAY_BACKFILLED_METADATA) != 0
+        if self.is_v4() {
+            (self.flags & ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_HAS_REPLAY_BACKFILLED_METADATA) != 0
+        } else {
+            (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_HAS_REPLAY_BACKFILLED_METADATA) != 0
+        }
+    }
+
+    #[inline]
+    pub const fn effective_stored_frames_mask(&self) -> u8 {
+        if self.is_v4() {
+            self.stored_frames_mask
+        } else {
+            ARCHIVE_V3_STORED_FRAMES_FULL
+        }
     }
 
     #[inline]
@@ -328,7 +436,7 @@ impl ArchiveV3SlotOffsetsHeader {
         ArchiveV3BlockhashRegistryHeader {
             epoch: self.epoch as u64,
             tail_count: self.blockhash_tail_count,
-            flags: if (self.flags & ARCHIVE_V3_SLOT_OFFSETS_FLAG_BOUNDARY_ID_ZERO) != 0 {
+            flags: if self.hash_prefix() == 1 {
                 ARCHIVE_V3_BLOCKHASH_REGISTRY_FLAG_BOUNDARY_ID_ZERO
             } else {
                 0
@@ -377,17 +485,80 @@ impl ArchiveV3SlotOffsetsHeader {
 
     pub fn validate(&self) -> Result<(), String> {
         let incompatible_flags = self.flags & !ARCHIVE_V3_SLOT_OFFSETS_ADVISORY_FLAGS_MASK;
-        if incompatible_flags & !ARCHIVE_V3_SLOT_OFFSETS_KNOWN_FLAGS != 0 {
-            return Err(format!(
-                "BZSLOF3! header has unknown flags {:#x}",
-                self.flags
-            ));
-        }
-        if self.frame0_v4() && self.frame0_v5() {
-            return Err("BZSLOF3! header cannot set both FRAME0_V4 and FRAME0_V5".into());
-        }
-        if !self.inline_signatures() {
-            return Err("BZSLOF3! requires INLINE_SIGNATURES flag".into());
+        if self.version == ARCHIVE_V3_SLOT_OFFSETS_VERSION_V4 {
+            if incompatible_flags & !ARCHIVE_V3_SLOT_OFFSETS_V4_KNOWN_FLAGS != 0 {
+                return Err(format!(
+                    "BZSLOF3! v4 header has unknown flags {:#x}",
+                    self.flags
+                ));
+            }
+            if self.block_version != 6 {
+                return Err(format!(
+                    "BZSLOF3! v4 header has unsupported block_version {} (expected 6)",
+                    self.block_version
+                ));
+            }
+            if self.variable_sig_bytes() {
+                return Err(
+                    "BZSLOF3! v4 block_version 6 forbids VARIABLE_SIG_BYTES (reserved for PQ v7)"
+                        .into(),
+                );
+            }
+            if (self.stored_frames_mask & !ARCHIVE_V3_STORED_FRAMES_FULL) != 0 {
+                return Err(format!(
+                    "BZSLOF3! v4 header has unknown stored_frames_mask bits {:#x}",
+                    self.stored_frames_mask
+                ));
+            }
+            if (self.stored_frames_mask & ARCHIVE_V3_STORED_FRAME_1B) != 0
+                && (self.stored_frames_mask & ARCHIVE_V3_STORED_FRAME_1A) == 0
+            {
+                return Err("BZSLOF3! v4 stored_frames_mask with F1b requires F1a".into());
+            }
+            if self.shard_count > ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS {
+                return Err(format!(
+                    "BZSLOF3! v4 shard_count {} exceeds {}",
+                    self.shard_count, ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS
+                ));
+            }
+            if self.stored_frames_mask == 0 {
+                if self.blocks_bytes != 0 || self.shard_count != 0 {
+                    return Err(
+                        "BZSLOF3! v4 with stored_frames_mask == 0 requires blocks_bytes == 0 and shard_count == 0"
+                            .into(),
+                    );
+                }
+            } else if self.blocks_bytes > ARCHIVE_V3_SLOT_OFFSETS_MAX_OFFSET {
+                return Err("BZSLOF3! v4 blocks_bytes exceeds 42-bit offset limit".into());
+            }
+        } else if self.version == ARCHIVE_V3_SLOT_OFFSETS_VERSION {
+            if incompatible_flags & !ARCHIVE_V3_SLOT_OFFSETS_KNOWN_FLAGS != 0 {
+                return Err(format!(
+                    "BZSLOF3! header has unknown flags {:#x}",
+                    self.flags
+                ));
+            }
+            if self.frame0_v4() && self.frame0_v5() {
+                return Err("BZSLOF3! header cannot set both FRAME0_V4 and FRAME0_V5".into());
+            }
+            if !self.inline_signatures() {
+                return Err("BZSLOF3! requires INLINE_SIGNATURES flag".into());
+            }
+            if self.blocks_bytes == 0 || self.blocks_bytes > ARCHIVE_V3_SLOT_OFFSETS_MAX_OFFSET {
+                return Err("BZSLOF3! blocks_bytes exceeds 42-bit offset limit".into());
+            }
+            if self.sharded_blocks() {
+                if self.shard_count == 0 || self.shard_count > ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS {
+                    return Err(format!(
+                        "BZSLOF3! sharded_blocks requires 1..={} shards, got {}",
+                        ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS, self.shard_count
+                    ));
+                }
+            } else if self.shard_count != 0 {
+                return Err("BZSLOF3! non-sharded header must have shard_count == 0".into());
+            }
+        } else {
+            return Err(format!("BZSLOF3! unsupported version {}", self.version));
         }
         if self.slot_count == 0
             || u64::from(self.slot_count) > ARCHIVE_V3_SLOT_OFFSETS_MAX_SLOT_COUNT
@@ -399,9 +570,6 @@ impl ArchiveV3SlotOffsetsHeader {
             .ok_or("BZSLOF3! slot range overflows u64")?;
         if self.block_count == 0 || self.block_count > self.slot_count {
             return Err("BZSLOF3! header has invalid block_count".into());
-        }
-        if self.blocks_bytes == 0 || self.blocks_bytes > ARCHIVE_V3_SLOT_OFFSETS_MAX_OFFSET {
-            return Err("BZSLOF3! blocks_bytes exceeds 42-bit offset limit".into());
         }
         if self.first_block_height_block_id == u32::MAX {
             if self.first_block_height != 0 {
@@ -448,38 +616,37 @@ impl ArchiveV3SlotOffsetsHeader {
         if !matches!(self.zstd_level, -1 | 3 | 6) {
             return Err(format!("BZSLOF3! invalid zstd_level {}", self.zstd_level));
         }
-        if self.sharded_blocks() {
-            if self.shard_count == 0 || self.shard_count > ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS {
-                return Err(format!(
-                    "BZSLOF3! sharded_blocks requires 1..={} shards, got {}",
-                    ARCHIVE_V3_SLOT_OFFSETS_MAX_SHARDS, self.shard_count
-                ));
-            }
-        } else if self.shard_count != 0 {
-            return Err("BZSLOF3! non-sharded header must have shard_count == 0".into());
-        }
         Ok(())
     }
 
     pub fn file_len(&self) -> Result<u64, String> {
         self.validate()?;
         u64::from(self.slot_count)
-            .checked_mul(ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN as u64)
+            .checked_mul(self.row_len() as u64)
             .and_then(|n| n.checked_add(ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN as u64))
             .ok_or_else(|| "BZSLOF3! file length overflows".into())
     }
 }
 
-/// Fixed `32 B` row in `BZSLOF3!` `slot_offsets.bin`.
+/// Dense row in `BZSLOF3!` `slot_offsets.bin` (`32 B` on `v3`, `40 B` on `v4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArchiveV3SlotOffsetsRow {
     pub block_id: u32,
     pub compressed_offset: u64,
     pub block_time_delta: i32,
     pub f0_len: u32,
+    /// On `v3`: combined `F1` (`F1a+F1b`) length. On `v4`: `f1a_len + f1b_len`.
     pub f1_len: u32,
+    /// On `v4`: explicit `F1a` length (`0` on `v3`).
+    pub f1a_len: u32,
+    /// On `v4`: explicit `F1b` length (`0` on `v3`).
+    pub f1b_len: u32,
     pub f2_len: u32,
     pub f3_len: u32,
+    /// On `v4`: dedicated Consensus Frame `C` length (`C_zstd + raw_vote_sigs`; `0` on `v3`).
+    pub c_len: u32,
+    /// On `v3`: total block signature count. On `v4`: `main_sig_units` (main-lane signature
+    /// count when `!VARIABLE_SIG_BYTES`, or exact main signature bytes when `VARIABLE_SIG_BYTES`).
     pub signature_count: u32,
     pub rewards_kind: u8,
     pub row_flags: u8,
@@ -516,8 +683,51 @@ impl ArchiveV3SlotOffsetsRow {
     }
 
     #[inline]
+    pub const fn has_vote_lane_v4(&self) -> bool {
+        (self.row_flags & ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_HAS_VOTE_LANE) != 0
+    }
+
+    #[inline]
+    pub const fn has_consensus_meta_v4(&self) -> bool {
+        (self.row_flags & ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_HAS_CONSENSUS_META) != 0
+    }
+
+    #[inline]
+    pub const fn has_incomplete_metadata_for(&self, header: &ArchiveV3SlotOffsetsHeader) -> bool {
+        if header.is_v4() {
+            (self.row_flags & ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_INCOMPLETE_METADATA) != 0
+        } else {
+            self.has_incomplete_metadata()
+        }
+    }
+
+    #[inline]
+    pub const fn has_alpenglow_for(&self, header: &ArchiveV3SlotOffsetsHeader) -> bool {
+        if header.is_v4() {
+            self.has_consensus_meta_v4()
+        } else {
+            self.has_alpenglow_markers()
+        }
+    }
+
+    #[inline]
     pub const fn signature_bytes(&self) -> u64 {
         (self.signature_count as u64) * 64
+    }
+
+    #[inline]
+    pub const fn main_sigs_bytes_for(&self, header: &ArchiveV3SlotOffsetsHeader) -> u64 {
+        if header.is_v4() {
+            if (header.stored_frames_mask & ARCHIVE_V3_STORED_MAIN_SIGS) == 0 {
+                0
+            } else if header.variable_sig_bytes() {
+                self.signature_count as u64
+            } else {
+                (self.signature_count as u64) * 64
+            }
+        } else {
+            self.signature_bytes()
+        }
     }
 
     #[inline]
@@ -525,21 +735,102 @@ impl ArchiveV3SlotOffsetsRow {
         [self.f1_len, self.f2_len, self.f3_len]
     }
 
+    #[inline]
+    pub const fn f0_range(&self) -> (u32, u32) {
+        (0, self.f0_len)
+    }
+
+    #[inline]
+    pub fn f1a_offset(&self) -> u32 {
+        self.f0_len
+    }
+
+    #[inline]
+    pub fn f2_offset_v4(&self) -> Result<u32, String> {
+        self.f0_f1a_len()
+    }
+
+    #[inline]
+    pub fn f1b_offset_v4(&self) -> Result<u32, String> {
+        self.f0_f1a_f2_len()
+    }
+
+    #[inline]
+    pub fn f3_offset_v4(&self) -> Result<u32, String> {
+        self.f0_f1a_f2_len()?
+            .checked_add(self.f1b_len)
+            .ok_or_else(|| "BZSLOF3! f3_offset_v4 overflows u32".into())
+    }
+
+    /// Relative `(offset, len)` of Frame `C` (`[C_zstd][raw_vote_sigs]`) inside a `v4` block span.
+    #[inline]
+    pub fn consensus_c_range_for(
+        &self,
+        header: &ArchiveV3SlotOffsetsHeader,
+    ) -> Result<(u32, u32), String> {
+        Ok((self.main_end_for(header)?, self.c_len))
+    }
+
+    #[inline]
+    pub fn f0_f1a_len(&self) -> Result<u32, String> {
+        self.f0_len
+            .checked_add(self.f1a_len)
+            .ok_or_else(|| "BZSLOF3! f0_f1a_len overflows u32".into())
+    }
+
+    #[inline]
+    pub fn f0_f1a_f2_len(&self) -> Result<u32, String> {
+        self.f0_len
+            .checked_add(self.f1a_len)
+            .and_then(|n| n.checked_add(self.f2_len))
+            .ok_or_else(|| "BZSLOF3! f0_f1a_f2_len overflows u32".into())
+    }
+
     pub fn frames_len(&self) -> Result<u32, String> {
+        let f1_total = if self.f1a_len != 0 || self.f1b_len != 0 {
+            u64::from(self.f1a_len) + u64::from(self.f1b_len)
+        } else {
+            u64::from(self.f1_len)
+        };
         let total = u64::from(self.f0_len)
-            .checked_add(u64::from(self.f1_len))
+            .checked_add(f1_total)
             .and_then(|n| n.checked_add(u64::from(self.f2_len)))
             .and_then(|n| n.checked_add(u64::from(self.f3_len)))
             .ok_or("BZSLOF3! frames_len overflows")?;
         u32::try_from(total).map_err(|_| "BZSLOF3! frames_len overflows u32".into())
     }
 
+    /// Byte length of `[F0][F1a][F2][F1b][F3][main_raw_sigs]` (the 1-GET `votes=false` prefix on `v4`).
+    pub fn main_end_for(&self, header: &ArchiveV3SlotOffsetsHeader) -> Result<u32, String> {
+        let total = u64::from(self.frames_len()?)
+            .checked_add(self.main_sigs_bytes_for(header))
+            .ok_or("BZSLOF3! main_end overflows")?;
+        u32::try_from(total).map_err(|_| "BZSLOF3! main_end overflows u32".into())
+    }
+
     pub fn compressed_len(&self) -> Result<u32, String> {
         let total = u64::from(self.frames_len()?)
             .checked_add(self.signature_bytes())
+            .and_then(|n| n.checked_add(u64::from(self.c_len)))
             .filter(|&n| n > 0 && n <= ARCHIVE_V3_SLOT_OFFSETS_MAX_COMPRESSED_BLOCK_BYTES)
             .ok_or("BZSLOF3! block span exceeds bounds")?;
         u32::try_from(total).map_err(|_| "BZSLOF3! compressed_len overflows u32".into())
+    }
+
+    pub fn compressed_len_for(&self, header: &ArchiveV3SlotOffsetsHeader) -> Result<u32, String> {
+        if !header.is_v4() {
+            return self.compressed_len();
+        }
+        let total = u64::from(self.main_end_for(header)?)
+            .checked_add(u64::from(self.c_len))
+            .ok_or("BZSLOF3! v4 block span overflows")?;
+        if total > ARCHIVE_V3_SLOT_OFFSETS_MAX_COMPRESSED_BLOCK_BYTES {
+            return Err("BZSLOF3! v4 block span exceeds 96 MiB limit".into());
+        }
+        if total == 0 && (header.stored_frames_mask & ARCHIVE_V3_STORED_FRAME_0) != 0 {
+            return Err("BZSLOF3! v4 produced row has zero span despite STORED_FRAME_0".into());
+        }
+        u32::try_from(total).map_err(|_| "BZSLOF3! v4 compressed_len overflows u32".into())
     }
 
     pub fn to_frame0_context(
@@ -615,7 +906,7 @@ impl ArchiveV3SlotOffsetsRow {
             block_id: self.block_id,
             slot,
             compressed_offset: self.byte_offset(header),
-            compressed_len: self.compressed_len()?,
+            compressed_len: self.compressed_len_for(header)?,
             uncompressed_len: 0,
             tx_count,
             first_tx_ordinal,
@@ -637,9 +928,9 @@ pub fn encode_slot_offsets_v3_header(
     let mut out = [0u8; ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN];
     // Cacheline 0 [0..64)
     out[0..8].copy_from_slice(&ARCHIVE_V3_SLOT_OFFSETS_MAGIC);
-    out[8..10].copy_from_slice(&ARCHIVE_V3_SLOT_OFFSETS_VERSION.to_le_bytes());
+    out[8..10].copy_from_slice(&header.version.to_le_bytes());
     out[10..12].copy_from_slice(&(ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN as u16).to_le_bytes());
-    out[12..14].copy_from_slice(&(ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN as u16).to_le_bytes());
+    out[12..14].copy_from_slice(&(header.row_len() as u16).to_le_bytes());
     out[14..16].copy_from_slice(&header.flags.to_le_bytes());
     out[16..20].copy_from_slice(&header.epoch.to_le_bytes());
     out[20..24].copy_from_slice(&header.slot_count.to_le_bytes());
@@ -650,7 +941,7 @@ pub fn encode_slot_offsets_v3_header(
     out[48..52].copy_from_slice(&header.prev_last_slot_delta.to_le_bytes());
     out[52..56].copy_from_slice(&header.first_block_height_block_id.to_le_bytes());
     out[56..64].copy_from_slice(&header.first_block_height.to_le_bytes());
-    // Cacheline 1 [64..128): base_block_time + aux geometry + shard_count + I4 build_id & digests + 10 B reserved zero
+    // Cacheline 1 [64..128): base_block_time + aux geometry + shard_count + I4 build_id & digests
     out[64..72].copy_from_slice(&header.base_block_time.to_le_bytes());
     out[72..74].copy_from_slice(&header.blockhash_tail_count.to_le_bytes());
     out[74] = header.vote_hash_row_len;
@@ -660,6 +951,11 @@ pub fn encode_slot_offsets_v3_header(
     out[94..102].copy_from_slice(&header.registry_sha256_prefix);
     out[102..110].copy_from_slice(&header.blockhash_registry_sha256_prefix);
     out[110..118].copy_from_slice(&header.vote_hash_registry_sha256_prefix);
+    if header.is_v4() {
+        out[118] = header.block_version;
+        out[119] = header.stored_frames_mask;
+        // bytes [120..128] remain reserved zero (future PQ pubkey registry SHA-256 prefix)
+    }
     Ok(out)
 }
 
@@ -668,16 +964,37 @@ pub fn decode_slot_offsets_v3_header(bytes: &[u8]) -> Result<ArchiveV3SlotOffset
         return Err("BZSLOF3! header is truncated".into());
     }
     if bytes[..8] != ARCHIVE_V3_SLOT_OFFSETS_MAGIC
-        || u16_at(bytes, 8) != ARCHIVE_V3_SLOT_OFFSETS_VERSION
         || u16_at(bytes, 10) != ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN as u16
-        || u16_at(bytes, 12) != ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN as u16
     {
         return Err("unsupported BZSLOF3! header".into());
     }
-    if bytes[118..128].iter().any(|&b| b != 0) {
-        return Err("BZSLOF3! header has nonzero reserved bytes".into());
-    }
+    let version = u16_at(bytes, 8);
+    let row_len = u16_at(bytes, 12);
+    let (block_version, stored_frames_mask) = match version {
+        ARCHIVE_V3_SLOT_OFFSETS_VERSION => {
+            if row_len != ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN as u16 {
+                return Err("unsupported BZSLOF3! v3 row_len".into());
+            }
+            if bytes[118..128].iter().any(|&b| b != 0) {
+                return Err("BZSLOF3! header has nonzero reserved bytes".into());
+            }
+            (0u8, ARCHIVE_V3_STORED_FRAMES_FULL)
+        }
+        ARCHIVE_V3_SLOT_OFFSETS_VERSION_V4 => {
+            if row_len != ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN_V4 as u16 {
+                return Err(format!(
+                    "unsupported BZSLOF3! v4 row_len {row_len} (expected 40)"
+                ));
+            }
+            if bytes[120..128].iter().any(|&b| b != 0) {
+                return Err("BZSLOF3! v4 header has nonzero reserved bytes [120..128]".into());
+            }
+            (bytes[118], bytes[119])
+        }
+        _ => return Err(format!("unsupported BZSLOF3! header version {version}")),
+    };
     let header = ArchiveV3SlotOffsetsHeader {
+        version,
         flags: u16_at(bytes, 14),
         epoch: u32_at(bytes, 16),
         slot_count: u32_at(bytes, 20),
@@ -697,6 +1014,8 @@ pub fn decode_slot_offsets_v3_header(bytes: &[u8]) -> Result<ArchiveV3SlotOffset
         registry_sha256_prefix: bytes[94..102].try_into().unwrap(),
         blockhash_registry_sha256_prefix: bytes[102..110].try_into().unwrap(),
         vote_hash_registry_sha256_prefix: bytes[110..118].try_into().unwrap(),
+        block_version,
+        stored_frames_mask,
     };
     header.validate()?;
     Ok(header)
@@ -712,9 +1031,115 @@ pub fn slot_offsets_v3_row_offset(
         .filter(|&n| n < u64::from(header.slot_count))
         .ok_or("requested slot is outside BZSLOF3! range")?;
     index
-        .checked_mul(ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN as u64)
+        .checked_mul(header.row_len() as u64)
         .and_then(|n| n.checked_add(ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN as u64))
         .ok_or_else(|| "BZSLOF3! row offset overflows".into())
+}
+
+pub fn encode_slot_offsets_v4_row(
+    row: &ArchiveV3SlotOffsetsRow,
+) -> Result<[u8; ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN_V4], String> {
+    if row.compressed_offset > ARCHIVE_V3_SLOT_OFFSETS_MAX_OFFSET {
+        return Err("BZSLOF3! v4 compressed_offset exceeds 42 bits".into());
+    }
+    if row.block_id > ARCHIVE_V3_SLOT_OFFSETS_MAX_BLOCK_ID {
+        return Err("BZSLOF3! v4 block_id exceeds 22 bits".into());
+    }
+    if row.f0_len > ARCHIVE_V3_SLOT_OFFSETS_V4_MAX_F0_LEN {
+        return Err("BZSLOF3! v4 f0_len exceeds 24 bits (16 MiB)".into());
+    }
+    if row.rewards_kind > ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY {
+        return Err(format!(
+            "BZSLOF3! v4 invalid rewards_kind {}",
+            row.rewards_kind
+        ));
+    }
+    if (row.row_flags & !ARCHIVE_V3_SLOT_OFFSETS_V4_KNOWN_ROW_FLAGS) != 0 {
+        return Err(format!(
+            "BZSLOF3! v4 unknown row_flags {:#x}",
+            row.row_flags
+        ));
+    }
+    let offset_and_id = row.compressed_offset | (u64::from(row.block_id) << 42);
+    let f0_len_and_flags = row.f0_len
+        | (u32::from(row.rewards_kind) << 24)
+        | (u32::from(row.row_flags) << 26)
+        | ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_SLOT_PRODUCED_BIT;
+    let mut bytes = [0u8; ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN_V4];
+    bytes[0..8].copy_from_slice(&offset_and_id.to_le_bytes());
+    bytes[8..12].copy_from_slice(&row.block_time_delta.to_le_bytes());
+    bytes[12..16].copy_from_slice(&f0_len_and_flags.to_le_bytes());
+    bytes[16..20].copy_from_slice(&row.f1a_len.to_le_bytes());
+    bytes[20..24].copy_from_slice(&row.f2_len.to_le_bytes());
+    bytes[24..28].copy_from_slice(&row.f1b_len.to_le_bytes());
+    bytes[28..32].copy_from_slice(&row.f3_len.to_le_bytes());
+    bytes[32..36].copy_from_slice(&row.c_len.to_le_bytes());
+    bytes[36..40].copy_from_slice(&row.signature_count.to_le_bytes());
+    Ok(bytes)
+}
+
+#[inline]
+pub fn decode_slot_offsets_v4_row(bytes: &[u8]) -> Result<Option<ArchiveV3SlotOffsetsRow>, String> {
+    if bytes.len() != ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN_V4 {
+        return Err("BZSLOF3! v4 row length differs".into());
+    }
+    let f0_len_and_flags = u32_at(bytes, 12);
+    if (f0_len_and_flags & ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_SLOT_PRODUCED_BIT) == 0 {
+        return if bytes.iter().all(|&b| b == 0) {
+            Ok(None)
+        } else {
+            Err("absent BZSLOF3! v4 row is not all zeros".into())
+        };
+    }
+    let offset_and_id = u64_at(bytes, 0);
+    let compressed_offset = offset_and_id & ARCHIVE_V3_SLOT_OFFSETS_MAX_OFFSET;
+    let block_id = (offset_and_id >> 42) as u32;
+    let block_time_delta = i32_at(bytes, 8);
+    let f0_len = f0_len_and_flags & ARCHIVE_V3_SLOT_OFFSETS_V4_MAX_F0_LEN;
+    let rewards_kind = ((f0_len_and_flags >> 24) & 0x03) as u8;
+    if rewards_kind > ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY {
+        return Err(format!("BZSLOF3! v4 invalid rewards_kind {rewards_kind}"));
+    }
+    let row_flags = ((f0_len_and_flags >> 26) & 0x1F) as u8;
+    if (row_flags & !ARCHIVE_V3_SLOT_OFFSETS_V4_KNOWN_ROW_FLAGS) != 0 {
+        return Err(format!("BZSLOF3! v4 unknown row_flags {row_flags:#x}"));
+    }
+    let f1a_len = u32_at(bytes, 16);
+    let f2_len = u32_at(bytes, 20);
+    let f1b_len = u32_at(bytes, 24);
+    let f3_len = u32_at(bytes, 28);
+    let c_len = u32_at(bytes, 32);
+    let main_sig_units = u32_at(bytes, 36);
+    let f1_len = f1a_len
+        .checked_add(f1b_len)
+        .ok_or("BZSLOF3! v4 f1a_len + f1b_len overflows u32")?;
+    Ok(Some(ArchiveV3SlotOffsetsRow {
+        block_id,
+        compressed_offset,
+        block_time_delta,
+        f0_len,
+        f1_len,
+        f1a_len,
+        f1b_len,
+        f2_len,
+        f3_len,
+        c_len,
+        signature_count: main_sig_units,
+        rewards_kind,
+        row_flags,
+    }))
+}
+
+#[inline]
+pub fn decode_slot_offsets_row_for_header(
+    header: &ArchiveV3SlotOffsetsHeader,
+    bytes: &[u8],
+) -> Result<Option<ArchiveV3SlotOffsetsRow>, String> {
+    if header.is_v4() {
+        decode_slot_offsets_v4_row(bytes)
+    } else {
+        decode_slot_offsets_v3_row(bytes)
+    }
 }
 
 pub fn encode_slot_offsets_v3_row(
@@ -792,8 +1217,11 @@ pub fn decode_slot_offsets_v3_row(bytes: &[u8]) -> Result<Option<ArchiveV3SlotOf
         block_time_delta,
         f0_len,
         f1_len,
+        f1a_len: 0,
+        f1b_len: 0,
         f2_len,
         f3_len,
+        c_len: 0,
         signature_count,
         rewards_kind,
         row_flags,
@@ -809,10 +1237,52 @@ pub fn validate_slot_offsets_v3_row(
     if row.block_id >= header.block_count {
         return Err("BZSLOF3! row block_id out of bounds".into());
     }
-    if row.signature_bytes() > ARCHIVE_V3_SLOT_OFFSETS_MAX_SIGNATURE_BYTES {
+    if header.is_v4() {
+        let mask = header.stored_frames_mask;
+        if ((mask & ARCHIVE_V3_STORED_FRAME_0) != 0) != (row.f0_len > 0) {
+            return Err("BZSLOF3! v4 f0_len disagrees with stored_frames_mask".into());
+        }
+        if (mask & ARCHIVE_V3_STORED_FRAME_1A) == 0 && row.f1a_len != 0 {
+            return Err("BZSLOF3! v4 f1a_len nonzero with STORED_FRAME_1A clear".into());
+        }
+        if (mask & ARCHIVE_V3_STORED_FRAME_2) == 0 && row.f2_len != 0 {
+            return Err("BZSLOF3! v4 f2_len nonzero with STORED_FRAME_2 clear".into());
+        }
+        if (mask & ARCHIVE_V3_STORED_FRAME_1B) == 0 && row.f1b_len != 0 {
+            return Err("BZSLOF3! v4 f1b_len nonzero with STORED_FRAME_1B clear".into());
+        }
+        if (mask & ARCHIVE_V3_STORED_FRAME_3) == 0 && row.f3_len != 0 {
+            return Err("BZSLOF3! v4 f3_len nonzero with STORED_FRAME_3 clear".into());
+        }
+        if (mask & ARCHIVE_V3_STORED_MAIN_SIGS) == 0 && row.signature_count != 0 {
+            return Err("BZSLOF3! v4 main_sig_units nonzero with STORED_MAIN_SIGS clear".into());
+        }
+        if (mask & ARCHIVE_V3_STORED_FRAME_C) == 0 {
+            if row.c_len != 0 {
+                return Err("BZSLOF3! v4 c_len nonzero with STORED_FRAME_C clear".into());
+            }
+        } else {
+            let needs_c = row.has_vote_lane_v4() || row.has_consensus_meta_v4();
+            if (row.c_len > 0) != needs_c {
+                return Err(
+                    "BZSLOF3! v4 c_len presence disagrees with HAS_VOTE_LANE | HAS_CONSENSUS_META"
+                        .into(),
+                );
+            }
+            if (mask & ARCHIVE_V3_STORED_FRAME_0) == 0 && row.has_vote_lane_v4() {
+                return Err(
+                    "BZSLOF3! v4 consensus-only archive without Frame 0 cannot carry TowerBFT vote lane"
+                        .into(),
+                );
+            }
+        }
+        if row.main_sigs_bytes_for(header) > ARCHIVE_V3_SLOT_OFFSETS_MAX_SIGNATURE_BYTES {
+            return Err("BZSLOF3! v4 main signature window exceeds 32 MiB limit".into());
+        }
+    } else if row.signature_bytes() > ARCHIVE_V3_SLOT_OFFSETS_MAX_SIGNATURE_BYTES {
         return Err("BZSLOF3! signature window exceeds 32 MiB limit".into());
     }
-    let comp_len = row.compressed_len()?;
+    let comp_len = row.compressed_len_for(header)?;
     if let Some(shard_id) = row.shard_id(header) {
         if shard_id >= header.shard_count {
             return Err("BZSLOF3! row shard_id out of bounds".into());
@@ -853,7 +1323,7 @@ pub fn slot_offsets_v3_shard_lengths(
             .shard_id(header)
             .ok_or("BZSLOF3! sharded row missing shard_id")?;
         let off = entry.row.byte_offset(header);
-        let comp_len = u64::from(entry.row.compressed_len()?);
+        let comp_len = u64::from(entry.row.compressed_len_for(header)?);
         if sid != cur_shard {
             if sid != cur_shard + 1 || cur_offset == 0 || off != 0 {
                 return Err(format!(
@@ -928,11 +1398,8 @@ pub fn parse_slot_offsets_v3_file(
     let mut prev_produced_slot = header.prev_last_slot();
 
     let body = &bytes[ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN..];
-    for (idx, chunk) in body
-        .chunks_exact(ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN)
-        .enumerate()
-    {
-        let Some(row) = decode_slot_offsets_v3_row(chunk)? else {
+    for (idx, chunk) in body.chunks_exact(header.row_len()).enumerate() {
+        let Some(row) = decode_slot_offsets_row_for_header(&header, chunk)? else {
             continue;
         };
         let slot = header.first_slot + idx as u64;
@@ -943,7 +1410,7 @@ pub fn parse_slot_offsets_v3_file(
                 row.block_id
             ));
         }
-        let comp_len = u64::from(row.compressed_len()?);
+        let comp_len = u64::from(row.compressed_len_for(&header)?);
         if let Some(sid) = row.shard_id(&header) {
             let off = row.byte_offset(&header);
             if sid != cur_shard {
@@ -1047,6 +1514,7 @@ mod tests {
     #[test]
     fn bzslof3_header_row_and_full_file_roundtrip() {
         let hdr = ArchiveV3SlotOffsetsHeader {
+            version: ARCHIVE_V3_SLOT_OFFSETS_VERSION,
             flags: ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3
                 | ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD
                 | ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES
@@ -1071,6 +1539,8 @@ mod tests {
             registry_sha256_prefix: [0x22; 8],
             blockhash_registry_sha256_prefix: [0x33; 8],
             vote_hash_registry_sha256_prefix: [0x44; 8],
+            block_version: 0,
+            stored_frames_mask: ARCHIVE_V3_STORED_FRAMES_FULL,
         };
         let enc_hdr = encode_slot_offsets_v3_header(&hdr).unwrap();
         assert!(is_slot_offsets_v3(&enc_hdr));
@@ -1086,8 +1556,11 @@ mod tests {
             block_time_delta: 0,
             f0_len: 100,
             f1_len: 200,
+            f1a_len: 0,
+            f1b_len: 0,
             f2_len: 300,
             f3_len: 400,
+            c_len: 0,
             signature_count: 2,
             rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY,
             row_flags: ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS,
@@ -1099,8 +1572,11 @@ mod tests {
             block_time_delta: hdr.encode_block_time_delta(Some(1_699_999_995)).unwrap(),
             f0_len: 110,
             f1_len: 210,
+            f1a_len: 0,
+            f1b_len: 0,
             f2_len: 310,
             f3_len: 410,
+            c_len: 0,
             signature_count: 3,
             rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_EMPTY,
             row_flags: 0,
@@ -1185,8 +1661,11 @@ mod tests {
             block_time_delta: 0,
             f0_len: 100,
             f1_len: 200,
+            f1a_len: 0,
+            f1b_len: 0,
             f2_len: 300,
             f3_len: 400,
+            c_len: 0,
             signature_count: 2,
             rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE,
             row_flags: 0,
@@ -1198,8 +1677,11 @@ mod tests {
             block_time_delta: 1,
             f0_len: 120,
             f1_len: 220,
+            f1a_len: 0,
+            f1b_len: 0,
             f2_len: 320,
             f3_len: 420,
+            c_len: 0,
             signature_count: 3,
             rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_EMPTY,
             row_flags: ARCHIVE_V3_SLOT_OFFSETS_ROW_FLAG_ALPENGLOW_MARKERS,
@@ -1211,8 +1693,11 @@ mod tests {
             block_time_delta: 2,
             f0_len: 80,
             f1_len: 90,
+            f1a_len: 0,
+            f1b_len: 0,
             f2_len: 100,
             f3_len: 110,
+            c_len: 0,
             signature_count: 1,
             rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE,
             row_flags: 0,
@@ -1220,6 +1705,7 @@ mod tests {
         let c2 = r2.compressed_len().unwrap();
 
         let hdr = ArchiveV3SlotOffsetsHeader {
+            version: ARCHIVE_V3_SLOT_OFFSETS_VERSION,
             flags: ARCHIVE_V3_SLOT_OFFSETS_FLAG_CANONICAL_V3
                 | ARCHIVE_V3_SLOT_OFFSETS_FLAG_COMPACT_HOT_PAYLOAD
                 | ARCHIVE_V3_SLOT_OFFSETS_FLAG_INLINE_SIGNATURES
@@ -1245,6 +1731,8 @@ mod tests {
             registry_sha256_prefix: [0x66; 8],
             blockhash_registry_sha256_prefix: [0x77; 8],
             vote_hash_registry_sha256_prefix: [0u8; 8],
+            block_version: 0,
+            stored_frames_mask: ARCHIVE_V3_STORED_FRAMES_FULL,
         };
         let enc_hdr = encode_slot_offsets_v3_header(&hdr).unwrap();
         assert_eq!(decode_slot_offsets_v3_header(&enc_hdr).unwrap(), hdr);
@@ -1283,5 +1771,186 @@ mod tests {
         gap_file[p1..p1 + ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN]
             .copy_from_slice(&encode_slot_offsets_v3_row(&bad_r1).unwrap());
         assert!(parse_slot_offsets_v3_file(&gap_file).is_err());
+    }
+
+    #[test]
+    fn bzslof3_v4_full_consensus_only_and_fail_closed() {
+        // 1. Full sharded v4 archive with TowerBFT vote lane, hybrid block, and pure Alpenglow block.
+        let r0 = ArchiveV3SlotOffsetsRow {
+            block_id: 0,
+            compressed_offset: ArchiveV3SlotOffsetsRow::pack_sharded_offset(0, 0).unwrap(),
+            block_time_delta: 0,
+            f0_len: 120,
+            f1_len: 300,
+            f1a_len: 90,
+            f1b_len: 210,
+            f2_len: 150,
+            f3_len: 80,
+            c_len: 500, // TowerBFT vote lane
+            signature_count: 4,
+            rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY,
+            row_flags: ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_HAS_VOTE_LANE,
+        };
+        let r1 = ArchiveV3SlotOffsetsRow {
+            block_id: 1,
+            compressed_offset: ArchiveV3SlotOffsetsRow::pack_sharded_offset(
+                0,
+                120 + 90 + 150 + 210 + 80 + 4 * 64 + 500,
+            )
+            .unwrap(),
+            block_time_delta: 1,
+            f0_len: 110,
+            f1_len: 250,
+            f1a_len: 70,
+            f1b_len: 180,
+            f2_len: 140,
+            f3_len: 0,
+            c_len: 640, // Hybrid: votes + Alpenglow markers
+            signature_count: 2,
+            rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_EMPTY,
+            row_flags: ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_HAS_VOTE_LANE
+                | ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_HAS_CONSENSUS_META
+                | ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_INCOMPLETE_METADATA,
+        };
+        let span0: u32 = 120 + 90 + 150 + 210 + 80 + 4 * 64 + 500;
+        let span1: u32 = 110 + 70 + 140 + 180 + 2 * 64 + 640;
+        let r2 = ArchiveV3SlotOffsetsRow {
+            block_id: 2,
+            compressed_offset: ArchiveV3SlotOffsetsRow::pack_sharded_offset(1, 0).unwrap(),
+            block_time_delta: 2,
+            f0_len: 95,
+            f1_len: 0,
+            f1a_len: 0,
+            f1b_len: 0,
+            f2_len: 22_000_000, // > 16 MiB (epoch-650 1.3M rewards class!)
+            f3_len: 0,
+            c_len: 0, // Epoch 1065..1091 block: 0 votes, 0 markers
+            signature_count: 0,
+            rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONEMPTY,
+            row_flags: 0,
+        };
+        let span2: u32 = 95 + 22_000_000;
+
+        let hdr = ArchiveV3SlotOffsetsHeader {
+            version: ARCHIVE_V3_SLOT_OFFSETS_VERSION_V4,
+            flags: ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_FIRST_SEEN_REGISTRY,
+            epoch: 1064,
+            slot_count: 16,
+            first_slot: 1064 * 16,
+            block_count: 3,
+            registry_pubkey_count: 42,
+            blocks_bytes: u64::from(span0) + u64::from(span1) + u64::from(span2),
+            prev_last_slot_delta: 1,
+            first_block_height_block_id: 0,
+            first_block_height: 9000,
+            base_block_time: 1_750_000_000,
+            blockhash_tail_count: 1,
+            vote_hash_row_len: 64,
+            zstd_level: 6,
+            shard_count: 2,
+            build_id: [0xAA; 16],
+            registry_sha256_prefix: [0xBB; 8],
+            blockhash_registry_sha256_prefix: [0xCC; 8],
+            vote_hash_registry_sha256_prefix: [0xDD; 8],
+            block_version: 6,
+            stored_frames_mask: ARCHIVE_V3_STORED_FRAMES_FULL,
+        };
+        let enc_hdr = encode_slot_offsets_v3_header(&hdr).unwrap();
+        assert_eq!(decode_slot_offsets_v3_header(&enc_hdr).unwrap(), hdr);
+        assert!(hdr.is_v4());
+        assert!(hdr.frame0_v6());
+        assert_eq!(hdr.row_len(), 40);
+
+        let mut file = vec![0u8; hdr.file_len().unwrap() as usize];
+        file[..ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN].copy_from_slice(&enc_hdr);
+        for (idx, row) in [(0u64, r0), (2u64, r1), (5u64, r2)] {
+            let p = slot_offsets_v3_row_offset(&hdr, hdr.first_slot + idx).unwrap() as usize;
+            file[p..p + ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN_V4]
+                .copy_from_slice(&encode_slot_offsets_v4_row(&row).unwrap());
+        }
+        let (dec_hdr, entries) = parse_slot_offsets_v3_file(&file).unwrap();
+        assert_eq!(dec_hdr, hdr);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].row, r0);
+        assert_eq!(entries[1].row, r1);
+        assert_eq!(entries[2].row, r2);
+        assert_eq!(entries[0].row.f0_f1a_len().unwrap(), 210);
+        assert_eq!(entries[0].row.f0_f1a_f2_len().unwrap(), 360);
+        assert_eq!(entries[0].row.main_end_for(&dec_hdr).unwrap(), span0 - 500);
+        assert_eq!(
+            entries[0].row.consensus_c_range_for(&dec_hdr).unwrap(),
+            (span0 - 500, 500)
+        );
+        assert!(entries[1].row.has_incomplete_metadata_for(&dec_hdr));
+        assert!(entries[1].row.has_alpenglow_for(&dec_hdr));
+
+        // 2. Consensus-only Alpenglow archive (f0_len == 0, only STORED_FRAME_C set, SLOT_PRODUCED bit 31)
+        let cr0 = ArchiveV3SlotOffsetsRow {
+            block_id: 0,
+            compressed_offset: 0,
+            block_time_delta: 0,
+            f0_len: 0,
+            f1_len: 0,
+            f1a_len: 0,
+            f1b_len: 0,
+            f2_len: 0,
+            f3_len: 0,
+            c_len: 540,
+            signature_count: 0,
+            rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE,
+            row_flags: ARCHIVE_V3_SLOT_OFFSETS_ROW_V4_FLAG_HAS_CONSENSUS_META,
+        };
+        let chdr = ArchiveV3SlotOffsetsHeader {
+            version: ARCHIVE_V3_SLOT_OFFSETS_VERSION_V4,
+            flags: 0,
+            epoch: 1100,
+            slot_count: 4,
+            first_slot: 1100 * 4,
+            block_count: 1,
+            registry_pubkey_count: 0,
+            blocks_bytes: 540,
+            prev_last_slot_delta: 1,
+            first_block_height_block_id: 0,
+            first_block_height: 100,
+            base_block_time: 1_760_000_000,
+            blockhash_tail_count: 1,
+            vote_hash_row_len: 0,
+            zstd_level: 6,
+            shard_count: 0,
+            build_id: [0u8; 16],
+            registry_sha256_prefix: [0u8; 8],
+            blockhash_registry_sha256_prefix: [0u8; 8],
+            vote_hash_registry_sha256_prefix: [0u8; 8],
+            block_version: 6,
+            stored_frames_mask: ARCHIVE_V3_STORED_FRAME_C,
+        };
+        let mut cfile = vec![0u8; chdr.file_len().unwrap() as usize];
+        cfile[..ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN]
+            .copy_from_slice(&encode_slot_offsets_v3_header(&chdr).unwrap());
+        cfile[ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN
+            ..ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN + ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN_V4]
+            .copy_from_slice(&encode_slot_offsets_v4_row(&cr0).unwrap());
+        let (dec_chdr, centries) = parse_slot_offsets_v3_file(&cfile).unwrap();
+        assert_eq!(dec_chdr, chdr);
+        assert_eq!(centries.len(), 1);
+        assert_eq!(centries[0].row, cr0);
+
+        // 3. Fail-closed checks: PQ flag on block_version 6, unknown block_version 7, reserved bytes [120..128]
+        let mut bad_pq = hdr.clone();
+        bad_pq.flags |= ARCHIVE_V3_SLOT_OFFSETS_V4_FLAG_VARIABLE_SIG_BYTES;
+        assert!(bad_pq.validate().is_err());
+
+        let mut bad_bv = hdr.clone();
+        bad_bv.block_version = 7;
+        assert!(bad_bv.validate().is_err());
+
+        let mut bad_res = encode_slot_offsets_v3_header(&hdr).unwrap();
+        bad_res[120] = 1;
+        assert!(decode_slot_offsets_v3_header(&bad_res).is_err());
+
+        // Corrupt skipped-slot canary (bit 31 == 0 but non-zero payload)
+        let mut bad_skip = file.clone();
+        bad_skip[ARCHIVE_V3_SLOT_OFFSETS_HEADER_LEN + ARCHIVE_V3_SLOT_OFFSETS_ROW_LEN_V4] = 0x55;
+        assert!(parse_slot_offsets_v3_file(&bad_skip).is_err());
     }
 }

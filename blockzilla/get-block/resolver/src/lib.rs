@@ -11,10 +11,10 @@ pub mod slot_refs;
 pub mod tls;
 
 use anyhow::Result;
-use blockzilla_archive_v2::ArchiveV3Frame0Header;
+use blockzilla_archive_v2::{ArchiveV3Frame0Header, ArchiveV3Frame0V6, V6BlockContext};
 use blockzilla_get_block::foundation_protocol::{PendingLocatorV1, ResolveRequestV1};
 use blockzilla_get_block::slot_resolution::ResolutionV1;
-use blockzilla_get_block::v3_resolution::V3SlotResolutionV1;
+use blockzilla_get_block::v3_resolution::AnyV3SlotResolution;
 
 pub struct Resolved {
     pub resolution: ResolutionV1,
@@ -23,13 +23,28 @@ pub struct Resolved {
 }
 
 pub struct ResolvedV3 {
-    pub resolution: V3SlotResolutionV1,
+    pub resolution: AnyV3SlotResolution,
     pub pread_calls: u64,
     pub pread_bytes: u64,
 }
 
+pub enum Frame0Payload {
+    Legacy(ArchiveV3Frame0Header),
+    V6 {
+        frame0: ArchiveV3Frame0V6,
+        ctx: V6BlockContext,
+        f1a_len: u32,
+        f2_len: u32,
+        f1b_len: u32,
+        f3_len: u32,
+        c_len: u32,
+        vote_sig_count: u32,
+        incomplete_metadata: bool,
+    },
+}
+
 pub struct Frame0Read {
-    pub frame0: ArchiveV3Frame0Header,
+    pub payload: Frame0Payload,
     pub compressed_len: u32,
     pub uncompressed_len: u32,
     pub frame0_compressed_len: u32,
@@ -90,9 +105,18 @@ pub trait ResolutionCatalog: Send + Sync + 'static {
     fn resolve_slot_direct(&self, _slot: u64) -> Result<Option<Resolved>> {
         Ok(None)
     }
-    /// Resolve into the V3-native packed `BZV3RES1` format directly from `frame0.{index,zstd}` + `mmap`.
+    /// Resolve into the V3-native packed `BZV3RES1` or `BZV3RES2` format directly from `frame0` + `mmap`.
     fn resolve_v3_slot_direct(&self, _slot: u64) -> Result<Option<ResolvedV3>> {
         Ok(None)
+    }
+    /// Resolve into `BZV3RES2` (on `BZSLOF3! v4` epochs) with optional `votes=false` / `rewards=false` filtering.
+    fn resolve_v3_slot_direct_with_options(
+        &self,
+        slot: u64,
+        _include_votes: bool,
+        _include_rewards: bool,
+    ) -> Result<Option<ResolvedV3>> {
+        self.resolve_v3_slot_direct(slot)
     }
     /// Zero-R2 direct read of V3 Frame 0 + blockhash/previousBlockhash from `mmap`ped `frame0.{index,zstd}`.
     fn read_frame0_direct(&self, _slot: u64) -> Result<Option<Frame0Read>> {
@@ -152,6 +176,14 @@ impl ResolutionCatalog for catalog::Catalog {
     }
     fn resolve_v3_slot_direct(&self, slot: u64) -> Result<Option<ResolvedV3>> {
         self.resolve_v3_slot_direct(slot)
+    }
+    fn resolve_v3_slot_direct_with_options(
+        &self,
+        slot: u64,
+        include_votes: bool,
+        include_rewards: bool,
+    ) -> Result<Option<ResolvedV3>> {
+        self.resolve_v3_slot_direct_with_options(slot, include_votes, include_rewards)
     }
     fn read_frame0_direct(&self, slot: u64) -> Result<Option<Frame0Read>> {
         self.read_frame0_direct(slot)
