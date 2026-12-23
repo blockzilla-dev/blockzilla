@@ -387,14 +387,14 @@ async fn stream_full_v6_direct_into(
     let mut scratch_guard = V6ScratchGuard(Some(super::take_v6_scratch()));
     let v6_scratch = scratch_guard.0.as_mut().expect("checked");
     let mut resolver =
-        Resolver::new_v6_for_frame0(source, full_access, &v6.frame0, v6.include_votes);
+        Resolver::new_v6_for_frame0(source, full_access, &v6.frame0, v6.has_vote_pubkeys);
     let key_lookup = |pk: CompactPubkey| -> std::result::Result<[u8; 32], String> {
         match pk {
             CompactPubkey::Raw(k) => Ok(k),
             CompactPubkey::Id(id) => super::full_access_lookup_pubkey_for_frame0_v6(
                 full_access,
                 &v6.frame0,
-                v6.include_votes,
+                v6.has_vote_pubkeys,
                 id,
             )
             .ok_or_else(|| format!("missing V6 pubkey id {id}")),

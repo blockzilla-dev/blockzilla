@@ -30,15 +30,16 @@ use blockzilla_get_block::{
     foundation_protocol::{PendingLocatorV1, ResolveRequestV1},
     slot_index::{
         AnySlotIndexHeader, SLOT_INDEX_FILE, SLOT_INDEX_HEADER_LEN, SLOT_INDEX_V2_FILE,
-        SLOT_INDEX_V2_ROW_LEN, SLOT_INDEX_V4_ROW_LEN, SlotIndexHeaderV2, SlotIndexHeaderV3,
-        SlotIndexRowV3, parse_any_header, parse_row_v2, parse_row_v3_for_header,
-        row_is_produced_for_header, row_offset_v2, row_offset_v3, validate_row_v2, validate_row_v3,
+        SLOT_INDEX_V2_ROW_LEN, SLOT_INDEX_V3_REWARDS_NONE, SLOT_INDEX_V4_ROW_LEN,
+        SlotIndexHeaderV2, SlotIndexHeaderV3, SlotIndexRowV3, parse_any_header, parse_row_v2,
+        parse_row_v3_for_header, row_is_produced_for_header, row_offset_v2, row_offset_v3,
+        validate_row_v2, validate_row_v3,
     },
     slot_references::{self, MAX_FAMILY_IDS, MAX_TRANSACTIONS, TailSchema},
     slot_resolution::{LocatorV1, MAX_RESOLUTION_BYTES, NamedSourceObject, SourceObjectIdentity},
     v3_resolution::{
         AnyV3SlotResolution, V3_BLOCKS_SHORT_NAME, V3SlotResolutionV1, V3SlotResolutionV2,
-        compute_v3_refs_sha256, compute_v6_refs_sha256_from_frame0,
+        compute_v3_refs_sha256, compute_v6_refs_sha256_from_frame0_ex,
     },
 };
 use blockzilla_registry::registry::FileBackedKeyIndex;
@@ -246,11 +247,21 @@ impl ReadOnlyMmap {
     /// into the OS page cache and process page tables (`I8`: keeps `--prewarm-mmap` bounded
     /// to hot indices/prefixes instead of faulting >2 TB of cold registries and Frame-0 bodies).
     fn willneed_prefix(&self, max_bytes: usize) -> usize {
+        self.willneed_range(0, max_bytes)
+    }
+
+    /// Fault `[start .. (start + max_bytes).min(len))` in 2 MiB `MADV_WILLNEED` windows,
+    /// touching one byte per 4 KiB page so lookups never incur NVMe page faults.
+    fn willneed_range(&self, start: usize, max_bytes: usize) -> usize {
         const WINDOW: usize = 2 * 1024 * 1024;
         const PAGE: usize = 4096;
-        let limit = self.len.min(max_bytes);
+        let begin = start.min(self.len);
+        let limit = begin.saturating_add(max_bytes).min(self.len);
+        if begin >= limit {
+            return 0;
+        }
         let base = self.ptr.cast::<u8>();
-        let mut win = 0usize;
+        let mut win = begin;
         while win < limit {
             let chunk = (limit - win).min(WINDOW);
             // SAFETY: `win + chunk <= self.len` inside the live read-only mapping.
@@ -265,7 +276,7 @@ impl ReadOnlyMmap {
             }
             win += chunk;
         }
-        limit
+        limit - begin
     }
 }
 
@@ -370,6 +381,13 @@ impl PinnedFile {
         self.mmap
             .as_ref()
             .map_or(0, |m| m.willneed_prefix(max_bytes))
+    }
+
+    #[inline]
+    fn prewarm_mmap_range(&self, start: usize, max_bytes: usize) -> usize {
+        self.mmap
+            .as_ref()
+            .map_or(0, |m| m.willneed_range(start, max_bytes))
     }
 
     fn as_slice(&self) -> Option<&[u8]> {
@@ -2383,19 +2401,27 @@ impl Catalog {
         self.epochs.read().map(|m| m.len()).unwrap_or(0)
     }
 
-    /// Issue bounded `MADV_WILLNEED` for hot resolver metadata across loaded epochs (`I8`):
-    /// warms `slot_offsets.bin`, `blockhash_registry.bin`, `vote_hash_registry.bin`, the hot
-    /// top-65,536 `registry.bin` prefix (`2 MiB`/epoch), and `frame0.zstd` offset tables —
-    /// avoiding >2 TB full-corpus page-cache thrashing across 1,100+ epochs.
+    /// Issue bounded `MADV_WILLNEED` for hot resolver metadata across loaded epochs (`I8`).
     pub fn prewarm_mmap(&self) -> u64 {
+        self.prewarm_mmap_with_budget(None)
+    }
+
+    /// Issue `MADV_WILLNEED` for hot resolver metadata across loaded epochs (`I8`), and when
+    /// `budget_bytes` is `Some(max_bytes)`, additionally fault `frame0.zstd` bodies first and
+    /// then `registry.bin` tails (newest epochs first) up to `max_bytes` so random cold slots
+    /// stay 100% RAM-resident with zero NVMe page faults while remaining OOM-safe at 1,100+ epochs.
+    pub fn prewarm_mmap_with_budget(&self, budget_bytes: Option<u64>) -> u64 {
         const REGISTRY_HOT_PREFIX_BYTES: usize = 65_536 * 32;
-        let epochs: Vec<_> = self
+        let mut epochs: Vec<_> = self
             .epochs
             .read()
             .map(|m| m.values().cloned().collect())
             .unwrap_or_default();
+        // Newest epochs first so a finite RAM budget always prioritizes the hottest recent epochs.
+        epochs.sort_unstable_by(|a, b| b.epoch.cmp(&a.epoch));
         let mut total = 0u64;
-        for epoch in epochs {
+        // Pass 1: Hot metadata & index tables across all epochs.
+        for epoch in &epochs {
             for (name, file) in &epoch.files {
                 let bytes = if name == KEYS {
                     file.prewarm_mmap_prefix(REGISTRY_HOT_PREFIX_BYTES)
@@ -2427,6 +2453,41 @@ impl Catalog {
             }
             if let Some(sr) = &epoch.slot_refs {
                 total = total.saturating_add(sr.index.prewarm_mmap() as u64);
+            }
+        }
+
+        // Pass 2 (optional RAM budget): fault `frame0.zstd` bodies first, then `registry.bin` tails.
+        let Some(max_bytes) = budget_bytes else {
+            return total;
+        };
+        for epoch in &epochs {
+            if total >= max_bytes {
+                return total;
+            }
+            if let Some(f0) = &epoch.frame0 {
+                let start = match &f0.layout {
+                    Frame0SidecarLayout::V3 => frame0_v3_data_offset(f0.row_count)
+                        .ok()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(0),
+                    Frame0SidecarLayout::V2 { data_start } => {
+                        usize::try_from(*data_start).unwrap_or(0)
+                    }
+                    Frame0SidecarLayout::V1(_) => 0,
+                };
+                let rem = usize::try_from(max_bytes - total).unwrap_or(usize::MAX);
+                let warmed = f0.data.prewarm_mmap_range(start, rem);
+                total = total.saturating_add(warmed as u64);
+            }
+        }
+        for epoch in &epochs {
+            if total >= max_bytes {
+                return total;
+            }
+            if let Some(keys) = epoch.files.get(KEYS) {
+                let rem = usize::try_from(max_bytes - total).unwrap_or(usize::MAX);
+                let warmed = keys.prewarm_mmap_range(REGISTRY_HOT_PREFIX_BYTES, rem);
+                total = total.saturating_add(warmed as u64);
             }
         }
         total
@@ -2860,6 +2921,16 @@ impl Catalog {
         include_votes: bool,
         include_rewards: bool,
     ) -> Result<Option<ResolvedV3>> {
+        self.resolve_v3_slot_direct_with_options_ex(slot, include_votes, include_rewards, false)
+    }
+
+    pub fn resolve_v3_slot_direct_with_options_ex(
+        &self,
+        slot: u64,
+        include_votes: bool,
+        include_rewards: bool,
+        consensus_only: bool,
+    ) -> Result<Option<ResolvedV3>> {
         let Some(epoch) = self.get_epoch(slot / SLOTS)? else {
             return Ok(None);
         };
@@ -2894,18 +2965,31 @@ impl Catalog {
                 "BZSLOF3! v4 row disagrees with BZV3 v6 Frame 0 at slot {slot}"
             );
             let eff_include_votes = include_votes && f0.has_vote_lane();
-            let eff_include_rewards = include_rewards;
-            let total_pubkey_ids = f0.main_pubkey_ids.len()
-                + if eff_include_votes {
-                    f0.vote_only_pubkey_ids.len()
-                } else {
-                    0
-                }
-                + if eff_include_rewards {
-                    f0.reward_only_pubkey_ids.len()
-                } else {
-                    0
-                };
+            let eff_include_rewards = !consensus_only && include_rewards;
+            // On TowerBFT blocks with rewards, a leader's fee reward recipient can live in `[7b]`
+            // (`vote_only_pubkey_ids`). Include `[7b]` pubkeys when `rewards=true` even if
+            // `votes=false` (while still skipping Frame C, vote sigs, and vote_hash_registry.bin!).
+            let eff_include_vote_pubkeys = !consensus_only
+                && (eff_include_votes
+                    || (eff_include_rewards
+                        && f0.has_vote_lane()
+                        && v3_row.rewards_kind != SLOT_INDEX_V3_REWARDS_NONE
+                        && !f0.vote_only_pubkey_ids.is_empty()));
+            let total_pubkey_ids = if consensus_only {
+                0
+            } else {
+                f0.main_pubkey_ids.len()
+                    + if eff_include_vote_pubkeys {
+                        f0.vote_only_pubkey_ids.len()
+                    } else {
+                        0
+                    }
+                    + if eff_include_rewards {
+                        f0.reward_only_pubkey_ids.len()
+                    } else {
+                        0
+                    }
+            };
             if total_pubkey_ids > MAX_FAMILY_IDS
                 || f0.total_tx_count() as usize > MAX_TRANSACTIONS
                 || total_pubkey_ids
@@ -2927,53 +3011,56 @@ impl Catalog {
             let mut pread_calls = 0u64;
             let mut pread_bytes = 0u64;
 
-            // Gather flat pubkeys in exact BZV3 v6 local-ID order: [7a][7b?][7c?].
-            let keys_file = epoch
-                .files
-                .get(KEYS)
-                .context("pubkey registry table missing")?;
+            // Gather flat pubkeys in exact BZV3 v6 local-ID order: [7a][7b?][7c?] (0 reads on `consensus_only`!).
             let mut pubkeys: Vec<[u8; 32]> = Vec::with_capacity(total_pubkey_ids);
-            let id_slices: [&[u32]; 3] = [
-                &f0.main_pubkey_ids,
-                if eff_include_votes {
-                    &f0.vote_only_pubkey_ids
-                } else {
-                    &[]
-                },
-                if eff_include_rewards {
-                    &f0.reward_only_pubkey_ids
-                } else {
-                    &[]
-                },
-            ];
-            if let Some(keys_slice) = keys_file.as_slice() {
-                for ids in id_slices {
-                    for &id in ids {
-                        let off = usize::try_from(id)?
-                            .checked_sub(1)
-                            .and_then(|n| n.checked_mul(32))
-                            .context("v6 pubkey ID zero or overflow")?;
-                        let rec = keys_slice
-                            .get(off..off + 32)
-                            .ok_or_else(|| anyhow!("v6 pubkey ID {id} exceeds registry.bin"))?;
-                        pubkeys.push(rec.try_into().unwrap());
-                        pread_bytes += 32;
+            if !consensus_only && total_pubkey_ids > 0 {
+                let keys_file = epoch
+                    .files
+                    .get(KEYS)
+                    .context("pubkey registry table missing")?;
+                let id_slices: [&[u32]; 3] = [
+                    &f0.main_pubkey_ids,
+                    if eff_include_vote_pubkeys {
+                        &f0.vote_only_pubkey_ids
+                    } else {
+                        &[]
+                    },
+                    if eff_include_rewards {
+                        &f0.reward_only_pubkey_ids
+                    } else {
+                        &[]
+                    },
+                ];
+                if let Some(keys_slice) = keys_file.as_slice() {
+                    for ids in id_slices {
+                        for &id in ids {
+                            let off = usize::try_from(id)?
+                                .checked_sub(1)
+                                .and_then(|n| n.checked_mul(32))
+                                .context("v6 pubkey ID zero or overflow")?;
+                            let rec = keys_slice
+                                .get(off..off + 32)
+                                .ok_or_else(|| anyhow!("v6 pubkey ID {id} exceeds registry.bin"))?;
+                            pubkeys.push(rec.try_into().unwrap());
+                            pread_bytes += 32;
+                        }
                     }
-                }
-            } else {
-                for ids in id_slices {
-                    for &id in ids {
-                        let off = u64::from(id)
-                            .checked_sub(1)
-                            .and_then(|n| n.checked_mul(32))
-                            .context("v6 pubkey ID zero or overflow")?;
-                        let rec = keys_file.read(off, 32, &mut pread_calls, &mut pread_bytes)?;
-                        pubkeys.push(rec.try_into().expect("checked 32B pubkey"));
+                } else {
+                    for ids in id_slices {
+                        for &id in ids {
+                            let off = u64::from(id)
+                                .checked_sub(1)
+                                .and_then(|n| n.checked_mul(32))
+                                .context("v6 pubkey ID zero or overflow")?;
+                            let rec =
+                                keys_file.read(off, 32, &mut pread_calls, &mut pread_bytes)?;
+                            pubkeys.push(rec.try_into().expect("checked 32B pubkey"));
+                        }
                     }
                 }
             }
 
-            // Gather blockhash, previous_blockhash, and flat blockhashes in exact Frame-0 order.
+            // Gather blockhash, previous_blockhash, and flat blockhashes (skipped on `consensus_only`).
             let hashes_file = epoch
                 .files
                 .get(HASHES)
@@ -3011,9 +3098,12 @@ impl Catalog {
                     "v6 first parent hash differs from pinned predecessor tail"
                 );
             }
-            let mut blockhashes = Vec::with_capacity(f0.block_blockhash_ids.len());
-            for &id in &f0.block_blockhash_ids {
-                blockhashes.push(read_bh(id)?);
+            let mut blockhashes = Vec::new();
+            if !consensus_only {
+                blockhashes.reserve(f0.block_blockhash_ids.len());
+                for &id in &f0.block_blockhash_ids {
+                    blockhashes.push(read_bh(id)?);
+                }
             }
 
             // Gather flat vote hashes ONLY when `eff_include_votes` is true (0 reads on `votes=false`!).
@@ -3067,11 +3157,13 @@ impl Catalog {
                 blocks: pending.blocks,
                 signatures: pending.signatures,
             };
-            let refs_sha256 = compute_v6_refs_sha256_from_frame0(
+            let refs_sha256 = compute_v6_refs_sha256_from_frame0_ex(
                 &f0,
                 &ctx,
                 eff_include_votes,
+                eff_include_vote_pubkeys,
                 eff_include_rewards,
+                consensus_only,
             );
             let v3_res_v2 = V3SlotResolutionV2 {
                 locator,
@@ -3088,7 +3180,9 @@ impl Catalog {
                 shard_id,
                 blocks_short_name: epoch.blocks_name == BLOCKS_V3,
                 include_votes: eff_include_votes,
+                include_vote_pubkeys: eff_include_vote_pubkeys,
                 include_rewards: eff_include_rewards,
+                consensus_only,
                 block_time: ctx.block_time,
                 block_height: ctx.block_height,
                 refs_sha256,

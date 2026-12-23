@@ -414,8 +414,20 @@ impl Config {
         include_votes: bool,
         include_rewards: bool,
     ) -> std::result::Result<Outcome, String> {
+        self.lookup_v3_with_mode(source, slot, include_votes, include_rewards, false)
+            .await
+    }
+
+    pub(super) async fn lookup_v3_with_mode(
+        &self,
+        source: &WorkerSource,
+        slot: u64,
+        include_votes: bool,
+        include_rewards: bool,
+        consensus_only: bool,
+    ) -> std::result::Result<Outcome, String> {
         let (mut url, mut headers) = self.plan(slot, read_mode(source))?;
-        if !include_votes || !include_rewards {
+        if !include_votes || !include_rewards || consensus_only {
             let mut sep = if url.contains('?') { '&' } else { '?' };
             if !include_votes {
                 url.push(sep);
@@ -425,6 +437,11 @@ impl Config {
             if !include_rewards {
                 url.push(sep);
                 url.push_str("rewards=false");
+                sep = '&';
+            }
+            if consensus_only {
+                url.push(sep);
+                url.push_str("mode=consensus");
             }
         }
         if let Some((_, accept)) = headers.iter_mut().find(|(name, _)| *name == "Accept") {

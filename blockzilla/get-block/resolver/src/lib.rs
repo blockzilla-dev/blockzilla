@@ -113,8 +113,18 @@ pub trait ResolutionCatalog: Send + Sync + 'static {
     fn resolve_v3_slot_direct_with_options(
         &self,
         slot: u64,
+        include_votes: bool,
+        include_rewards: bool,
+    ) -> Result<Option<ResolvedV3>> {
+        self.resolve_v3_slot_direct_with_options_ex(slot, include_votes, include_rewards, false)
+    }
+    /// Extended `BZV3RES2` resolver supporting `consensus_only` (zero pubkey/blockhash lookups).
+    fn resolve_v3_slot_direct_with_options_ex(
+        &self,
+        slot: u64,
         _include_votes: bool,
         _include_rewards: bool,
+        _consensus_only: bool,
     ) -> Result<Option<ResolvedV3>> {
         self.resolve_v3_slot_direct(slot)
     }
@@ -183,7 +193,21 @@ impl ResolutionCatalog for catalog::Catalog {
         include_votes: bool,
         include_rewards: bool,
     ) -> Result<Option<ResolvedV3>> {
-        self.resolve_v3_slot_direct_with_options(slot, include_votes, include_rewards)
+        self.resolve_v3_slot_direct_with_options_ex(slot, include_votes, include_rewards, false)
+    }
+    fn resolve_v3_slot_direct_with_options_ex(
+        &self,
+        slot: u64,
+        include_votes: bool,
+        include_rewards: bool,
+        consensus_only: bool,
+    ) -> Result<Option<ResolvedV3>> {
+        self.resolve_v3_slot_direct_with_options_ex(
+            slot,
+            include_votes,
+            include_rewards,
+            consensus_only,
+        )
     }
     fn read_frame0_direct(&self, slot: u64) -> Result<Option<Frame0Read>> {
         self.read_frame0_direct(slot)

@@ -79,10 +79,15 @@ struct Args {
     /// Notify the background index importer about an epoch absent from the catalog.
     #[arg(long)]
     archive_miss_dir: Option<PathBuf>,
-    /// Asynchronously pre-warm all `mmap`ped epoch registries and `frame0.zstd` files into
-    /// OS page cache (`MADV_WILLNEED`) on a background thread at startup.
+    /// Asynchronously pre-warm `mmap`ped epoch metadata into OS page cache (`MADV_WILLNEED`)
+    /// on a background thread at startup. Combine with `--prewarm-mmap-mib` to also warm
+    /// full `frame0.zstd` bodies and `registry.bin` tails up to a RAM budget.
     #[arg(long, default_value_t = false)]
     prewarm_mmap: bool,
+    /// Optional RAM budget (MiB) for `--prewarm-mmap` to additionally fault `frame0.zstd`
+    /// bodies and `registry.bin` tails (newest epochs first). `0` keeps metadata-only prewarm.
+    #[arg(long, default_value_t = 0)]
+    prewarm_mmap_mib: u64,
 }
 
 fn is_private_or_loopback(ip: IpAddr) -> bool {
@@ -174,17 +179,20 @@ async fn main() -> Result<()> {
         )?
     });
     let loaded_epochs = catalog.epoch_count();
-    if args.prewarm_mmap {
+    if args.prewarm_mmap || args.prewarm_mmap_mib > 0 {
         let prewarm_cat = Arc::clone(&catalog);
+        let budget_bytes =
+            (args.prewarm_mmap_mib > 0).then(|| args.prewarm_mmap_mib.saturating_mul(1024 * 1024));
         std::thread::Builder::new()
             .name("mmap-prewarm".into())
             .spawn(move || {
                 let t0 = std::time::Instant::now();
-                let bytes = prewarm_cat.prewarm_mmap();
+                let bytes = prewarm_cat.prewarm_mmap_with_budget(budget_bytes);
                 eprintln!(
-                    "prewarm-mmap advised {:.2} GiB into OS page cache in {:.1} ms",
+                    "prewarm-mmap advised {:.2} GiB into OS page cache in {:.1} ms (budget={:?} MiB)",
                     bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                    t0.elapsed().as_secs_f64() * 1000.0
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    args.prewarm_mmap_mib,
                 );
             })
             .ok();

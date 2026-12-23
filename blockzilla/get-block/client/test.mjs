@@ -10,6 +10,8 @@ import {
   createClient,
   loadDecoder,
   parseBlockBundle,
+  parseV3ResolveInfo,
+  parseV3StoredFramesHeader,
   parseV3TxBundle,
 } from './index.mjs';
 
@@ -361,6 +363,262 @@ test('parseV3TxBundle and decodeV3Tx decode flat V3TxResolveInfo without IDs', a
   const decodedB64 = decoder.decodeV3Tx(txBundle, { encoding: 'base64' });
   assert.equal(decodedB64.transaction[1], 'base64');
   assert.equal(decodedB64.meta.computeUnitsConsumed, 1_234);
+});
+
+// Real 4-tx BZV3 v6 fixture (3 main-lane txs: Legacy/V0/V1 + 1 vote-lane tx in Frame C)
+const V6_RAW_FRAMES = {
+  f0: Buffer.from('QlpWMwYBwNm/4gEDAQYGAQEBAQEBAwIBAwEFAgYIAgcBAQIAAQMBAQEBCAA=', 'base64'),
+  f1a: Buffer.from('AQABAgAAESABAiUBAwEEAQAFAQEGIgECAQABAQEAAQEBAAEB', 'base64'),
+  f2: Buffer.from('KcAEwIQ9AdIJkiRbCAAZKpBOBAH0A2QBEQIAAaCNBgEB9AOikTwCAI9O', 'base64'),
+  f1b: Buffer.from(
+    'AAIBAAADqrvMAQcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHAgACAAQBAgMEAAACAQAAAUI=',
+    'base64',
+  ),
+  f3: Buffer.from('AQAAAQEAAQMCAAIECQgBAgA=', 'base64'),
+  c: Buffer.from('BAEAGAABAggHAAIBAQAADA4AAAAAAAAAAAAAAAhABKDCHgG0EAEAAA==', 'base64'),
+  rsv2: Buffer.from(
+    'QlpWM1JTVjIDAAAACwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCggAAAABAAAAAAAAAMAAAABAAAAAAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQECAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGB2FIHTV0dLt8TXYk69O9s9g1XnPREEP8DaNTgAAAAACIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERESIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzRERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERA==',
+    'base64',
+  ),
+  loadedW: 'LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY',
+  voteAcct: 'AByCTxLPRZPoyK22KdMxa3xkCbcNbeNWzVeEvh6UcJs9',
+};
+
+function deriveRsv2Variant({ includeVotes, includeRewards }) {
+  const src = new Uint8Array(V6_RAW_FRAMES.rsv2);
+  const parsed = parseV3ResolveInfo(src);
+  const pks = includeVotes ? parsed.pubkeysRaw : parsed.pubkeysRaw.subarray(0, 6 * 32);
+  const voteSigs = includeVotes ? parsed.voteSignatures : new Uint8Array(0);
+  const hdr = src.slice(0, 96);
+  const dv = new DataView(hdr.buffer, hdr.byteOffset, 96);
+  const flags = (includeVotes ? 1 : 0) | (includeRewards ? 2 : 0);
+  dv.setUint32(8, flags, true);
+  dv.setUint32(76, pks.length / 32, true);
+  dv.setUint32(92, voteSigs.length, true);
+  return concatBytes(hdr, pks, parsed.blockhashesRaw, parsed.voteHashesRaw, parsed.mainSignatures, voteSigs);
+}
+
+function buildBzv3V6Bundle({ mode = 'full', rewards = true } = {}) {
+  const z = (buf) => (buf.length > 0 ? new Uint8Array(zlib.zstdCompressSync(buf)) : new Uint8Array(0));
+  const f0 = mode === 'consensus' ? new Uint8Array(0) : z(V6_RAW_FRAMES.f0);
+  const f1a = mode === 'consensus' ? new Uint8Array(0) : z(V6_RAW_FRAMES.f1a);
+  const f2 = mode === 'consensus' ? new Uint8Array(0) : z(V6_RAW_FRAMES.f2);
+  const f1b = mode === 'full' || mode === 'no-votes' ? z(V6_RAW_FRAMES.f1b) : new Uint8Array(0);
+  const f3 = mode === 'full' || mode === 'no-votes' ? z(V6_RAW_FRAMES.f3) : new Uint8Array(0);
+  const c = mode === 'full' || mode === 'consensus' ? z(V6_RAW_FRAMES.c) : new Uint8Array(0);
+
+  let flags = 1; // HAS_VOTE_LANE
+  if (mode === 'no-votes') flags |= 8; // PARTIAL_NO_VOTES
+  if (mode === 'state') flags |= 16; // PARTIAL_STATE_ONLY
+  if (mode === 'consensus') flags |= 32; // PARTIAL_CONSENSUS_ONLY
+
+  const hdr = new Uint8Array(64);
+  hdr.set(new TextEncoder().encode('BZV3FRM2'), 0);
+  const dv = new DataView(hdr.buffer);
+  dv.setBigUint64(8, 475_000_000n, true);
+  dv.setBigUint64(16, 474_999_999n, true);
+  dv.setBigInt64(24, 1_760_000_000n, true);
+  dv.setBigUint64(32, 450_000_000n, true);
+  const f0AndFlags = (f0.length & 0x00ff_ffff) | (0 << 24) | ((flags & 0x3f) << 26);
+  dv.setUint32(40, f0AndFlags >>> 0, true);
+  dv.setUint32(44, f1a.length, true);
+  dv.setUint32(48, f2.length, true);
+  dv.setUint32(52, f1b.length, true);
+  dv.setUint32(56, f3.length, true);
+  dv.setUint32(60, c.length, true);
+
+  const frm2 = concatBytes(hdr, f0, f1a, f2, f1b, f3, c);
+  const rsv2 = deriveRsv2Variant({
+    includeVotes: mode === 'full' || mode === 'consensus',
+    includeRewards: rewards,
+  });
+
+  return concatBytes(
+    encodeLeb128U64(1), // bundle version
+    encodeLeb128U64(475_000_000n),
+    Uint8Array.of(2), // V3StoredFrames
+    encodeVecBytes(frm2),
+    Uint8Array.of(3), // V3ResolveInfo
+    Uint8Array.of(1), // Some
+    encodeVecBytes(rsv2),
+  );
+}
+
+test('BZV3 v6 (BZV3FRM2 + BZV3RSV2) decodes identically via native node:zlib and wasm:ruzstd across all modes', async () => {
+  const fullBundle = buildBzv3V6Bundle({ mode: 'full', rewards: true });
+  const noVotesBundle = buildBzv3V6Bundle({ mode: 'no-votes', rewards: true });
+  const noRewardsBundle = buildBzv3V6Bundle({ mode: 'full', rewards: false });
+  const stateBundle = buildBzv3V6Bundle({ mode: 'state', rewards: false });
+  const consensusBundle = buildBzv3V6Bundle({ mode: 'consensus', rewards: false });
+
+  // 1. Zero-copy JS header & resolveInfo parsers
+  const parsedFull = parseBlockBundle(fullBundle);
+  assert.equal(parsedFull.hotBlockEncoding, 'v3-stored-frames');
+  assert.equal(parsedFull.resolveInfoEncoding, 'v3-resolve-info');
+  const frmHdr = parseV3StoredFramesHeader(parsedFull.hotBlock);
+  assert.equal(frmHdr.format, 'BZV3FRM2');
+  assert.equal(frmHdr.slot, 475_000_000);
+  assert.equal(frmHdr.hasVoteLane, true);
+  assert.equal(frmHdr.partialNoVotes, false);
+  assert.equal(frmHdr.frameCompressedBytes.length, 6);
+
+  const rsvInfo = parseV3ResolveInfo(parsedFull.resolveInfo);
+  assert.equal(rsvInfo.format, 'BZV3RSV2');
+  assert.equal(rsvInfo.hasVotePubkeys, true);
+  assert.equal(rsvInfo.hasRewardPubkeys, true);
+  assert.equal(rsvInfo.pubkeyCount, 8);
+  assert.equal(rsvInfo.mainSignatures.length, 3 * 64);
+  assert.equal(rsvInfo.voteSignatures.length, 1 * 64);
+
+  const nativeDecoder = await loadDecoder();
+  const wasmDecoder = await loadDecoder(undefined, { forceWasmZstd: true });
+  assert.equal(nativeDecoder.zstdBackend, 'node:zlib');
+  assert.equal(wasmDecoder.zstdBackend, 'wasm:ruzstd');
+
+  // 2. Full decode: native node:zlib vs wasm:ruzstd must be byte-for-byte identical!
+  const hNative = nativeDecoder.openBlock(fullBundle);
+  const hWasm = wasmDecoder.openBlock(fullBundle);
+  try {
+    assert.equal(hNative.timings.zstdBackend, 'node:zlib');
+    assert.equal(hWasm.timings.zstdBackend, 'wasm:ruzstd');
+    assert.ok(hNative.timings.hotUncompressedBytes > 0);
+    const jsonNative = hNative.toRpcJsonBytes({ rewards: true, rpcEnvelope: true });
+    const jsonWasm = hWasm.toRpcJsonBytes({ rewards: true, rpcEnvelope: true });
+    assert.deepEqual(jsonNative, jsonWasm);
+    const rpc = JSON.parse(new TextDecoder().decode(jsonNative));
+    assert.equal(rpc.result.transactions.length, 4);
+  } finally {
+    hNative.close();
+    hWasm.close();
+  }
+
+  // 3. No-votes (server ?votes=false AND local excludeVotes: true) parity across both backends
+  const nvNative = nativeDecoder.decodeBlockRpcJsonBytes(noVotesBundle, {
+    rewards: true,
+    rpcEnvelope: true,
+  });
+  const nvWasm = wasmDecoder.decodeBlockRpcJsonBytes(noVotesBundle, {
+    rewards: true,
+    rpcEnvelope: true,
+  });
+  const nvLocalNative = nativeDecoder.decodeBlockRpcJsonBytes(fullBundle, {
+    excludeVotes: true,
+    rewards: true,
+    rpcEnvelope: true,
+  });
+  assert.deepEqual(nvNative, nvWasm);
+  assert.deepEqual(nvNative, nvLocalNative);
+  assert.equal(JSON.parse(new TextDecoder().decode(nvNative)).result.transactions.length, 3);
+
+  // 4. Selective modes (`state`, `ledger`) & `?rewards=false` auto-discard
+  for (const dec of [nativeDecoder, wasmDecoder]) {
+    const hState = dec.openBlock(fullBundle, { mode: 'state' });
+    assert.equal(hState.header().transactionCount, 4);
+    hState.close();
+
+    const hLedger = dec.openBlock(fullBundle, { mode: 'ledger', excludeVotes: true });
+    assert.equal(hLedger.header().transactionCount, 3);
+    hLedger.close();
+
+    const hNoRew = dec.openBlock(noRewardsBundle);
+    assert.equal(hNoRew.header().transactionCount, 4);
+    assert.equal(hNoRew.header().rewardCount, 0);
+    hNoRew.close();
+
+    const hCons = dec.openBlock(consensusBundle);
+    assert.equal(hCons.header().slot, 475_000_000);
+    assert.equal(hCons.header().transactionCount, 0);
+    hCons.close();
+  }
+
+  // 5. inspectV3Frame0, matchesV3Frame0, and two-stage findV6MatchingTxs on full & StateOnly bundles
+  const f0Full = nativeDecoder.inspectV3Frame0(fullBundle);
+  assert.equal(f0Full.isV3, true);
+  assert.equal(f0Full.blockVersion, 6);
+  assert.equal(f0Full.mainTxCount, 3);
+  assert.equal(f0Full.voteTxCount, 1);
+
+  const f0Cons = nativeDecoder.inspectV3Frame0(consensusBundle);
+  assert.equal(f0Cons.partialConsensusOnly, true);
+
+  assert.equal(nativeDecoder.matchesV3Frame0(stateBundle, { accounts: [V6_RAW_FRAMES.loadedW] }), true);
+  assert.equal(
+    nativeDecoder.matchesV3Frame0(stateBundle, {
+      accounts: ['11111111111111111111111111111111'],
+    }),
+    false,
+  );
+  assert.deepEqual(
+    nativeDecoder.findV6MatchingTxs(stateBundle, {
+      account: V6_RAW_FRAMES.loadedW,
+      includeVotes: false,
+    }),
+    { matched: true, txIndices: [1] },
+  );
+  assert.deepEqual(
+    nativeDecoder.findV6MatchingTxs(fullBundle, {
+      account: V6_RAW_FRAMES.voteAcct,
+      includeVotes: true,
+    }),
+    { matched: true, txIndices: [3] },
+  );
+  assert.deepEqual(
+    nativeDecoder.findV6MatchingTxs(fullBundle, {
+      account: V6_RAW_FRAMES.voteAcct,
+      includeVotes: false,
+    }),
+    { matched: false, txIndices: [] },
+  );
+  assert.throws(() => nativeDecoder.openBlock(stateBundle), /state-only/);
+});
+
+test('createClient forwards BZV3 v6 query parameters and decodes inspectFrame0 / findV6MatchingTxs / getTransaction', async () => {
+  const fullBundle = buildBzv3V6Bundle({ mode: 'full', rewards: true });
+  const noVotesBundle = buildBzv3V6Bundle({ mode: 'no-votes', rewards: false });
+  const stateBundle = buildBzv3V6Bundle({ mode: 'state', rewards: false });
+  const seenUrls = [];
+
+  const mockFetch = async (url) => {
+    const s = String(url);
+    seenUrls.push(s);
+    if (s.includes('mode=state')) {
+      return new Response(stateBundle, { status: 200 });
+    }
+    if (s.includes('votes=false')) {
+      return new Response(noVotesBundle, { status: 200 });
+    }
+    return new Response(fullBundle, { status: 200 });
+  };
+
+  const client = createClient({
+    baseUrl: 'https://v3-v6.example.com',
+    fetch: mockFetch,
+  });
+
+  const nv = await client.getBlock(475_000_000, { votes: false, rewards: false, profile: true });
+  assert.equal(nv.block.transactions.length, 3);
+  assert.equal(
+    seenUrls[0],
+    'https://v3-v6.example.com/block/475000000.bin?votes=false&rewards=false&profile=1',
+  );
+
+  const f0 = await client.inspectFrame0(475_000_000, { binMode: 'state', rewards: false });
+  assert.equal(f0.frame0.blockVersion, 6);
+  assert.equal(
+    seenUrls[1],
+    'https://v3-v6.example.com/block/475000000.bin?mode=state&rewards=false',
+  );
+
+  const match = await client.findV6MatchingTxs(475_000_000, {
+    account: V6_RAW_FRAMES.loadedW,
+    includeVotes: false,
+  });
+  assert.equal(match.matched, true);
+  assert.deepEqual(match.txIndices, [1]);
+  assert.equal(
+    seenUrls[2],
+    'https://v3-v6.example.com/block/475000000.bin?mode=state&rewards=false',
+  );
 });
 
 test(

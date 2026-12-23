@@ -5040,6 +5040,82 @@ pub fn decode_v6_frames_selective_into(
     scratch: &mut V6DecodeScratch,
     out: &mut ArchiveV2HotBlockBlob,
 ) -> Result<(), String> {
+    decode_v6_frames_core_into(
+        f0,
+        ctx,
+        f1a_bytes,
+        f2_bytes,
+        f1b_bytes,
+        f3_bytes,
+        frame_c_bytes,
+        include_votes,
+        discard_rewards,
+        key_source,
+        None,
+        None,
+        scratch,
+        out,
+    )?;
+    Ok(())
+}
+
+/// Surgical prefix `BZV3 v6` decoder for single-tx / small-batch lookups (`only_tx_indices`):
+/// - Decodes ONLY `0..=max_tx_index` (skips the rest of the block and trailing EOF checks).
+/// - When `sparse_resolved_keys` is `None` (Pass 1 — key discovery), uses zeroed placeholder
+///   `tx_keys_32` and returns `Ok(true)` iff any transaction in `target_indices` actually used a
+///   Frame 3 32-byte key patch (requiring a tiny ~0.05 ms Pass 2 after resolving ONLY those ~15 IDs!).
+/// - When `sparse_resolved_keys` is `Some(pairs)` (Pass 2), populates ONLY the resolved `(epoch_id, pk)`
+///   entries in `tx_keys_32` (`O(M log K)`) and enforces `VOTE_PROGRAM_ID` on target vote txs.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_v6_frames_prefix_surgical_into(
+    f0: &ArchiveV3Frame0V6,
+    ctx: V6BlockContext,
+    f1a_bytes: &[u8],
+    f2_bytes: Option<&[u8]>,
+    f1b_bytes: &[u8],
+    f3_bytes: Option<&[u8]>,
+    frame_c_bytes: Option<&[u8]>,
+    include_votes: bool,
+    target_indices: &[u32],
+    sparse_resolved_keys: Option<&[(u32, [u8; 32])]>,
+    scratch: &mut V6DecodeScratch,
+    out: &mut ArchiveV2HotBlockBlob,
+) -> Result<bool, String> {
+    decode_v6_frames_core_into(
+        f0,
+        ctx,
+        f1a_bytes,
+        f2_bytes,
+        f1b_bytes,
+        f3_bytes,
+        frame_c_bytes,
+        include_votes,
+        true,
+        None,
+        Some(target_indices),
+        sparse_resolved_keys,
+        scratch,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_v6_frames_core_into(
+    f0: &ArchiveV3Frame0V6,
+    ctx: V6BlockContext,
+    f1a_bytes: &[u8],
+    f2_bytes: Option<&[u8]>,
+    f1b_bytes: &[u8],
+    f3_bytes: Option<&[u8]>,
+    frame_c_bytes: Option<&[u8]>,
+    include_votes: bool,
+    discard_rewards: bool,
+    key_source: Option<V3KeySource<'_>>,
+    target_indices: Option<&[u32]>,
+    sparse_resolved_keys: Option<&[(u32, [u8; 32])]>,
+    scratch: &mut V6DecodeScratch,
+    out: &mut ArchiveV2HotBlockBlob,
+) -> Result<bool, String> {
     if f0.slot != ctx.slot {
         return Err(format!(
             "BZV3 v6 Frame 0 slot {} != context slot {}",
@@ -5054,7 +5130,20 @@ pub fn decode_v6_frames_selective_into(
     scratch.reset_block(k_main, k_tx);
 
     // Resolve 32-byte keys for Frame 3 key patching + Vote-Lane VOTE_PROGRAM_ID check
-    if let Some(ks) = key_source {
+    let surgical_mode = target_indices.is_some();
+    if surgical_mode {
+        scratch.tx_keys_32.clear();
+        scratch.tx_keys_32.resize(k_tx, [0u8; 32]);
+        if let Some(pairs) = sparse_resolved_keys {
+            for &(eid, pk) in pairs {
+                if let Ok(i) = f0.main_pubkey_ids.binary_search(&eid) {
+                    scratch.tx_keys_32[i] = pk;
+                } else if include_votes && let Ok(i) = f0.vote_only_pubkey_ids.binary_search(&eid) {
+                    scratch.tx_keys_32[k_main + i] = pk;
+                }
+            }
+        }
+    } else if let Some(ks) = key_source {
         if include_votes && f0.has_vote_lane() {
             ks.resolve_epoch_id_slices(
                 &[&f0.main_pubkey_ids, &f0.vote_only_pubkey_ids],
@@ -5100,7 +5189,7 @@ pub fn decode_v6_frames_selective_into(
             }
         }
         _ => {
-            if include_votes && (f0.has_vote_lane() || ctx.has_consensus_meta) {
+            if !surgical_mode && include_votes && (f0.has_vote_lane() || ctx.has_consensus_meta) {
                 return Err("BZV3 v6 full decode requires non-empty Frame C".into());
             }
             None
@@ -5141,9 +5230,19 @@ pub fn decode_v6_frames_selective_into(
         block_height: ctx.block_height,
         rewards: block_rewards,
     };
+    let decode_limit = if let Some(indices) = target_indices {
+        match indices.iter().copied().max() {
+            Some(max_ti) => (max_ti as usize).saturating_add(1).min(out_tx_count),
+            None => 0,
+        }
+    } else {
+        out_tx_count
+    };
+    let is_prefix = target_indices.is_some() && decode_limit < out_tx_count;
+
     out.tx_count = out_tx_count as u32;
     out.tx_rows.clear();
-    out.tx_rows.reserve(out_tx_count);
+    out.tx_rows.reserve(decode_limit);
     out.message_bytes.clear();
     out.metadata_bytes.clear();
     out.consensus_block_id = parsed_c.as_ref().and_then(|c| c.consensus_block_id);
@@ -5154,8 +5253,10 @@ pub fn decode_v6_frames_selective_into(
 
     let mut main_idx = 0usize;
     let mut vote_idx = 0usize;
+    let mut target_had_key_patches = false;
 
-    for out_ti in 0..out_tx_count {
+    for out_ti in 0..decode_limit {
+        let is_target = target_indices.is_some_and(|indices| indices.contains(&(out_ti as u32)));
         let is_vote = include_votes && f0.is_vote_tx(out_ti);
         if is_vote {
             let vi = vote_idx;
@@ -5163,13 +5264,19 @@ pub fn decode_v6_frames_selective_into(
             let tx_flags = read_v6_tx_flags_at(vote_flags_bytes, vi)?;
             let sig_count = f0.vote_sig_counts[vi];
             let msg_off = out.message_bytes.len() as u32;
+            let check_vote_keys: &[[u8; 32]] =
+                if surgical_mode && (sparse_resolved_keys.is_none() || !is_target) {
+                    &[]
+                } else {
+                    &scratch.tx_keys_32
+                };
             let (tx_pred, prog_lid) = decode_v6_vote_msg_to_v2_bytes(
                 vi,
                 sig_count,
                 tx_flags,
                 f0,
                 &mut vote_msgs_r,
-                &scratch.tx_keys_32,
+                check_vote_keys,
                 &mut scratch.all_keys,
                 &mut out.message_bytes,
             )?;
@@ -5179,6 +5286,7 @@ pub fn decode_v6_frames_selective_into(
             if include_state && (tx_flags & ARCHIVE_V2_TX_FLAG_HAS_METADATA) != 0 {
                 scratch.top_prog_lids.clear();
                 scratch.top_prog_lids.push(prog_lid);
+                scratch.patches.clear();
                 decode_v6_state_and_trace_to_v2_bytes(
                     out_ti,
                     f0,
@@ -5189,6 +5297,9 @@ pub fn decode_v6_frames_selective_into(
                     scratch,
                     &mut out.metadata_bytes,
                 )?;
+                if is_target && !scratch.patches.is_empty() {
+                    target_had_key_patches = true;
+                }
             }
             let meta_len = out.metadata_bytes.len() as u32 - meta_off;
             out.tx_rows.push(ArchiveV2HotTxRow {
@@ -5245,6 +5356,7 @@ pub fn decode_v6_frames_selective_into(
                             "BZV3 v6 main tx {out_ti} has HAS_METADATA but Frame 3 is empty"
                         ));
                     }
+                    scratch.patches.clear();
                     decode_v6_state_and_trace_to_v2_bytes(
                         out_ti,
                         f0,
@@ -5255,6 +5367,9 @@ pub fn decode_v6_frames_selective_into(
                         scratch,
                         &mut out.metadata_bytes,
                     )?;
+                    if is_target && !scratch.patches.is_empty() {
+                        target_had_key_patches = true;
+                    }
                 }
             }
             let meta_len = out.metadata_bytes.len() as u32 - meta_off;
@@ -5269,6 +5384,10 @@ pub fn decode_v6_frames_selective_into(
                 reserved: [0; 3],
             });
         }
+    }
+
+    if is_prefix {
+        return Ok(target_had_key_patches);
     }
 
     // Strict EOF checks on every decoded arena
@@ -5305,7 +5424,7 @@ pub fn decode_v6_frames_selective_into(
             vote_trace_r.len()
         ));
     }
-    Ok(())
+    Ok(target_had_key_patches)
 }
 
 #[allow(clippy::too_many_arguments)]

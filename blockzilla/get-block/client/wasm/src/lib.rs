@@ -10,6 +10,7 @@ mod fast_base64;
 mod json_writer;
 mod render;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -29,7 +30,7 @@ use blockzilla_archive_v2::{
     is_v3_stored_frames_v2,
 };
 use blockzilla_primitives::{CompactPubkey, historical_source_wincode_leb128_config};
-use render::{FilterOptions, OpenedBlock};
+use render::{FilterOptions, OpenedBlock, V6DirectBlock};
 use serde::Deserialize;
 
 const MAX_DECODED_BLOCK_BYTES: usize = 96 * 1024 * 1024;
@@ -119,7 +120,7 @@ fn with_v3_scratch<T>(f: impl FnOnce(&mut V3DecodeScratch) -> T) -> T {
     res
 }
 
-fn with_v6_scratch<T>(f: impl FnOnce(&mut V6DecodeScratch) -> T) -> T {
+pub(crate) fn with_v6_scratch<T>(f: impl FnOnce(&mut V6DecodeScratch) -> T) -> T {
     let mut scratch = REUSABLE_V6_SCRATCH
         .with(|cell| cell.borrow_mut().take())
         .unwrap_or_default();
@@ -263,10 +264,12 @@ pub extern "C" fn bz_open_block(
         access_slice
     };
 
+    let hot_is_zstd = (flags & 1) != 0;
     let block_res = if is_v3_stored_frames_v2(hot_slice) {
         open_v6_stored_frames(
             expected_slot,
             hot_slice,
+            hot_is_zstd,
             include_state,
             include_trace,
             include_votes,
@@ -277,11 +280,12 @@ pub extern "C" fn bz_open_block(
         open_v3_stored_frames(
             expected_slot,
             hot_slice,
+            hot_is_zstd,
             include_state,
             include_trace,
             access_raw,
         )
-    } else if (flags & 1) != 0 {
+    } else if hot_is_zstd {
         // Decompress ONLY the first Zstd frame:
         // - For V2, that is the entire hot block.
         // - For 4-Frame V3, that is Frame 0 (~3 KB), enabling selective decompression of Frames 1..=3!
@@ -409,36 +413,58 @@ fn decode_v3_frame1_reusable(
 fn open_v3_stored_frames(
     expected_slot: u64,
     hot_slice: &[u8],
+    hot_is_zstd: bool,
     include_state: bool,
     include_trace: bool,
     access_raw: &[u8],
 ) -> Result<OpenedBlock, String> {
-    let (ctx, [f0_zlen, f1_zlen, f2_zlen, f3_zlen]) = decode_v3_stored_frames_header(hot_slice)?;
+    let (ctx, [f0_len, f1_len, f2_len, f3_len]) = decode_v3_stored_frames_header(hot_slice)?;
     let frames = &hot_slice[V3_STORED_FRAMES_HEADER_LEN..];
-    let o1 = f0_zlen as usize;
-    let o2 = o1 + f1_zlen as usize;
-    let o3 = o2 + f2_zlen as usize;
-    let end = o3 + f3_zlen as usize;
-    let (f0_raw, f0_consumed) = decode_one_zstd_frame_reusable(&frames[..o1])?;
-    if f0_consumed != o1 {
-        return Err("BZV3FRM1 Frame 0 zstd length mismatch".into());
-    }
+    let o1 = f0_len as usize;
+    let o2 = o1 + f1_len as usize;
+    let o3 = o2 + f2_len as usize;
+    let end = o3 + f3_len as usize;
+    let f0_raw: Cow<'_, [u8]> = if hot_is_zstd {
+        let (raw, f0_consumed) = decode_one_zstd_frame_reusable(&frames[..o1])?;
+        if f0_consumed != o1 {
+            return Err("BZV3FRM1 Frame 0 zstd length mismatch".into());
+        }
+        Cow::Owned(raw)
+    } else {
+        Cow::Borrowed(&frames[..o1])
+    };
     let f0 = decode_v3_frame0_with_context(&f0_raw, Some(ctx))?;
-    let f1_raw = decode_v3_frame1_reusable(&f0, &frames[o1..o2])?;
-    let f2_raw = if include_state {
-        Some(decode_one_zstd_frame_reusable(&frames[o2..o3])?.0)
+    let f1_raw: Cow<'_, [u8]> = if hot_is_zstd {
+        Cow::Owned(decode_v3_frame1_reusable(&f0, &frames[o1..o2])?)
+    } else {
+        Cow::Borrowed(&frames[o1..o2])
+    };
+    let f2_raw: Option<Cow<'_, [u8]>> = if include_state {
+        if hot_is_zstd {
+            Some(Cow::Owned(
+                decode_one_zstd_frame_reusable(&frames[o2..o3])?.0,
+            ))
+        } else {
+            Some(Cow::Borrowed(&frames[o2..o3]))
+        }
     } else {
         None
     };
-    let f3_raw = if include_trace {
-        Some(decode_one_zstd_frame_reusable(&frames[o3..end])?.0)
+    let f3_raw: Option<Cow<'_, [u8]>> = if include_trace {
+        if hot_is_zstd {
+            Some(Cow::Owned(
+                decode_one_zstd_frame_reusable(&frames[o3..end])?.0,
+            ))
+        } else {
+            Some(Cow::Borrowed(&frames[o3..end]))
+        }
     } else {
         None
     };
     let uncomp_len = f0_raw.len()
         + f1_raw.len()
-        + f2_raw.as_ref().map_or(0, Vec::len)
-        + f3_raw.as_ref().map_or(0, Vec::len);
+        + f2_raw.as_ref().map_or(0, |b| b.len())
+        + f3_raw.as_ref().map_or(0, |b| b.len());
 
     let (access, v5_tx_keys) = decode_v3_resolve_or_access(&f0, access_raw)?;
     let lookup = |pk: CompactPubkey| -> Result<[u8; 32], String> {
@@ -475,9 +501,10 @@ fn open_v3_stored_frames(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn open_v6_stored_frames(
+fn open_v6_stored_frames<'a>(
     expected_slot: u64,
-    hot_slice: &[u8],
+    hot_slice: &'a [u8],
+    hot_is_zstd: bool,
     include_state: bool,
     include_trace: bool,
     include_votes_req: bool,
@@ -502,17 +529,23 @@ fn open_v6_stored_frames(
     }
     let resolve = decode_v3_block_resolve_info_v2_borrowed(access_raw)?;
 
+    let dec_slice = |s: &'a [u8], label: &str| -> Result<Cow<'a, [u8]>, String> {
+        if s.is_empty() || !hot_is_zstd {
+            return Ok(Cow::Borrowed(s));
+        }
+        let (raw, consumed) = decode_one_zstd_frame_reusable(s)?;
+        if consumed != s.len() {
+            return Err(format!("BZV3FRM2 {label} zstd length mismatch"));
+        }
+        Ok(Cow::Owned(raw))
+    };
+
     // Consensus-only partial bundle: decode Alpenglow metadata directly without F0..F3!
     if hdr.is_partial_consensus_only() {
         let c_raw = if hdr.c_zstd_len > 0 {
-            let (raw, consumed) =
-                decode_one_zstd_frame_reusable(&frames[..hdr.c_zstd_len as usize])?;
-            if consumed != hdr.c_zstd_len as usize {
-                return Err("BZV3FRM2 Frame C zstd length mismatch".into());
-            }
-            raw
+            dec_slice(&frames[..hdr.c_zstd_len as usize], "C")?
         } else {
-            Vec::new()
+            Cow::Borrowed(&[][..])
         };
         let cm = if !c_raw.is_empty() {
             decode_v6_frame_c_consensus_only(&c_raw)?
@@ -557,20 +590,10 @@ fn open_v6_stored_frames(
     let o_c = o_f3 + hdr.f3_len as usize;
     let o_end = o_c + hdr.c_zstd_len as usize;
 
-    let dec_slice = |s: &[u8], label: &str| -> Result<Vec<u8>, String> {
-        if s.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (raw, consumed) = decode_one_zstd_frame_reusable(s)?;
-        if consumed != s.len() {
-            return Err(format!("BZV3FRM2 {label} zstd length mismatch"));
-        }
-        Ok(raw)
-    };
-
     let f0_raw = dec_slice(&frames[..o_f1a], "F0")?;
     let f0 = decode_v6_frame0(&f0_raw, Some(expected_slot))?;
     let eff_votes = include_votes_req && !hdr.is_partial_no_votes() && f0.has_vote_lane();
+    let eff_discard_rewards = discard_rewards || !resolve.has_reward_pubkeys();
 
     let f1a_raw = dec_slice(&frames[o_f1a..o_f2], "F1a")?;
     let f2_raw = if include_state {
@@ -592,10 +615,136 @@ fn open_v6_stored_frames(
 
     let uncomp_len = f0_raw.len()
         + f1a_raw.len()
-        + f2_raw.as_ref().map_or(0, Vec::len)
+        + f2_raw.as_ref().map_or(0, |b| b.len())
         + f1b_raw.len()
-        + f3_raw.as_ref().map_or(0, Vec::len)
-        + c_raw.as_ref().map_or(0, Vec::len);
+        + f3_raw.as_ref().map_or(0, |b| b.len())
+        + c_raw.as_ref().map_or(0, |b| b.len());
+
+    // Fast zero-materialization path when `include_state && include_trace` (`Full` or `NoVotes`):
+    // skips building an intermediate `ArchiveV2HotBlockBlob`, sorting pubkeys, and interleaving
+    // signatures upfront — `render_rpc_json` streams `V6DirectCursor` straight into JSON with O(1)
+    // direct `packed_pubkeys[lid - 1]` lookups! (`render_tx_json` / `filter_txs_json` materialize lazily.)
+    if include_state && include_trace {
+        let k_main = f0.main_pubkey_ids.len();
+        let k_vote = if resolve.has_vote_pubkeys() {
+            f0.vote_only_pubkey_ids.len()
+        } else {
+            0
+        };
+        let k_rew = if resolve.has_reward_pubkeys() {
+            f0.reward_only_pubkey_ids.len()
+        } else {
+            0
+        };
+        let expected_pks = k_main + k_vote + k_rew;
+        if resolve.pubkey_count != expected_pks {
+            return Err(format!(
+                "BZV3RSV2 pubkey_count {} differs from Frame 0 expected {expected_pks}",
+                resolve.pubkey_count
+            ));
+        }
+        if eff_votes && !resolve.has_vote_pubkeys() && !f0.vote_only_pubkey_ids.is_empty() {
+            return Err("BZV3RSV2 missing vote-only pubkeys for full decode".into());
+        }
+        if resolve.blockhash_count != f0.block_blockhash_ids.len() {
+            return Err(format!(
+                "BZV3RSV2 blockhash_count {} differs from Frame 0 {}",
+                resolve.blockhash_count,
+                f0.block_blockhash_ids.len()
+            ));
+        }
+        let expected_vhs = if eff_votes { f0.count_vote_hashes() } else { 0 };
+        if eff_votes && resolve.vote_hash_count != expected_vhs {
+            return Err(format!(
+                "BZV3RSV2 vote_hash_count {} differs from Frame 0 {expected_vhs}",
+                resolve.vote_hash_count
+            ));
+        }
+        let expected_main_sig_bytes = (f0.main_sig_total() as usize) * 64;
+        if resolve.main_signatures.len() != expected_main_sig_bytes {
+            return Err(format!(
+                "BZV3RSV2 main_signatures len {} != expected {expected_main_sig_bytes}",
+                resolve.main_signatures.len()
+            ));
+        }
+        if eff_votes {
+            let expected_vote_sig_bytes = (f0.vote_sig_total() as usize) * 64;
+            if resolve.vote_signatures.len() != expected_vote_sig_bytes {
+                return Err(format!(
+                    "BZV3RSV2 vote_signatures len {} != expected {expected_vote_sig_bytes}",
+                    resolve.vote_signatures.len()
+                ));
+            }
+        }
+        let packed_pubkeys: Vec<[u8; 32]> = resolve
+            .pubkeys_raw
+            .chunks_exact(32)
+            .map(|c| c.try_into().unwrap())
+            .collect();
+        let mut blockhashes = Vec::with_capacity(f0.block_blockhash_ids.len());
+        for (idx, &id) in f0.block_blockhash_ids.iter().enumerate() {
+            blockhashes.push(blockzilla_archive_v2::ArchiveV2BlockAccessBlockhash {
+                id,
+                blockhash: resolve.blockhash_at(idx).unwrap(),
+            });
+        }
+        let mut vote_hashes = Vec::new();
+        if eff_votes {
+            vote_hashes.reserve(f0.block_vote_refs.len());
+            let mut vh_idx = 0usize;
+            for vref in &f0.block_vote_refs {
+                let bank_hash = if (vref.presence_mask & 1) != 0 {
+                    let h = resolve.vote_hash_at(vh_idx).unwrap();
+                    vh_idx += 1;
+                    Some(h)
+                } else {
+                    None
+                };
+                let block_id_hash = if (vref.presence_mask & 2) != 0 {
+                    let h = resolve.vote_hash_at(vh_idx).unwrap();
+                    vh_idx += 1;
+                    Some(h)
+                } else {
+                    None
+                };
+                vote_hashes.push(blockzilla_archive_v2::ArchiveV2BlockAccessVoteHash {
+                    block_id: vref.block_id,
+                    bank_hash,
+                    block_id_hash,
+                });
+            }
+        }
+        let ctx = V6BlockContext::from_stored_frames_v2(&hdr);
+        let v6_direct = V6DirectBlock {
+            f0,
+            ctx,
+            f1a_raw: f1a_raw.into_owned(),
+            f2_raw: f2_raw.map(Cow::into_owned),
+            f1b_raw: f1b_raw.into_owned(),
+            f3_raw: f3_raw.map(Cow::into_owned),
+            c_raw: c_raw.map(Cow::into_owned),
+            include_votes: eff_votes,
+            has_vote_pubkeys: resolve.has_vote_pubkeys(),
+            has_reward_pubkeys: resolve.has_reward_pubkeys(),
+            discard_rewards: eff_discard_rewards,
+            packed_pubkeys,
+            main_signatures: resolve.main_signatures.to_vec(),
+            vote_signatures: if eff_votes {
+                resolve.vote_signatures.to_vec()
+            } else {
+                Vec::new()
+            },
+        };
+        return OpenedBlock::from_v6_direct(
+            expected_slot,
+            uncomp_len,
+            resolve.blockhash,
+            resolve.previous_blockhash,
+            blockhashes,
+            vote_hashes,
+            v6_direct,
+        );
+    }
 
     let tx_keys = resolve.resolve_tx_pubkeys_v6(&f0, eff_votes)?;
     let access = resolve.to_block_access_blob_v6(&f0, eff_votes)?;
@@ -627,7 +776,7 @@ fn open_v6_stored_frames(
             f3_raw.as_deref(),
             c_raw.as_deref(),
             eff_votes,
-            discard_rewards,
+            eff_discard_rewards,
             Some(V3KeySource::Frame0Resolved(&tx_keys)),
             scratch,
             &mut blob,
@@ -1189,11 +1338,17 @@ fn find_v6_matching_txs_json(
     let o_f2 = o_f1a + hdr.f1a_len as usize;
     let o_c = o_f2 + hdr.f2_len as usize + hdr.f1b_len as usize + hdr.f3_len as usize;
     let o_end = o_c + hdr.c_zstd_len as usize;
+    let hot_is_zstd = (flags & 1) != 0;
 
-    let (f0_raw, consumed) = decode_one_zstd_frame_reusable(&frames[..o_f1a])?;
-    if consumed != o_f1a {
-        return Err("BZV3FRM2 Frame 0 zstd length mismatch".into());
-    }
+    let f0_raw: Cow<'_, [u8]> = if hot_is_zstd {
+        let (raw, consumed) = decode_one_zstd_frame_reusable(&frames[..o_f1a])?;
+        if consumed != o_f1a {
+            return Err("BZV3FRM2 Frame 0 zstd length mismatch".into());
+        }
+        Cow::Owned(raw)
+    } else {
+        Cow::Borrowed(&frames[..o_f1a])
+    };
     let f0 = decode_v6_frame0(&f0_raw, Some(hdr.slot))?;
 
     let access_owned;
@@ -1226,10 +1381,15 @@ fn find_v6_matching_txs_json(
     let mut out_indices: Vec<u32> = Vec::new();
     let mut f1a_scratch = V6F1aScanScratch::default();
     if in_main && hdr.f1a_len > 0 {
-        let (f1a_raw, c1a) = decode_one_zstd_frame_reusable(&frames[o_f1a..o_f2])?;
-        if c1a != hdr.f1a_len as usize {
-            return Err("BZV3FRM2 F1a zstd length mismatch".into());
-        }
+        let f1a_raw: Cow<'_, [u8]> = if hot_is_zstd {
+            let (raw, c1a) = decode_one_zstd_frame_reusable(&frames[o_f1a..o_f2])?;
+            if c1a != hdr.f1a_len as usize {
+                return Err("BZV3FRM2 F1a zstd length mismatch".into());
+            }
+            Cow::Owned(raw)
+        } else {
+            Cow::Borrowed(&frames[o_f1a..o_f2])
+        };
         find_v6_f1a_matching_txs(
             &f0,
             &f1a_raw,
@@ -1240,10 +1400,15 @@ fn find_v6_matching_txs_json(
         )?;
     }
     if opts.include_votes && f0.has_vote_lane() && hdr.c_zstd_len > 0 {
-        let (c_raw, cc) = decode_one_zstd_frame_reusable(&frames[o_c..o_end])?;
-        if cc != hdr.c_zstd_len as usize {
-            return Err("BZV3FRM2 Frame C zstd length mismatch".into());
-        }
+        let c_raw: Cow<'_, [u8]> = if hot_is_zstd {
+            let (raw, cc) = decode_one_zstd_frame_reusable(&frames[o_c..o_end])?;
+            if cc != hdr.c_zstd_len as usize {
+                return Err("BZV3FRM2 Frame C zstd length mismatch".into());
+            }
+            Cow::Owned(raw)
+        } else {
+            Cow::Borrowed(&frames[o_c..o_end])
+        };
         let mut vote_matched = Vec::new();
         find_v6_frame_c_matching_vote_txs(
             &f0,
@@ -1349,11 +1514,15 @@ pub extern "C" fn bz_render_tx_json(handle: u32, tx_index: u32, flags: u32) -> u
     let encoding_json = (flags & 1) != 0;
     let include_rewards = (flags & 2) != 0;
     OPEN_BLOCKS.with(|map| {
-        let map = map.borrow();
-        let Some(block) = map.get(&handle) else {
+        let mut map = map.borrow_mut();
+        let Some(block) = map.get_mut(&handle) else {
             set_error("invalid block handle");
             return 0;
         };
+        if let Err(err) = block.ensure_materialized() {
+            set_error(err);
+            return 0;
+        }
         match render::render_tx_json(block, tx_index as usize, encoding_json, include_rewards) {
             Ok(bytes) => pack_owned_bytes(bytes),
             Err(err) => {
@@ -1377,11 +1546,15 @@ pub extern "C" fn bz_filter_txs_json(handle: u32, opts_ptr: *const u8, opts_len:
         }
     };
     OPEN_BLOCKS.with(|map| {
-        let map = map.borrow();
-        let Some(block) = map.get(&handle) else {
+        let mut map = map.borrow_mut();
+        let Some(block) = map.get_mut(&handle) else {
             set_error("invalid block handle");
             return 0;
         };
+        if let Err(err) = block.ensure_materialized() {
+            set_error(err);
+            return 0;
+        }
         match render::filter_txs_json(block, &options) {
             Ok(bytes) => pack_owned_bytes(bytes),
             Err(err) => {
@@ -2011,15 +2184,138 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Full open (Main + Vote lanes -> 4 txs)
-        let opened_full =
-            open_v6_stored_frames(475_000_000, &frm2, true, true, true, false, &rsv2).unwrap();
+        // 1. Full open (Main + Vote lanes -> 4 txs) — BOTH compressed (ruzstd) AND pre-decompressed (node:zlib)!
+        let mut opened_full =
+            open_v6_stored_frames(475_000_000, &frm2, true, true, true, true, false, &rsv2)
+                .unwrap();
+        assert_eq!(opened_full.tx_count, 4);
+        assert!(opened_full.v6_direct.is_some());
+
+        let hdr_raw = V3StoredFramesV2Header {
+            slot: 475_000_000,
+            parent_slot: 474_999_999,
+            block_time: Some(1_760_000_000),
+            block_height: Some(450_000_000),
+            f0_len: enc_scratch.frame0_bytes.len() as u32,
+            f1a_len: enc_scratch.frame1a_bytes.len() as u32,
+            f2_len: enc_scratch.frame2_bytes.len() as u32,
+            f1b_len: enc_scratch.frame1b_bytes.len() as u32,
+            f3_len: enc_scratch.frame3_bytes.len() as u32,
+            c_zstd_len: enc_scratch.frame_c_bytes.len() as u32,
+            rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE,
+            flags: V3_STORED_FRAMES_V2_FLAG_HAS_VOTE_LANE,
+        };
+        let mut frm2_raw = encode_v3_stored_frames_v2_header(&hdr_raw)
+            .unwrap()
+            .to_vec();
+        for s in [
+            &enc_scratch.frame0_bytes,
+            &enc_scratch.frame1a_bytes,
+            &enc_scratch.frame2_bytes,
+            &enc_scratch.frame1b_bytes,
+            &enc_scratch.frame3_bytes,
+            &enc_scratch.frame_c_bytes,
+        ] {
+            frm2_raw.extend_from_slice(s);
+        }
+        let opened_full_raw = open_v6_stored_frames(
+            475_000_000,
+            &frm2_raw,
+            false,
+            true,
+            true,
+            true,
+            false,
+            &rsv2,
+        )
+        .unwrap();
+        let direct_json = render::render_rpc_json(&opened_full, true, true).unwrap();
+        assert_eq!(
+            direct_json,
+            render::render_rpc_json(&opened_full_raw, true, true).unwrap()
+        );
+        // Verify byte-for-byte parity between direct V6DirectCursor and lazy ensure_materialized()!
+        opened_full.ensure_materialized().unwrap();
         assert_eq!(opened_full.tx_rows.len(), 4);
+        assert_eq!(
+            direct_json,
+            render::render_rpc_json(&opened_full, true, true).unwrap()
+        );
 
         // 2. `votes=false` open (Main Lane only -> 3 txs, 0 vote txs!)
-        let opened_nv =
-            open_v6_stored_frames(475_000_000, &frm2, true, true, false, false, &rsv2).unwrap();
+        let mut opened_nv =
+            open_v6_stored_frames(475_000_000, &frm2, true, true, true, false, false, &rsv2)
+                .unwrap();
+        assert_eq!(opened_nv.tx_count, 3);
+        let nv_direct = render::render_rpc_json(&opened_nv, true, true).unwrap();
+        opened_nv.ensure_materialized().unwrap();
         assert_eq!(opened_nv.tx_rows.len(), 3);
+        assert_eq!(
+            nv_direct,
+            render::render_rpc_json(&opened_nv, true, true).unwrap()
+        );
+
+        // 2b. `?rewards=false` (`!has_reward_pubkeys`) opens cleanly even with `discard_rewards=false`.
+        let rsv2_no_rew = encode_v3_block_resolve_info_v2_from_slices(
+            V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS,
+            access.blockhash,
+            access.previous_blockhash,
+            &flat_pks,
+            &flat_bhs,
+            &[],
+            &main_sigs,
+            &vote_sigs,
+        )
+        .unwrap();
+        let opened_no_rew = open_v6_stored_frames(
+            475_000_000,
+            &frm2,
+            true,
+            true,
+            true,
+            true,
+            false,
+            &rsv2_no_rew,
+        )
+        .unwrap();
+        assert_eq!(opened_no_rew.tx_count, 4);
+        assert!(opened_no_rew.header.rewards.is_none());
+
+        // 2c. `StateOnly` partial bundle works with `find_v6_matching_txs_json` (both zstd & raw)
+        let hdr_state = V3StoredFramesV2Header {
+            slot: 475_000_000,
+            parent_slot: 474_999_999,
+            block_time: Some(1_760_000_000),
+            block_height: Some(450_000_000),
+            f0_len: f0_z.len() as u32,
+            f1a_len: f1a_z.len() as u32,
+            f2_len: f2_z.len() as u32,
+            f1b_len: 0,
+            f3_len: 0,
+            c_zstd_len: 0,
+            rewards_kind: ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE,
+            flags: V3_STORED_FRAMES_V2_FLAG_HAS_VOTE_LANE
+                | blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_PARTIAL_STATE_ONLY,
+        };
+        let mut frm2_state = encode_v3_stored_frames_v2_header(&hdr_state)
+            .unwrap()
+            .to_vec();
+        for s in [&f0_z, &f1a_z, &f2_z] {
+            frm2_state.extend_from_slice(s);
+        }
+        assert!(
+            open_v6_stored_frames(
+                475_000_000,
+                &frm2_state,
+                true,
+                true,
+                true,
+                true,
+                false,
+                &rsv2
+            )
+            .is_err()
+        );
 
         // 3. `bz_v3_match_frame0` on `BZV3FRM2` + `BZV3RSV2`
         let mut b58_buf = [0u8; five8::BASE58_ENCODED_32_MAX_LEN];
@@ -2048,6 +2344,13 @@ mod tests {
         let res_json: serde_json::Value = serde_json::from_slice(&bytes_w).unwrap();
         assert_eq!(res_json["matched"], true);
         assert_eq!(res_json["txIndices"], serde_json::json!([1]));
+
+        let bytes_w_state =
+            find_v6_matching_txs_json(&frm2_state, 1, &rsv2, find_w.as_bytes()).unwrap();
+        assert_eq!(bytes_w_state, bytes_w);
+        let bytes_w_raw =
+            find_v6_matching_txs_json(&frm2_raw, 0, &rsv2, find_w.as_bytes()).unwrap();
+        assert_eq!(bytes_w_raw, bytes_w);
 
         let find_v = format!("{{\"account\":\"{vote_acct_b58}\",\"includeVotes\":true}}");
         let bytes_v = find_v6_matching_txs_json(&frm2, 1, &rsv2, find_v.as_bytes()).unwrap();

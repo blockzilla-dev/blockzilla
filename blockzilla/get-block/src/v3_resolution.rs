@@ -738,12 +738,16 @@ const V2_FLAG_SHARDED_BLOCKS: u8 = 1 << 2;
 const V2_FLAG_INCLUDE_VOTES: u8 = 1 << 3;
 const V2_FLAG_INCLUDE_REWARDS: u8 = 1 << 4;
 const V2_FLAG_BLOCKS_SHORT_NAME: u8 = 1 << 5;
+const V2_FLAG_INCLUDE_VOTE_PUBKEYS: u8 = 1 << 6;
+const V2_FLAG_CONSENSUS_ONLY: u8 = 1 << 7;
 const V2_KNOWN_FLAGS: u8 = V2_FLAG_HAS_BLOCK_TIME
     | V2_FLAG_HAS_BLOCK_HEIGHT
     | V2_FLAG_SHARDED_BLOCKS
     | V2_FLAG_INCLUDE_VOTES
     | V2_FLAG_INCLUDE_REWARDS
-    | V2_FLAG_BLOCKS_SHORT_NAME;
+    | V2_FLAG_BLOCKS_SHORT_NAME
+    | V2_FLAG_INCLUDE_VOTE_PUBKEYS
+    | V2_FLAG_CONSENSUS_ONLY;
 
 /// Compute the deterministic 32-byte `BZV3REF2` SHA-256 commitment binding a `BZV3RES2` response
 /// to `BZV3 v6` Frame 0 + `BZSLOF3! v4` context and exact partial resolution flags.
@@ -753,6 +757,31 @@ pub fn compute_v6_refs_sha256_from_frame0(
     include_votes: bool,
     include_rewards: bool,
 ) -> [u8; 32] {
+    compute_v6_refs_sha256_from_frame0_ex(
+        f0,
+        ctx,
+        include_votes,
+        include_votes,
+        include_rewards,
+        false,
+    )
+}
+
+/// Extended `BZV3REF2` SHA-256 commitment supporting:
+/// - `include_vote_pubkeys` decoupled from `include_votes` (so `?votes=false&rewards=true` on
+///   TowerBFT epochs can resolve leader fee-reward pubkeys in `[7b]` without fetching Frame `C`
+///   or `vote_hash_registry.bin`), and
+/// - `consensus_only` (skips `[7a]/[7b]/[7c]` pubkeys and `blockhashes` completely for `?mode=consensus`).
+pub fn compute_v6_refs_sha256_from_frame0_ex(
+    f0: &blockzilla_archive_v2::ArchiveV3Frame0V6,
+    ctx: &blockzilla_archive_v2::V6BlockContext,
+    include_votes: bool,
+    include_vote_pubkeys: bool,
+    include_rewards: bool,
+    consensus_only: bool,
+) -> [u8; 32] {
+    let eff_vote_pks = !consensus_only && (include_votes || include_vote_pubkeys);
+    let extra_vote_pks_flag = u8::from(eff_vote_pks && !include_votes);
     let mut h = Sha256::new();
     h.update(V3_V6_REFS_HASH_DOMAIN);
     h.update(ctx.slot.to_le_bytes());
@@ -764,26 +793,35 @@ pub fn compute_v6_refs_sha256_from_frame0(
         u8::from(ctx.has_vote_lane)
             | (u8::from(ctx.has_consensus_meta) << 1)
             | (u8::from(include_votes) << 2)
-            | (u8::from(include_rewards) << 3),
+            | (u8::from(include_rewards) << 3)
+            | (extra_vote_pks_flag << 4)
+            | (u8::from(consensus_only) << 5),
     ]);
     h.update(f0.main_tx_count.to_le_bytes());
     h.update(f0.vote_tx_count.to_le_bytes());
-    h.update((f0.main_pubkey_ids.len() as u32).to_le_bytes());
-    hash_u32_le_slice(&mut h, &f0.main_pubkey_ids);
-    if include_votes {
-        h.update((f0.vote_only_pubkey_ids.len() as u32).to_le_bytes());
-        hash_u32_le_slice(&mut h, &f0.vote_only_pubkey_ids);
-    } else {
+    if consensus_only {
         h.update(0u32.to_le_bytes());
-    }
-    if include_rewards {
-        h.update((f0.reward_only_pubkey_ids.len() as u32).to_le_bytes());
-        hash_u32_le_slice(&mut h, &f0.reward_only_pubkey_ids);
-    } else {
         h.update(0u32.to_le_bytes());
+        h.update(0u32.to_le_bytes());
+        h.update(0u32.to_le_bytes());
+    } else {
+        h.update((f0.main_pubkey_ids.len() as u32).to_le_bytes());
+        hash_u32_le_slice(&mut h, &f0.main_pubkey_ids);
+        if eff_vote_pks {
+            h.update((f0.vote_only_pubkey_ids.len() as u32).to_le_bytes());
+            hash_u32_le_slice(&mut h, &f0.vote_only_pubkey_ids);
+        } else {
+            h.update(0u32.to_le_bytes());
+        }
+        if include_rewards {
+            h.update((f0.reward_only_pubkey_ids.len() as u32).to_le_bytes());
+            hash_u32_le_slice(&mut h, &f0.reward_only_pubkey_ids);
+        } else {
+            h.update(0u32.to_le_bytes());
+        }
+        h.update((f0.block_blockhash_ids.len() as u32).to_le_bytes());
+        hash_i32_le_slice(&mut h, &f0.block_blockhash_ids);
     }
-    h.update((f0.block_blockhash_ids.len() as u32).to_le_bytes());
-    hash_i32_le_slice(&mut h, &f0.block_blockhash_ids);
     if include_votes {
         h.update((f0.block_vote_refs.len() as u32).to_le_bytes());
         let mut vbuf = [0u8; 510];
@@ -831,7 +869,9 @@ pub struct V3SlotResolutionV2 {
     pub shard_id: Option<u16>,
     pub blocks_short_name: bool,
     pub include_votes: bool,
+    pub include_vote_pubkeys: bool,
     pub include_rewards: bool,
+    pub consensus_only: bool,
     pub block_time: Option<i64>,
     pub block_height: Option<u64>,
     pub refs_sha256: [u8; 32],
@@ -951,6 +991,11 @@ impl V3SlotResolutionV2 {
         }
     }
 
+    #[inline]
+    pub const fn has_vote_pubkeys(&self) -> bool {
+        !self.consensus_only && (self.include_votes || self.include_vote_pubkeys)
+    }
+
     pub fn verify_against_frame0_v6(
         &self,
         f0: &blockzilla_archive_v2::ArchiveV3Frame0V6,
@@ -968,24 +1013,34 @@ impl V3SlotResolutionV2 {
         if f0.vote_sig_total() != self.vote_sig_count {
             return Err("BZV3RES2 Frame 0 vote_sig_total differs from vote_sig_count".into());
         }
-        let expected_pks = f0.main_pubkey_ids.len()
-            + if self.include_votes {
-                f0.vote_only_pubkey_ids.len()
-            } else {
-                0
-            }
-            + if self.include_rewards {
-                f0.reward_only_pubkey_ids.len()
-            } else {
-                0
-            };
+        let eff_vote_pks = self.has_vote_pubkeys();
+        let expected_pks = if self.consensus_only {
+            0
+        } else {
+            f0.main_pubkey_ids.len()
+                + if eff_vote_pks {
+                    f0.vote_only_pubkey_ids.len()
+                } else {
+                    0
+                }
+                + if self.include_rewards {
+                    f0.reward_only_pubkey_ids.len()
+                } else {
+                    0
+                }
+        };
         if self.pubkeys.len() != expected_pks {
             return Err(format!(
                 "BZV3RES2 pubkey count {} differs from Frame 0 expected {expected_pks}",
                 self.pubkeys.len()
             ));
         }
-        if self.blockhashes.len() != f0.block_blockhash_ids.len() {
+        let expected_bhs = if self.consensus_only {
+            0
+        } else {
+            f0.block_blockhash_ids.len()
+        };
+        if self.blockhashes.len() != expected_bhs {
             return Err("BZV3RES2 blockhash count differs from Frame 0".into());
         }
         let expected_vhs = if self.include_votes {
@@ -996,8 +1051,14 @@ impl V3SlotResolutionV2 {
         if self.vote_hashes.len() != expected_vhs {
             return Err("BZV3RES2 vote_hash count differs from Frame 0".into());
         }
-        let expected_sha =
-            compute_v6_refs_sha256_from_frame0(f0, &ctx, self.include_votes, self.include_rewards);
+        let expected_sha = compute_v6_refs_sha256_from_frame0_ex(
+            f0,
+            &ctx,
+            self.include_votes,
+            eff_vote_pks,
+            self.include_rewards,
+            self.consensus_only,
+        );
         if expected_sha != self.refs_sha256 {
             return Err("BZV3RES2 refs_sha256 commitment differs from R2 Frame 0".into());
         }
@@ -1066,11 +1127,17 @@ impl V3SlotResolutionV2 {
         if self.include_votes {
             flags |= V2_FLAG_INCLUDE_VOTES;
         }
+        if self.include_vote_pubkeys && !self.include_votes && !self.consensus_only {
+            flags |= V2_FLAG_INCLUDE_VOTE_PUBKEYS;
+        }
         if self.include_rewards {
             flags |= V2_FLAG_INCLUDE_REWARDS;
         }
         if self.blocks_short_name {
             flags |= V2_FLAG_BLOCKS_SHORT_NAME;
+        }
+        if self.consensus_only {
+            flags |= V2_FLAG_CONSENSUS_ONLY;
         }
         out.push(flags);
         if let Some(sid) = self.shard_id {
@@ -1210,7 +1277,11 @@ impl V3SlotResolutionV2 {
             shard_id,
             blocks_short_name: (flags & V2_FLAG_BLOCKS_SHORT_NAME) != 0,
             include_votes: (flags & V2_FLAG_INCLUDE_VOTES) != 0,
+            include_vote_pubkeys: (flags & (V2_FLAG_INCLUDE_VOTES | V2_FLAG_INCLUDE_VOTE_PUBKEYS))
+                != 0
+                && (flags & V2_FLAG_CONSENSUS_ONLY) == 0,
             include_rewards: (flags & V2_FLAG_INCLUDE_REWARDS) != 0,
+            consensus_only: (flags & V2_FLAG_CONSENSUS_ONLY) != 0,
             block_time,
             block_height,
             refs_sha256,
@@ -1602,7 +1673,9 @@ mod tests {
             shard_id: Some(2),
             blocks_short_name: true,
             include_votes: true,
+            include_vote_pubkeys: true,
             include_rewards: true,
+            consensus_only: false,
             block_time: Some(1_749_492_465),
             block_height: Some(323_918_446),
             refs_sha256: [0u8; 32],
@@ -1628,6 +1701,7 @@ mod tests {
         // Partial `votes=false, rewards=false`: skips 7b, 7c, and vote_hashes!
         let mut res_no_votes = res_full.clone();
         res_no_votes.include_votes = false;
+        res_no_votes.include_vote_pubkeys = false;
         res_no_votes.include_rewards = false;
         res_no_votes.pubkeys = vec![[1; 32], [5; 32], [100; 32]];
         res_no_votes.vote_hashes = vec![];
@@ -1637,5 +1711,55 @@ mod tests {
         let dec_nv =
             V3SlotResolutionV2::decode_checked(&wire_nv, "compact-v3", "gen-v6", f0.slot).unwrap();
         dec_nv.verify_against_frame0_v6(&f0).unwrap();
+        assert!(!dec_nv.has_vote_pubkeys());
+
+        // Partial `votes=false, rewards=true` on TowerBFT: includes 7b pubkeys for fee rewards
+        // while still skipping Frame C vote_hashes!
+        let mut res_nv_rew = res_full.clone();
+        res_nv_rew.include_votes = false;
+        res_nv_rew.include_vote_pubkeys = true;
+        res_nv_rew.include_rewards = true;
+        res_nv_rew.vote_hashes = vec![];
+        res_nv_rew.refs_sha256 = compute_v6_refs_sha256_from_frame0_ex(
+            &f0,
+            &res_nv_rew.block_context(),
+            false,
+            true,
+            true,
+            false,
+        );
+        let wire_nv_rew = res_nv_rew.encode().unwrap();
+        let dec_nv_rew =
+            V3SlotResolutionV2::decode_checked(&wire_nv_rew, "compact-v3", "gen-v6", f0.slot)
+                .unwrap();
+        assert!(!dec_nv_rew.include_votes);
+        assert!(dec_nv_rew.has_vote_pubkeys());
+        dec_nv_rew.verify_against_frame0_v6(&f0).unwrap();
+
+        // `consensus_only` mode: skips ALL pubkeys & blockhashes!
+        let mut res_cons = res_full.clone();
+        res_cons.include_votes = true;
+        res_cons.include_vote_pubkeys = false;
+        res_cons.include_rewards = false;
+        res_cons.consensus_only = true;
+        res_cons.pubkeys = vec![];
+        res_cons.blockhashes = vec![];
+        res_cons.refs_sha256 = compute_v6_refs_sha256_from_frame0_ex(
+            &f0,
+            &res_cons.block_context(),
+            true,
+            false,
+            false,
+            true,
+        );
+        let wire_cons = res_cons.encode().unwrap();
+        let dec_cons =
+            V3SlotResolutionV2::decode_checked(&wire_cons, "compact-v3", "gen-v6", f0.slot)
+                .unwrap();
+        assert!(dec_cons.consensus_only);
+        assert!(!dec_cons.has_vote_pubkeys());
+        assert!(dec_cons.pubkeys.is_empty());
+        assert!(dec_cons.blockhashes.is_empty());
+        dec_cons.verify_against_frame0_v6(&f0).unwrap();
     }
 }

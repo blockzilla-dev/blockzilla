@@ -17,12 +17,15 @@ use std::collections::HashSet;
 use blockzilla_archive_v2::{
     ARCHIVE_V2_TX_FLAG_HAS_ERROR, ARCHIVE_V2_TX_FLAG_HAS_METADATA,
     ARCHIVE_V2_TX_FLAG_METADATA_RAW_FALLBACK, ARCHIVE_V2_TX_FLAG_TX_RAW_FALLBACK,
-    ArchiveV2BlockAccessBlob, ArchiveV2BlockAccessBlockhash, ArchiveV2BlockAccessPubkey,
-    ArchiveV2BlockAccessVoteHash, ArchiveV2ComputeBudgetInstructionData, ArchiveV2HotBlockBlob,
-    ArchiveV2HotBlockHeader, ArchiveV2HotRewards, ArchiveV2HotTxRow,
-    ArchiveV2SystemInstructionData, ArchiveV2VoteHashRef, ArchiveV2VoteLockoutOffset,
-    WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION, decode_v3_tx_bundle_borrowed,
+    ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE, ArchiveV2BlockAccessBlob, ArchiveV2BlockAccessBlockhash,
+    ArchiveV2BlockAccessPubkey, ArchiveV2BlockAccessVoteHash,
+    ArchiveV2ComputeBudgetInstructionData, ArchiveV2HotBlockBlob, ArchiveV2HotBlockHeader,
+    ArchiveV2HotRewards, ArchiveV2HotTxRow, ArchiveV2SystemInstructionData, ArchiveV2VoteHashRef,
+    ArchiveV2VoteLockoutOffset, ArchiveV3Frame0V6, V3KeySource, V6BlockContext, V6DirectCursor,
+    V6DirectCursorMode, V6RewardsStream, WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
+    decode_v3_tx_bundle_borrowed, decode_v6_frames_selective_into,
     deserialize_archive_v2_hot_block_blob, deserialize_archive_v2_hot_block_blob_borrowed_current,
+    interleave_sigs_by_vote_bitmap,
     wire_decode::{MessageKind, MessageScratch, MetaScratch, ScratchIxData},
 };
 use blockzilla_compact::{
@@ -46,6 +49,23 @@ const MAX_TRANSACTION_WIRE_BYTES: usize = 65_536;
 const VERSIONED_MESSAGE_PREFIX: u8 = 0x80;
 const V0_MESSAGE_VERSION: u8 = 0;
 
+pub(crate) struct V6DirectBlock {
+    pub(crate) f0: ArchiveV3Frame0V6,
+    pub(crate) ctx: V6BlockContext,
+    pub(crate) f1a_raw: Vec<u8>,
+    pub(crate) f2_raw: Option<Vec<u8>>,
+    pub(crate) f1b_raw: Vec<u8>,
+    pub(crate) f3_raw: Option<Vec<u8>>,
+    pub(crate) c_raw: Option<Vec<u8>>,
+    pub(crate) include_votes: bool,
+    pub(crate) has_vote_pubkeys: bool,
+    pub(crate) has_reward_pubkeys: bool,
+    pub(crate) discard_rewards: bool,
+    pub(crate) packed_pubkeys: Vec<[u8; 32]>,
+    pub(crate) main_signatures: Vec<u8>,
+    pub(crate) vote_signatures: Vec<u8>,
+}
+
 pub(crate) struct OpenedBlock {
     pub(crate) slot: u64,
     pub(crate) uncompressed_len: usize,
@@ -56,6 +76,7 @@ pub(crate) struct OpenedBlock {
     pub(crate) message_bytes: Vec<u8>,
     pub(crate) metadata_bytes: Vec<u8>,
     pub(crate) access: ArchiveV2BlockAccessBlob,
+    pub(crate) v6_direct: Option<V6DirectBlock>,
 }
 
 impl OpenedBlock {
@@ -225,7 +246,172 @@ impl OpenedBlock {
             message_bytes,
             metadata_bytes,
             access,
+            v6_direct: None,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_v6_direct(
+        expected_slot: u64,
+        uncompressed_len: usize,
+        blockhash: [u8; 32],
+        previous_blockhash: [u8; 32],
+        blockhashes: Vec<ArchiveV2BlockAccessBlockhash>,
+        vote_hashes: Vec<ArchiveV2BlockAccessVoteHash>,
+        v6: V6DirectBlock,
+    ) -> Result<Self, String> {
+        if expected_slot != 0 && v6.ctx.slot != expected_slot {
+            return Err(format!(
+                "block header slot {} differs from bundle slot {expected_slot}",
+                v6.ctx.slot
+            ));
+        }
+        let tx_count = if v6.include_votes {
+            v6.f0.total_tx_count()
+        } else {
+            v6.f0.main_tx_count
+        };
+        let header = ArchiveV2HotBlockHeader {
+            slot: v6.ctx.slot,
+            parent_slot: v6.ctx.parent_slot,
+            blockhash_id: v6.ctx.blockhash_id,
+            previous_blockhash_id: v6.ctx.previous_blockhash_id,
+            block_time: v6.ctx.block_time,
+            block_height: v6.ctx.block_height,
+            rewards: None,
+        };
+        let access = ArchiveV2BlockAccessBlob {
+            version: WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
+            flags: 0,
+            blockhash,
+            previous_blockhash,
+            signature_counts: Vec::new(),
+            signatures: Vec::new(),
+            pubkeys: Vec::new(),
+            blockhashes,
+            vote_hashes,
+        };
+        Ok(Self {
+            slot: v6.ctx.slot,
+            uncompressed_len,
+            header,
+            tx_count,
+            tx_rows: Vec::new(),
+            sig_offsets: Vec::new(),
+            message_bytes: Vec::new(),
+            metadata_bytes: Vec::new(),
+            access,
+            v6_direct: Some(v6),
+        })
+    }
+
+    /// Lazily materialize `v6_direct` into `ArchiveV2HotBlockBlob` + sorted `access` when
+    /// random-access single-tx (`render_tx_json`) or `filter_txs_json` is called.
+    pub(crate) fn ensure_materialized(&mut self) -> Result<(), String> {
+        let Some(v6) = self.v6_direct.take() else {
+            return Ok(());
+        };
+        let k_main = v6.f0.main_pubkey_ids.len();
+        let k_vote = if v6.has_vote_pubkeys {
+            v6.f0.vote_only_pubkey_ids.len()
+        } else {
+            0
+        };
+        let tx_key_len = k_main + if v6.include_votes { k_vote } else { 0 };
+        let mut blob = ArchiveV2HotBlockBlob {
+            header: ArchiveV2HotBlockHeader {
+                slot: 0,
+                parent_slot: 0,
+                blockhash_id: 0,
+                previous_blockhash_id: 0,
+                block_time: None,
+                block_height: None,
+                rewards: None,
+            },
+            tx_count: 0,
+            tx_rows: Vec::new(),
+            message_bytes: Vec::new(),
+            metadata_bytes: Vec::new(),
+            consensus_block_id: None,
+            block_markers: Vec::new(),
+        };
+        crate::with_v6_scratch(|scratch| {
+            decode_v6_frames_selective_into(
+                &v6.f0,
+                v6.ctx,
+                &v6.f1a_raw,
+                v6.f2_raw.as_deref(),
+                &v6.f1b_raw,
+                v6.f3_raw.as_deref(),
+                v6.c_raw.as_deref(),
+                v6.include_votes,
+                v6.discard_rewards,
+                Some(V3KeySource::Frame0Resolved(
+                    &v6.packed_pubkeys[..tx_key_len],
+                )),
+                scratch,
+                &mut blob,
+            )
+        })?;
+        let mut pubkeys = Vec::with_capacity(v6.packed_pubkeys.len());
+        let mut off = 0usize;
+        for &id in &v6.f0.main_pubkey_ids {
+            pubkeys.push(ArchiveV2BlockAccessPubkey {
+                id,
+                pubkey: v6.packed_pubkeys[off],
+            });
+            off += 1;
+        }
+        if v6.has_vote_pubkeys {
+            for &id in &v6.f0.vote_only_pubkey_ids {
+                pubkeys.push(ArchiveV2BlockAccessPubkey {
+                    id,
+                    pubkey: v6.packed_pubkeys[off],
+                });
+                off += 1;
+            }
+        }
+        if v6.has_reward_pubkeys {
+            for &id in &v6.f0.reward_only_pubkey_ids {
+                pubkeys.push(ArchiveV2BlockAccessPubkey {
+                    id,
+                    pubkey: v6.packed_pubkeys[off],
+                });
+                off += 1;
+            }
+        }
+        pubkeys.sort_unstable_by_key(|e| e.id);
+        let (signature_counts, signatures) = if v6.include_votes && v6.f0.has_vote_lane() {
+            let mut interleaved =
+                Vec::with_capacity(v6.main_signatures.len() + v6.vote_signatures.len());
+            interleave_sigs_by_vote_bitmap(
+                &v6.main_signatures,
+                &v6.vote_signatures,
+                &v6.f0,
+                &mut interleaved,
+            )?;
+            (v6.f0.all_sig_counts_interleaved(), interleaved)
+        } else {
+            (v6.f0.main_sig_counts.clone(), v6.main_signatures)
+        };
+        let mut sig_offsets = Vec::with_capacity(blob.tx_rows.len());
+        let mut sig_cursor = 0u32;
+        for row in &blob.tx_rows {
+            sig_offsets.push(sig_cursor);
+            sig_cursor = sig_cursor
+                .checked_add(u32::from(row.signature_count))
+                .ok_or_else(|| "signature ordinal overflow".to_string())?;
+        }
+        self.header = blob.header;
+        self.tx_count = blob.tx_count;
+        self.tx_rows = blob.tx_rows;
+        self.sig_offsets = sig_offsets;
+        self.message_bytes = blob.message_bytes;
+        self.metadata_bytes = blob.metadata_bytes;
+        self.access.pubkeys = pubkeys;
+        self.access.signature_counts = signature_counts;
+        self.access.signatures = signatures;
+        Ok(())
     }
 
     #[inline]
@@ -274,6 +460,10 @@ enum VoteHashKind {
 
 struct AccessResolver<'a> {
     access: &'a ArchiveV2BlockAccessBlob,
+    v6_packed_pubkeys: Option<&'a [[u8; 32]]>,
+    v6_k_main: usize,
+    v6_k_vote: usize,
+    v6_has_vote_pubkeys: bool,
     log_buf: String,
 }
 
@@ -281,7 +471,37 @@ impl<'a> AccessResolver<'a> {
     fn new(access: &'a ArchiveV2BlockAccessBlob) -> Self {
         Self {
             access,
+            v6_packed_pubkeys: None,
+            v6_k_main: 0,
+            v6_k_vote: 0,
+            v6_has_vote_pubkeys: false,
             log_buf: String::new(),
+        }
+    }
+
+    fn new_v6_direct(access: &'a ArchiveV2BlockAccessBlob, v6: &'a V6DirectBlock) -> Self {
+        Self {
+            access,
+            v6_packed_pubkeys: Some(&v6.packed_pubkeys),
+            v6_k_main: v6.f0.main_pubkey_ids.len(),
+            v6_k_vote: v6.f0.vote_only_pubkey_ids.len(),
+            v6_has_vote_pubkeys: v6.has_vote_pubkeys,
+            log_buf: String::new(),
+        }
+    }
+
+    #[inline]
+    fn resolve_v6_local_id(&self, lid: u32) -> Option<[u8; 32]> {
+        let pks = self.v6_packed_pubkeys?;
+        let idx = lid.checked_sub(1)? as usize;
+        if self.v6_has_vote_pubkeys || self.v6_k_vote == 0 {
+            pks.get(idx).copied()
+        } else if idx < self.v6_k_main {
+            pks.get(idx).copied()
+        } else if idx >= self.v6_k_main + self.v6_k_vote {
+            pks.get(idx - self.v6_k_vote).copied()
+        } else {
+            None
         }
     }
 
@@ -289,12 +509,18 @@ impl<'a> AccessResolver<'a> {
     fn resolve_pubkey_bytes(&self, key: CompactPubkey) -> Result<[u8; 32], String> {
         match key {
             CompactPubkey::Raw(bytes) => Ok(bytes),
-            CompactPubkey::Id(id) => self
-                .access
-                .pubkeys
-                .binary_search_by_key(&id, |entry| entry.id)
-                .map(|idx| self.access.pubkeys[idx].pubkey)
-                .map_err(|_| format!("missing pubkey id {id} in block access")),
+            CompactPubkey::Id(id) => {
+                if self.v6_packed_pubkeys.is_some() {
+                    return self
+                        .resolve_v6_local_id(id)
+                        .ok_or_else(|| format!("missing v6 local pubkey id {id} in block access"));
+                }
+                self.access
+                    .pubkeys
+                    .binary_search_by_key(&id, |entry| entry.id)
+                    .map(|idx| self.access.pubkeys[idx].pubkey)
+                    .map_err(|_| format!("missing pubkey id {id} in block access"))
+            }
         }
     }
 
@@ -359,6 +585,9 @@ impl<'a> AccessResolver<'a> {
 
 impl PubkeyResolver for AccessResolver<'_> {
     fn resolve_pubkey(&self, id: u32) -> Option<[u8; 32]> {
+        if self.v6_packed_pubkeys.is_some() {
+            return self.resolve_v6_local_id(id);
+        }
         self.access
             .pubkeys
             .binary_search_by_key(&id, |entry| entry.id)
@@ -398,15 +627,35 @@ pub(crate) fn render_header_json(block: &OpenedBlock) -> Vec<u8> {
     w.raw(b",\"transactionCount\":");
     w.u64(u64::from(block.tx_count));
     w.raw(b",\"signatureCount\":");
-    w.u64((block.access.signatures.len() / SIGNATURE_BYTES) as u64);
+    let sig_count = if let Some(v6) = block.v6_direct.as_ref() {
+        (v6.main_signatures.len()
+            + if v6.include_votes {
+                v6.vote_signatures.len()
+            } else {
+                0
+            })
+            / SIGNATURE_BYTES
+    } else {
+        block.access.signatures.len() / SIGNATURE_BYTES
+    };
+    w.u64(sig_count as u64);
     w.raw(b",\"rewardCount\":");
-    w.u64(
+    let reward_count = if let Some(v6) = block.v6_direct.as_ref() {
+        if v6.discard_rewards || v6.ctx.rewards_kind == ARCHIVE_V3_SLOT_OFFSETS_REWARDS_NONE {
+            0u64
+        } else if let Some(f2) = v6.f2_raw.as_deref() {
+            V6RewardsStream::open(v6.ctx.rewards_kind, f2).map_or(0, |s| s.total_count as u64)
+        } else {
+            0u64
+        }
+    } else {
         block
             .header
             .rewards
             .as_ref()
-            .map_or(0, |r| r.decoded.len() as u64),
-    );
+            .map_or(0, |r| r.decoded.len() as u64)
+    };
+    w.u64(reward_count);
     w.raw(b",\"uncompressedBytes\":");
     w.u64(block.uncompressed_len as u64);
     w.raw(b"}");
@@ -418,6 +667,9 @@ pub(crate) fn render_rpc_json(
     include_rewards: bool,
     rpc_envelope: bool,
 ) -> Result<Vec<u8>, String> {
+    if let Some(v6) = block.v6_direct.as_ref() {
+        return render_rpc_json_v6_direct(block, v6, include_rewards, rpc_envelope);
+    }
     let cap = block
         .uncompressed_len
         .saturating_mul(6)
@@ -475,6 +727,158 @@ pub(crate) fn render_rpc_json(
     if rpc_envelope {
         w.raw(b",\"id\":1}");
     }
+    Ok(w.into_inner())
+}
+
+/// Zero-materialization `BZV3 v6` RPC JSON renderer: streams `V6DirectCursor` directly into
+/// `JsonByteWriter` with O(1) `packed_pubkeys[lid - 1]` lookups and zero intermediate Wincode blob.
+fn render_rpc_json_v6_direct(
+    block: &OpenedBlock,
+    v6: &V6DirectBlock,
+    include_rewards: bool,
+    rpc_envelope: bool,
+) -> Result<Vec<u8>, String> {
+    let cap = block
+        .uncompressed_len
+        .saturating_mul(6)
+        .max(4096)
+        .min(32 * 1024 * 1024);
+    let mut w = JsonByteWriter::with_capacity(cap);
+    let mut resolver = AccessResolver::new_v6_direct(&block.access, v6);
+    let k_main = v6.f0.main_pubkey_ids.len();
+    let k_vote = if v6.include_votes && v6.has_vote_pubkeys {
+        v6.f0.vote_only_pubkey_ids.len()
+    } else {
+        0
+    };
+    let tx_keys_slice = &v6.packed_pubkeys[..k_main + k_vote];
+    let cursor_mode = if v6.include_votes {
+        V6DirectCursorMode::Full
+    } else {
+        V6DirectCursorMode::NoVotes
+    };
+
+    crate::with_v6_scratch(|v6_scratch| -> Result<(), String> {
+        let (mut cursor, rewards_stream) = V6DirectCursor::open(
+            &v6.f0,
+            v6.ctx.rewards_kind,
+            cursor_mode,
+            &v6.f1a_raw,
+            v6.f2_raw.as_deref(),
+            Some(&v6.f1b_raw),
+            v6.f3_raw.as_deref(),
+            v6.c_raw.as_deref(),
+            Some(V3KeySource::Frame0Resolved(tx_keys_slice)),
+            v6_scratch,
+        )?;
+
+        if rpc_envelope {
+            w.raw(b"{\"jsonrpc\":\"2.0\",\"result\":");
+        }
+        write_block_header_fields(&mut w, block);
+        if include_rewards {
+            w.raw(b",\"rewards\":");
+            if !v6.discard_rewards
+                && let Some(mut rstream) = rewards_stream
+                && rstream.has_envelope()
+            {
+                w.raw(b"[");
+                let mut first_r = true;
+                while let Some(reward) = rstream.next_reward()? {
+                    if !first_r {
+                        w.raw(b",");
+                    }
+                    first_r = false;
+                    write_one_compact_reward(&mut w, &resolver, &reward)?;
+                }
+                w.raw(b"]");
+                w.raw(b",\"numRewardPartitions\":");
+                w.option_u64(rstream.num_partitions);
+            } else {
+                w.raw(b"[],\"numRewardPartitions\":null");
+            }
+        }
+        w.raw(b",\"transactions\":[");
+
+        let mut wire_scratch = WireScratch {
+            static_keys: Vec::with_capacity(64),
+            lookup_keys: Vec::with_capacity(8),
+            reconstructed_ix: Vec::with_capacity(128),
+            wire_message: Vec::with_capacity(1232),
+            tx_wire: Vec::with_capacity(1536),
+        };
+        let mut msg_scratch = MessageScratch::default();
+        let mut meta_scratch = MetaScratch::default();
+        let mut main_sig_off = 0usize;
+        let mut vote_sig_off = 0usize;
+        let mut emitted = 0usize;
+
+        while let Some(tx_meta) = cursor.next_tx_into(&mut msg_scratch, &mut meta_scratch)? {
+            if emitted != 0 {
+                w.raw(b",");
+            }
+            emitted += 1;
+            let required =
+                fill_message_scratch_wire_bytes(&msg_scratch, &resolver, &mut wire_scratch)?;
+            if required != tx_meta.sig_count {
+                return Err(format!(
+                    "transaction {} signature count differs from its message header",
+                    tx_meta.block_tx_index
+                ));
+            }
+            let sig_bytes = usize::from(required) * SIGNATURE_BYTES;
+            let signatures = if tx_meta.is_vote_lane {
+                let end = vote_sig_off + sig_bytes;
+                let s = v6
+                    .vote_signatures
+                    .get(vote_sig_off..end)
+                    .ok_or("v6 vote signature window out of bounds")?;
+                vote_sig_off = end;
+                s
+            } else {
+                let end = main_sig_off + sig_bytes;
+                let s = v6
+                    .main_signatures
+                    .get(main_sig_off..end)
+                    .ok_or("v6 main signature window out of bounds")?;
+                main_sig_off = end;
+                s
+            };
+            w.raw(b"{\"transaction\":[\"");
+            write_transaction_base64(
+                &mut w,
+                signatures,
+                required,
+                &wire_scratch.wire_message,
+                msg_scratch.kind == MessageKind::V1,
+                &mut wire_scratch.tx_wire,
+            )?;
+            w.raw(b"\",\"base64\"],\"meta\":");
+            if tx_meta.has_meta {
+                stream_metadata_scratch_value(
+                    &mut w,
+                    &mut resolver,
+                    &meta_scratch,
+                    include_rewards,
+                )?;
+            } else {
+                w.raw(b"null");
+            }
+            w.raw(b",\"version\":");
+            write_message_version(&mut w, msg_scratch.kind);
+            w.raw(b"}");
+        }
+        if main_sig_off != v6.main_signatures.len()
+            || (v6.include_votes && vote_sig_off != v6.vote_signatures.len())
+        {
+            return Err("v6 direct signature window has trailing bytes".into());
+        }
+        w.raw(b"]}");
+        if rpc_envelope {
+            w.raw(b",\"id\":1}");
+        }
+        Ok(())
+    })?;
     Ok(w.into_inner())
 }
 
@@ -1032,6 +1436,38 @@ fn write_block_rewards(
     write_compact_rewards(w, resolver, &rewards.decoded)
 }
 
+fn write_one_compact_reward(
+    w: &mut JsonByteWriter,
+    resolver: &AccessResolver<'_>,
+    reward: &CompactReward,
+) -> Result<(), String> {
+    w.raw(b"{\"pubkey\":");
+    let pk = resolver.resolve_pubkey_bytes(reward.pubkey)?;
+    w.base58_32(&pk);
+    w.raw(b",\"lamports\":");
+    w.i64(reward.lamports);
+    w.raw(b",\"postBalance\":");
+    w.u64(reward.post_balance);
+    w.raw(b",\"rewardType\":");
+    match reward.reward_type {
+        1 => w.raw(br#""Fee""#),
+        2 => w.raw(br#""Rent""#),
+        3 => w.raw(br#""Staking""#),
+        4 => w.raw(br#""Voting""#),
+        5 => w.raw(br#""DeactivatedStake""#),
+        6 => w.raw(br#""VATDebit""#),
+        _ => w.raw(b"null"),
+    }
+    w.raw(b",\"commission\":");
+    w.option_u8(reward.commission);
+    if let Some(bps) = reward.commission_bps {
+        w.raw(b",\"commissionBps\":");
+        w.u64(u64::from(bps));
+    }
+    w.raw(b"}");
+    Ok(())
+}
+
 fn write_compact_rewards(
     w: &mut JsonByteWriter,
     resolver: &AccessResolver<'_>,
@@ -1046,30 +1482,7 @@ fn write_compact_rewards(
         if index > 0 {
             w.raw(b",");
         }
-        w.raw(b"{\"pubkey\":");
-        let pk = resolver.resolve_pubkey_bytes(reward.pubkey)?;
-        w.base58_32(&pk);
-        w.raw(b",\"lamports\":");
-        w.i64(reward.lamports);
-        w.raw(b",\"postBalance\":");
-        w.u64(reward.post_balance);
-        w.raw(b",\"rewardType\":");
-        match reward.reward_type {
-            1 => w.raw(br#""Fee""#),
-            2 => w.raw(br#""Rent""#),
-            3 => w.raw(br#""Staking""#),
-            4 => w.raw(br#""Voting""#),
-            5 => w.raw(br#""DeactivatedStake""#),
-            6 => w.raw(br#""VATDebit""#),
-            _ => w.raw(b"null"),
-        }
-        w.raw(b",\"commission\":");
-        w.option_u8(reward.commission);
-        if let Some(bps) = reward.commission_bps {
-            w.raw(b",\"commissionBps\":");
-            w.u64(u64::from(bps));
-        }
-        w.raw(b"}");
+        write_one_compact_reward(w, resolver, reward)?;
     }
     w.raw(b"]");
     Ok(())

@@ -604,29 +604,92 @@ async fn fetch_v6_checked_block_mode(
     {
         return Err("BZV3RES2 resolution omitted reward pubkeys required for rewards=true".into());
     }
+    if include_rewards
+        && resolution.rewards_kind != crate::slot_index::SLOT_INDEX_V3_REWARDS_NONE
+        && resolution.has_vote_lane()
+        && !resolution.has_vote_pubkeys()
+    {
+        return Err(
+            "BZV3RES2 resolution omitted [7b] pubkeys required for TowerBFT rewards=true".into(),
+        );
+    }
     let frames_only_len = resolution.frames_only_len()?;
     let main_end = resolution.main_end()?;
     let total_span = resolution.total_span_len()?;
-    let fetch_len = if eff_votes || resolution.has_consensus_meta() && mode == RouteBlockMode::Full
-    {
-        total_span
-    } else {
-        main_end
-    };
-
-    let ranges_started = now_ms();
-    let span = pinned_bytes(
-        source,
-        &block_path,
-        row.compressed_offset,
-        fetch_len,
-        &locator.blocks,
-    )
-    .await?;
+    let fetch_len =
+        if eff_votes || (resolution.has_consensus_meta() && mode == RouteBlockMode::Full) {
+            total_span
+        } else {
+            main_end
+        };
 
     let f0_end = resolution.f0_len as usize;
+    let f0_to_f1b = f0_end
+        .checked_add(resolution.f1a_len as usize)
+        .and_then(|n| n.checked_add(resolution.f2_len as usize))
+        .and_then(|n| n.checked_add(resolution.f1b_len as usize))
+        .ok_or_else(|| "BZV3RES2 f0..f1b length overflow".to_string())?;
+    let skip_f3_range = mode == RouteBlockMode::Lite && (resolution.f3_len as usize) > 64 * 1024;
+
+    let ranges_started = now_ms();
+    let (frames_prefix, tail_sigs_and_c, range_detail) = if skip_f3_range {
+        let tail_len = fetch_len.saturating_sub(frames_only_len);
+        let (head, tail) = future::try_join(
+            pinned_bytes(
+                source,
+                &block_path,
+                row.compressed_offset,
+                f0_to_f1b,
+                &locator.blocks,
+            ),
+            async {
+                if tail_len == 0 {
+                    Ok(Vec::new())
+                } else {
+                    pinned_bytes(
+                        source,
+                        &block_path,
+                        row.compressed_offset + frames_only_len as u64,
+                        tail_len,
+                        &locator.blocks,
+                    )
+                    .await
+                }
+            },
+        )
+        .await?;
+        (
+            head,
+            Some(tail),
+            if eff_votes {
+                "v6_packed_lite_skip_f3_two_ranges"
+            } else {
+                "v6_packed_lite_no_votes_skip_f3"
+            },
+        )
+    } else {
+        let span = pinned_bytes(
+            source,
+            &block_path,
+            row.compressed_offset,
+            fetch_len,
+            &locator.blocks,
+        )
+        .await?;
+        (
+            span,
+            None,
+            if eff_votes {
+                "v6_packed_one_range"
+            } else {
+                "v6_packed_no_votes_one_range"
+            },
+        )
+    };
+    let fetched_bytes = frames_prefix.len() + tail_sigs_and_c.as_ref().map_or(0, Vec::len);
+
     let (first_raw, f0_zlen) = super::decode_one_zstd_frame_with_consumed(
-        &span[..f0_end],
+        &frames_prefix[..f0_end],
         MAX_DECODED_BLOCK_BYTES,
         MAX_DECODED_BLOCK_BYTES,
     )
@@ -638,12 +701,27 @@ async fn fetch_v6_checked_block_mode(
         .map_err(|e| format!("decode V6 Frame 0 slot {slot}: {e}"))?;
     resolution.verify_against_frame0_v6(&f0)?;
 
-    let main_sigs_slice = &span[frames_only_len..main_end];
-    let (c_zstd_slice, vote_sigs_slice) = if fetch_len > main_end && resolution.c_len > 0 {
-        blockzilla_archive_v2::split_v6_frame_c_compressed(
-            &span[main_end..total_span],
-            f0.vote_sig_total(),
-        )?
+    let main_sigs_len = main_end - frames_only_len;
+    let (main_sigs_slice, c_span_slice) = match tail_sigs_and_c.as_deref() {
+        Some(tail) => (
+            &tail[..main_sigs_len],
+            if fetch_len > main_end && resolution.c_len > 0 {
+                &tail[main_sigs_len..]
+            } else {
+                &[][..]
+            },
+        ),
+        None => (
+            &frames_prefix[frames_only_len..main_end],
+            if fetch_len > main_end && resolution.c_len > 0 {
+                &frames_prefix[main_end..total_span]
+            } else {
+                &[][..]
+            },
+        ),
+    };
+    let (c_zstd_slice, vote_sigs_slice) = if !c_span_slice.is_empty() {
+        blockzilla_archive_v2::split_v6_frame_c_compressed(c_span_slice, f0.vote_sig_total())?
     } else {
         (&[][..], &[][..])
     };
@@ -653,13 +731,19 @@ async fn fetch_v6_checked_block_mode(
     let need_f3 = mode == RouteBlockMode::Full;
     let need_c = eff_votes || (resolution.has_consensus_meta() && mode == RouteBlockMode::Full);
 
-    // Combine `[F0..F3]` + `C_zstd` slices for unified `decode_v6_frames_raw`.
+    // Combine `[F0..F1b(,F3)]` + `C_zstd` slices for unified `decode_v6_frames_raw`.
+    let base_frames_len = if skip_f3_range {
+        f0_to_f1b
+    } else {
+        frames_only_len
+    };
+    let eff_f3_len = if skip_f3_range { 0 } else { resolution.f3_len };
     let mut c_zstd_owned_buf = Vec::new();
     let (decoded_len, f1a_raw, f2_raw, f1b_raw, f3_raw, frame_c_raw) = {
-        let mut frames_for_c = &span[..frames_only_len];
+        let mut frames_for_c = &frames_prefix[..base_frames_len];
         if need_c && !c_zstd_slice.is_empty() {
-            c_zstd_owned_buf.reserve(frames_only_len + c_zstd_slice.len());
-            c_zstd_owned_buf.extend_from_slice(&span[..frames_only_len]);
+            c_zstd_owned_buf.reserve(base_frames_len + c_zstd_slice.len());
+            c_zstd_owned_buf.extend_from_slice(&frames_prefix[..base_frames_len]);
             c_zstd_owned_buf.extend_from_slice(c_zstd_slice);
             frames_for_c = &c_zstd_owned_buf;
         }
@@ -670,7 +754,7 @@ async fn fetch_v6_checked_block_mode(
             resolution.f1a_len,
             resolution.f2_len,
             resolution.f1b_len,
-            resolution.f3_len,
+            eff_f3_len,
             if need_c { c_zstd_slice.len() as u32 } else { 0 },
             MAX_DECODED_BLOCK_BYTES,
             MAX_DECODED_BLOCK_BYTES,
@@ -733,16 +817,13 @@ async fn fetch_v6_checked_block_mode(
     source.record_elapsed(
         "source_ranges_parallel",
         ranges_started,
-        span.len() as u64,
-        if eff_votes {
-            "v6_packed_one_range"
-        } else {
-            "v6_packed_no_votes_one_range"
-        },
+        fetched_bytes as u64,
+        range_detail,
         None,
     );
 
     let ctx = resolution.block_context();
+    let has_vote_pubkeys = resolution.has_vote_pubkeys();
     let access = FullAccessData {
         version: WINCODE_ARCHIVE_V2_BLOCK_ACCESS_VERSION,
         flags: 0,
@@ -813,6 +894,7 @@ async fn fetch_v6_checked_block_mode(
             f3_raw,
             frame_c_raw,
             include_votes: eff_votes,
+            has_vote_pubkeys,
         }),
         access: Some(FetchedAccess::Full(access)),
         message_schema: MessageSchema::Current,
@@ -3107,7 +3189,16 @@ async fn binary_response_v6_checked(
         base_flags |= blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_INCOMPLETE_METADATA;
     }
 
-    let (hdr, frames_payload, rsv_flags, main_sigs, vote_sigs, vote_hashes_slice) = match bin_mode {
+    let (
+        hdr,
+        frames_payload,
+        rsv_flags,
+        rsv_pubkeys,
+        rsv_blockhashes,
+        main_sigs,
+        vote_sigs,
+        vote_hashes_slice,
+    ) = match bin_mode {
         BlockBinMode::ConsensusOnly => {
             let c_bytes = if resolution.c_len > 0 {
                 pinned_bytes(
@@ -3145,19 +3236,14 @@ async fn binary_response_v6_checked(
                 flags: base_flags
                     | blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_PARTIAL_CONSENSUS_ONLY,
             };
-            let rsv_flags = if resolution.include_votes {
-                blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS
-            } else {
-                0
-            } | if resolution.include_rewards {
-                blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_REWARD_PUBKEYS
-            } else {
-                0
-            };
+            // `ConsensusOnly` sets `f0_len = 0` so `[7a]/[7b]/[7c]` pubkeys and `blockhashes`
+            // are never referenced; omit them to keep Alpenglow bundles ~0.7 KB (vs ~82 KB!).
             (
                 hdr,
                 c_zstd,
-                rsv_flags,
+                0u32,
+                &[][..],
+                &[][..],
                 Vec::new(),
                 vote_sigs,
                 resolution.vote_hashes.as_slice(),
@@ -3198,7 +3284,7 @@ async fn binary_response_v6_checked(
                 flags: base_flags
                     | blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_PARTIAL_STATE_ONLY,
             };
-            let rsv_flags = if resolution.include_votes {
+            let rsv_flags = if resolution.has_vote_pubkeys() {
                 blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS
             } else {
                 0
@@ -3207,7 +3293,16 @@ async fn binary_response_v6_checked(
             } else {
                 0
             };
-            (hdr, prefix, rsv_flags, Vec::new(), Vec::new(), &[][..])
+            (
+                hdr,
+                prefix,
+                rsv_flags,
+                resolution.pubkeys.as_slice(),
+                resolution.blockhashes.as_slice(),
+                Vec::new(),
+                Vec::new(),
+                &[][..],
+            )
         }
         BlockBinMode::NoVotes => {
             let mut prefix = pinned_bytes(
@@ -3245,7 +3340,7 @@ async fn binary_response_v6_checked(
                 flags: base_flags
                     | blockzilla_archive_v2::V3_STORED_FRAMES_V2_FLAG_PARTIAL_NO_VOTES,
             };
-            let rsv_flags = if resolution.include_votes {
+            let rsv_flags = if resolution.has_vote_pubkeys() {
                 blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS
             } else {
                 0
@@ -3254,7 +3349,16 @@ async fn binary_response_v6_checked(
             } else {
                 0
             };
-            (hdr, prefix, rsv_flags, main_sigs, Vec::new(), &[][..])
+            (
+                hdr,
+                prefix,
+                rsv_flags,
+                resolution.pubkeys.as_slice(),
+                resolution.blockhashes.as_slice(),
+                main_sigs,
+                Vec::new(),
+                &[][..],
+            )
         }
         BlockBinMode::Full => {
             let span = pinned_bytes(
@@ -3303,7 +3407,7 @@ async fn binary_response_v6_checked(
                 rewards_kind: resolution.rewards_kind,
                 flags: base_flags,
             };
-            let rsv_flags = if resolution.include_votes {
+            let rsv_flags = if resolution.has_vote_pubkeys() {
                 blockzilla_archive_v2::V3_BLOCK_RESOLVE_V2_FLAG_HAS_VOTE_PUBKEYS
             } else {
                 0
@@ -3316,6 +3420,8 @@ async fn binary_response_v6_checked(
                 hdr,
                 frames_out,
                 rsv_flags,
+                resolution.pubkeys.as_slice(),
+                resolution.blockhashes.as_slice(),
                 main_sigs,
                 vote_sigs,
                 resolution.vote_hashes.as_slice(),
@@ -3327,8 +3433,8 @@ async fn binary_response_v6_checked(
         rsv_flags,
         locator.blockhash,
         locator.previous_blockhash,
-        &resolution.pubkeys,
-        &resolution.blockhashes,
+        rsv_pubkeys,
+        rsv_blockhashes,
         vote_hashes_slice,
         &main_sigs,
         &vote_sigs,

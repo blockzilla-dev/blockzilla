@@ -480,6 +480,7 @@ async fn block(
     let include_rewards = !query_str
         .split('&')
         .any(|p| p == "rewards=false" || p == "rewards=0");
+    let consensus_only = query_str.split('&').any(|p| p == "mode=consensus");
     let wants_v3_direct =
         not_pending && accept.is_some_and(|a| a.contains(V3_RESOLUTION_CONTENT_TYPE));
     let wants_direct_resolution = not_pending && accept.is_some_and(|a| a.contains(RESPONSE_TYPE));
@@ -489,7 +490,13 @@ async fn block(
         let task_permit = permit.take();
         let direct_res = tokio::task::spawn_blocking(move || {
             let _permit = task_permit;
-            work_direct_v3_slot(catalog.as_ref(), slot, include_votes, include_rewards)
+            work_direct_v3_slot(
+                catalog.as_ref(),
+                slot,
+                include_votes,
+                include_rewards,
+                consensus_only,
+            )
         })
         .await;
         match direct_res {
@@ -682,6 +689,7 @@ fn work_direct_v3_slot(
     slot: u64,
     include_votes: bool,
     include_rewards: bool,
+    consensus_only: bool,
 ) -> std::result::Result<Option<WorkOutput>, Failure> {
     let total = Clock::start()
         .map_err(|_| Failure::plain(StatusCode::SERVICE_UNAVAILABLE, "CPU clock unavailable"))?;
@@ -689,7 +697,12 @@ fn work_direct_v3_slot(
     let stage = Clock::start()
         .map_err(|_| Failure::plain(StatusCode::SERVICE_UNAVAILABLE, "CPU clock unavailable"))?;
     let Some(resolved) = catalog
-        .resolve_v3_slot_direct_with_options(slot, include_votes, include_rewards)
+        .resolve_v3_slot_direct_with_options_ex(
+            slot,
+            include_votes,
+            include_rewards,
+            consensus_only,
+        )
         .map_err(|error| {
             eprintln!("direct v3 frame0 resolution rejected slot={slot}: {error:#}");
             Failure::tagged(slot, StatusCode::CONFLICT, "source_changed")

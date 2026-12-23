@@ -160,6 +160,344 @@ export function parseBlockBundle(input) {
   };
 }
 
+function readAscii8(bytes, offset = 0) {
+  return String.fromCharCode(
+    bytes[offset],
+    bytes[offset + 1],
+    bytes[offset + 2],
+    bytes[offset + 3],
+    bytes[offset + 4],
+    bytes[offset + 5],
+    bytes[offset + 6],
+    bytes[offset + 7],
+  );
+}
+
+const I64_MIN_BIGINT = -(1n << 63n);
+const U64_MAX_BIGINT = (1n << 64n) - 1n;
+
+/**
+ * Zero-copy parse of a `BZV3FRM2` (`64 B`, BZV3 v6) or `BZV3FRM1` (`72 B`, BZV3 v4/v5)
+ * stored-frames header. Returns `null` if `input` is not a stored-frames payload.
+ *
+ * @param {ArrayBuffer | ArrayBufferView} input
+ */
+export function parseV3StoredFramesHeader(input) {
+  const bytes = toUint8Array(input);
+  if (bytes.length < 64) return null;
+  const magic = readAscii8(bytes, 0);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  if (magic === 'BZV3FRM2') {
+    const slotBigInt = view.getBigUint64(8, true);
+    const parentSlotBigInt = view.getBigUint64(16, true);
+    const rawBt = view.getBigInt64(24, true);
+    const rawBh = view.getBigUint64(32, true);
+    const f0AndFlags = view.getUint32(40, true);
+    const f0Len = f0AndFlags & 0x00ff_ffff;
+    const rewardsKind = (f0AndFlags >>> 24) & 0x03;
+    const flags = (f0AndFlags >>> 26) & 0x3f;
+    const f1aLen = view.getUint32(44, true);
+    const f2Len = view.getUint32(48, true);
+    const f1bLen = view.getUint32(52, true);
+    const f3Len = view.getUint32(56, true);
+    const cZstdLen = view.getUint32(60, true);
+    const expected = 64 + f0Len + f1aLen + f2Len + f1bLen + f3Len + cZstdLen;
+    if (bytes.length !== expected) {
+      throw new RangeError(`BZV3FRM2 length ${bytes.length} differs from expected ${expected}`);
+    }
+    return {
+      format: 'BZV3FRM2',
+      headerLen: 64,
+      slot: slotBigInt <= MAX_SAFE_BIGINT ? Number(slotBigInt) : Number.NaN,
+      slotBigInt,
+      parentSlot: parentSlotBigInt <= MAX_SAFE_BIGINT ? Number(parentSlotBigInt) : Number.NaN,
+      parentSlotBigInt,
+      blockTime:
+        rawBt === I64_MIN_BIGINT
+          ? null
+          : rawBt >= -MAX_SAFE_BIGINT && rawBt <= MAX_SAFE_BIGINT
+            ? Number(rawBt)
+            : Number.NaN,
+      blockHeight:
+        rawBh === U64_MAX_BIGINT
+          ? null
+          : rawBh <= MAX_SAFE_BIGINT
+            ? Number(rawBh)
+            : Number.NaN,
+      rewardsKind,
+      flags,
+      hasVoteLane: (flags & 1) !== 0,
+      hasConsensusMeta: (flags & 2) !== 0,
+      incompleteMetadata: (flags & 4) !== 0,
+      partialNoVotes: (flags & 8) !== 0,
+      partialStateOnly: (flags & 16) !== 0,
+      partialConsensusOnly: (flags & 32) !== 0,
+      f0Len,
+      f1aLen,
+      f2Len,
+      f1bLen,
+      f3Len,
+      cZstdLen,
+      frameCompressedBytes: [f0Len, f1aLen, f2Len, f1bLen, f3Len, cZstdLen],
+    };
+  }
+
+  if (magic === 'BZV3FRM1' && bytes.length >= 72) {
+    const slotBigInt = view.getBigUint64(8, true);
+    const parentSlotBigInt = view.getBigUint64(16, true);
+    const blockhashId = view.getUint32(24, true);
+    const previousBlockhashId = view.getUint32(28, true);
+    const rawBt = view.getBigInt64(32, true);
+    const rawBh = view.getBigUint64(40, true);
+    const rewardCount = view.getUint32(48, true);
+    const f0Len = view.getUint32(52, true);
+    const f1Len = view.getUint32(56, true);
+    const f2Len = view.getUint32(60, true);
+    const f3Len = view.getUint32(64, true);
+    const flags = view.getUint32(68, true);
+    const expected = 72 + f0Len + f1Len + f2Len + f3Len;
+    if (bytes.length !== expected) {
+      throw new RangeError(`BZV3FRM1 length ${bytes.length} differs from expected ${expected}`);
+    }
+    return {
+      format: 'BZV3FRM1',
+      headerLen: 72,
+      slot: slotBigInt <= MAX_SAFE_BIGINT ? Number(slotBigInt) : Number.NaN,
+      slotBigInt,
+      parentSlot: parentSlotBigInt <= MAX_SAFE_BIGINT ? Number(parentSlotBigInt) : Number.NaN,
+      parentSlotBigInt,
+      blockhashId,
+      previousBlockhashId,
+      blockTime:
+        rawBt === I64_MIN_BIGINT
+          ? null
+          : rawBt >= -MAX_SAFE_BIGINT && rawBt <= MAX_SAFE_BIGINT
+            ? Number(rawBt)
+            : Number.NaN,
+      blockHeight:
+        rawBh === U64_MAX_BIGINT
+          ? null
+          : rawBh <= MAX_SAFE_BIGINT
+            ? Number(rawBh)
+            : Number.NaN,
+      rewardCount: rewardCount === 0xffff_ffff ? null : rewardCount,
+      flags,
+      hasRewardsEnvelope: (flags & 1) !== 0,
+      incompleteMetadata: (flags & 2) !== 0,
+      f0Len,
+      f1Len,
+      f2Len,
+      f3Len,
+      frameCompressedBytes: [f0Len, f1Len, f2Len, f3Len],
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Zero-copy parse of a `BZV3RSV2` (`96 B`, BZV3 v6) or `BZV3RSV1` (`92 B`, BZV3 v4/v5)
+ * flat resolve-info sidecar. Returns `null` for legacy Wincode `ArchiveV2BlockAccessBlob`.
+ *
+ * @param {ArrayBuffer | ArrayBufferView} input
+ */
+export function parseV3ResolveInfo(input) {
+  const bytes = toUint8Array(input);
+  if (bytes.length < 92) return null;
+  const magic = readAscii8(bytes, 0);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  if (magic === 'BZV3RSV2' && bytes.length >= 96) {
+    const flags = view.getUint32(8, true);
+    const blockhash = bytes.subarray(12, 44);
+    const previousBlockhash = bytes.subarray(44, 76);
+    const pubkeyCount = view.getUint32(76, true);
+    const blockhashCount = view.getUint32(80, true);
+    const voteHashCount = view.getUint32(84, true);
+    const mainSigBytes = view.getUint32(88, true);
+    const voteSigBytes = view.getUint32(92, true);
+    const pkEnd = 96 + pubkeyCount * 32;
+    const bhEnd = pkEnd + blockhashCount * 32;
+    const vhEnd = bhEnd + voteHashCount * 32;
+    const msEnd = vhEnd + mainSigBytes;
+    const vsEnd = msEnd + voteSigBytes;
+    if (vsEnd !== bytes.length) {
+      throw new RangeError(`BZV3RSV2 length ${bytes.length} differs from expected ${vsEnd}`);
+    }
+    return {
+      format: 'BZV3RSV2',
+      flags,
+      hasVotePubkeys: (flags & 1) !== 0,
+      hasRewardPubkeys: (flags & 2) !== 0,
+      blockhash,
+      previousBlockhash,
+      pubkeyCount,
+      pubkeysRaw: bytes.subarray(96, pkEnd),
+      blockhashCount,
+      blockhashesRaw: bytes.subarray(pkEnd, bhEnd),
+      voteHashCount,
+      voteHashesRaw: bytes.subarray(bhEnd, vhEnd),
+      mainSignatures: bytes.subarray(vhEnd, msEnd),
+      voteSignatures: bytes.subarray(msEnd, vsEnd),
+    };
+  }
+
+  if (magic === 'BZV3RSV1') {
+    const flags = view.getUint32(8, true);
+    const blockhash = bytes.subarray(12, 44);
+    const previousBlockhash = bytes.subarray(44, 76);
+    const pubkeyCount = view.getUint32(76, true);
+    const blockhashCount = view.getUint32(80, true);
+    const voteHashCount = view.getUint32(84, true);
+    const sigBytes = view.getUint32(88, true);
+    const pkEnd = 92 + pubkeyCount * 32;
+    const bhEnd = pkEnd + blockhashCount * 32;
+    const vhEnd = bhEnd + voteHashCount * 32;
+    const sigEnd = vhEnd + sigBytes;
+    if (sigEnd > bytes.length) {
+      throw new RangeError(`BZV3RSV1 truncated (${bytes.length} < ${sigEnd})`);
+    }
+    let signatureCounts = null;
+    if ((flags & 2) !== 0) {
+      if (sigEnd + 4 > bytes.length) {
+        throw new RangeError('BZV3RSV1 truncated signatureCounts header');
+      }
+      const txCount = view.getUint32(sigEnd, true);
+      if (sigEnd + 4 + txCount !== bytes.length) {
+        throw new RangeError('BZV3RSV1 signatureCounts length mismatch');
+      }
+      signatureCounts = bytes.subarray(sigEnd + 4, sigEnd + 4 + txCount);
+    } else if (sigEnd !== bytes.length) {
+      throw new RangeError(`BZV3RSV1 has ${bytes.length - sigEnd} trailing bytes`);
+    }
+    return {
+      format: 'BZV3RSV1',
+      flags,
+      hasRewardPubkeys: (flags & 1) !== 0,
+      hasSignatureCounts: (flags & 2) !== 0,
+      blockhash,
+      previousBlockhash,
+      pubkeyCount,
+      pubkeysRaw: bytes.subarray(92, pkEnd),
+      blockhashCount,
+      blockhashesRaw: bytes.subarray(pkEnd, bhEnd),
+      voteHashCount,
+      voteHashesRaw: bytes.subarray(bhEnd, vhEnd),
+      signatures: bytes.subarray(vhEnd, sigEnd),
+      signatureCounts,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Selectively decompress ONLY the required frames of a `BZV3FRM2` (`v6`) or `BZV3FRM1` (`v4/v5`)
+ * payload using native C `node:zlib`, returning a new header+raw-frames buffer for WASM with
+ * `hot_is_zstd = 0`. Returns `null` if fallback to WASM `ruzstd` is required.
+ *
+ * @param {Uint8Array} hotBytes
+ * @param {(buf: Uint8Array) => Uint8Array} nodeZstd
+ * @param {{ includeState: boolean, includeTrace: boolean, includeVotes: boolean }} opts
+ * @returns {{ bytes: Uint8Array, uncompressedBytes: number } | null}
+ */
+function decompressStoredFramesWithNodeZstd(hotBytes, nodeZstd, { includeState, includeTrace, includeVotes }) {
+  const hdr = parseV3StoredFramesHeader(hotBytes);
+  if (!hdr) return null;
+
+  if (hdr.format === 'BZV3FRM2') {
+    if (hdr.partialStateOnly) return null;
+    const frames = hotBytes.subarray(64);
+    if (hdr.partialConsensusOnly) {
+      const cRaw = hdr.cZstdLen > 0 ? nodeZstd(frames.subarray(0, hdr.cZstdLen)) : new Uint8Array(0);
+      const out = new Uint8Array(64 + cRaw.byteLength);
+      out.set(hotBytes.subarray(0, 64), 0);
+      new DataView(out.buffer, out.byteOffset, 64).setUint32(60, cRaw.byteLength, true);
+      out.set(cRaw, 64);
+      return { bytes: out, uncompressedBytes: cRaw.byteLength };
+    }
+    const oF1a = hdr.f0Len;
+    const oF2 = oF1a + hdr.f1aLen;
+    const oF1b = oF2 + hdr.f2Len;
+    const oF3 = oF1b + hdr.f1bLen;
+    const oC = oF3 + hdr.f3Len;
+    const oEnd = oC + hdr.cZstdLen;
+
+    const dec = (start, end) => (end > start ? nodeZstd(frames.subarray(start, end)) : new Uint8Array(0));
+    const f0Raw = dec(0, oF1a);
+    // `BZV3FRM2` packs `f0_len` in 24 bits (`<= 16 MiB`); fall back to WASM zstd if ever exceeded.
+    if (f0Raw.byteLength > 0x00ff_ffff) return null;
+    const f1aRaw = dec(oF1a, oF2);
+    const f2Raw = includeState ? dec(oF2, oF1b) : new Uint8Array(0);
+    const f1bRaw = dec(oF1b, oF3);
+    const f3Raw = includeTrace ? dec(oF3, oC) : new Uint8Array(0);
+    const needC = ((includeVotes && !hdr.partialNoVotes && hdr.hasVoteLane) || hdr.hasConsensusMeta) && hdr.cZstdLen > 0;
+    const cRaw = needC ? dec(oC, oEnd) : new Uint8Array(0);
+
+    const payloadBytes =
+      f0Raw.byteLength +
+      f1aRaw.byteLength +
+      f2Raw.byteLength +
+      f1bRaw.byteLength +
+      f3Raw.byteLength +
+      cRaw.byteLength;
+    const out = new Uint8Array(64 + payloadBytes);
+    out.set(hotBytes.subarray(0, 40), 0);
+    const dv = new DataView(out.buffer, out.byteOffset, 64);
+    const f0AndFlags =
+      (f0Raw.byteLength & 0x00ff_ffff) |
+      ((hdr.rewardsKind & 0x03) << 24) |
+      ((hdr.flags & 0x3f) << 26);
+    dv.setUint32(40, f0AndFlags >>> 0, true);
+    dv.setUint32(44, f1aRaw.byteLength, true);
+    dv.setUint32(48, f2Raw.byteLength, true);
+    dv.setUint32(52, f1bRaw.byteLength, true);
+    dv.setUint32(56, f3Raw.byteLength, true);
+    dv.setUint32(60, cRaw.byteLength, true);
+
+    let off = 64;
+    for (const part of [f0Raw, f1aRaw, f2Raw, f1bRaw, f3Raw, cRaw]) {
+      if (part.byteLength > 0) {
+        out.set(part, off);
+        off += part.byteLength;
+      }
+    }
+    return { bytes: out, uncompressedBytes: payloadBytes };
+  }
+
+  if (hdr.format === 'BZV3FRM1') {
+    const frames = hotBytes.subarray(72);
+    const o1 = hdr.f0Len;
+    const o2 = o1 + hdr.f1Len;
+    const o3 = o2 + hdr.f2Len;
+    const end = o3 + hdr.f3Len;
+    const dec = (start, stop) => (stop > start ? nodeZstd(frames.subarray(start, stop)) : new Uint8Array(0));
+    const f0Raw = dec(0, o1);
+    const f1Raw = dec(o1, o2);
+    const f2Raw = includeState ? dec(o2, o3) : new Uint8Array(0);
+    const f3Raw = includeTrace ? dec(o3, end) : new Uint8Array(0);
+    const payloadBytes = f0Raw.byteLength + f1Raw.byteLength + f2Raw.byteLength + f3Raw.byteLength;
+    const out = new Uint8Array(72 + payloadBytes);
+    out.set(hotBytes.subarray(0, 72), 0);
+    const dv = new DataView(out.buffer, out.byteOffset, 72);
+    dv.setUint32(52, f0Raw.byteLength, true);
+    dv.setUint32(56, f1Raw.byteLength, true);
+    dv.setUint32(60, f2Raw.byteLength, true);
+    dv.setUint32(64, f3Raw.byteLength, true);
+    let off = 72;
+    for (const part of [f0Raw, f1Raw, f2Raw, f3Raw]) {
+      if (part.byteLength > 0) {
+        out.set(part, off);
+        off += part.byteLength;
+      }
+    }
+    return { bytes: out, uncompressedBytes: payloadBytes };
+  }
+
+  return null;
+}
+
 /**
  * Zero-copy parse of a V3 unresolved single-transaction bundle (`BZV3TX01`,
  * `GET /v1/block/:slot/:txIndex.bin` and live transaction streams).
@@ -848,10 +1186,28 @@ export class BlockDecoder {
     let hotUncompressedBytes = bundle.hotBlockEncoding === 'wincode' ? hotBytes.byteLength : null;
 
     if (bundle.hotBlockEncoding === 'v3-stored-frames') {
-      // `O4` Definitive V3 `BZV3FRM1` envelope: WASM selectively decompresses only requested
-      // frames (`F0` + `F1`, optionally `F2`/`F3`) and verifies zstd checksums when present.
-      wasmFlags |= 1;
-      usedBackend = 'wasm:ruzstd';
+      // `O4` Definitive V3 `BZV3FRM1` / `BZV3FRM2` (`v6`) envelope:
+      // In Node.js >= 22.15, selectively decompress ONLY the requested frames with native C
+      // `node:zlib` (~3.5-4x faster than WASM `ruzstd`) and pass `hot_is_zstd = 0` to WASM;
+      // in browsers (or when `forceWasmZstd: true`), WASM selectively decompresses via `ruzstd`.
+      if (this._nodeZstd) {
+        const decomp = decompressStoredFramesWithNodeZstd(hotBytes, this._nodeZstd, {
+          includeState: mode !== 'ledger',
+          includeTrace: mode === 'full',
+          includeVotes: options.excludeVotes !== true,
+        });
+        if (decomp) {
+          hotBytes = decomp.bytes;
+          hotUncompressedBytes = decomp.uncompressedBytes;
+          usedBackend = 'node:zlib';
+        } else {
+          wasmFlags |= 1;
+          usedBackend = 'wasm:ruzstd';
+        }
+      } else {
+        wasmFlags |= 1;
+        usedBackend = 'wasm:ruzstd';
+      }
     } else if (bundle.hotBlockEncoding === 'zstd-wincode') {
       if (this._nodeZstd) {
         if (modeFlag !== 0) {
@@ -939,9 +1295,10 @@ export class BlockDecoder {
   /**
    * One-shot header decode without decoding any transactions.
    * @param {ArrayBuffer | ArrayBufferView} bundleInput
+   * @param {{ mode?: 'full' | 'state' | 'ledger', excludeVotes?: boolean, rewards?: boolean }} [options]
    */
-  decodeBlockHeader(bundleInput) {
-    const handle = this.openBlock(bundleInput);
+  decodeBlockHeader(bundleInput, options = {}) {
+    const handle = this.openBlock(bundleInput, options);
     try {
       return handle.header();
     } finally {
@@ -952,11 +1309,11 @@ export class BlockDecoder {
   /**
    * One-shot full Solana `getBlock` (`encoding: "base64"`) JSON bytes.
    * @param {ArrayBuffer | ArrayBufferView} bundleInput
-   * @param {{ rewards?: boolean, rpcEnvelope?: boolean }} [options]
+   * @param {{ mode?: 'full' | 'state' | 'ledger', excludeVotes?: boolean, rewards?: boolean, rpcEnvelope?: boolean }} [options]
    * @returns {Uint8Array}
    */
   decodeBlockRpcJsonBytes(bundleInput, options = {}) {
-    const handle = this.openBlock(bundleInput);
+    const handle = this.openBlock(bundleInput, options);
     try {
       return handle.toRpcJsonBytes(options);
     } finally {
@@ -967,11 +1324,11 @@ export class BlockDecoder {
   /**
    * One-shot full Solana `getBlock` (`encoding: "base64"`) JSON string.
    * @param {ArrayBuffer | ArrayBufferView} bundleInput
-   * @param {{ rewards?: boolean, rpcEnvelope?: boolean }} [options]
+   * @param {{ mode?: 'full' | 'state' | 'ledger', excludeVotes?: boolean, rewards?: boolean, rpcEnvelope?: boolean }} [options]
    * @returns {string}
    */
   decodeBlockRpcJson(bundleInput, options = {}) {
-    const handle = this.openBlock(bundleInput);
+    const handle = this.openBlock(bundleInput, options);
     try {
       return handle.toRpcJson(options);
     } finally {
@@ -982,11 +1339,11 @@ export class BlockDecoder {
   /**
    * One-shot full Solana `getBlock` (`encoding: "base64"`) parsed JS object.
    * @param {ArrayBuffer | ArrayBufferView} bundleInput
-   * @param {{ rewards?: boolean, rpcEnvelope?: boolean }} [options]
+   * @param {{ mode?: 'full' | 'state' | 'ledger', excludeVotes?: boolean, rewards?: boolean, rpcEnvelope?: boolean }} [options]
    * @returns {any}
    */
   decodeBlockRpc(bundleInput, options = {}) {
-    const handle = this.openBlock(bundleInput);
+    const handle = this.openBlock(bundleInput, options);
     try {
       return handle.toRpcBlock(options);
     } finally {
@@ -1123,12 +1480,56 @@ export function createClient(config) {
   }
 
   /**
+   * Build the query string for V3 v6 `.bin` Worker options (`votes`, `rewards`, `mode`, `access`, `profile`).
+   * @param {{
+   *   votes?: boolean,
+   *   excludeVotes?: boolean,
+   *   rewards?: boolean,
+   *   binMode?: 'full' | 'no-votes' | 'state' | 'consensus',
+   *   access?: 'include' | 'none' | 'skip',
+   *   profile?: boolean | '1' | 'source'
+   * }} options
+   */
+  function buildBlockQuery(options) {
+    const params = [];
+    const binMode = options.binMode;
+    const excludeVotes = options.excludeVotes === true || options.votes === false;
+    if (binMode && binMode !== 'full') {
+      params.push(`mode=${encodeURIComponent(binMode)}`);
+    } else if (excludeVotes) {
+      params.push('votes=false');
+    }
+    if (options.rewards === false) {
+      params.push('rewards=false');
+    }
+    if (options.access && options.access !== 'include') {
+      params.push(`access=${encodeURIComponent(options.access)}`);
+    }
+    if (options.profile === true || options.profile === '1') {
+      params.push('profile=1');
+    } else if (options.profile === 'source') {
+      params.push('profile=source');
+    }
+    return params.length > 0 ? `?${params.join('&')}` : '';
+  }
+
+  /**
    * Fetch raw `BlockzillaGetBlockBundleV1` bytes for `slot`.
    * @param {number | bigint} slot
-   * @param {{ signal?: AbortSignal, headers?: Record<string, string> }} [options]
+   * @param {{
+   *   votes?: boolean,
+   *   excludeVotes?: boolean,
+   *   rewards?: boolean,
+   *   binMode?: 'full' | 'no-votes' | 'state' | 'consensus',
+   *   access?: 'include' | 'none' | 'skip',
+   *   profile?: boolean | '1' | 'source',
+   *   signal?: AbortSignal,
+   *   headers?: Record<string, string>
+   * }} [options]
    */
   async function fetchBundle(slot, options = {}) {
-    const url = `${baseUrl}${routePrefix}/${slot}.bin`;
+    const qs = buildBlockQuery(options);
+    const url = `${baseUrl}${routePrefix}/${slot}.bin${qs}`;
     const headers = { ...defaultHeaders, ...(options.headers ?? {}) };
     const t0 = performance.now();
     const response = await fetchImpl(url, {
@@ -1153,17 +1554,38 @@ export function createClient(config) {
       status: response.status,
       fetchMs,
       headers: response.headers,
+      url,
     };
   }
 
   /**
    * Fetch `GET /block/:slot.bin` and open a reusable {@link BlockHandle}.
+   * Forwards both Worker query parameters (`votes`/`excludeVotes`, `rewards`, `binMode`, `access`, `profile`)
+   * and local WASM selective-decode options (`mode`, `excludeVotes`, `rewards`).
+   *
    * @param {number | bigint} slot
-   * @param {{ signal?: AbortSignal, headers?: Record<string, string> }} [options]
+   * @param {{
+   *   mode?: 'full' | 'state' | 'ledger',
+   *   binMode?: 'full' | 'no-votes' | 'state' | 'consensus',
+   *   votes?: boolean,
+   *   excludeVotes?: boolean,
+   *   rewards?: boolean,
+   *   access?: 'include' | 'none' | 'skip',
+   *   profile?: boolean | '1' | 'source',
+   *   signal?: AbortSignal,
+   *   headers?: Record<string, string>
+   * }} [options]
    */
   async function openBlock(slot, options = {}) {
     const [decoder, fetched] = await Promise.all([getDecoder(), fetchBundle(slot, options)]);
-    const handle = decoder.openBlock(fetched.bytes);
+    const handle = decoder.openBlock(fetched.bytes, {
+      mode: options.mode,
+      excludeVotes:
+        options.excludeVotes === true ||
+        options.votes === false ||
+        options.binMode === 'no-votes',
+      rewards: options.rewards,
+    });
     const timings = {
       ...handle.timings,
       fetchMs: fetched.fetchMs,
@@ -1173,9 +1595,165 @@ export function createClient(config) {
   }
 
   /**
+   * Fetch a block bundle and inspect ONLY Frame 0 (`~3 KB`, `~0.04 ms`) without opening Frames 1..3.
+   * Works on all `BZV3 v6` modes including `binMode: 'state'` and `binMode: 'consensus'`.
+   *
+   * @param {number | bigint} slot
+   * @param {{
+   *   binMode?: 'full' | 'no-votes' | 'state' | 'consensus',
+   *   votes?: boolean,
+   *   excludeVotes?: boolean,
+   *   rewards?: boolean,
+   *   profile?: boolean | '1' | 'source',
+   *   signal?: AbortSignal,
+   *   headers?: Record<string, string>
+   * }} [options]
+   */
+  async function inspectFrame0(slot, options = {}) {
+    const [decoder, fetched] = await Promise.all([getDecoder(), fetchBundle(slot, options)]);
+    const t0 = performance.now();
+    const frame0 = decoder.inspectV3Frame0(fetched.bytes);
+    const inspectMs = performance.now() - t0;
+    return {
+      frame0,
+      timings: {
+        fetchMs: fetched.fetchMs,
+        inspectMs,
+        endToEndMs: fetched.fetchMs + inspectMs,
+        wireBytes: fetched.bytes.byteLength,
+      },
+      headers: fetched.headers,
+    };
+  }
+
+  /**
+   * Two-stage `BZV3 v6` account transaction finder (`Stage 1: F0` -> `Stage 2: F1a` SoA + optional `C`).
+   * Automatically requests `?mode=state` when `includeVotes === false` (unless `binMode` is set),
+   * transferring ONLY `[F0][F1a][F2]` and never decompressing `F1b`, `F2`, or `F3`.
+   *
+   * @param {number | bigint} slot
+   * @param {{
+   *   account: string,
+   *   includeVotes?: boolean,
+   *   excludeFailed?: boolean,
+   *   binMode?: 'full' | 'no-votes' | 'state' | 'consensus',
+   *   rewards?: boolean,
+   *   profile?: boolean | '1' | 'source',
+   *   signal?: AbortSignal,
+   *   headers?: Record<string, string>
+   * }} options
+   */
+  async function findV6MatchingTxs(slot, options) {
+    const includeVotes = options.includeVotes !== false;
+    const fetchOpts = {
+      ...options,
+      binMode: options.binMode ?? (includeVotes ? 'full' : 'state'),
+      rewards: options.rewards ?? false,
+    };
+    const [decoder, fetched] = await Promise.all([getDecoder(), fetchBundle(slot, fetchOpts)]);
+    const t0 = performance.now();
+    const result = decoder.findV6MatchingTxs(fetched.bytes, {
+      account: options.account,
+      includeVotes,
+      excludeFailed: options.excludeFailed === true,
+    });
+    const filterMs = performance.now() - t0;
+    return {
+      ...result,
+      timings: {
+        fetchMs: fetched.fetchMs,
+        filterMs,
+        endToEndMs: fetched.fetchMs + filterMs,
+        wireBytes: fetched.bytes.byteLength,
+      },
+      headers: fetched.headers,
+    };
+  }
+
+  /**
+   * Fetch raw `BZV3TX01` single-transaction bundle bytes from `GET /v1/block/:slot/:txIndex.bin`.
+   * @param {number | bigint} slot
+   * @param {number} txIndex
+   * @param {{ resolve?: 'include' | 'skip', profile?: boolean | '1' | 'source', signal?: AbortSignal, headers?: Record<string, string> }} [options]
+   */
+  async function fetchTxBundle(slot, txIndex, options = {}) {
+    if (!Number.isInteger(txIndex) || txIndex < 0) {
+      throw new RangeError(`txIndex must be a non-negative integer, got ${txIndex}`);
+    }
+    const params = [];
+    if (options.resolve === 'skip') params.push('resolve=skip');
+    if (options.profile === true || options.profile === '1') params.push('profile=1');
+    else if (options.profile === 'source') params.push('profile=source');
+    const qs = params.length > 0 ? `?${params.join('&')}` : '';
+    const url = `${baseUrl}/v1/block/${slot}/${txIndex}.bin${qs}`;
+    const headers = { ...defaultHeaders, ...(options.headers ?? {}) };
+    const t0 = performance.now();
+    const response = await fetchImpl(url, {
+      method: 'GET',
+      headers,
+      signal: options.signal,
+    });
+    if (!response.ok) {
+      const body = await response.text().catch(() => '');
+      throw new BlockzillaHttpError(`GET ${url} failed with HTTP ${response.status}`, {
+        status: response.status,
+        url,
+        body,
+        headers: response.headers,
+      });
+    }
+    const buf = new Uint8Array(await response.arrayBuffer());
+    const fetchMs = performance.now() - t0;
+    return {
+      slot: typeof slot === 'bigint' ? slot : Number(slot),
+      txIndex,
+      bytes: buf,
+      status: response.status,
+      fetchMs,
+      headers: response.headers,
+      url,
+    };
+  }
+
+  /**
+   * Fetch `GET /v1/block/:slot/:txIndex.bin` (`BZV3TX01`) and decode locally in WASM.
+   * @param {number | bigint} slot
+   * @param {number} txIndex
+   * @param {{ encoding?: 'json' | 'base64', rewards?: boolean, profile?: boolean | '1' | 'source', signal?: AbortSignal, headers?: Record<string, string> }} [options]
+   */
+  async function getTransaction(slot, txIndex, options = {}) {
+    const [decoder, fetched] = await Promise.all([getDecoder(), fetchTxBundle(slot, txIndex, options)]);
+    const t0 = performance.now();
+    const transaction = decoder.decodeV3Tx(fetched.bytes, {
+      encoding: options.encoding,
+      rewards: options.rewards,
+    });
+    const decodeMs = performance.now() - t0;
+    return {
+      transaction,
+      timings: {
+        fetchMs: fetched.fetchMs,
+        decodeMs,
+        endToEndMs: fetched.fetchMs + decodeMs,
+        wireBytes: fetched.bytes.byteLength,
+      },
+      headers: fetched.headers,
+    };
+  }
+
+  /**
    * Fetch `GET /block/:slot.bin` and return only the block header (zero tx decoding).
    * @param {number | bigint} slot
-   * @param {{ signal?: AbortSignal, headers?: Record<string, string> }} [options]
+   * @param {{
+   *   mode?: 'full' | 'state' | 'ledger',
+   *   binMode?: 'full' | 'no-votes' | 'state' | 'consensus',
+   *   votes?: boolean,
+   *   excludeVotes?: boolean,
+   *   rewards?: boolean,
+   *   profile?: boolean | '1' | 'source',
+   *   signal?: AbortSignal,
+   *   headers?: Record<string, string>
+   * }} [options]
    */
   async function getBlockHeader(slot, options = {}) {
     const { handle, timings, headers } = await openBlock(slot, options);
@@ -1196,7 +1774,17 @@ export function createClient(config) {
   /**
    * Fetch `GET /block/:slot.bin` and render the exact Solana `getBlock` (`encoding: "base64"`) JSON string.
    * @param {number | bigint} slot
-   * @param {{ rewards?: boolean, rpcEnvelope?: boolean, signal?: AbortSignal, headers?: Record<string, string> }} [options]
+   * @param {{
+   *   mode?: 'full' | 'state' | 'ledger',
+   *   binMode?: 'full' | 'no-votes' | 'state' | 'consensus',
+   *   votes?: boolean,
+   *   excludeVotes?: boolean,
+   *   rewards?: boolean,
+   *   rpcEnvelope?: boolean,
+   *   profile?: boolean | '1' | 'source',
+   *   signal?: AbortSignal,
+   *   headers?: Record<string, string>
+   * }} [options]
    */
   async function getBlockJson(slot, options = {}) {
     const { handle, timings, headers } = await openBlock(slot, options);
@@ -1217,7 +1805,17 @@ export function createClient(config) {
   /**
    * Drop-in `getBlock` client: fetches `.bin` and returns parsed Solana `getBlock` (`encoding: "base64"`).
    * @param {number | bigint} slot
-   * @param {{ rewards?: boolean, rpcEnvelope?: boolean, signal?: AbortSignal, headers?: Record<string, string> }} [options]
+   * @param {{
+   *   mode?: 'full' | 'state' | 'ledger',
+   *   binMode?: 'full' | 'no-votes' | 'state' | 'consensus',
+   *   votes?: boolean,
+   *   excludeVotes?: boolean,
+   *   rewards?: boolean,
+   *   rpcEnvelope?: boolean,
+   *   profile?: boolean | '1' | 'source',
+   *   signal?: AbortSignal,
+   *   headers?: Record<string, string>
+   * }} [options]
    */
   async function getBlock(slot, options = {}) {
     const { json, timings, headers } = await getBlockJson(slot, options);
@@ -1241,6 +1839,12 @@ export function createClient(config) {
    *   includeMeta?: boolean,
    *   includeRewards?: boolean,
    *   encoding?: 'json' | 'base64',
+   *   mode?: 'full' | 'state' | 'ledger',
+   *   binMode?: 'full' | 'no-votes' | 'state' | 'consensus',
+   *   votes?: boolean,
+   *   excludeVotes?: boolean,
+   *   rewards?: boolean,
+   *   profile?: boolean | '1' | 'source',
    *   signal?: AbortSignal,
    *   headers?: Record<string, string>
    * }} [options]
@@ -1266,10 +1870,14 @@ export function createClient(config) {
   return {
     getDecoder,
     fetchBundle,
+    fetchTxBundle,
     openBlock,
+    inspectFrame0,
+    findV6MatchingTxs,
     getBlockHeader,
     getBlockJson,
     getBlock,
+    getTransaction,
     filterTransactions,
   };
 }

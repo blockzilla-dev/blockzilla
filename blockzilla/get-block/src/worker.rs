@@ -1460,33 +1460,64 @@ async fn handle_v3_fast_route(
                                 .get("blocksFile")
                                 .and_then(Value::as_str)
                                 .unwrap_or(crate::v3_resolution::V3_BLOCKS_SHORT_NAME);
-                            let main_fut = async {
-                                if main_sig_count == 0 {
-                                    Ok(Vec::new())
-                                } else {
-                                    stored::read_inline_signatures_range(
-                                        &source,
-                                        epoch,
-                                        blocks_file,
-                                        main_off,
-                                        main_sig_count as u32,
-                                    )
-                                    .await
-                                }
-                            };
-                            let vote_fut = async {
-                                if vote_sig_count == 0 {
-                                    Ok(Vec::new())
-                                } else {
-                                    stored::read_inline_signatures_range(
-                                        &source,
-                                        epoch,
-                                        blocks_file,
-                                        vote_off,
-                                        vote_sig_count as u32,
-                                    )
-                                    .await
-                                }
+                            let main_bytes = (main_sig_count as usize).saturating_mul(64);
+                            let vote_bytes = (vote_sig_count as usize).saturating_mul(64);
+                            let main_end_off = main_off.saturating_add(main_bytes as u64);
+                            // Coalesce `[main_sigs][C_zstd][vote_sigs]` into 1 single contiguous R2 GET
+                            // whenever `C_zstd` gap <= 64 KiB (cuts TowerBFT /v3/signatures R2 reads in half!).
+                            let sigs_pair_res = if main_sig_count > 0
+                                && vote_sig_count > 0
+                                && vote_off >= main_end_off
+                                && (vote_off - main_end_off) <= 64 * 1024
+                            {
+                                let gap = (vote_off - main_end_off) as usize;
+                                let span_len =
+                                    main_bytes.saturating_add(gap).saturating_add(vote_bytes);
+                                stored::read_inline_bytes_range(
+                                    &source,
+                                    epoch,
+                                    blocks_file,
+                                    main_off,
+                                    span_len,
+                                )
+                                .await
+                                .map(|buf| {
+                                    let main_s = buf[..main_bytes].to_vec();
+                                    let vote_s = buf
+                                        [main_bytes + gap..main_bytes + gap + vote_bytes]
+                                        .to_vec();
+                                    (main_s, vote_s)
+                                })
+                            } else {
+                                let main_fut = async {
+                                    if main_sig_count == 0 {
+                                        Ok(Vec::new())
+                                    } else {
+                                        stored::read_inline_signatures_range(
+                                            &source,
+                                            epoch,
+                                            blocks_file,
+                                            main_off,
+                                            main_sig_count as u32,
+                                        )
+                                        .await
+                                    }
+                                };
+                                let vote_fut = async {
+                                    if vote_sig_count == 0 {
+                                        Ok(Vec::new())
+                                    } else {
+                                        stored::read_inline_signatures_range(
+                                            &source,
+                                            epoch,
+                                            blocks_file,
+                                            vote_off,
+                                            vote_sig_count as u32,
+                                        )
+                                        .await
+                                    }
+                                };
+                                future::try_join(main_fut, vote_fut).await
                             };
                             let expand_rle = |runs: &[Value]| -> Option<Vec<u8>> {
                                 let mut out = Vec::new();
@@ -1504,7 +1535,7 @@ async fn handle_v3_fast_route(
                                 }
                                 Some(out)
                             };
-                            match future::try_join(main_fut, vote_fut).await {
+                            match sigs_pair_res {
                                 Ok((main_sigs_raw, vote_sigs_raw)) => {
                                     if let (Ok(bitmap), Some(main_counts), Some(vote_counts)) = (
                                         URL_SAFE_NO_PAD.decode(bitmap_b64),
@@ -2152,9 +2183,16 @@ async fn handle_authenticated_direct_block(
                             request.include_rewards
                         }
                     };
+                    let bin_consensus_only = request.bin_mode == BlockBinMode::ConsensusOnly;
                     (
                         config
-                            .lookup_v3_with_options(&source, request.slot, bin_votes, bin_rewards)
+                            .lookup_v3_with_mode(
+                                &source,
+                                request.slot,
+                                bin_votes,
+                                bin_rewards,
+                                bin_consensus_only,
+                            )
                             .await,
                         None,
                     )
@@ -4148,6 +4186,7 @@ fn json_bytes_response_profiled(
     Ok(Response::from_bytes(bytes)?.with_headers(headers))
 }
 
+#[allow(dead_code)]
 fn json_stream_response_profiled(
     body: mpsc::Receiver<std::result::Result<Vec<u8>, worker::Error>>,
     cache_control: &str,
@@ -4158,6 +4197,33 @@ fn json_stream_response_profiled(
     headers.set("Content-Type", "application/json")?;
     add_profile_headers(&headers, profile)?;
     Ok(Response::from_stream(body)?.with_headers(headers))
+}
+
+/// Fail-fast streaming JSON response: awaits the first emitted chunk BEFORE constructing the
+/// `HTTP 200` response so cursor-open / header / reward errors surface as clean `502` JSON errors
+/// instead of a silent 0-byte `HTTP 200`.
+async fn json_stream_response_checked(
+    mut body: mpsc::Receiver<std::result::Result<Vec<u8>, worker::Error>>,
+    cache_control: &str,
+    profile: Option<&ProfileHandle>,
+) -> std::result::Result<Response, String> {
+    let first = match body.next().await {
+        Some(Ok(chunk)) => chunk,
+        Some(Err(err)) => return Err(format!("{err}")),
+        None => return Err("empty getBlock response stream".to_string()),
+    };
+    let stream = futures_util::stream::once(future::ready(Ok(first))).chain(body);
+    let headers = Headers::new();
+    headers
+        .set("Cache-Control", cache_control)
+        .map_err(|e| e.to_string())?;
+    headers
+        .set("Content-Type", "application/json")
+        .map_err(|e| e.to_string())?;
+    add_profile_headers(&headers, profile).map_err(|e| e.to_string())?;
+    Response::from_stream(stream)
+        .map(|resp| resp.with_headers(headers))
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4266,8 +4332,7 @@ async fn render_route_block_response(
     };
     let body = stream_route_block_success_body(source.clone(), Value::from(1), block, config, mode);
     let mut response =
-        json_stream_response_profiled(body, BLOCK_CACHE_CONTROL, source.profile.as_ref())
-            .map_err(|e| e.to_string())?;
+        json_stream_response_checked(body, BLOCK_CACHE_CONTROL, source.profile.as_ref()).await?;
     response
         .headers_mut()
         .set("X-Blockzilla-Body", "json-stream")
@@ -4289,7 +4354,7 @@ fn materialize_v3_frames_for_tx(fetched: &mut FetchedHotBlock) -> std::result::R
                             full_access_lookup_pubkey_for_frame0_v6(
                                 fa,
                                 &v6.frame0,
-                                v6.include_votes,
+                                v6.has_vote_pubkeys,
                                 id,
                             )
                         })
@@ -4350,7 +4415,7 @@ fn materialize_v3_frames_for_tx(fetched: &mut FetchedHotBlock) -> std::result::R
                         off += 1;
                     }
                 }
-                if v6.include_votes {
+                if v6.has_vote_pubkeys {
                     for &id in &v6.frame0.vote_only_pubkey_ids {
                         if let Some(&pk) = full.v3_packed_pubkeys.get(off) {
                             pairs.push(ArchiveV2BlockAccessPubkey { id, pubkey: pk });
@@ -5022,6 +5087,7 @@ pub(super) struct V6DecodedFrames {
     pub(super) f3_raw: Option<Vec<u8>>,
     pub(super) frame_c_raw: Option<Vec<u8>>,
     pub(super) include_votes: bool,
+    pub(super) has_vote_pubkeys: bool,
 }
 
 struct FetchedHotBlock {
@@ -6963,7 +7029,7 @@ async fn stream_get_block_lite_v6_direct_into(
         v6_scratch,
     )?;
     let mut resolver =
-        Resolver::new_v6_for_frame0(source, full_access, &v6.frame0, v6.include_votes);
+        Resolver::new_v6_for_frame0(source, full_access, &v6.frame0, v6.has_vote_pubkeys);
 
     write_block_header_fields(w, fetched, access);
     if config.rewards {
