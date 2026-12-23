@@ -8,13 +8,13 @@
 - `wallet-dump.rs`: reads transactions signed by `FpwQQhQQoEaVu3WU2qZMfF1hx48YyfwsLoRgXG83E99Q`.
 - `token-dumper/schema.sql`: ClickHouse `ReplacingMergeTree` schema for `blockzilla token-dump` JSON Lines output.
 
-Each tutorial binary reads the public Foundation archive over HTTPS and stores control files in `./.blockzilla-cache`. The dump examples accept optional `<epoch> <max-blocks>` arguments. `program-rank` requires `<epoch> <top>` and reads the whole epoch. Optional trailing arguments are `<decode-workers> <http-requests> <range-mib>`; the defaults are `8 32 16`:
+Each tutorial binary reads the public Foundation archive over HTTPS and stores control files in `./.blockzilla-cache`. The dump examples accept optional `<epoch> <max-blocks>` arguments. `program-rank` requires `<epoch> <top>` and reads the whole epoch. Optional trailing arguments are `<decode-workers> <http-requests> <range-mib>`; the defaults are `16 256 64`. The HTTPS buffer is `http-requests * range-mib` MiB:
 
 ```sh
 cargo run --locked -p blockzilla-dump-examples --bin token-dump -- 1094 20
 cargo run --locked -p blockzilla-dump-examples --bin program-dump -- 1095 20
 cargo run --locked -p blockzilla-dump-examples --bin program-rank -- 1119 20
-cargo run --locked -p blockzilla-dump-examples --bin program-rank -- 1119 20 8 32 16
+cargo run --locked -p blockzilla-dump-examples --bin program-rank -- 1119 20 16 256 64
 cargo run --locked -p blockzilla-dump-examples --bin wallet-dump -- 1094 20
 ```
 
